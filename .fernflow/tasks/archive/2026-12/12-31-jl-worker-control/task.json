@@ -1,0 +1,45 @@
+{
+  "id": "jl-worker-control",
+  "name": "jl-worker-control",
+  "title": "长任务协作控制与进度",
+  "description": "区分 Run 暂停领取与活动 Job 协作停止，验证租约取消和 fencing；验证进度节流、续跑检查点归属、并发预算以及过期 Worker 不得覆盖新结果",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "host-adoption",
+      "milestone": "sdk",
+      "write_scope": [
+        "go/examples/long_worker/**",
+        "docs/long-worker.md"
+      ]
+    }
+  }
+}

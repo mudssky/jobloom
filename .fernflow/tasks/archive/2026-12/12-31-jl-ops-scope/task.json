@@ -1,0 +1,45 @@
+{
+  "id": "jl-ops-scope",
+  "name": "jl-ops-scope",
+  "title": "验证联邦按资源授权及脱敏边界",
+  "description": "复核 Ops v1 现有权限、服务白名单和只读代理；验证跨服务身份隔离、上游凭据不下发、无敏感 payload，按缺口补契约",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "host-adoption",
+      "milestone": "auth",
+      "write_scope": [
+        "go/internal/cli/relay/*test.go",
+        "docs/federation-auth.md"
+      ]
+    }
+  }
+}

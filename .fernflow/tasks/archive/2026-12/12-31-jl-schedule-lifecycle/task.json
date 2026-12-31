@@ -1,0 +1,45 @@
+{
+  "id": "jl-schedule-lifecycle",
+  "name": "jl-schedule-lifecycle",
+  "title": "动态计划注销、改期与重新注册",
+  "description": "核对 RegisterSchedule 和持久化 revision，定义取消注册与暂停的区别；覆盖在途回调、旧租约、同名重建、跨进程重启不复活旧定义",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "host-adoption",
+      "milestone": "sdk",
+      "write_scope": [
+        "go/examples/dynamic_schedule/**",
+        "docs/dynamic-schedule.md"
+      ]
+    }
+  }
+}
