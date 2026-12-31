@@ -1,0 +1,53 @@
+{
+  "id": "jobloom-first-release",
+  "name": "jobloom-first-release",
+  "title": "JobLoom 0.1.0 组件首发与发布门禁",
+  "description": "准备 Go 模块与 CLI、npm 和 crates.io 独立发版，按确认范围发布并在独立项目验收；不发布 Python。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "release",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        ".github/workflows/*",
+        "scripts/release*",
+        "go/internal/cli/command*",
+        "ts/package.json",
+        "ts/LICENSE",
+        "rust/LICENSE",
+        "docs/verification.md",
+        "docs/releases.md",
+        "ts/README.md",
+        "rust/README.md",
+        "README.md",
+        "README.zh-CN.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ]
+    }
+  }
+}

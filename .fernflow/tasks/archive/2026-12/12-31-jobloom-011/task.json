@@ -1,0 +1,61 @@
+{
+  "id": "jobloom-011",
+  "name": "jobloom-011",
+  "title": "JobLoom 0.1.1：正式安装指南与双平台 OIDC 发布",
+  "description": "更新双语 README 和官网，验证真实安装，使用 Trusted Publishing 发布 npm 和 Rust 0.1.1。Go 与 Python 不发版。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "release",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "README.md",
+        "README.zh-CN.md",
+        "go/README.md",
+        "python/README.md",
+        "ts/README.md",
+        "rust/README.md",
+        "ts/package.json",
+        "ts/package-lock.json",
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "website/src/install.ts",
+        "website/src/components/Install.astro",
+        "website/src/components/Starter.astro",
+        "website/src/components/Snippet.astro",
+        "website/src/components/Example.astro",
+        "website/src/components/PublishingGuide.astro",
+        "website/test/browser.spec.ts",
+        "website/test/contracts.test.mjs",
+        "website/test/site-output.mjs",
+        "website/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ]
+    }
+  }
+}

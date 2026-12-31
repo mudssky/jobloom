@@ -47,6 +47,10 @@
         {
           "model": "gpt-6.3-astra",
           "host": "codex"
+        },
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
         }
       ]
     }
