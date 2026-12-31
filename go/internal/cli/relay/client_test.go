@@ -1,0 +1,205 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	jl "github.com/mudssky/jobloom/go"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clientFor(t *testing.T, h http.HandlerFunc) *Client {
+	t.Helper()
+	s := httptest.NewServer(h)
+	t.Cleanup(s.Close)
+	c, err := NewClient(s.URL+"/mount/", "upstream-test")
+	must(t, err)
+	return c
+}
+
+func TestEndpointValidation(t *testing.T) {
+	for _, raw := range []string{"https://example.org", "https://example.org:443/tenant/%E4%B8%AD/", "http://127.0.0.1", "http://[::1]:8080/base/"} {
+		c, err := NewClient(raw, "private-test")
+		must(t, err)
+		diagnostic := fmt.Sprintf("%v %+v %#v", c, c, c)
+		if strings.Contains(diagnostic, "private-test") || strings.Contains(diagnostic, raw) {
+			t.Fatal("credential or endpoint in diagnostic")
+		}
+	}
+	for _, raw := range []string{
+		"", "/relative", "//example.org", "ftp://example.org", "http://localhost", "http://example.org",
+		"http://127.0.0.1.example.org", "http://127.0.0.1:0", "http://127.0.0.1:65536", "https://:443",
+		"https://a:b@example.org", "https://example.org?", "https://example.org?a=b", "https://example.org#",
+		"https://example.org/../admin", "https://example.org/%2E", "https://example.org/m/%252e%252e",
+		"https://example.org/%2F", "https://example.org/%5C", "https://example.org/%00", "https://example.org//admin",
+	} {
+		if _, err := NewClient(raw, ""); err != jl.ErrInvalidArgument {
+			t.Fatal("unsafe endpoint accepted")
+		}
+	}
+	if _, err := NewClient("https://example.org", "bad\r\nheader"); err != jl.ErrInvalidArgument {
+		t.Fatal("invalid credential accepted")
+	}
+}
+
+// Exercise all 18 public routes against the actual SDK handler, including
+// opaque path IDs, filtered queries, a mixed retry selection and a manual run.
+func TestClientAgainstMountedSDK(t *testing.T) {
+	ctx := t.Context()
+	l := jl.New(jl.WithServiceName("test"))
+	b := l.Backend()
+	schedule := "抓 取&%2F?#"
+	_, err := l.RegisterSchedule(ctx, jl.Every(schedule, time.Minute), func(context.Context) (string, error) {
+		return "PRIVATE_SUMMARY", nil
+	})
+	must(t, err)
+	newRun := func(q string) jl.Run {
+		r, err := b.SubmitRun(ctx, jl.SubmitRunRequest{TaskType: "fetch", Queue: q, RunConcurrency: 1, Items: []jl.SubmitRunItem{{ItemKey: "PRIVATE_ITEM"}}})
+		must(t, err)
+		return r
+	}
+	failed, pending := newRun("fail"), newRun("next")
+	enqueue := func(q string) jl.Job {
+		j, err := b.Enqueue(ctx, jl.EnqueueRequest{JobType: "fetch", Queue: q, Payload: json.RawMessage(`"PRIVATE_INPUT"`)})
+		must(t, err)
+		return j.Job
+	}
+	first, second := enqueue("fail"), enqueue("fail")
+	waiting := enqueue("a & b")
+	claims, err := b.Claim(ctx, jl.ClaimRequest{Queue: "fail", WorkerID: "worker", Limit: 3})
+	must(t, err)
+	if len(claims) != 3 {
+		t.Fatal("fixture claims")
+	}
+	for _, c := range claims {
+		_, err = b.FailOrRetry(ctx, c.Job.ID, c.Attempt.ID, c.Job.FencingToken, "PRIVATE_LABEL", "PRIVATE_TEXT", nil)
+		must(t, err)
+	}
+
+	h := l.HTTPHandler(jl.WithOpsWrites(), jl.WithPublicLabels("PRIVATE_LABEL"), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
+		if r.Header.Get("Authorization") != "Bearer upstream-test" {
+			return jl.ErrUnauthorized
+		}
+		return nil
+	}))
+	c := clientFor(t, http.StripPrefix("/mount", h).ServeHTTP)
+	seen := make(map[string]bool)
+	do := func(key, id string, query url.Values, body string) object {
+		t.Helper()
+		r, ok := routes[key]
+		if !ok {
+			t.Fatal("unknown route")
+		}
+		method := http.MethodGet
+		if r.permission != jl.OpsRead {
+			method = http.MethodPost
+		}
+		path := apiPrefix + strings.ReplaceAll(key, "{id}", url.PathEscape(id))
+		status, raw, err := c.Do(ctx, method, path, query, []byte(body))
+		if err != nil || status != r.status || bytes.Contains(raw, []byte("PRIVATE")) {
+			t.Fatalf("route %s: status=%d err=%v", key, status, err)
+		}
+		seen[key] = true
+		out, ok := parseObject(raw)
+		if !ok {
+			t.Fatal("invalid projected JSON")
+		}
+		return out
+	}
+	do("health", "", nil, "")
+	do("schedules", "", nil, "")
+	do("queues/stats", "", nil, "")
+	do("schedules/{id}/pause", schedule, nil, "")
+	do("schedules/{id}/resume", schedule, nil, "")
+	do("schedules/{id}/run", schedule, nil, "")
+	do("schedules/{id}/runs", schedule, nil, "")
+	page := do("runs", "", url.Values{"limit": {"1"}}, "")
+	cursor, ok := page["next_cursor"].(string)
+	if !ok {
+		t.Fatal("expected next page")
+	}
+	do("runs", "", url.Values{"limit": {"1"}, "cursor": {cursor}}, "")
+	do("runs/{id}/pause", pending.ID, nil, "")
+	do("runs/{id}/resume", pending.ID, nil, "")
+	do("runs/{id}/clone", pending.ID, nil, "")
+	do("runs/{id}/cancel", pending.ID, nil, "")
+	do("runs/{id}/rerun-failed", failed.ID, nil, "")
+	jobs := do("jobs", "", url.Values{"queue": {"a & b"}, "job_type": {"fetch"}, "status": {"pending"}}, "")
+	if len(jobs["jobs"].([]any)) != 1 {
+		t.Fatal("query lost escaping")
+	}
+	do("jobs/{id}/attempts", first.ID, nil, "")
+	do("jobs/{id}/cancel", waiting.ID, nil, "")
+	do("jobs/{id}/retry", first.ID, nil, "")
+	result := do("jobs/retry-batch", "", nil, `{"job_ids":["`+second.ID+`","missing"]}`)
+	items := result["results"].([]any)
+	if len(items) != 2 || items[0].(object)["ok"] != true || items[1].(object)["error"].(object)["code"] != "not_found" {
+		t.Fatal("mixed retry outcomes changed")
+	}
+	if len(seen) != 18 || len(routes) != 18 {
+		t.Fatal("missing v1 route")
+	}
+}
+
+func TestARejectedRequestNeverLeavesTheProcess(t *testing.T) {
+	var calls atomic.Int32
+	c := clientFor(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1) })
+	noAuth, err := NewClient(c.base, "")
+	must(t, err)
+	status, _, err := noAuth.Do(t.Context(), "POST", apiPrefix+"jobs/j/retry", nil, nil)
+	if status != 401 || err != jl.ErrUnauthorized {
+		t.Fatal("unauthenticated remote write")
+	}
+	for _, tc := range []struct {
+		method, path string
+		values       url.Values
+		body         string
+	}{
+		{"HEAD", "health", nil, ""}, {"DELETE", "jobs/j/cancel", nil, ""}, {"GET", "jobs/j/retry", nil, ""},
+		{"POST", "jobs/j/cancel", nil, "{}"}, {"GET", "jobs", nil, "{}"}, {"GET", "jobs?queue=ok", nil, ""},
+		{"GET", "health", url.Values{"limit": {"1"}}, ""}, {"GET", "runs", url.Values{"queue": {"bad"}}, ""},
+		{"GET", "jobs", url.Values{"limit": {"201"}}, ""}, {"GET", "jobs", url.Values{"limit": {"01"}}, ""},
+		{"GET", "jobs", url.Values{"queue": {"a", "b"}}, ""}, {"GET", "jobs", url.Values{"status": {"failed"}}, ""},
+		{"GET", "runs", url.Values{"status": {"dead"}}, ""}, {"GET", "jobs", url.Values{"cursor": {"MA"}}, ""},
+		{"GET", "jobs", url.Values{"token": {"bad"}}, ""}, {"GET", "jobs/j/attempts", url.Values{"status": {"dead"}}, ""},
+		{"GET", "jobs", url.Values{"job_type": {"bad\x00"}}, ""}, {"POST", "jobs/j/retry", url.Values{"limit": {"5"}}, ""},
+	} {
+		status, _, err := c.Do(t.Context(), tc.method, apiPrefix+tc.path, tc.values, []byte(tc.body))
+		if err == nil || status != 400 && status != 404 {
+			t.Fatalf("accepted invalid request %s %s", tc.method, tc.path)
+		}
+	}
+	for _, id := range []string{"", ".", "..", "a/b", "%2e%2E", "%2f", "a%5cb", "%20", "%00", "%ff", "bad%", "raw?query", "#fragment"} {
+		if _, _, err := c.Do(t.Context(), "POST", apiPrefix+"jobs/"+id+"/retry", nil, nil); err == nil {
+			t.Fatal("accepted malformed path segment")
+		}
+	}
+	for _, raw := range []string{
+		`{}`, `{"job_ids":[]}`, `{"job_ids":["x","x"]}`, `{"job_ids":["x"],"job_ids":["y"]}`,
+		`{"job_ids":["x"],"extra":true}`, `{"JOB_IDS":["x"]}`, `{"job_ids":["../x"]}`,
+		`{"job_ids":[null]}`, `{"job_ids":[1]}`, `{"job_ids":["x"]} {}`,
+		`{"job_ids":["` + strings.Repeat("a", 256) + `"]}`, strings.Repeat(" ", maxBody) + `{"job_ids":["ok"]}`,
+	} {
+		if _, _, err := c.Do(t.Context(), "POST", apiPrefix+"jobs/retry-batch", nil, []byte(raw)); err != jl.ErrInvalidArgument {
+			t.Fatal("accepted invalid retry batch")
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("rejected request reached a target")
+	}
+}

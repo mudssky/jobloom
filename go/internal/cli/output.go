@@ -1,0 +1,119 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"text/tabwriter"
+	"unicode"
+
+	jl "github.com/mudssky/jobloom/go"
+)
+
+func (a application) result(v map[string]string) error {
+	bytes, err := json.Marshal(v)
+	if err != nil {
+		return jl.ErrInternal
+	}
+	return a.printJSON(bytes)
+}
+
+// A CLI error, an unknown field or a quoted decimal token must never turn
+// into unstructured terminal output. Only inspected wire projections arrive here.
+func (a application) printJSON(raw []byte) error {
+	if !json.Valid(raw) {
+		return jl.ErrInternal
+	}
+	if a.machine {
+		return json.NewEncoder(a.out).Encode(json.RawMessage(raw))
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var view map[string]any
+	if err := dec.Decode(&view); err != nil || view == nil {
+		return jl.ErrInternal
+	}
+	for _, key := range []string{"usage", "sql"} {
+		if text, ok := view[key].(string); ok {
+			_, err := io.WriteString(a.out, strings.TrimSuffix(text, "\n")+"\n")
+			return err
+		}
+	}
+	table := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
+	for _, list := range []string{"jobs", "runs", "attempts", "schedules", "queues", "results"} {
+		if rows, ok := view[list].([]any); ok {
+			if err := printTable(table, rows); err != nil {
+				return err
+			}
+			if cursor, ok := view["next_cursor"].(string); ok {
+				fmt.Fprintln(table, "next_cursor:", field(cursor))
+			}
+			return table.Flush()
+		}
+	}
+	fields := make([]string, 0, len(view))
+	for k := range view {
+		fields = append(fields, k)
+	}
+	slices.Sort(fields)
+	for _, k := range fields {
+		fmt.Fprintf(table, "%s\t%s\n", field(k), field(view[k]))
+	}
+	return table.Flush()
+}
+
+func field(v any) string {
+	if v == nil {
+		return "-"
+	}
+	if problem, ok := v.(map[string]any); ok {
+		v = problem["code"]
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, fmt.Sprint(v))
+}
+
+func printTable(w io.Writer, rows []any) error {
+	if len(rows) == 0 {
+		_, err := io.WriteString(w, "No entries.\n")
+		return err
+	}
+	present := map[string]bool{}
+	for _, v := range rows {
+		row, ok := v.(map[string]any)
+		if !ok {
+			return jl.ErrInternal
+		}
+		for k := range row {
+			present[k] = true
+		}
+	}
+	fields := []string{}
+	for _, k := range []string{"id", "name", "queue", "job_type", "task_type", "status", "control_status", "enabled", "paused", "next_run_at",
+		"attempts", "attempt_no", "priority", "phase", "trigger_source", "started_at", "total_items", "completed_items", "failed_items",
+		"running_items", "pending", "running", "retry_wait", "dead", "completed", "cancelled", "ok", "error"} {
+		if present[k] {
+			fields = append(fields, k)
+		}
+	}
+	if len(fields) == 0 {
+		return jl.ErrInternal
+	}
+	fmt.Fprintln(w, strings.ToUpper(strings.Join(fields, "\t")))
+	for _, v := range rows {
+		row := v.(map[string]any)
+		values := make([]string, len(fields))
+		for i, k := range fields {
+			values[i] = field(row[k])
+		}
+		fmt.Fprintln(w, strings.Join(values, "\t"))
+	}
+	return nil
+}

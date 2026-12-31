@@ -1,45 +1,26 @@
+// Command jobloom exposes the portable v1 operations and migration CLI.
 package main
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/mudssky/jobloom/go/internal/cli"
+	rdb "github.com/redis/go-redis/v9"
 )
 
-const version = "0.1.0-dev"
+// The standalone process owns stderr. Suppress driver diagnostics here
+// (never in the SDK), so --json errors are exactly one safe JSON record.
+type driverLog struct{}
+
+func (driverLog) Printf(context.Context, string, ...any) {}
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(0)
-	}
-	switch os.Args[1] {
-	case "version", "--version", "-v":
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{
-			"name":         "jobloom",
-			"version":      version,
-			"spec_version": "v1",
-		})
-	case "help", "--help", "-h":
-		printUsage()
-	case "ui", "schedule", "run", "job", "db":
-		fmt.Fprintf(os.Stderr, "jobloom %s: command scaffold ready — see docs/codex-handoff.md (Milestone M2/M3)\n", os.Args[1])
-		os.Exit(2)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
-		printUsage()
-		os.Exit(2)
-	}
-}
-
-func printUsage() {
-	fmt.Println(`jobloom — polyglot job queue, batch runs, cron scheduler & federated ops CLI (Spec v1)
-
-Usage:
-  jobloom version
-  jobloom ui        [--dsn <sqlite|postgres|redis>] [--endpoints <url1,url2>] [--addr :8787]
-  jobloom schedule  <list|run|pause|resume|runs> [--endpoint <url>] [--json]
-  jobloom run       <list|pause|resume|cancel|rerun-failed|clone> [--endpoint <url>] [--json]
-  jobloom job       <list|retry|cancel> [--endpoint <url>] [--json]
-  jobloom db        <upgrade|upgrade-sql> --dsn <dsn> [--schema <name>] [--prefix <prefix>]`)
+	rdb.SetLogger(driverLog{})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := cli.Run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }

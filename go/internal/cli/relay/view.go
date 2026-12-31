@@ -1,0 +1,340 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	jl "github.com/mudssky/jobloom/go"
+)
+
+type object map[string]any
+
+// A regular map unmarshal silently accepts duplicate keys. Parse just the
+// shallow Ops envelopes, retaining integer lexemes and exact field names.
+func parseObject(raw []byte) (object, bool) {
+	if !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, false
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	value, ok := parseValue(d, 0)
+	o, isObject := value.(object)
+	return o, ok && isObject
+}
+
+func parseValue(d *json.Decoder, depth int) (any, bool) {
+	if depth > 8 {
+		return nil, false
+	}
+	token, err := d.Token()
+	if err != nil {
+		return nil, false
+	}
+	switch token {
+	case json.Delim('{'):
+		o := make(object)
+		for d.More() {
+			k, _ := d.Token()
+			name, ok := k.(string)
+			if _, duplicate := o[name]; !ok || duplicate || len(o) >= 128 {
+				return nil, false
+			}
+			v, ok := parseValue(d, depth+1)
+			if !ok {
+				return nil, false
+			}
+			o[name] = v
+		}
+		end, err := d.Token()
+		return o, err == nil && end == json.Delim('}')
+	case json.Delim('['):
+		a := make([]any, 0)
+		for d.More() {
+			v, ok := parseValue(d, depth+1)
+			if !ok || len(a) >= 8192 {
+				return nil, false
+			}
+			a = append(a, v)
+		}
+		end, err := d.Token()
+		return a, err == nil && end == json.Delim(']')
+	default:
+		return token, true
+	}
+}
+
+// Each accepted value is a validated scalar. No object, unreviewed label,
+// arbitrary error message, handler output or storage field is copied.
+type rule func(any) bool
+type fields map[string]rule
+type schema struct {
+	required, optional fields
+}
+
+func text(v any) bool {
+	s, ok := v.(string)
+	return ok && validText(s) && !strings.Contains(s, "://") && !strings.Contains(strings.ToLower(s), "bearer ")
+}
+func id(v any) bool   { s, ok := v.(string); return ok && validID(s) }
+func flag(v any) bool { _, ok := v.(bool); return ok }
+func oneOf(allowed ...string) rule {
+	return func(v any) bool { s, ok := v.(string); return ok && slices.Contains(allowed, s) }
+}
+func integer(lo, hi int64) rule {
+	return func(v any) bool {
+		n, ok := v.(json.Number)
+		i, err := n.Int64()
+		return ok && err == nil && i >= lo && i <= hi
+	}
+}
+func ordinal(v any) bool {
+	s, ok := v.(string)
+	n, err := strconv.ParseInt(s, 10, 64)
+	return ok && err == nil && n >= 0 && strconv.FormatInt(n, 10) == s
+}
+func instant(v any) bool {
+	s, ok := v.(string)
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return ok && err == nil && strings.HasSuffix(s, "Z") && t.Nanosecond()%1_000_000 == 0 && jl.ValidInstant(t)
+}
+
+var count = integer(0, math.MaxInt64)
+var positive = integer(1, math.MaxInt64)
+
+var views = map[string]schema{
+	"health": {
+		required: fields{"service_name": text, "instance_id": text, "backend_mode": oneOf("memory", "sqlite", "postgres", "redis", "redis_memory_fallback"),
+			"degraded": flag, "leadership": oneOf("single", "leader", "standby", "unavailable"), "spec_version": oneOf("v1"), "timestamp": instant},
+	},
+	"queue": {
+		required: fields{"queue": text, "pending": count, "running": count, "retry_wait": count, "completed": count, "dead": count, "cancelled": count},
+	},
+	"job": {
+		required: fields{"id": id, "queue": text, "job_type": text, "priority": integer(math.MinInt32, math.MaxInt32),
+			"status": oneOf("pending", "running", "retry_wait", "completed", "dead", "cancelled"), "attempts": count,
+			"max_attempts": positive, "fencing_token": ordinal, "created_at": instant, "run_at": instant},
+		optional: fields{"run_id": id, "started_at": instant, "finished_at": instant, "phase": nil, "last_error_code": nil},
+	},
+	"attempt": {
+		required: fields{"id": id, "job_id": id, "attempt_no": ordinal, "fencing_token": ordinal,
+			"status": oneOf("running", "completed", "retry", "failed", "lost"), "started_at": instant},
+		optional: fields{"finished_at": instant},
+	},
+	"run": {
+		required: fields{"id": id, "task_type": text, "queue": text,
+			"status":         oneOf("pending", "running", "completed", "failed", "partial_failed", "cancelled"),
+			"control_status": oneOf("active", "paused", "cancelled"), "total_items": positive, "completed_items": count,
+			"failed_items": count, "cancelled_items": count, "running_items": count, "run_concurrency": positive, "created_at": instant},
+		optional: fields{"parent_run_id": id, "rerun_kind": oneOf("failed", "clone"), "started_at": instant, "finished_at": instant},
+	},
+	"schedule": {
+		required: fields{"id": id, "name": text, "timezone": text, "mode": oneOf("cas", "leader"), "allow_concurrent": flag,
+			"enabled": flag, "paused": flag, "consecutive_failures": count},
+		optional: fields{"cron_expr": text, "interval_seconds": positive, "running_run_id": id, "next_run_at": instant,
+			"last_run_at": instant, "last_status": oneOf("completed", "failed", "skipped"), "last_duration_ms": count},
+	},
+	"execution": {
+		required: fields{"id": id, "schedule_id": id, "trigger_source": oneOf("schedule", "manual", "event"), "instance_id": text,
+			"status": oneOf("running", "completed", "failed", "skipped"), "started_at": instant},
+		optional: fields{"scheduled_for": instant, "finished_at": instant, "duration_ms": count},
+	},
+}
+
+func (op operation) row(src object, token string) (object, bool) {
+	s := views[op.view]
+	out := make(object)
+	for k, validate := range s.required {
+		if !validate(src[k]) {
+			return nil, false
+		}
+		out[k] = src[k]
+	}
+	for k, val := range src {
+		if _, required := s.required[k]; required {
+			continue
+		}
+		check, known := s.optional[k]
+		// Reads may ignore additive fields. A mutation needs a complete,
+		// unambiguous v1 receipt, never an unknown response dialect.
+		if !known && op.permission != jl.OpsRead {
+			return nil, false
+		}
+		if val == nil || !known {
+			continue
+		}
+		if check == nil {
+			// Phase and error labels are not reviewed at this boundary.
+			if _, ok := val.(string); !ok && op.permission != jl.OpsRead {
+				return nil, false
+			}
+			continue
+		}
+		if !check(val) {
+			return nil, false
+		}
+		out[k] = val
+	}
+	for k, v := range out {
+		if s, ok := v.(string); ok && token != "" && (s == token || len(token) >= 8 && strings.Contains(s, token)) {
+			return nil, false
+		}
+		if strings.HasSuffix(k, "_at") || k == "timestamp" || k == "scheduled_for" {
+			t, _ := time.Parse(time.RFC3339Nano, v.(string))
+			out[k] = t.Format("2006-01-02T15:04:05.000Z")
+		}
+	}
+	switch op.view {
+	case "health":
+		if out["backend_mode"] == "redis_memory_fallback" {
+			out["degraded"], out["degraded_reason"] = true, "local memory fallback"
+		} else if out["degraded"] == true {
+			out["degraded_reason"] = "backend degraded"
+		}
+	case "schedule":
+		if (out["cron_expr"] == nil) == (out["interval_seconds"] == nil) {
+			return nil, false
+		}
+	case "attempt":
+		return out, out["job_id"] == op.id
+	case "execution":
+		if out["schedule_id"] != op.id {
+			return nil, false
+		}
+	}
+	return out, op.permission == jl.OpsRead || op.receipt(out)
+}
+
+// A well-shaped success for a different resource cannot acknowledge a write.
+func (op operation) receipt(row object) bool {
+	switch op.key {
+	case "schedules/{id}/run":
+		return row["status"] == "running" && row["trigger_source"] == "manual" && row["scheduled_for"] == nil
+	case "schedules/{id}/pause", "schedules/{id}/resume":
+		return row["id"] == op.id && row["paused"] == strings.HasSuffix(op.key, "/pause")
+	case "runs/{id}/clone", "runs/{id}/rerun-failed":
+		kind := "clone"
+		if strings.HasSuffix(op.key, "/rerun-failed") {
+			kind = "failed"
+		}
+		return row["parent_run_id"] == op.id && row["id"] != op.id && row["rerun_kind"] == kind
+	case "runs/{id}/pause":
+		return row["id"] == op.id && row["control_status"] == "paused"
+	case "runs/{id}/resume":
+		return row["id"] == op.id && row["control_status"] == "active"
+	case "runs/{id}/cancel":
+		return row["id"] == op.id && row["control_status"] == "cancelled"
+	case "jobs/{id}/retry":
+		return row["id"] == op.id && row["status"] == "pending"
+	case "jobs/{id}/cancel":
+		return row["id"] == op.id && row["status"] == "cancelled"
+	default:
+		return false
+	}
+}
+
+func remoteProblem(data object) (problem, bool) {
+	code, _ := data["code"].(string)
+	_, message := data["message"].(string)
+	p, ok := problems[code]
+	return p, ok && message
+}
+
+func (op operation) batch(src object) (object, bool) {
+	rows, ok := src["results"].([]any)
+	if !ok || len(src) != 1 || len(rows) != len(op.ids) {
+		return nil, false
+	}
+	results := make([]object, len(rows))
+	for i, item := range rows {
+		row, _ := item.(object)
+		ok, present := row["ok"].(bool)
+		if !present || row["id"] != op.ids[i] {
+			return nil, false
+		}
+		result := object{"id": op.ids[i], "ok": ok}
+		if !ok {
+			e, _ := row["error"].(object)
+			p, known := remoteProblem(e)
+			if !known {
+				return nil, false
+			}
+			result["error"] = p.err
+		}
+		if len(row) != len(result) {
+			return nil, false
+		}
+		results[i] = result
+	}
+	return object{"results": results}, true
+}
+
+func (op operation) project(data object, token string) (object, bool) {
+	if op.view == "batch" {
+		return op.batch(data)
+	}
+	if op.list == "" {
+		return op.row(data, token)
+	}
+	raw, ok := data[op.list].([]any)
+	if !ok || op.paged && len(raw) > op.limit {
+		return nil, false
+	}
+	rows := make([]object, len(raw))
+	for i, item := range raw {
+		row, _ := item.(object)
+		rows[i], ok = op.row(row, token)
+		if !ok {
+			return nil, false
+		}
+	}
+	out := object{op.list: rows}
+	if cur, present := data["next_cursor"]; present && op.paged {
+		// A cursor is not an opaque channel for unrelated upstream data.
+		// Rebuild the documented boundary from the last projected row.
+		if len(rows) == 0 || len(rows) != op.limit {
+			return nil, false
+		}
+		field := "created_at"
+		if op.view == "execution" || op.view == "attempt" {
+			field = "started_at"
+		}
+		last := rows[len(rows)-1]
+		t, _ := time.Parse(time.RFC3339Nano, last[field].(string))
+		raw := strconv.FormatInt(t.UnixMilli(), 10) + ":" + last["id"].(string)
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(raw))
+		if len(cursor) > 1024 || cur != cursor {
+			return nil, false
+		}
+		out["next_cursor"] = cursor
+	}
+	return out, true
+}
+
+func (op operation) reply(status int, raw []byte, token string) (int, []byte, error) {
+	src, ok := parseObject(raw)
+	if !ok {
+		return op.unconfirmed()
+	}
+	if status != op.status {
+		if p, ok := remoteProblem(src); ok && status == p.status {
+			return failure(p.err)
+		}
+		return op.unconfirmed()
+	}
+	safe, ok := op.project(src, token)
+	if !ok {
+		return op.unconfirmed()
+	}
+	body, err := json.Marshal(safe)
+	if err != nil || len(body) > maxReply {
+		return op.unconfirmed()
+	}
+	return status, body, nil
+}
