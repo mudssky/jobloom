@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "id": "v0-polyglot-release",
+  "title": "JobLoom v0 多语言统一任务队列与定时调度路线图",
+  "description": "基于 spec/v1 开放规范，分四阶段落地纯 Rust、纯 Go（零 CGO + 配套 CLI）、共享/联邦监控 WebUI 与 Python/TypeScript SDK，覆盖 Memory/SQLite/PostgreSQL/Redis（含本地内存回退）四后端",
+  "status": "active",
+  "scope": null,
+  "naming": "version",
+  "checkpoint_policy": "milestone",
+  "createdAt": "2026-12-31",
+  "external_ref": null,
+  "milestones": [
+    {
+      "id": "v0-1-rust-core",
+      "title": "M1 · Rust 后端矩阵、调度运行时与 Axum Ops 路由",
+      "target_version": "v0.1.0",
+      "acceptance": "Rust SQLite/PostgreSQL/Redis(含内存回退) 后端、Worker/Scheduler 运行时与 Axum Ops API 全部通过 spec/v1 16 项一致性测试",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-m1-rust-backends-runtime"
+      ]
+    },
+    {
+      "id": "v0-2-go-core-cli",
+      "title": "M2 · Go 零 CGO 后端矩阵、Leader 选主与配套 CLI",
+      "target_version": "v0.2.0",
+      "acceptance": "Go 零 CGO SQLite/PostgreSQL/Redis(含内存回退) 后端、PostgresLeaderLock、运行时与 jobloom CLI 通过 -race 全量一致性测试",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-m2-go-backends-cli"
+      ]
+    },
+    {
+      "id": "v0-3-federated-webui",
+      "title": "M3 · 共享嵌入式与多服务联邦监控 WebUI",
+      "target_version": "v0.3.0",
+      "acceptance": "React Ops WebUI 完成单服务嵌入产物（供 Rust/Go 内嵌）及多服务联邦总控视图，全量类型检查与单测通过",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-m3-shared-federated-webui"
+      ]
+    },
+    {
+      "id": "v0-4-python-ts-interop",
+      "title": "M4 · Python / TypeScript SDK 与跨语言互操作 CI",
+      "target_version": "v0.4.0",
+      "acceptance": "Python (@app.task + 四后端) 与 TypeScript SDK 通过 spec/v1 一致性测试，且跨语言共享 SQLite/PG/Redis 互操作测试全绿",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-m4-python-ts-sdks-interop"
+      ]
+    }
+  ]
+}

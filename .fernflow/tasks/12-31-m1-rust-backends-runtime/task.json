@@ -1,0 +1,31 @@
+{
+  "id": "m1-rust-backends-runtime",
+  "name": "m1-rust-backends-runtime",
+  "title": "M1: Rust SQLite/PostgreSQL/Redis 后端、Cron 调度运行时与 Axum Ops API",
+  "description": "实现 Rust 侧可复用 Conformance 测试套件、sqlx SQLite/PG 后端、Redis 独立及 Memory 回退后端、croner/Worker/Reconciler 运行时与 Axum Ops 路由",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

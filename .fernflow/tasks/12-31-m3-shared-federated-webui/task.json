@@ -1,0 +1,31 @@
+{
+  "id": "m3-shared-federated-webui",
+  "name": "m3-shared-federated-webui",
+  "title": "M3: 共享可嵌入与多服务联邦监控 React WebUI",
+  "description": "实现基于 ts/ JobLoomOpsClient 的 React 监控控制台，支持健康/降级告警、定时任务 Run Now 与历史、Batch Run 进度与 rerun-failed、队列/DLQ 操作及多服务联邦聚合",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-3-federated-webui"
+    }
+  }
+}

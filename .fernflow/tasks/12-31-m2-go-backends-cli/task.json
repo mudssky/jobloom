@@ -1,0 +1,31 @@
+{
+  "id": "m2-go-backends-cli",
+  "name": "m2-go-backends-cli",
+  "title": "M2: Go 零 CGO SQLite/PostgreSQL/Redis 后端、Leader 选主与 jobloom CLI",
+  "description": "实现 Go 侧零 CGO modernc SQLite、pgx/v5 PG + Advisory LeaderLock、go-redis 独立及 Memory 回退后端、运行时引擎与完整 jobloom CLI 子命令",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}
