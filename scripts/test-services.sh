@@ -51,6 +51,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 {
     echo 'BEGIN;'
     cat "$root/spec/v1/schema/postgres.sql"
+    cat "$root/spec/v1/schema/postgres_0002.sql"
     echo 'ROLLBACK;'
 } | docker exec -i "$pg" psql -U postgres -X -q -v ON_ERROR_STOP=1
 "$@"

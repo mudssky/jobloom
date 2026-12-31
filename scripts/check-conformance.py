@@ -10,17 +10,19 @@ from pathlib import Path
 import yaml
 
 SCENARIOS = Path(__file__).resolve().parents[1] / "spec/v1/conformance/scenarios.yaml"
-CASES = {f"C{n:02}" for n in range(1, 31)}
+CASES = {f"C{n:02}" for n in range(1, 35)}
 BACKENDS = {"memory", "sqlite", "postgres", "redis"}
-SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop"}
+SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop", "worker_limits"}
 SDKS = {"rust", "go", "python", "ts"}
 # Validate the common step envelope, not an SDK-specific call signature.
 OPS = {
     "acquire_leader", "begin", "cancel_run", "claim", "claim_manual", "claim_schedule", "clone_run",
-    "commit", "complete", "disconnect", "drain_local", "enqueue", "enqueue_in_tx", "fail", "finish_schedule",
-    "heartbeat", "http", "inspect", "next_cron", "pause_run", "reconnect", "release_leader", "renew_leader",
+    "commit", "complete", "delete_resource_limit", "deregister_worker", "disconnect", "drain_local",
+    "enqueue", "enqueue_in_tx", "fail", "finish_schedule", "heartbeat", "heartbeat_worker", "http",
+    "inspect", "list_workers", "next_cron", "pause_run", "reconnect", "release_leader", "renew_leader",
     "rerun_failed", "rescue_expired_leases", "rescue_schedules", "resume_run", "retry", "retry_dead_job",
-    "rollback", "run_once", "seed_token", "shutdown", "start", "submit_run", "tick",
+    "rollback", "run_once", "seed_token", "set_resource_limit", "shutdown", "start", "submit_run",
+    "tick", "upsert_worker",
 }
 
 
@@ -30,13 +32,18 @@ REQUIRED = {
     "begin": {"mode"},
     "claim_manual": {"schedule"},
     "claim_schedule": {"schedule", "revision", "scheduled_for_ms", "next_run_at_ms"},
+    "delete_resource_limit": {"resource_key"},
+    "deregister_worker": {"worker_id"},
     "finish_schedule": {"execution", "status"},
+    "heartbeat_worker": {"worker_id"},
     "http": {"method", "path"},
     "next_cron": {"cron_expr", "timezone", "after", "expect"},
     "retry": {"attempt", "retry_at_ms"},
     "retry_dead_job": {"job"},
     "seed_token": {"job", "fencing_token"},
+    "set_resource_limit": {"resource_key"},
     "submit_run": {"items"},
+    "upsert_worker": {"worker_id"},
     **{op: {"attempt"} for op in ("complete", "fail", "heartbeat")},
     **{op: {"guard"} for op in ("renew_leader", "release_leader")},
     **{op: {"run"} for op in ("pause_run", "resume_run", "cancel_run", "rerun_failed", "clone_run")},

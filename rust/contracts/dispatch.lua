@@ -272,10 +272,14 @@ local function transition(j, target)
     local run = j.run_id and get('runs', j.run_id)
     head(run, false)
     if waiting(old) then remove_waiting(j)
-    elseif old == 'running' then call('ZREM', p .. 'leases', j.id)
+    elseif old == 'running' then
+        call('ZREM', p .. 'leases', j.id)
+        if j.concurrency_key then call('SREM', p .. 'conc:' .. j.concurrency_key, j.id) end
     elseif old == 'dead' then call('ZREM', q .. ':dlq', j.id) end
     if waiting(target) then add_waiting(j)
-    elseif target == 'running' then call('ZADD', p .. 'leases', j.locked_until, j.id)
+    elseif target == 'running' then
+        call('ZADD', p .. 'leases', j.locked_until, j.id)
+        if j.concurrency_key then call('SADD', p .. 'conc:' .. j.concurrency_key, j.id) end
     elseif target == 'dead' then call('ZADD', q .. ':dlq', now, j.id) end
     if j.dedup_key then
         if waiting(target) or target == 'running' then
@@ -304,6 +308,7 @@ local function prepare_job(item, key, run, budget)
     end
     return {id=id(key), queue=queue, job_type=kind, run_id=run and run.id,
             item_key=optional(item.item_key), dedup_key=optional(item.dedup_key),
+            concurrency_key=optional(item.concurrency_key),
             submission_id=optional(item.submission_id), cache_key=optional(item.cache_key),
             trace_parent=optional(item.trace_parent), priority=number(item.priority, -2147483648, max_int, 0),
             payload_json=text(item.payload_json, '{}'), max_attempts=number(budget, 1, max_int, 3),
@@ -387,6 +392,34 @@ end
 -- one stream per selected Run. Read all selected tokens BEFORE any claim.
 local function select_jobs(queue, accepted, limit)
     local streams, chosen = {}, {}
+    local scan_cap = math.max(limit * 16, 64)
+    local scanned = 0
+    local run_free, run_opened, run_picked = {}, {}, {}
+    local limit_cache, key_running, key_picked, key_next = {}, {}, {}, {}
+    local function load_limit(ck)
+        if limit_cache[ck] == nil then
+            limit_cache[ck] = fetch('resource_limits', ck) or false
+        end
+        return limit_cache[ck] or nil
+    end
+    local function key_allowed(ck)
+        if not ck then return true end
+        local rl = load_limit(ck)
+        if not rl then return true end
+        if rl.max_concurrency then
+            if key_running[ck] == nil then
+                key_running[ck] = call('SCARD', p .. 'conc:' .. ck)
+            end
+            if key_running[ck] + (key_picked[ck] or 0) >= rl.max_concurrency then
+                return false
+            end
+        end
+        if rl.min_interval_ms then
+            local gate = key_next[ck] or rl.next_allowed_at or 0
+            if gate > now then return false end
+        end
+        return true
+    end
     local function advance(key, offset, cap, inner)
         if offset >= cap then return end
         local first = call('ZRANGE', key, offset, offset, 'WITHSCORES')
@@ -396,11 +429,12 @@ local function select_jobs(queue, accepted, limit)
         end
     end
     if accepted then
-        for kind in pairs(accepted) do advance(ready(queue, kind), 0, limit) end
+        for kind in pairs(accepted) do advance(ready(queue, kind), 0, scan_cap) end
     else
-        advance(ready(queue), 0, limit)
+        advance(ready(queue), 0, scan_cap)
     end
-    while #chosen < limit and #streams > 0 do
+    while #chosen < limit and #streams > 0 and scanned < scan_cap do
+        scanned = scanned + 1
         local best, idx = streams[1], 1
         for i = 2, #streams do
             local s = streams[i]
@@ -418,17 +452,35 @@ local function select_jobs(queue, accepted, limit)
             reposition(j, j.priority, j.run_at)
             return nil
         end
-        if not best.inner and j.run_id then
+        if not best.inner and j.run_id and not run_opened[j.run_id] then
             local run = get('runs', j.run_id)
             local free = run.run_concurrency - run.running_items
             check(free > 0 and run.control_status == 'active', 'invalid_state_transition')
-            advance(run_ready(j.run_id), 1, free, true)
+            run_free[j.run_id] = free
+            run_opened[j.run_id] = true
+            advance(run_ready(j.run_id), 1, scan_cap, true)
         end
         advance(best.key, best.offset + 1, best.cap, best.inner)
-        j.fencing_token = increment(j.fencing_token)
-        chosen[#chosen + 1] = j
+        local run_ok = true
+        if j.run_id then
+            run_ok = (run_picked[j.run_id] or 0) < (run_free[j.run_id] or 0)
+        end
+        if run_ok and key_allowed(j.concurrency_key) then
+            j.fencing_token = increment(j.fencing_token)
+            if j.run_id then run_picked[j.run_id] = (run_picked[j.run_id] or 0) + 1 end
+            if j.concurrency_key then
+                local rl = load_limit(j.concurrency_key)
+                if rl then
+                    key_picked[j.concurrency_key] = (key_picked[j.concurrency_key] or 0) + 1
+                    if rl.min_interval_ms then
+                        key_next[j.concurrency_key] = now + rl.min_interval_ms
+                    end
+                end
+            end
+            chosen[#chosen + 1] = j
+        end
     end
-    return chosen
+    return chosen, key_next
 end
 
 local function attempts(jid)
@@ -446,7 +498,7 @@ function handlers.claim()
         if not next(accepted) then return {}, true end
     end
     if promote(queue) then return {}, true, true end
-    local chosen = select_jobs(queue, accepted, limit)
+    local chosen, key_next = select_jobs(queue, accepted, limit)
     if not chosen then return {}, true, true end
     local out = {}
     if #chosen > 0 then begin_write() end
@@ -460,6 +512,15 @@ function handlers.claim()
         call('LTRIM', attempts(j.id), 0, cap - 1)
         transition(j, 'running')
         out[i] = {job=j, attempt=a}
+    end
+    if key_next then
+        for ck, next_at in pairs(key_next) do
+            local rl = fetch('resource_limits', ck)
+            if rl then
+                rl.next_allowed_at, rl.updated_at = next_at, now
+                call('HSET', p .. 'resource_limits', ck, encode(rl))
+            end
+        end
     end
     return out, true
 end
@@ -1195,6 +1256,153 @@ function handlers.cleanup()
         else call('HDEL', key, field) end
     end
     return counts
+end
+
+local function encode_str_array(items, max_len)
+    if items == nil then return '[]' end
+    local arr = array(items, 0, max_len)
+    if #arr == 0 then return '[]' end
+    local clean = {}
+    for i, item in ipairs(arr) do clean[i] = text(item) end
+    return encode(clean)
+end
+
+local function has_item(json_list, target)
+    local arr = decode(json_list or '[]')
+    for _, v in ipairs(arr) do
+        if v == target then return true end
+    end
+    return false
+end
+
+local function worker_status(s, default)
+    local v = s == nil and default or text(s)
+    check(v == 'online' or v == 'draining' or v == 'offline')
+    return v
+end
+
+local function project_worker(w)
+    local copy = {
+        worker_id=w.worker_id, service_name=w.service_name,
+        queues_json=w.queues_json, job_types_json=w.job_types_json,
+        concurrency=w.concurrency, metadata_json=w.metadata_json,
+        status=w.status, started_at=w.started_at,
+        last_heartbeat_at=w.last_heartbeat_at, expires_at=w.expires_at,
+        updated_at=w.updated_at,
+    }
+    if copy.status ~= 'offline' and copy.expires_at <= now then
+        copy.status = 'offline'
+    end
+    return copy
+end
+
+function handlers.upsert_worker()
+    local wid = id(req.worker_id)
+    local svc = text(req.service_name, 'default')
+    local queues_json = req.queues_json ~= nil and text(req.queues_json) or encode_str_array(req.queues, 64)
+    local job_types_json = req.job_types_json ~= nil and text(req.job_types_json) or encode_str_array(req.job_types, 1024)
+    local conc = number(req.concurrency, 1, 4096, 1)
+    local status = worker_status(req.status, 'online')
+    local ttl = number(req.ttl_ms, 1, max_time - now, 30000)
+    local prev = fetch('workers', wid)
+    local w = {
+        worker_id=wid, service_name=svc, queues_json=queues_json, job_types_json=job_types_json,
+        concurrency=conc, metadata_json=optional(req.metadata_json), status=status,
+        started_at=prev and prev.started_at or now, last_heartbeat_at=now,
+        expires_at=status == 'offline' and now or (now + ttl), updated_at=now,
+    }
+    begin_write()
+    call('HSET', p .. 'workers', wid, encode(w))
+    call('ZADD', p .. 'workers:ids', 0, wid)
+    return w
+end
+
+function handlers.heartbeat_worker()
+    local wid = id(req.worker_id)
+    local w = fetch('workers', wid)
+    check(w, 'not_found')
+    local status = req.status ~= nil and worker_status(req.status) or w.status
+    local ttl = number(req.ttl_ms, 1, max_time - now, 30000)
+    if req.queues_json ~= nil then w.queues_json = text(req.queues_json)
+    elseif req.queues ~= nil then w.queues_json = encode_str_array(req.queues, 64) end
+    if req.job_types_json ~= nil then w.job_types_json = text(req.job_types_json)
+    elseif req.job_types ~= nil then w.job_types_json = encode_str_array(req.job_types, 1024) end
+    if req.concurrency ~= nil then w.concurrency = number(req.concurrency, 1, 4096) end
+    if req.metadata_json ~= nil then w.metadata_json = optional(req.metadata_json) end
+    w.status = status
+    w.last_heartbeat_at = now
+    w.expires_at = status == 'offline' and now or (now + ttl)
+    w.updated_at = now
+    begin_write()
+    call('HSET', p .. 'workers', wid, encode(w))
+    return w
+end
+
+function handlers.deregister_worker()
+    local wid = id(req.worker_id)
+    local w = fetch('workers', wid)
+    if not w then return false end
+    w.status, w.expires_at, w.updated_at = 'offline', now, now
+    begin_write()
+    call('HSET', p .. 'workers', wid, encode(w))
+    return true
+end
+
+function handlers.list_workers()
+    local st = optional(req.status)
+    if st then worker_status(st) end
+    local qf, tf = optional(req.queue), optional(req.job_type)
+    local out = {}
+    for _, wid in ipairs(call('ZRANGE', p .. 'workers:ids', 0, -1)) do
+        local raw_w = fetch('workers', wid)
+        if raw_w then
+            local w = project_worker(raw_w)
+            if (not st or w.status == st)
+               and (not qf or has_item(w.queues_json, qf))
+               and (not tf or has_item(w.job_types_json, tf)) then
+                out[#out + 1] = w
+            end
+        end
+    end
+    return out, true
+end
+
+function handlers.upsert_resource_limit()
+    local rk = text(req.resource_key)
+    local mc = req.max_concurrency ~= nil and number(req.max_concurrency, 1, max_int) or nil
+    local mi = req.min_interval_ms ~= nil and number(req.min_interval_ms, 0, max_time) or nil
+    check(mc ~= nil or mi ~= nil)
+    local prev = fetch('resource_limits', rk)
+    local rl = {
+        resource_key=rk, max_concurrency=mc, min_interval_ms=mi,
+        next_allowed_at=prev and prev.next_allowed_at or nil, updated_at=now,
+    }
+    begin_write()
+    call('HSET', p .. 'resource_limits', rk, encode(rl))
+    call('ZADD', p .. 'resource_limits:keys', 0, rk)
+    return rl
+end
+
+function handlers.delete_resource_limit()
+    local rk = text(req.resource_key)
+    if call('HEXISTS', p .. 'resource_limits', rk) == 0 then return false end
+    begin_write()
+    call('HDEL', p .. 'resource_limits', rk)
+    call('ZREM', p .. 'resource_limits:keys', rk)
+    return true
+end
+
+function handlers.get_resource_limit()
+    return fetch('resource_limits', text(req.resource_key)) or cjson.null
+end
+
+function handlers.list_resource_limits()
+    local out = {}
+    for _, rk in ipairs(call('ZRANGE', p .. 'resource_limits:keys', 0, -1)) do
+        local rl = fetch('resource_limits', rk)
+        if rl then out[#out + 1] = rl end
+    end
+    return out, true
 end
 
 local function dispatch()

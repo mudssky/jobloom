@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "spec/v1/schema"
 DDL = (ROOT / "sqlite.sql").read_text()
+DDL_0002 = (ROOT / "sqlite_0002.sql").read_text()
 
 
 class StorageContract(unittest.TestCase):
@@ -74,6 +75,59 @@ class StorageContract(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
             self.b.execute("BEGIN IMMEDIATE")
         self.assertEqual(self.a.execute("UPDATE jobloom_jobs SET priority=10").rowcount, 1)
+
+    def test_revision_0002_additive_parity_and_invariants(self):
+        self.a.executescript(DDL_0002)
+        postgres = (ROOT / "postgres.sql").read_text() + "\n" + (ROOT / "postgres_0002.sql").read_text()
+        tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", postgres)
+        self.assertEqual(set(tables), {r[0] for r in self.a.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")})
+        for table in tables:
+            cols_block = postgres.split(f"EXISTS {table} (", 1)[1].split("\n);", 1)[0]
+            expected = re.findall(r"^    ([a-z_]+) ", cols_block, re.MULTILINE)
+            expected += re.findall(rf"ALTER TABLE {table} ADD COLUMN(?: IF NOT EXISTS)? ([a-z_]+) ", postgres)
+            self.assertEqual(expected, [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")])
+
+        # concurrency_key forbids empty string, allows NULL and nonempty text.
+        self.a.execute("""INSERT INTO jobloom_jobs
+            (id,job_type,run_at,created_at,updated_at,concurrency_key)
+            VALUES ('ck1','t',0,0,0,'site:a')""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.a.execute("""INSERT INTO jobloom_jobs
+                (id,job_type,run_at,created_at,updated_at,concurrency_key)
+                VALUES ('ck2','t',0,0,0,'')""")
+
+        # jobloom_workers constraints.
+        self.a.execute("""INSERT INTO jobloom_workers
+            (worker_id,service_name,queues_json,job_types_json,concurrency,status,
+             started_at,last_heartbeat_at,expires_at,updated_at)
+            VALUES ('w1','svc','["default"]','["crawl"]',2,'online',10,10,40,10)""")
+        for bad in [
+            ("", "svc", 1, "online"),
+            ("w2", "", 1, "online"),
+            ("w2", "svc", 0, "online"),
+            ("w2", "svc", 1, "bogus"),
+        ]:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.a.execute("""INSERT INTO jobloom_workers
+                    (worker_id,service_name,concurrency,status,
+                     started_at,last_heartbeat_at,expires_at,updated_at)
+                    VALUES (?,?,?,?,10,10,40,10)""", bad)
+
+        # jobloom_resource_limits constraints.
+        self.a.execute("""INSERT INTO jobloom_resource_limits
+            (resource_key,max_concurrency,min_interval_ms,updated_at)
+            VALUES ('site:a',1,3000,10)""")
+        for bad in [
+            ("", 1, None),
+            ("k1", None, None),
+            ("k2", 0, None),
+            ("k3", None, -1),
+        ]:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.a.execute("""INSERT INTO jobloom_resource_limits
+                    (resource_key,max_concurrency,min_interval_ms,updated_at)
+                    VALUES (?,?,?,10)""", bad)
 
 
 if __name__ == "__main__":

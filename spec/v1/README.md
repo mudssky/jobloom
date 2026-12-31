@@ -165,6 +165,36 @@ already_exists, not silent replacement.
 
 RateLimitPolicy is process/runtime-scoped in v1: per-resource concurrency
 and minimum start interval. It must not be advertised as a cluster quota.
+For cross-process or cross-language throttling, revision 0002 adds an optional
+nonempty `concurrency_key` on Jobs (preserved across `submit_run`, `clone` and
+`rerun_failed`, independent of `dedup_key`) and durable `resource_limits`
+(`resource_key`, optional positive `max_concurrency`, optional nonnegative
+`min_interval_ms`, at least one set, plus `next_allowed_at`). Claims must
+atomically enforce both caps against the store clock and live `running` rows
+(never relying on leaked counters); skipped saturated keys must not starve
+unrelated keys within a bounded scan window. Jobs without `concurrency_key`
+or with no configured limit incur no throttling overhead.
+
+### 1.6 Worker registry and handler ergonomics (revision 0002)
+
+Independent workers sharing a durable backend may register presence and
+capabilities in `workers` (`worker_id`, `service_name`, `queues_json`,
+`job_types_json`, `concurrency`, optional non-sensitive `metadata_json`,
+`status` in `online|draining|offline`, `started_at`, `last_heartbeat_at`,
+`expires_at`, `updated_at`). A running worker refreshes its registration on
+heartbeat (`lease/3`) and marks itself `offline` on graceful shutdown. Reads
+project any `online` or `draining` row with `expires_at <= store_now` as
+`offline`. Public Ops `GET /api/v1/workers` returns sanitized `WorkerView`
+records without raw `metadata_json`; host applications inspect `metadata_json`
+directly via backend/SDK reads.
+
+Handlers may update the active attempt `phase` during execution through a
+fenced heartbeat helper (throttled and validated as a safe label <= 64 chars)
+and may signal permanent failure with a custom low-cardinality ASCII machine
+code matching `^[a-z][a-z0-9_.-]{0,63}$` (persisted to `last_error_code` and
+`attempt.error_code` without consuming retry budget), alongside explicit
+`RetryAfter` delays.
+
 Cache is opt-in with an explicit, versioned cache_key (or registered key
 extractor) and TTL, keyed separately from dedup. Cache hits within TTL skip
 the handler but finish the claimed Attempt; never persist a stale worker's
@@ -174,8 +204,11 @@ commit, not in a storage lock. Observer failure cannot change job outcome.
 ## 2. Storage and migration boundary
 
 The seven domain tables and schema_migrations in schema/{sqlite,postgres}.sql
-are the revision 0001 baseline. Physical names default to jobloom_ + fixed
-logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
+are the revision 0001 baseline. Revision 0002 in
+schema/{sqlite,postgres}_0002.sql is strictly additive: it adds
+`jobloom_jobs.concurrency_key` (with partial running index `idx_jobloom_jobs_conc`),
+`jobloom_workers` (`idx_jobloom_workers_exp`) and `jobloom_resource_limits`.
+Physical names default to jobloom_ + fixed logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
 matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
 default. SQLite ignores schema. Validate final table/index names at most 63
 bytes, use a fixed allowlist of logical names, quote identifiers separately,
@@ -210,7 +243,7 @@ SQLite: WAL for managed databases; set foreign_keys and bounded busy_timeout
 per connection. Short independent writes use BEGIN IMMEDIATE; bounded
 backoff for busy, restart the whole transaction on BUSY_SNAPSHOT. Never
 commit, roll back or replay a caller-owned enqueue_in_tx transaction.
-PostgreSQL: lock in consistent Run → Job → Attempt order, recheck eligibility
+PostgreSQL: lock in consistent ResourceLimit → Run → Job → Attempt order, recheck eligibility
 under lock, FOR UPDATE SKIP LOCKED, atomic quota changes, never hold a
 transaction during a callback. A transaction's RETURNING order is not a
 claim-order guarantee. Do not report an ambiguous commit as a safe failure.
@@ -266,11 +299,16 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | Bounded cleanup (store) | `cleanup` | `Cleanup` | `cleanup` | `cleanup` |
 | Get local monitor | `monitor` | `Monitor` | `monitor` | `monitor` |
 | Collect metrics (monitor) | `metrics` | `Metrics` | `metrics` | `metrics` |
+| List workers (store/ops) | `list_workers` | `ListWorkers` | `list_workers` | `listWorkers` |
+| Set shared resource limit | `set_resource_limit` | `SetResourceLimit` | `set_resource_limit` | `setResourceLimit` |
+| Delete shared resource limit | `delete_resource_limit` | `DeleteResourceLimit` | `delete_resource_limit` | `deleteResourceLimit` |
+| List shared resource limits | `list_resource_limits` | `ListResourceLimits` | `list_resource_limits` | `listResourceLimits` |
+| Update active phase (handler) | `set_phase` | `SetPhase` | `set_phase` | `setPhase` |
 
 The names apply to the corresponding capability, not to every custom
 adapter. In particular [retention and chunking](retention.md) do not add
 mutations to a reader, and [monitoring](observability.md) does not change
-the 18 core Ops operations.
+the 19 core Ops operations.
 
 ## 6. Zero Web-Framework Lock-In
 

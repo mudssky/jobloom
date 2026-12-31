@@ -68,13 +68,17 @@ elapsed time; show unknown until there is usable progress.
 
 ## Lists and cursors
 
-Schedules and queue stats are complete inventories, ordered by ID and queue
-name respectively (ascending byte order). Neither returns a cursor.
-GET `/schedules`, `/queues/stats` and `/health` accept **no query parameters**.
-After authorization, reject any nonempty query string (including `limit=5`,
-empty values or just separators) with 400 `invalid_argument` before reading
-or forwarding. A trailing `?` alone is equivalent to no query. Clients
-that used to rely on ignored parameters must remove them.
+Schedules, queue stats and workers are complete inventories, ordered by ID,
+queue name and `worker_id` respectively (ascending byte order). None returns a
+cursor. GET `/schedules`, `/queues/stats` and `/health` accept **no query
+parameters**. GET `/workers` accepts optional exact conjunctive filters
+`status`, `queue` and `job_type`, projecting expired `online` or `draining`
+records as `offline` and omitting raw worker `metadata_json` from public wire
+views. After authorization, reject any unexpected or duplicate query parameter
+(including `limit=5`, empty values or just separators on parameterless routes)
+with 400 `invalid_argument` before reading or forwarding. A trailing `?` alone
+is equivalent to no query. Clients that used to rely on ignored parameters must
+remove them.
 
 The following lists are paged:
 

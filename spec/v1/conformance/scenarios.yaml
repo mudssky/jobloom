@@ -34,6 +34,9 @@ coverage:
   interop:
     backends: &shared [sqlite, postgres, redis]
     cases: [C30]
+  worker_limits:
+    backends: *all
+    cases: [C31, C32, C33, C34]
 
 scenarios:
   - id: C01_basic_enqueue_claim_complete
@@ -670,3 +673,91 @@ scenarios:
     expected:
       jobs: {j: {run_at_ms: 1, payload_json: *input, trace_parent: *trace, dedup_key: null, fencing_token: "9007199254740993"}}
       http_job: {fencing_token: "9007199254740993"}
+
+  - id: C31_worker_registry_lifecycle
+    category: workers
+    suite: worker_limits
+    applies_to: *all
+    summary: Worker upsert, heartbeat refresh, filtering, TTL expiry projection and explicit deregister.
+    clock: *t0
+    actors: [w1, w2, ops]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: w1, op: upsert_worker, worker_id: worker_py, service_name: ingest, queues: [bulk], job_types: [crawl.a], concurrency: 2, metadata_json: {lang: python}, ttl_ms: 1000, expect: {status: online}}
+      - {at_ms: 0, actor: w2, op: upsert_worker, worker_id: worker_ts, service_name: ingest, queues: [interactive], job_types: [crawl.b], concurrency: 1, ttl_ms: 1000, expect: {status: online}}
+      - {at_ms: 500, actor: w1, op: heartbeat_worker, worker_id: worker_py, ttl_ms: 1000, expect: {status: online}}
+      - {at_ms: 1100, actor: ops, op: list_workers, status: online, expect: {workers: [worker_py]}}
+      - {at_ms: 1100, actor: ops, op: list_workers, status: offline, expect: {workers: [worker_ts]}}
+      - {at_ms: 1100, actor: ops, op: http, method: GET, path: "/api/v1/workers?queue=bulk", expect: {status: 200, workers: [worker_py]}}
+      - {at_ms: 1200, actor: w1, op: deregister_worker, worker_id: worker_py, expect: {ok: true}}
+      - {at_ms: 1200, actor: ops, op: list_workers, status: online, expect: {workers: []}}
+    expected:
+      responses_without: [metadata_json, lang]
+      workers:
+        worker_py: {status: offline}
+        worker_ts: {status: offline}
+
+  - id: C32_shared_concurrency_key_cap
+    category: limits
+    suite: worker_limits
+    applies_to: *all
+    summary: Shared concurrency_key enforces cross-worker max_concurrency without starving unrelated keys and releases on terminal transitions.
+    clock: *t0
+    actors: [client, w1, w2]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: client, op: set_resource_limit, resource_key: "site:a", max_concurrency: 1}
+      - {at_ms: 0, actor: client, op: enqueue, as: a1, concurrency_key: "site:a", priority: 10}
+      - {at_ms: 0, actor: client, op: enqueue, as: a2, concurrency_key: "site:a", priority: 10}
+      - {at_ms: 0, actor: client, op: enqueue, as: b1, concurrency_key: "site:b", priority: 0}
+      - {at_ms: 0, actor: w1, op: claim, as: att_a1, expect: {jobs: [a1]}}
+      - {at_ms: 0, actor: w2, op: claim, as: att_b1, expect: {jobs: [b1]}}
+      - {at_ms: 0, actor: w2, op: claim, expect: {jobs: []}}
+      - {at_ms: 100, actor: w1, op: complete, attempt: att_a1}
+      - {at_ms: 100, actor: w2, op: claim, as: att_a2, expect: {jobs: [a2]}}
+    expected:
+      jobs:
+        a1: {status: completed}
+        a2: {status: running}
+        b1: {status: running}
+
+  - id: C33_shared_concurrency_min_interval
+    category: limits
+    suite: worker_limits
+    applies_to: *all
+    summary: Shared concurrency_key enforces min_interval_ms across claims against the store clock.
+    clock: *t0
+    actors: [client, w1, w2]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: client, op: set_resource_limit, resource_key: "site:paced", min_interval_ms: 5000}
+      - {at_ms: 0, actor: client, op: enqueue, as: p1, concurrency_key: "site:paced"}
+      - {at_ms: 0, actor: client, op: enqueue, as: p2, concurrency_key: "site:paced"}
+      - {at_ms: 0, actor: w1, op: claim, as: att1, expect: {jobs: [p1]}}
+      - {at_ms: 100, actor: w1, op: complete, attempt: att1}
+      - {at_ms: 1000, actor: w2, op: claim, expect: {jobs: []}}
+      - {at_ms: 5000, actor: w2, op: claim, as: att2, expect: {jobs: [p2]}}
+    expected:
+      jobs:
+        p1: {status: completed}
+        p2: {status: running}
+
+  - id: C34_handler_phase_and_custom_error_code
+    category: runtime
+    suite: worker_limits
+    applies_to: *all
+    summary: Fenced phase updates persist on live attempts and permanent failure with a valid custom error_code dead-letters without retrying.
+    clock: *t0
+    actors: [client, w1]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: client, op: enqueue, as: j, max_attempts: 3}
+      - {at_ms: 0, actor: w1, op: claim, as: att, expect: {jobs: [j]}}
+      - {at_ms: 100, actor: w1, op: heartbeat, attempt: att, phase: "page_3_of_10", lease_ms: 1000}
+      - {at_ms: 200, actor: w1, op: fail, attempt: att, error_code: auth_required, error_message: "credentials expired"}
+    expected:
+      jobs:
+        j: {status: dead, attempts: 1, phase: "page_3_of_10", last_error_code: auth_required}
+      attempts:
+        att: {status: failed, phase: "page_3_of_10", error_code: auth_required}
+

@@ -58,12 +58,19 @@ for a single-service API.
 
 ## Packaged data and evidence
 
-Only `spec/v1/schema/{sqlite,postgres}.sql` and `spec/v1/redis/dispatch.lua`
+Only `spec/v1/schema/{sqlite,postgres}.sql`,
+`spec/v1/schema/{sqlite,postgres}_0002.sql` and `spec/v1/redis/dispatch.lua`
 are authoritative. `python3 scripts/sync-contracts.py --write` refreshes the
 four package-local copies. The default check compares bytes including final
 newlines. Build the wheel and npm tarball with these resources; drivers
 must not access the repository, current working directory or network to find
 them. Do not use a package's rendered SQL for migration checksums.
+
+Handlers receive a cancellation-aware execution boundary that supports fenced
+`set_phase` progress labels (`<= 64` safe ASCII/UTF-8 label characters) and
+structured permanent error codes matching `^[a-z][a-z0-9_.-]{0,63}$` alongside
+explicit `RetryAfter` overrides. Workers automatically register presence and
+capabilities when configured and deregister on graceful shutdown.
 
 Use pytest for Python, and the Node test runner after TypeScript compilation.
 Native test identities contain a case ID and a backend (e.g.

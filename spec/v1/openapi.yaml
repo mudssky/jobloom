@@ -416,6 +416,29 @@ paths:
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
+  /api/v1/workers:
+    get:
+      operationId: listWorkers
+      summary: List registered workers by worker_id, ascending
+      description: Complete inventory, not paged. Expired online/draining workers project as offline.
+      x-permission: ops:read
+      parameters:
+        - $ref: "#/components/parameters/WorkerStatus"
+        - $ref: "#/components/parameters/Queue"
+        - $ref: "#/components/parameters/JobType"
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkerList" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
 components:
   securitySchemes:
     Bearer:
@@ -450,6 +473,10 @@ components:
       name: status
       in: query
       schema: { $ref: "#/components/schemas/RunStatus" }
+    WorkerStatus:
+      name: status
+      in: query
+      schema: { $ref: "#/components/schemas/WorkerStatus" }
     JobType:
       name: job_type
       in: query
@@ -541,6 +568,9 @@ components:
     RunStatus:
       type: string
       enum: [pending, running, completed, failed, partial_failed, cancelled]
+    WorkerStatus:
+      type: string
+      enum: [online, draining, offline]
 
     HealthResponse:
       type: object
@@ -779,6 +809,33 @@ components:
         queues:
           type: array
           items: { $ref: "#/components/schemas/QueueStatsView" }
+
+    WorkerView:
+      type: object
+      additionalProperties: false
+      required: [worker_id, service_name, queues, job_types, concurrency, status, started_at, last_heartbeat_at, expires_at]
+      properties:
+        worker_id: { type: string }
+        service_name: { type: string }
+        queues:
+          type: array
+          items: { type: string }
+        job_types:
+          type: array
+          items: { type: string }
+        concurrency: { type: integer, minimum: 1 }
+        status: { $ref: "#/components/schemas/WorkerStatus" }
+        started_at: { $ref: "#/components/schemas/Instant" }
+        last_heartbeat_at: { $ref: "#/components/schemas/Instant" }
+        expires_at: { $ref: "#/components/schemas/Instant" }
+    WorkerList:
+      type: object
+      additionalProperties: false
+      required: [workers]
+      properties:
+        workers:
+          type: array
+          items: { $ref: "#/components/schemas/WorkerView" }
 
     ErrorResponse:
       type: object

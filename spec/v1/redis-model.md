@@ -49,7 +49,7 @@ for non-idempotent commands.
 
 `input` = job_type, queue? ("default"), priority? (signed int32, default 0),
 max_attempts? (1..2147483647, default 3), payload_json? (default "{}"),
-run_at?, dedup_key?, item_key?, cache_key?, trace_parent?, submission_id?.
+run_at?, dedup_key?, concurrency_key?, item_key?, cache_key?, trace_parent?, submission_id?.
 `owner` = job_id, attempt_id, fencing_token. No appending to an existing
 Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 
@@ -73,6 +73,14 @@ Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 | list_runs | page, status? | Run[] |
 | cache_get | key | value_json text or null on miss |
 | cache_set | key, value_json, expires_at? | true; elapsed expiry removes key |
+| upsert_worker | worker_id, service_name? ("default"), queues? or queues_json?, job_types? or job_types_json?, concurrency? (1..4096, default 1), metadata_json?, status? ("online"), ttl_ms? (default 30000) | Worker; preserves started_at on update |
+| heartbeat_worker | worker_id, status?, ttl_ms?, queues? or queues_json?, job_types? or job_types_json?, concurrency?, metadata_json? | Worker; not_found if missing |
+| deregister_worker | worker_id | boolean; marks existing worker offline with expires_at=now |
+| list_workers | status?, queue?, job_type? | Worker[] by worker_id ASC; expired online/draining project as offline |
+| upsert_resource_limit | resource_key, max_concurrency? (>=1), min_interval_ms? (>=0) (at least one set) | ResourceLimit; preserves next_allowed_at |
+| delete_resource_limit | resource_key | boolean |
+| get_resource_limit | resource_key | ResourceLimit or null |
+| list_resource_limits | {} | ResourceLimit[] by resource_key ASC |
 
 Per-item enqueue or DLQ replay is a sequence of independent operations with
 individual results, not an atomic bulk operation. On a duplicate active key

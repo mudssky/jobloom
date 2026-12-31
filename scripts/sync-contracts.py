@@ -5,7 +5,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("schema/sqlite.sql", "schema/postgres.sql", "redis/dispatch.lua")
+SOURCES = (
+    "schema/sqlite.sql",
+    "schema/postgres.sql",
+    "schema/sqlite_0002.sql",
+    "schema/postgres_0002.sql",
+    "redis/dispatch.lua",
+)
 PACKAGES = ("rust/contracts", "go/internal/contracts", "python/src/jobloom/assets", "ts/contracts")
 
 
