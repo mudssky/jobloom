@@ -13,19 +13,36 @@ from .errors import PROBLEMS, JobLoomError, fail, require
 from .models import MAX_TOKEN, Cursor, valid_id, valid_text
 
 _FIELDS = {
-    "job": "id run_id queue job_type priority status attempts max_attempts fencing_token created_at run_at started_at finished_at",
-    "attempt": "id job_id attempt_no fencing_token status started_at finished_at",
-    "run": "id task_type queue status control_status parent_run_id rerun_kind run_concurrency total_items completed_items failed_items cancelled_items running_items created_at started_at finished_at",
-    "queue": "queue pending running retry_wait completed dead cancelled",
-    "schedule": "id name cron_expr interval_seconds timezone mode allow_concurrent enabled paused running_run_id next_run_at last_run_at last_status last_duration_ms consecutive_failures",
-    "execution": "id schedule_id trigger_source instance_id status scheduled_for started_at finished_at duration_ms",
+    view: tuple(names.split())
+    for view, names in {
+        "job": (
+            "id run_id queue job_type priority status attempts max_attempts "
+            "fencing_token created_at run_at started_at finished_at"
+        ),
+        "attempt": "id job_id attempt_no fencing_token status started_at finished_at",
+        "run": (
+            "id task_type queue status control_status parent_run_id rerun_kind "
+            "run_concurrency total_items completed_items failed_items cancelled_items "
+            "running_items created_at started_at finished_at"
+        ),
+        "queue": "queue pending running retry_wait completed dead cancelled",
+        "schedule": (
+            "id name cron_expr interval_seconds timezone mode allow_concurrent "
+            "enabled paused running_run_id next_run_at last_run_at last_status "
+            "last_duration_ms consecutive_failures"
+        ),
+        "execution": (
+            "id schedule_id trigger_source instance_id status scheduled_for "
+            "started_at finished_at duration_ms"
+        ),
+    }.items()
 }
 _LABELS = {"job": ("phase", "last_error_code"), "attempt": ("phase", "error_code")}
 
 
 def row(view: str, record: Any, labels: frozenset[str]) -> dict[str, Any]:
     output = {}
-    for name in _FIELDS[view].split():
+    for name in _FIELDS[view]:
         value = getattr(record, name)
         if value is None:
             continue
