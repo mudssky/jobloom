@@ -1,0 +1,39 @@
+# JobLoom 组件发布
+
+Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL 迁移 0001、Redis 布局 0001，支持 Memory、SQLite、PostgreSQL 和独立 Redis。组件独立打标签，根标签不能代替 Go 子模块标签。Python 暂不发 PyPI。
+
+| 组件 | 首发标签 | 公开产物 |
+| --- | --- | --- |
+| Go | `go/v0.1.0` | `github.com/mudssky/jobloom/go`；GitHub Release 含 Linux、macOS、Windows 的 amd64 / arm64 零 CGO CLI 和 SHA256SUMS |
+| Rust | `rust/v0.1.0` | crates.io 的 `jobloom`；SQL / Lua、MIT 许可证及可选 WebUI 随包分发 |
+| TypeScript | `ts/v0.1.0` | 公共 npm 的 `jobloom`；编译后的 ESM、类型和 SQL / Lua，不包含业务服务 |
+
+## 发布人操作
+
+1. 在干净目录检出公开仓库 main 的确定提交，先跑[本地检查](verification.md)。核对版本、协议和迁移说明。TS 还需同步锁文件，Rust 同步 Cargo.lock。首次更新包授权或版本时检查两个 SDK 的 LICENSE 与根目录相同。
+2. 等待 **同一 SHA** 的 JobLoom CI 全绿（含组件、真实数据库及跨语言门禁）。在 GitHub Actions 手动运行 JobLoom Release，输入一个拟用标签，只执行打包演练，不建标签、不上传。下方命令也可以独立执行。
+3. 确认发布权限和目标，再从已验证的 main 提交创建并推送**一个**组件的注释标签。Go 标签一旦公开就能被模块代理缓存，不能依赖事后删除撤回。分别核对标签远端指向和 Release 工作流结果，不能仅凭标签存在判定包已发布。
+4. `release.yml` 只接受正式三段版本；推标签会检查目标仍是 main 且该提交 CI 已通过。npm / crates.io 在已存在同版本时只比较内容，不重复上传。不要移动已发布标签，失败后先排查权限、版本、工作流及 CDN 状态。若内容错误，提升版本修复。Go CLI 的 GitHub Release 若已存在，不覆盖原附件。
+5. 在全新宿主目录用公开源安装指定版本，运行一个真实任务，确认 SQLite 状态和结果、CLI 版本与校验和。确认无误再公告。
+
+## 首次与后续授权
+
+新包尚不能依赖已配置好的发布者。首次发布在与标签一致的干净提交上由账号持有人授权，npm 用公共源网页登录及二次确认，Cargo 使用允许创建新 crate 的短期令牌。先演练，授权后发布同一产物，核实注册表收录后再推组件标签。仓库和 CI 不保存个人令牌。
+
+首发后分别在 npm 和 crates.io 配置 GitHub Trusted Publisher：仓库 `mudssky/jobloom`，工作流文件 `release.yml`，不指定 environment。npm 允许直接 Publish，无需额外 dist-tag 管理权。注意新配置有效期，在下一次发布前确认配置仍有效。后续推新组件标签时才通过 OIDC 发布不存在的版本。将组件标签的创建和修改权限限制给发布负责人。
+
+## 本地演练（仓库根目录，Linux）
+
+以下命令只做校验和打包，不上传。需要 Python 3.11+、Go、Rust stable、Node 24、npm、zip 和 sha256sum。在独立干净的 Git 检出目录中运行，避免打包未提交的改动。
+
+```sh
+out=$(mktemp -d)
+scripts/release-cli.sh 0.1.0 "$out/cli"
+(cd ts && npm ci --ignore-scripts && npm pack --pack-destination "$out")
+python3 scripts/release.py ts/v0.1.0 --archive "$out/jobloom-0.1.0.tgz"
+npm publish "$out/jobloom-0.1.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
+cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
+python3 scripts/release.py rust/v0.1.0 --archive rust/target/package/jobloom-0.1.0.crate
+```
+
+发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。
