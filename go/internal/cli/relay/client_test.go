@@ -92,6 +92,13 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 		must(t, err)
 	}
 
+	if ws, ok := b.(jl.WorkerStore); ok {
+		_, err = ws.UpsertWorker(ctx, jl.WorkerRegistration{
+			WorkerID: "worker_1", ServiceName: "test", Queues: []string{"default"}, JobTypes: []string{"fetch"},
+			Concurrency: 2, Metadata: json.RawMessage(`{"note":"PRIVATE_META"}`),
+		})
+		must(t, err)
+	}
 	h := l.HTTPHandler(jl.WithOpsWrites(), jl.WithPublicLabels("PRIVATE_LABEL"), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
 		if r.Header.Get("Authorization") != "Bearer upstream-test" {
 			return jl.ErrUnauthorized
@@ -125,6 +132,10 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	do("health", "", nil, "")
 	do("schedules", "", nil, "")
 	do("queues/stats", "", nil, "")
+	workersResp := do("workers", "", url.Values{"status": {"online"}, "queue": {"default"}}, "")
+	if len(workersResp["workers"].([]any)) != 1 {
+		t.Fatal("expected projected worker")
+	}
 	do("schedules/{id}/pause", schedule, nil, "")
 	do("schedules/{id}/resume", schedule, nil, "")
 	do("schedules/{id}/run", schedule, nil, "")
@@ -152,7 +163,7 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	if len(items) != 2 || items[0].(object)["ok"] != true || items[1].(object)["error"].(object)["code"] != "not_found" {
 		t.Fatal("mixed retry outcomes changed")
 	}
-	if len(seen) != 18 || len(routes) != 18 {
+	if len(seen) != 19 || len(routes) != 19 {
 		t.Fatal("missing v1 route")
 	}
 }

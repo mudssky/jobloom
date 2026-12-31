@@ -87,6 +87,20 @@ func flag(v any) bool { _, ok := v.(bool); return ok }
 func oneOf(allowed ...string) rule {
 	return func(v any) bool { s, ok := v.(string); return ok && slices.Contains(allowed, s) }
 }
+func stringList(maxLen int) rule {
+	return func(v any) bool {
+		items, ok := v.([]any)
+		if !ok || len(items) > maxLen {
+			return false
+		}
+		for _, item := range items {
+			if !text(item) {
+				return false
+			}
+		}
+		return true
+	}
+}
 func integer(lo, hi int64) rule {
 	return func(v any) bool {
 		n, ok := v.(json.Number)
@@ -145,6 +159,11 @@ var views = map[string]schema{
 			"status": oneOf("running", "completed", "failed", "skipped"), "started_at": instant},
 		optional: fields{"scheduled_for": instant, "finished_at": instant, "duration_ms": count},
 	},
+	"worker": {
+		required: fields{"worker_id": id, "service_name": text, "queues": stringList(64), "job_types": stringList(1024),
+			"concurrency": positive, "status": oneOf("online", "draining", "offline"),
+			"started_at": instant, "last_heartbeat_at": instant, "expires_at": instant},
+	},
 }
 
 func (op operation) row(src object, token string) (object, bool) {
@@ -184,6 +203,13 @@ func (op operation) row(src object, token string) (object, bool) {
 	for k, v := range out {
 		if s, ok := v.(string); ok && token != "" && (s == token || len(token) >= 8 && strings.Contains(s, token)) {
 			return nil, false
+		}
+		if items, ok := v.([]any); ok && token != "" {
+			for _, item := range items {
+				if s, ok := item.(string); ok && (s == token || len(token) >= 8 && strings.Contains(s, token)) {
+					return nil, false
+				}
+			}
 		}
 		if strings.HasSuffix(k, "_at") || k == "timestamp" || k == "scheduled_for" {
 			t, _ := time.Parse(time.RFC3339Nano, v.(string))

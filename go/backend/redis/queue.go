@@ -69,7 +69,7 @@ func (f *fallback) mutate(apply func(*jl.MemoryBackend) (jl.Job, error)) (jl.Job
 func input(r jl.EnqueueRequest) args {
 	values := args{
 		"id": newID("job"), "job_type": r.JobType, "queue": r.Queue, "payload_json": string(r.Payload),
-		"item_key": r.ItemKey, "dedup_key": r.DedupKey, "submission_id": r.SubmissionID,
+		"item_key": r.ItemKey, "dedup_key": r.DedupKey, "concurrency_key": r.ConcurrencyKey, "submission_id": r.SubmissionID,
 		"trace_parent": r.TraceParent, "cache_key": r.CacheKey, "max_attempts": r.MaxAttempts, "priority": r.Priority,
 	}
 	if !r.RunAt.IsZero() {

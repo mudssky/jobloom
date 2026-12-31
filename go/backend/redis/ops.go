@@ -159,7 +159,7 @@ func (b *Backend) SubmitRun(ctx context.Context, req jl.SubmitRunRequest) (jl.Ru
 	}
 	items := make([]args, len(req.Items))
 	for i, item := range req.Items {
-		items[i] = args{"item_key": item.ItemKey, "dedup_key": item.DedupKey, "priority": item.Priority,
+		items[i] = args{"item_key": item.ItemKey, "dedup_key": item.DedupKey, "concurrency_key": item.ConcurrencyKey, "priority": item.Priority,
 			"payload_json": string(item.Payload), "trace_parent": item.TraceParent, "cache_key": item.CacheKey}
 	}
 	return one[jl.Run](ctx, b, "submit_run", args{

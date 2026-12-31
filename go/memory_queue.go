@@ -99,12 +99,34 @@ func (s *jobStream) peek(now time.Time) *Job {
 }
 
 // take plans the complete multi-claim before changing any execution state.
-// Only the chosen heap heads are removed. Never wrap an exhausted token.
+// Only the chosen heap heads are removed. Saturated concurrency_key entries
+// are temporarily deferred within a bounded scan window so unrelated keys are
+// not starved. Never wrap an exhausted token.
 func (m *MemoryBackend) take(req ClaimRequest, now time.Time) ([]*Job, error) {
 	q := m.queues[req.Queue]
 	reserved := map[string]int{}
-	var taken []*Job
-	for len(taken) < req.Limit {
+	hasLimits := len(m.resourceLimits) > 0
+	var runningByKey map[string]int
+	var pickedByKey map[string]int
+	var nextAllowed map[string]time.Time
+	if hasLimits {
+		runningByKey = make(map[string]int)
+		for _, rj := range m.running {
+			if rj.ConcurrencyKey != "" {
+				runningByKey[rj.ConcurrencyKey]++
+			}
+		}
+		pickedByKey = make(map[string]int)
+		nextAllowed = make(map[string]time.Time)
+	}
+	scanCap := max(req.Limit*16, 64)
+	var taken, deferred []*Job
+	restore := func(jobs []*Job) {
+		for _, j := range jobs {
+			m.push(j, now)
+		}
+	}
+	for scanned := 0; len(taken) < req.Limit && scanned < scanCap; scanned++ {
 		var best *Job
 		for k, s := range q {
 			if req.AcceptedJobTypes != nil && !slices.Contains(req.AcceptedJobTypes, k.typ) {
@@ -123,15 +145,58 @@ func (m *MemoryBackend) take(req ClaimRequest, now time.Time) ([]*Job, error) {
 		if best == nil {
 			break
 		}
-		if best.FencingToken == math.MaxInt64 {
-			for _, j := range taken {
-				m.push(j, now)
+		if hasLimits && best.ConcurrencyKey != "" {
+			if rl := m.resourceLimits[best.ConcurrencyKey]; rl != nil {
+				blocked := false
+				if rl.MaxConcurrency != nil && runningByKey[best.ConcurrencyKey]+pickedByKey[best.ConcurrencyKey] >= *rl.MaxConcurrency {
+					blocked = true
+				}
+				if !blocked && rl.MinInterval != nil {
+					if next, ok := nextAllowed[best.ConcurrencyKey]; ok {
+						if next.After(now) {
+							blocked = true
+						}
+					} else if rl.NextAllowedAt != nil && rl.NextAllowedAt.After(now) {
+						blocked = true
+					}
+				}
+				if blocked {
+					m.removeWaiting(best)
+					deferred = append(deferred, best)
+					continue
+				}
 			}
+		}
+		if best.FencingToken == math.MaxInt64 {
+			restore(taken)
+			restore(deferred)
 			return nil, ErrInvalidTransition
+		}
+		if hasLimits && best.ConcurrencyKey != "" {
+			if rl := m.resourceLimits[best.ConcurrencyKey]; rl != nil && rl.MinInterval != nil {
+				next := now.Add(*rl.MinInterval)
+				if !ValidInstant(next) {
+					restore(taken)
+					restore(deferred)
+					return nil, ErrInvalidArgument
+				}
+				nextAllowed[best.ConcurrencyKey] = next
+			}
 		}
 		m.removeWaiting(best)
 		reserved[best.RunID]++
+		if hasLimits && best.ConcurrencyKey != "" && m.resourceLimits[best.ConcurrencyKey] != nil {
+			pickedByKey[best.ConcurrencyKey]++
+		}
 		taken = append(taken, best)
+	}
+	restore(deferred)
+	for ck, next := range nextAllowed {
+		if rl := m.resourceLimits[ck]; rl != nil {
+			t := next
+			rl.NextAllowedAt = &t
+			rl.UpdatedAt = now
+		}
 	}
 	return taken, nil
 }

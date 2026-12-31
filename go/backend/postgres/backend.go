@@ -30,11 +30,13 @@ type Backend struct {
 }
 
 var (
-	_ jl.Backend       = (*Backend)(nil)
-	_ jl.CacheStore    = (*Backend)(nil)
-	_ jl.BatchEnqueuer = (*Backend)(nil)
-	_ jl.LeaderLock    = (*Backend)(nil)
-	_ jl.WakeupSource  = (*Backend)(nil)
+	_ jl.Backend            = (*Backend)(nil)
+	_ jl.CacheStore         = (*Backend)(nil)
+	_ jl.BatchEnqueuer      = (*Backend)(nil)
+	_ jl.LeaderLock         = (*Backend)(nil)
+	_ jl.WakeupSource       = (*Backend)(nil)
+	_ jl.WorkerStore        = (*Backend)(nil)
+	_ jl.ResourceLimitStore = (*Backend)(nil)
 )
 
 // Open verifies the revision before returning. The startup context does not

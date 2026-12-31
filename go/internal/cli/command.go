@@ -45,6 +45,7 @@ type route struct {
 var routes = map[string]route{
 	"health":           {"GET", "health", "", "Show service, leadership and backend health"},
 	"queue stats":      {"GET", "queues/stats", "", "Count retained jobs by queue and status"},
+	"worker list":      {"GET", "workers", "status queue job-type", "List registered workers"},
 	"schedule list":    {"GET", "schedules", "", "List registered schedules"},
 	"schedule runs":    {"GET", "schedules/{id}/runs", "limit cursor", "List a schedule’s execution history"},
 	"schedule run":     {"POST", "schedules/{id}/run", "", "Request a manual execution; acceptance is not completion"},

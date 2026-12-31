@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"time"
 )
 
@@ -74,9 +75,12 @@ func (p RetryPolicy) delay(attempt int) time.Duration {
 	return time.Duration(min(base+jitter, capMS)) * time.Millisecond
 }
 
+var errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+
 type failure struct {
 	cause error
 	delay *time.Duration
+	code  string
 }
 
 func (f *failure) Error() string {
@@ -95,6 +99,25 @@ func RetryAfter(delay time.Duration, cause error) error {
 
 // Permanent returns a handler failure that must go directly to the DLQ.
 func Permanent(cause error) error { return &failure{cause: cause} }
+
+// PermanentWithCode returns a permanent handler failure carrying a validated
+// low-cardinality ASCII machine code matching ^[a-z][a-z0-9_.-]{0,63}$.
+// If code is invalid, it safely falls back to "handler_error" while preserving
+// permanent-failure semantics so retries are not consumed.
+func PermanentWithCode(code string, cause error) error {
+	if !errorCodePattern.MatchString(code) {
+		code = ""
+	}
+	return &failure{cause: cause, code: code}
+}
+
+func failureCode(err error) string {
+	var directive *failure
+	if errors.As(err, &directive) && directive != nil && errorCodePattern.MatchString(directive.code) {
+		return directive.code
+	}
+	return "handler_error"
+}
 
 func (p RetryPolicy) decision(attempt int, err error) (delay time.Duration, retry bool, decisionErr error) {
 	var directive *failure

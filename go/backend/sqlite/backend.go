@@ -24,6 +24,12 @@ type Backend struct {
 	db *sql.DB
 }
 
+var (
+	_ jl.Backend            = (*Backend)(nil)
+	_ jl.WorkerStore        = (*Backend)(nil)
+	_ jl.ResourceLimitStore = (*Backend)(nil)
+)
+
 // Open validates the namespace and migration history before returning a store.
 func Open(ctx context.Context, cfg Config) (*Backend, error) {
 	if _, err := cfg.Naming.Normalize(jl.BackendModeSQLite); err != nil {

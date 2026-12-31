@@ -1,8 +1,11 @@
 package jobloom
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -20,6 +23,7 @@ type RuntimeOptions struct {
 	LeaderTTL         time.Duration
 	LeaseDuration     time.Duration
 	ShutdownTimeout   time.Duration
+	WorkerMetadata    json.RawMessage
 }
 
 func (o RuntimeOptions) defaults() RuntimeOptions {
@@ -59,12 +63,24 @@ func (o RuntimeOptions) validate() error {
 			return ErrInvalidArgument
 		}
 	}
+	if len(o.WorkerMetadata) > 0 && !validJSON(o.WorkerMetadata) {
+		return ErrInvalidArgument
+	}
 	return nil
 }
 
 // WithRuntime configures the local runtime. Invalid settings fail at Start
 // or execution, never during a handler's first lease renewal.
-func WithRuntime(options RuntimeOptions) Option { return func(l *Loom) { l.options = options } }
+func WithRuntime(options RuntimeOptions) Option {
+	return func(l *Loom) {
+		if len(options.WorkerMetadata) == 0 && len(l.options.WorkerMetadata) > 0 {
+			options.WorkerMetadata = l.options.WorkerMetadata
+		} else if len(options.WorkerMetadata) > 0 {
+			options.WorkerMetadata = bytes.Clone(options.WorkerMetadata)
+		}
+		l.options = options
+	}
+}
 
 // WithLeaseDuration overrides the automatically renewed job and schedule
 // lease duration for this instance. Valid durations are 3ms through 24h.
@@ -179,23 +195,114 @@ func (l *Loom) Start(ctx context.Context) error {
 			g.launch(func() { l.worker(g) })
 		}
 	}
+	var workerStore WorkerStore
+	var hbDone chan struct{}
+	if !l.options.SchedulerOnly {
+		if ws, ok := l.backend.(WorkerStore); ok {
+			workerStore = ws
+			registered := false
+			if ctx.Err() == nil {
+				if _, err := ws.UpsertWorker(ctx, l.workerRegistration()); err != nil {
+					if ctx.Err() == nil {
+						l.observeError(err)
+					}
+				} else {
+					registered = true
+				}
+			}
+			hbDone = make(chan struct{})
+			go func() {
+				defer close(hbDone)
+				l.workerPresence(ctx, ws, registered)
+			}()
+		}
+	}
 	g.launch(func() { l.scheduler(g) })
 	g.launch(func() { l.reconciler(g) })
 	<-ctx.Done()
 	l.mu.Lock()
 	g.stopping = true
 	l.mu.Unlock()
+	if hbDone != nil {
+		<-hbDone
+	}
 	done := make(chan struct{})
 	go func() { g.wg.Wait(); close(done) }()
 	grace := time.NewTimer(l.options.ShutdownTimeout)
 	defer grace.Stop()
+	var shutdownErr error
 	select {
 	case <-done:
-		return nil
 	case <-grace.C:
 		cancel()
 		l.observeError(ErrBackendUnavailable)
-		return ErrBackendUnavailable
+		shutdownErr = ErrBackendUnavailable
+	}
+	if workerStore != nil {
+		deregCtx, stop := context.WithTimeout(context.Background(), min(l.options.ShutdownTimeout, 5*time.Second))
+		_, err := workerStore.DeregisterWorker(deregCtx, l.instanceID)
+		stop()
+		if err != nil {
+			l.observeError(err)
+		}
+	}
+	return shutdownErr
+}
+
+func (l *Loom) workerRegistration() WorkerRegistration {
+	l.mu.RLock()
+	jobTypes := make([]string, 0, len(l.jobHandlers))
+	for typ := range l.jobHandlers {
+		jobTypes = append(jobTypes, typ)
+	}
+	l.mu.RUnlock()
+	slices.Sort(jobTypes)
+	var queues []string
+	if l.queues != nil {
+		queues = slices.Clone(l.queues.names)
+	} else {
+		queues = []string{l.options.Queue}
+	}
+	return WorkerRegistration{
+		WorkerID:    l.instanceID,
+		ServiceName: l.serviceName,
+		Queues:      queues,
+		JobTypes:    jobTypes,
+		Concurrency: l.options.Concurrency,
+		Metadata:    bytes.Clone(l.options.WorkerMetadata),
+		Status:      WorkerStatusOnline,
+		TTL:         l.options.LeaseDuration,
+	}
+}
+
+func (l *Loom) workerPresence(ctx context.Context, ws WorkerStore, registered bool) {
+	period := l.options.LeaseDuration / 3
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			beat, finish := context.WithTimeout(ctx, period)
+			reg := l.workerRegistration()
+			var err error
+			if !registered {
+				_, err = ws.UpsertWorker(beat, reg)
+				if err == nil {
+					registered = true
+				}
+			} else {
+				_, err = ws.HeartbeatWorker(beat, reg)
+				if errors.Is(err, ErrNotFound) {
+					_, err = ws.UpsertWorker(beat, reg)
+				}
+			}
+			finish()
+			if err != nil && ctx.Err() == nil {
+				l.observeError(err)
+			}
+		}
 	}
 }
 

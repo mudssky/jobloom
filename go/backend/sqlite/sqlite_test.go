@@ -2,7 +2,9 @@ package sqlite_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/backend/sqlite"
 	"github.com/mudssky/jobloom/go/internal/conformance"
+	"github.com/mudssky/jobloom/go/internal/contracts"
 )
 
 func must(t *testing.T, err error) {
@@ -46,6 +49,10 @@ func execute(t *testing.T, db *sql.DB, stmt string, args ...any) {
 	t.Helper()
 	_, err := db.ExecContext(t.Context(), stmt, args...)
 	must(t, err)
+}
+func sha256Hex(s string) string {
+	d := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(d[:])
 }
 
 func TestC27BusySnapshot(t *testing.T) {
@@ -235,8 +242,8 @@ func TestConcurrentFirstWALStartup(t *testing.T) {
 	b := open(t, cfg)
 	var entries int
 	must(t, b.DB().QueryRow("SELECT count(*) FROM jobloom_schema_migrations").Scan(&entries))
-	if entries != 1 {
-		t.Fatal("concurrent initialization duplicated a migration")
+	if entries != 2 {
+		t.Fatalf("concurrent initialization migration count: got %d, want 2", entries)
 	}
 }
 
@@ -277,9 +284,11 @@ func TestWALContentionAndReadOnlyJournal(t *testing.T) {
 func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	ctx := t.Context()
 	for _, corruption := range []string{
-		"UPDATE custom_schema_migrations SET checksum='bad'",
-		"INSERT INTO custom_schema_migrations VALUES ('0002','unknown',0)",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0001'",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0002'",
+		"INSERT INTO custom_schema_migrations VALUES ('0003','unknown',0)",
 		"DROP TABLE custom_schedule_runs",
+		"DROP TABLE custom_workers",
 	} {
 		cfg := config(t)
 		cfg.Naming.TablePrefix = "custom_"
@@ -309,6 +318,51 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	must(t, err)
 	if len(rows) != 1 {
 		t.Fatal("lost in-memory connection")
+	}
+}
+
+func TestUpgradeFrom0001To0002(t *testing.T) {
+	ctx := t.Context()
+	cfg := config(t)
+	db := raw(t, cfg.DSN)
+	// Seed a genuine revision 0001 database with canonical 0001 checksum and a pre-existing job.
+	execute(t, db, contracts.SQLite)
+	execute(t, db, "INSERT INTO jobloom_schema_migrations (version,checksum,applied_at) VALUES ('0001',?,1000)", sha256Hex(contracts.SQLite))
+	execute(t, db, `INSERT INTO jobloom_jobs (id,queue,job_type,priority,status,payload_json,attempts,max_attempts,fencing_token,run_at,created_at,updated_at)
+		VALUES ('job_legacy','default','fetch',0,'pending','{"v":1}',0,3,0,1000,1000,1000)`)
+
+	// Opening without AutoMigrate must refuse an un-upgraded 0001 database.
+	cfg.AutoMigrate = false
+	if _, err := sqlite.Open(ctx, cfg); !errors.Is(err, jl.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition on 0001 DB without AutoMigrate, got %v", err)
+	}
+
+	// Opening with AutoMigrate must cleanly apply 0002 while preserving 0001 data and checksum.
+	cfg.AutoMigrate = true
+	upgraded := open(t, cfg)
+	var count int
+	must(t, upgraded.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
+	if count != 2 {
+		t.Fatalf("expected 2 migration rows after 0001->0002 upgrade, got %d", count)
+	}
+	legacy, err := upgraded.GetJob(ctx, "job_legacy")
+	must(t, err)
+	if legacy.ID != "job_legacy" || legacy.ConcurrencyKey != "" {
+		t.Fatalf("legacy job corrupted during upgrade: %+v", legacy)
+	}
+	// New 0002 tables and columns must be operational.
+	w, err := upgraded.UpsertWorker(ctx, jl.WorkerRegistration{WorkerID: "w1", Queues: []string{"default"}, JobTypes: []string{"fetch"}, Concurrency: 2})
+	must(t, err)
+	if w.WorkerID != "w1" || w.Status != jl.WorkerStatusOnline {
+		t.Fatalf("unexpected worker after upgrade: %+v", w)
+	}
+	cap1 := 1
+	_, err = upgraded.SetResourceLimit(ctx, jl.ResourceLimit{ResourceKey: "site:a", MaxConcurrency: &cap1})
+	must(t, err)
+	out, err := upgraded.Enqueue(ctx, jl.EnqueueRequest{JobType: "fetch", ConcurrencyKey: "site:a"})
+	must(t, err)
+	if out.Job.ConcurrencyKey != "site:a" {
+		t.Fatalf("concurrency_key not persisted after upgrade: %+v", out.Job)
 	}
 }
 

@@ -15,7 +15,7 @@ func pending(r jl.EnqueueRequest, parent string, now time.Time) jl.Job {
 		r.RunAt = now
 	}
 	return jl.Job{ID: newID("job"), RunID: parent, Queue: r.Queue, JobType: r.JobType, ItemKey: r.ItemKey, DedupKey: r.DedupKey,
-		SubmissionID: r.SubmissionID, CacheKey: r.CacheKey, TraceParent: r.TraceParent, Priority: r.Priority, Status: jl.JobStatusPending,
+		ConcurrencyKey: r.ConcurrencyKey, SubmissionID: r.SubmissionID, CacheKey: r.CacheKey, TraceParent: r.TraceParent, Priority: r.Priority, Status: jl.JobStatusPending,
 		Payload: bytes.Clone(r.Payload), MaxAttempts: r.MaxAttempts, RunAt: r.RunAt, CreatedAt: now, UpdatedAt: now}
 }
 
@@ -29,10 +29,10 @@ func (q session) insertJobs(items []jl.Job, onConflictIgnore bool) (int64, error
 		values := make([]string, len(chunk))
 		for i, j := range chunk {
 			values[i] = args.group(j.ID, optional(j.RunID), j.Queue, j.JobType, optional(j.ItemKey), optional(j.DedupKey),
-				optional(j.SubmissionID), optional(j.CacheKey), optional(j.TraceParent), j.Priority, document(j.Payload),
+				optional(j.ConcurrencyKey), optional(j.SubmissionID), optional(j.CacheKey), optional(j.TraceParent), j.Priority, document(j.Payload),
 				j.MaxAttempts, q.stamp(j.RunAt), q.stamp(j.CreatedAt), q.stamp(j.UpdatedAt))
 		}
-		stmt := "INSERT INTO " + q.jobs + ` (id,run_id,queue,job_type,item_key,dedup_key,submission_id,cache_key,
+		stmt := "INSERT INTO " + q.jobs + ` (id,run_id,queue,job_type,item_key,dedup_key,concurrency_key,submission_id,cache_key,
             trace_parent,priority,payload_json,max_attempts,run_at,created_at,updated_at) VALUES ` + strings.Join(values, ",")
 		if onConflictIgnore {
 			stmt += " ON CONFLICT DO NOTHING"

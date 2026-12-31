@@ -123,6 +123,24 @@ func (l *Loom) jobCache(j Job, reg registeredJob) CacheStore {
 	return cache
 }
 
+type phaseUpdaterKey struct{}
+
+type phaseUpdater func(ctx context.Context, phase string) error
+
+// SetPhase updates the active attempt's phase from inside a JobHandler using a
+// fenced backend heartbeat. Phase must be a valid non-empty UTF-8 label of at
+// most 64 bytes without control characters.
+func SetPhase(ctx context.Context, phase string) error {
+	if ctx == nil || len(phase) > 64 || !validName(phase) {
+		return ErrInvalidArgument
+	}
+	update, ok := ctx.Value(phaseUpdaterKey{}).(phaseUpdater)
+	if !ok || update == nil {
+		return ErrInvalidTransition
+	}
+	return update(ctx, phase)
+}
+
 func callJob(ctx context.Context, fn JobHandler, j *Job) (err error) {
 	// A host panic is not a diagnostic safe for event or Ops consumers.
 	defer func() {
@@ -193,7 +211,10 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 		if err := reg.gate.pace(active); err != nil {
 			return err
 		}
-		handlerErr = callJob(active, reg.handler, &job)
+		handlerCtx := context.WithValue(active, phaseUpdaterKey{}, phaseUpdater(func(callCtx context.Context, phase string) error {
+			return l.backend.Heartbeat(callCtx, id, attempt, token, l.options.LeaseDuration, phase)
+		}))
+		handlerErr = callJob(handlerCtx, reg.handler, &job)
 		return nil
 	})
 	if err != nil {
@@ -217,7 +238,7 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 			}
 			at = &next
 		}
-		settled, err = l.backend.FailOrRetry(ctx, id, attempt, token, "handler_error", handlerErr.Error(), at)
+		settled, err = l.backend.FailOrRetry(ctx, id, attempt, token, failureCode(handlerErr), handlerErr.Error(), at)
 		if err != nil {
 			return err
 		}

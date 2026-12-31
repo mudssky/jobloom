@@ -88,6 +88,19 @@ type scheduleRunView struct {
 	DurationMs    *int64            `json:"duration_ms,omitempty"`
 }
 
+// workerView is the sanitized public Ops DTO; raw metadata_json is never exposed.
+type workerView struct {
+	WorkerID        string       `json:"worker_id"`
+	ServiceName     string       `json:"service_name"`
+	Queues          []string     `json:"queues"`
+	JobTypes        []string     `json:"job_types"`
+	Concurrency     int          `json:"concurrency"`
+	Status          WorkerStatus `json:"status"`
+	StartedAt       string       `json:"started_at"`
+	LastHeartbeatAt string       `json:"last_heartbeat_at"`
+	ExpiresAt       string       `json:"expires_at"`
+}
+
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
 // MarshalJSON keeps the v1 UTC millisecond wire form even at an exact
@@ -152,6 +165,20 @@ func executionDTO(r ScheduleRun) scheduleRunView {
 	return scheduleRunView{ID: r.ID, ScheduleID: r.ScheduleID, InstanceID: r.InstanceID, Status: r.Status,
 		TriggerSource: r.TriggerSource, ScheduledFor: optionalStamp(r.ScheduledFor),
 		StartedAt: stamp(r.StartedAt), FinishedAt: optionalStamp(r.FinishedAt), DurationMs: r.DurationMs}
+}
+
+func workerDTO(w Worker) workerView {
+	return workerView{
+		WorkerID:        w.WorkerID,
+		ServiceName:     w.ServiceName,
+		Queues:          CloneStrings(w.Queues),
+		JobTypes:        CloneStrings(w.JobTypes),
+		Concurrency:     w.Concurrency,
+		Status:          w.Status,
+		StartedAt:       stamp(w.StartedAt),
+		LastHeartbeatAt: stamp(w.LastHeartbeatAt),
+		ExpiresAt:       stamp(w.ExpiresAt),
+	}
 }
 
 func project[T, V any](rows []T, view func(T) V) []V {

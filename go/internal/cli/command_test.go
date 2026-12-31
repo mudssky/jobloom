@@ -67,6 +67,13 @@ func TestEveryOpsCommand(t *testing.T) {
 			_, err := app.RegisterSchedule(ctx, jl.Every(schedule, time.Hour), func(context.Context) (string, error) { return "SECRET_SENTINEL", nil })
 			check(t, err)
 			b := app.Backend()
+			if ws, ok := b.(jl.WorkerStore); ok {
+				_, err = ws.UpsertWorker(ctx, jl.WorkerRegistration{
+					WorkerID: "worker_cli", ServiceName: "default", Queues: []string{"default"},
+					JobTypes: []string{"fetch"}, Concurrency: 1, Metadata: json.RawMessage(`{"secret":"SECRET_SENTINEL"}`),
+				})
+				check(t, err)
+			}
 			fail := func() string {
 				t.Helper()
 				rows, e := b.Claim(ctx, jl.ClaimRequest{WorkerID: "worker", Limit: 1})
@@ -104,6 +111,7 @@ func TestEveryOpsCommand(t *testing.T) {
 			}{
 				{[]string{"health"}, "backend_mode"},
 				{[]string{"queue", "stats"}, "queues"},
+				{[]string{"worker", "list", "--status", "online", "--queue", "default"}, "workers"},
 				{[]string{"schedule", "list"}, "schedules"},
 				{[]string{"schedule", "pause", "--id", schedule}, "paused"},
 				{[]string{"schedule", "run", schedule}, "trigger_source"},
@@ -164,7 +172,7 @@ func TestMigrationAndDirectCommands(t *testing.T) {
 		raw := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix, "--json")
 		var v map[string]string
 		check(t, json.Unmarshal([]byte(raw), &v))
-		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0001" {
+		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0002" {
 			t.Fatal("inconsistent SQL modes")
 		}
 	}

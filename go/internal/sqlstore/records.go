@@ -1,6 +1,8 @@
 package sqlstore
 
 import (
+	"bytes"
+	"encoding/json"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -9,7 +11,7 @@ import (
 // Keep explicit projection lists next to the scan destinations: an additive
 // migration must not reorder columns in a previously released reader.
 const jobFields = `id,coalesce(run_id,''),queue,job_type,coalesce(item_key,''),coalesce(dedup_key,''),
-    coalesce(submission_id,''),coalesce(cache_key,''),coalesce(trace_parent,''),priority,status,payload_json,
+    coalesce(concurrency_key,''),coalesce(submission_id,''),coalesce(cache_key,''),coalesce(trace_parent,''),priority,status,payload_json,
     result_json,coalesce(phase,''),attempts,max_attempts,fencing_token,coalesce(active_attempt_id,''),
     coalesce(locked_by,''),locked_until,run_at,coalesce(last_error_code,''),coalesce(last_error_message,''),
     created_at,started_at,finished_at,updated_at`
@@ -23,6 +25,9 @@ const scheduleFields = `id,name,coalesce(description,''),coalesce(cron_expr,''),
     coalesce(last_status,''),last_duration_ms,coalesce(last_summary,''),coalesce(last_error,''),consecutive_failures,updated_at`
 const executionFields = `id,schedule_id,scheduled_for,locked_until,trigger_source,instance_id,status,coalesce(summary,''),
     coalesce(error_message,''),started_at,finished_at,duration_ms`
+const workerFields = `worker_id,service_name,queues_json,job_types_json,concurrency,metadata_json,
+    status,started_at,last_heartbeat_at,expires_at,updated_at`
+const resourceLimitFields = `resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at`
 
 // The SQLite driver returns int64 UTC milliseconds, pgx returns time.Time.
 // A null timestamp and the Unix epoch are different domain values.
@@ -63,7 +68,7 @@ func (dst timestamp) Scan(v any) error {
 
 func scanJob(row Row) (jl.Job, error) {
 	var j jl.Job
-	err := row.Scan(&j.ID, &j.RunID, &j.Queue, &j.JobType, &j.ItemKey, &j.DedupKey, &j.SubmissionID, &j.CacheKey, &j.TraceParent,
+	err := row.Scan(&j.ID, &j.RunID, &j.Queue, &j.JobType, &j.ItemKey, &j.DedupKey, &j.ConcurrencyKey, &j.SubmissionID, &j.CacheKey, &j.TraceParent,
 		&j.Priority, &j.Status, (*[]byte)(&j.Payload), (*[]byte)(&j.Result), &j.Phase, &j.Attempts, &j.MaxAttempts,
 		&j.FencingToken, &j.ActiveAttemptID, &j.LockedBy, nullable(&j.LockedUntil), required(&j.RunAt), &j.LastErrorCode,
 		&j.LastErrorMessage, required(&j.CreatedAt), nullable(&j.StartedAt), nullable(&j.FinishedAt), required(&j.UpdatedAt))
@@ -94,6 +99,40 @@ func scanExecution(row Row) (jl.ScheduleRun, error) {
 	err := row.Scan(&r.ID, &r.ScheduleID, nullable(&r.ScheduledFor), nullable(&r.LockedUntil), &r.TriggerSource,
 		&r.InstanceID, &r.Status, &r.Summary, &r.ErrorMessage, required(&r.StartedAt), nullable(&r.FinishedAt), &r.DurationMs)
 	return r, dbError(err)
+}
+func scanWorker(row Row) (jl.Worker, error) {
+	var w jl.Worker
+	var queuesRaw, typesRaw, metaRaw []byte
+	err := row.Scan(&w.WorkerID, &w.ServiceName, &queuesRaw, &typesRaw, &w.Concurrency, &metaRaw,
+		&w.Status, required(&w.StartedAt), required(&w.LastHeartbeatAt), required(&w.ExpiresAt), required(&w.UpdatedAt))
+	if err != nil {
+		return jl.Worker{}, dbError(err)
+	}
+	if err := json.Unmarshal(queuesRaw, &w.Queues); err != nil {
+		return jl.Worker{}, jl.ErrInvalidTransition
+	}
+	if err := json.Unmarshal(typesRaw, &w.JobTypes); err != nil {
+		return jl.Worker{}, jl.ErrInvalidTransition
+	}
+	w.Queues = jl.CloneStrings(w.Queues)
+	w.JobTypes = jl.CloneStrings(w.JobTypes)
+	if len(metaRaw) > 0 {
+		w.Metadata = bytes.Clone(metaRaw)
+	}
+	return w, nil
+}
+func scanResourceLimit(row Row) (jl.ResourceLimit, error) {
+	var rl jl.ResourceLimit
+	var minIntervalMs *int64
+	err := row.Scan(&rl.ResourceKey, &rl.MaxConcurrency, &minIntervalMs, nullable(&rl.NextAllowedAt), required(&rl.UpdatedAt))
+	if err != nil {
+		return jl.ResourceLimit{}, dbError(err)
+	}
+	if minIntervalMs != nil {
+		d := time.Duration(*minIntervalMs) * time.Millisecond
+		rl.MinInterval = &d
+	}
+	return rl, nil
 }
 
 func query[T any](q session, scan func(Row) (T, error), stmt string, args ...any) ([]T, error) {

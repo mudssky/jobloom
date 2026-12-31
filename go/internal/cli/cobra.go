@@ -158,6 +158,7 @@ func (a application) rootCommand() *cobra.Command {
 		"run":      "Inspect and control batch runs",
 		"schedule": "Inspect and control scheduled work",
 		"queue":    "Inspect queue depth",
+		"worker":   "Inspect registered workers",
 		"db":       "Initialize or verify SQL storage",
 	} {
 		// A bare group is incomplete; use --help to inspect its operations.
@@ -308,7 +309,9 @@ func (c command) validateFilters() error {
 		}
 	}
 	if status := c.flags["status"]; status != "" {
-		if c.name == "job list" && !jl.JobStatus(status).Valid() || c.name == "run list" && !jl.RunStatus(status).Valid() {
+		if c.name == "job list" && !jl.JobStatus(status).Valid() ||
+			c.name == "run list" && !jl.RunStatus(status).Valid() ||
+			c.name == "worker list" && !jl.WorkerStatus(status).Valid() {
 			return jl.ErrInvalidArgument
 		}
 	}

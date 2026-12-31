@@ -62,7 +62,7 @@ func TestUnpagedQueriesNeverReachReaders(t *testing.T) {
 	remote, err := NewFederation("alpha="+upstream.URL, false, config.get)
 	must(t, err)
 	for prefix, handler := range map[string]http.Handler{"": local, "/services/alpha": remote} {
-		for _, route := range []string{"health", "queues/stats", "schedules"} {
+		for _, route := range []string{"health", "queues/stats", "schedules", "workers"} {
 			path := prefix + "/api/v1/" + route + "?"
 			request(t, handler, "GET", path+"limit=5", "", "", 401)
 			for _, query := range []string{"limit=5", "limit=", "cursor=x", "limit=1&limit=2", "other=PRIVATE", "&"} {

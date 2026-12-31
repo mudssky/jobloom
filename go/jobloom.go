@@ -2,6 +2,7 @@
 package jobloom
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sync"
@@ -40,6 +41,15 @@ func WithBackend(b Backend) Option {
 
 // WithMemory selects a fresh local store, also the default for New.
 func WithMemory() Option { return func(l *Loom) { l.backend = NewMemoryBackend() } }
+
+// WithWorkerMetadata attaches optional non-sensitive host JSON metadata to
+// this Loom's worker registration. It is stored for host-side SDK reads and
+// is never exposed by public Ops HTTP views.
+func WithWorkerMetadata(meta json.RawMessage) Option {
+	return func(l *Loom) {
+		l.options.WorkerMetadata = bytes.Clone(meta)
+	}
+}
 
 // Loom is the Go facade for queues, runs, schedules and the Ops API.
 type Loom struct {
@@ -172,6 +182,11 @@ func WithQueue(q string) EnqueueOption { return func(r *EnqueueRequest) { r.Queu
 // WithDedupKey reuses an active job with this key on the same queue.
 func WithDedupKey(key string) EnqueueOption { return func(r *EnqueueRequest) { r.DedupKey = key } }
 
+// WithConcurrencyKey binds the job to a shared cross-worker resource limit key.
+func WithConcurrencyKey(key string) EnqueueOption {
+	return func(r *EnqueueRequest) { r.ConcurrencyKey = key }
+}
+
 // WithSubmissionID attaches a retained request receipt.
 func WithSubmissionID(id string) EnqueueOption {
 	return func(r *EnqueueRequest) { r.SubmissionID = id }
@@ -251,4 +266,50 @@ func (l *Loom) EnqueueBatch(ctx context.Context, items []EnqueueRequest) ([]Job,
 		prepared[i] = item
 	}
 	return store.EnqueueBatch(ctx, prepared)
+}
+
+// ListWorkers returns registered workers matching filter, ordered by worker_id ASC.
+// Expired online or draining workers are projected as offline.
+func (l *Loom) ListWorkers(ctx context.Context, filter WorkerFilter) ([]Worker, error) {
+	store, ok := l.backend.(WorkerReader)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	return store.ListWorkers(ctx, filter)
+}
+
+// SetResourceLimit creates or updates a shared cross-worker concurrency_key limit.
+func (l *Loom) SetResourceLimit(ctx context.Context, limit ResourceLimit) (ResourceLimit, error) {
+	store, ok := l.backend.(ResourceLimitStore)
+	if !ok {
+		return ResourceLimit{}, ErrBackendUnavailable
+	}
+	return store.SetResourceLimit(ctx, limit)
+}
+
+// DeleteResourceLimit removes a shared concurrency_key limit.
+func (l *Loom) DeleteResourceLimit(ctx context.Context, resourceKey string) (bool, error) {
+	store, ok := l.backend.(ResourceLimitStore)
+	if !ok {
+		return false, ErrBackendUnavailable
+	}
+	return store.DeleteResourceLimit(ctx, resourceKey)
+}
+
+// GetResourceLimit looks up a shared concurrency_key limit; returns nil if absent.
+func (l *Loom) GetResourceLimit(ctx context.Context, resourceKey string) (*ResourceLimit, error) {
+	store, ok := l.backend.(ResourceLimitStore)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	return store.GetResourceLimit(ctx, resourceKey)
+}
+
+// ListResourceLimits lists all configured shared concurrency_key limits by key ASC.
+func (l *Loom) ListResourceLimits(ctx context.Context) ([]ResourceLimit, error) {
+	store, ok := l.backend.(ResourceLimitStore)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	return store.ListResourceLimits(ctx)
 }

@@ -214,6 +214,62 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			return jl.ErrInternal
 		}
 		dst.Job, dst.Deduplicated, dst.PriorityBumped = v.Job.value, *v.Deduplicated, *v.PriorityBumped
+	case *jl.Worker:
+		v := struct {
+			*jl.Worker
+			QueuesJSON   string `json:"queues_json"`
+			JobTypesJSON string `json:"job_types_json"`
+			Started      stamp  `json:"started_at"`
+			Heartbeat    stamp  `json:"last_heartbeat_at"`
+			Expires      stamp  `json:"expires_at"`
+			Updated      stamp  `json:"updated_at"`
+		}{Worker: dst}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return err
+		}
+		if dst.WorkerID == "" || dst.ServiceName == "" || dst.Concurrency < 1 || !dst.Status.Valid() ||
+			v.Started.IsZero() || v.Heartbeat.IsZero() || v.Expires.IsZero() || v.Updated.IsZero() {
+			return jl.ErrInternal
+		}
+		if v.QueuesJSON == "" {
+			v.QueuesJSON = "[]"
+		}
+		if v.JobTypesJSON == "" {
+			v.JobTypesJSON = "[]"
+		}
+		if err := json.Unmarshal([]byte(v.QueuesJSON), &dst.Queues); err != nil {
+			return jl.ErrInternal
+		}
+		if err := json.Unmarshal([]byte(v.JobTypesJSON), &dst.JobTypes); err != nil {
+			return jl.ErrInternal
+		}
+		dst.Queues = jl.CloneStrings(dst.Queues)
+		dst.JobTypes = jl.CloneStrings(dst.JobTypes)
+		dst.StartedAt, dst.LastHeartbeatAt = v.Started.Time, v.Heartbeat.Time
+		dst.ExpiresAt, dst.UpdatedAt = v.Expires.Time, v.Updated.Time
+		return unwrap(&dst.Metadata)
+	case *jl.ResourceLimit:
+		v := struct {
+			*jl.ResourceLimit
+			MinIntervalMs *int64 `json:"min_interval_ms"`
+			NextAllowed   *stamp `json:"next_allowed_at"`
+			Updated       stamp  `json:"updated_at"`
+		}{ResourceLimit: dst}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return err
+		}
+		if dst.ResourceKey == "" || (dst.MaxConcurrency == nil && v.MinIntervalMs == nil) || v.Updated.IsZero() {
+			return jl.ErrInternal
+		}
+		if v.MinIntervalMs != nil {
+			if *v.MinIntervalMs < 0 {
+				return jl.ErrInternal
+			}
+			d := time.Duration(*v.MinIntervalMs) * time.Millisecond
+			dst.MinInterval = &d
+		}
+		dst.NextAllowedAt = v.NextAllowed.ptr()
+		dst.UpdatedAt = v.Updated.Time
 	default:
 		return jl.ErrInternal
 	}

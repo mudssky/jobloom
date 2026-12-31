@@ -204,6 +204,7 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 	mount("GET /api/v1/jobs", OpsRead, 200, o.listJobs)
 	mount("GET /api/v1/jobs/{id}/attempts", OpsRead, 200, o.listAttempts)
 	mount("GET /api/v1/runs", OpsRead, 200, o.listRuns)
+	mount("GET /api/v1/workers", OpsRead, 200, o.listWorkers)
 
 	// Handlers stay registered even on a read-only mount so a forbidden
 	// operation returns the same JSON response regardless of resource ID.
@@ -322,6 +323,46 @@ func (o *ops) listExecutions(r *http.Request) (any, error) {
 	}
 	rows, err := o.reader.ListScheduleRuns(r.Context(), r.PathValue("id"), p)
 	return pageDTO("runs", p, rows, executionDTO, func(s ScheduleRun) (time.Time, string) { return s.StartedAt, s.ID }), err
+}
+
+func (o *ops) listWorkers(r *http.Request) (any, error) {
+	var filter WorkerFilter
+	if r.URL.RawQuery != "" {
+		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
+			if seg == "" {
+				return nil, ErrInvalidArgument
+			}
+		}
+		v, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return nil, ErrInvalidArgument
+		}
+		for k, values := range v {
+			if len(values) != 1 || !validName(values[0]) {
+				return nil, ErrInvalidArgument
+			}
+			switch k {
+			case "status":
+				filter.Status = WorkerStatus(values[0])
+			case "queue":
+				filter.Queue = values[0]
+			case "job_type":
+				filter.JobType = values[0]
+			default:
+				return nil, ErrInvalidArgument
+			}
+		}
+	}
+	filter, err := filter.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := o.reader.(WorkerReader)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	items, err := reader.ListWorkers(r.Context(), filter)
+	return map[string]any{"workers": project(items, workerDTO)}, err
 }
 
 type retryResult struct {

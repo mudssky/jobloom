@@ -149,7 +149,7 @@ func (m *MemoryBackend) copyRun(ctx context.Context, id, kind, reason string) (R
 			req.MaxAttempts = j.MaxAttempts
 			req.Items = append(req.Items, SubmitRunItem{
 				Payload: j.Payload, Priority: j.Priority, ItemKey: j.ItemKey, DedupKey: j.DedupKey,
-				TraceParent: j.TraceParent, CacheKey: j.CacheKey,
+				ConcurrencyKey: j.ConcurrencyKey, TraceParent: j.TraceParent, CacheKey: j.CacheKey,
 			})
 		}
 		return m.insertRun(req, id, kind, reason, now)

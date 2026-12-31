@@ -224,8 +224,15 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 	}
 	// ParseQuery drops bare separators. Reject them before a non-paged GET
 	// can be forwarded as a request with no query.
-	if op.permission == jl.OpsRead && !op.paged && r.URL.RawQuery != "" {
+	if op.permission == jl.OpsRead && !op.paged && op.key != "workers" && r.URL.RawQuery != "" {
 		return failure(jl.ErrInvalidArgument)
+	}
+	if op.key == "workers" && r.URL.RawQuery != "" {
+		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
+			if seg == "" {
+				return failure(jl.ErrInvalidArgument)
+			}
+		}
 	}
 	query, parseErr := url.ParseQuery(r.URL.RawQuery)
 	if parseErr != nil {

@@ -9,10 +9,20 @@ import _ "embed"
 //go:embed sqlite.sql
 var SQLite string
 
+// SQLite0002 is the canonical SQLite revision 0002 before identifier rendering.
+//
+//go:embed sqlite_0002.sql
+var SQLite0002 string
+
 // Postgres is the canonical PostgreSQL revision 0001 before identifier rendering.
 //
 //go:embed postgres.sql
 var Postgres string
+
+// Postgres0002 is the canonical PostgreSQL revision 0002 before identifier rendering.
+//
+//go:embed postgres_0002.sql
+var Postgres0002 string
 
 // Redis is the standalone v1 Lua dispatcher.
 //

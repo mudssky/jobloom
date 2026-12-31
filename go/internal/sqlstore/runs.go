@@ -79,7 +79,7 @@ func (s *Store) child(ctx context.Context, id, kind, reason string) (jl.Run, err
 			if j.MaxAttempts != req.MaxAttempts {
 				return jl.Run{}, jl.ErrInvalidTransition
 			}
-			req.Items[i] = jl.SubmitRunItem{ItemKey: j.ItemKey, DedupKey: j.DedupKey, Priority: j.Priority,
+			req.Items[i] = jl.SubmitRunItem{ItemKey: j.ItemKey, DedupKey: j.DedupKey, ConcurrencyKey: j.ConcurrencyKey, Priority: j.Priority,
 				Payload: j.Payload, TraceParent: j.TraceParent, CacheKey: j.CacheKey}
 		}
 		return q.createRun(req, id, kind, reason)

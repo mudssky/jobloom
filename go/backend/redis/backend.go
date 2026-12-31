@@ -25,16 +25,18 @@ const (
 )
 
 var (
-	validPrefix                      = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
-	errDial                          = errors.New("Redis transport unavailable")
-	errSetup                         = errors.New("Redis connection setup rejected")
-	_           jl.Backend           = (*Backend)(nil)
-	_           jl.BatchEnqueuer     = (*Backend)(nil)
-	_           jl.CacheStore        = (*Backend)(nil)
-	_           jl.LeaderLock        = (*Backend)(nil)
-	_           jl.JobClock          = (*Backend)(nil)
-	_           jl.JobCacheProvider  = (*Backend)(nil)
-	_           jl.ScheduleAuthority = (*Backend)(nil)
+	validPrefix                       = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
+	errDial                           = errors.New("Redis transport unavailable")
+	errSetup                          = errors.New("Redis connection setup rejected")
+	_           jl.Backend            = (*Backend)(nil)
+	_           jl.BatchEnqueuer      = (*Backend)(nil)
+	_           jl.CacheStore         = (*Backend)(nil)
+	_           jl.LeaderLock         = (*Backend)(nil)
+	_           jl.JobClock           = (*Backend)(nil)
+	_           jl.JobCacheProvider   = (*Backend)(nil)
+	_           jl.ScheduleAuthority  = (*Backend)(nil)
+	_           jl.WorkerStore        = (*Backend)(nil)
+	_           jl.ResourceLimitStore = (*Backend)(nil)
 )
 
 // Backend owns its Redis client, leadership signals and optionally a single

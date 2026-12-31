@@ -117,6 +117,15 @@ const (
 	FallbackMemory     FallbackPolicy = "fallback_memory"
 )
 
+// WorkerStatus is the presence state of a registered worker instance.
+type WorkerStatus string
+
+const (
+	WorkerStatusOnline   WorkerStatus = "online"
+	WorkerStatusDraining WorkerStatus = "draining"
+	WorkerStatusOffline  WorkerStatus = "offline"
+)
+
 // CodedError carries a stable spec/v1 machine error code.
 type CodedError struct {
 	Code    string `json:"code"`
@@ -185,6 +194,7 @@ type Job struct {
 	JobType          string          `json:"job_type"`
 	ItemKey          string          `json:"item_key,omitempty"`
 	DedupKey         string          `json:"dedup_key,omitempty"`
+	ConcurrencyKey   string          `json:"concurrency_key,omitempty"`
 	SubmissionID     string          `json:"submission_id,omitempty"`
 	TraceParent      string          `json:"trace_parent,omitempty"`
 	CacheKey         string          `json:"cache_key,omitempty"`
@@ -316,4 +326,31 @@ type QueueStats struct {
 	Completed int64  `json:"completed"`
 	Dead      int64  `json:"dead"`
 	Cancelled int64  `json:"cancelled"`
+}
+
+// Worker is a private storage record of a registered worker instance.
+// Never serialize it directly as a public Ops view (metadata_json is host-only).
+type Worker struct {
+	WorkerID        string          `json:"worker_id"`
+	ServiceName     string          `json:"service_name"`
+	Queues          []string        `json:"queues"`
+	JobTypes        []string        `json:"job_types"`
+	Concurrency     int             `json:"concurrency"`
+	Metadata        json.RawMessage `json:"metadata_json,omitempty"`
+	Status          WorkerStatus    `json:"status"`
+	StartedAt       time.Time       `json:"started_at"`
+	LastHeartbeatAt time.Time       `json:"last_heartbeat_at"`
+	ExpiresAt       time.Time       `json:"expires_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// ResourceLimit configures cross-worker concurrency and minimum start interval
+// for jobs sharing a concurrency_key. At least one of MaxConcurrency (>0) or
+// MinInterval (>=0, whole milliseconds) must be set.
+type ResourceLimit struct {
+	ResourceKey    string         `json:"resource_key"`
+	MaxConcurrency *int           `json:"max_concurrency,omitempty"`
+	MinInterval    *time.Duration `json:"min_interval,omitempty"`
+	NextAllowedAt  *time.Time     `json:"next_allowed_at,omitempty"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }

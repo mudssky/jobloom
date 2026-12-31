@@ -10,18 +10,19 @@ import (
 // receipt; DedupKey only protects active work. Only an explicitly Disposable
 // admission may be considered for opt-in Redis fallback before any send.
 type EnqueueRequest struct {
-	Queue        string
-	JobType      string
-	Payload      json.RawMessage
-	ItemKey      string
-	DedupKey     string
-	SubmissionID string
-	TraceParent  string
-	CacheKey     string
-	Disposable   bool
-	Priority     Priority
-	MaxAttempts  int
-	RunAt        time.Time
+	Queue          string
+	JobType        string
+	Payload        json.RawMessage
+	ItemKey        string
+	DedupKey       string
+	ConcurrencyKey string
+	SubmissionID   string
+	TraceParent    string
+	CacheKey       string
+	Disposable     bool
+	Priority       Priority
+	MaxAttempts    int
+	RunAt          time.Time
 }
 
 // EnqueueOutcome describes a fresh admission or reuse of an existing job.
@@ -76,12 +77,13 @@ type RunFilter struct {
 
 // SubmitRunItem is one independent input in an atomic batch.
 type SubmitRunItem struct {
-	ItemKey     string
-	DedupKey    string
-	Payload     json.RawMessage
-	Priority    Priority
-	TraceParent string
-	CacheKey    string
+	ItemKey        string
+	DedupKey       string
+	ConcurrencyKey string
+	Payload        json.RawMessage
+	Priority       Priority
+	TraceParent    string
+	CacheKey       string
 }
 
 // SubmitRunRequest describes a nonempty batch with a single queue and type.
@@ -240,4 +242,45 @@ type WakeupSource interface {
 // signal never substitutes for an atomic ownership check at the authority.
 type ScheduleAuthority interface {
 	ScheduleAvailable() bool
+}
+
+// WorkerRegistration supplies presence and capability fields for registering
+// or refreshing a worker instance.
+type WorkerRegistration struct {
+	WorkerID    string
+	ServiceName string
+	Queues      []string
+	JobTypes    []string
+	Concurrency int
+	Metadata    json.RawMessage
+	Status      WorkerStatus
+	TTL         time.Duration
+}
+
+// WorkerFilter applies exact conjunctive predicates when listing workers.
+type WorkerFilter struct {
+	Status  WorkerStatus
+	Queue   string
+	JobType string
+}
+
+// WorkerReader inspects registered workers without modifying them.
+type WorkerReader interface {
+	ListWorkers(ctx context.Context, filter WorkerFilter) ([]Worker, error)
+}
+
+// WorkerStore manages worker presence and discovery records (revision 0002).
+type WorkerStore interface {
+	WorkerReader
+	UpsertWorker(ctx context.Context, reg WorkerRegistration) (Worker, error)
+	HeartbeatWorker(ctx context.Context, reg WorkerRegistration) (Worker, error)
+	DeregisterWorker(ctx context.Context, workerID string) (bool, error)
+}
+
+// ResourceLimitStore manages durable cross-worker concurrency_key quotas (revision 0002).
+type ResourceLimitStore interface {
+	SetResourceLimit(ctx context.Context, limit ResourceLimit) (ResourceLimit, error)
+	DeleteResourceLimit(ctx context.Context, resourceKey string) (bool, error)
+	GetResourceLimit(ctx context.Context, resourceKey string) (*ResourceLimit, error)
+	ListResourceLimits(ctx context.Context) ([]ResourceLimit, error)
 }

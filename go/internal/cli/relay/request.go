@@ -30,6 +30,7 @@ var routes = map[string]route{
 	"health":                 {jl.OpsRead, 200, "health", "", false},
 	"queues/stats":           {jl.OpsRead, 200, "queue", "queues", false},
 	"schedules":              {jl.OpsRead, 200, "schedule", "schedules", false},
+	"workers":                {jl.OpsRead, 200, "worker", "workers", false},
 	"schedules/{id}/runs":    {jl.OpsRead, 200, "execution", "runs", true},
 	"runs":                   {jl.OpsRead, 200, "run", "runs", true},
 	"jobs":                   {jl.OpsRead, 200, "job", "jobs", true},
@@ -93,7 +94,7 @@ func (op *operation) query(values url.Values) bool {
 	if len(values) == 0 {
 		return true
 	}
-	if !op.paged {
+	if !op.paged && op.key != "workers" {
 		return false
 	}
 	for k, items := range values {
@@ -103,21 +104,33 @@ func (op *operation) query(values url.Values) bool {
 		v := items[0]
 		switch k {
 		case "cursor":
+			if !op.paged {
+				return false
+			}
 			if _, _, ok := opswire.DecodeCursor(v); !ok {
 				return false
 			}
 		case "limit":
+			if !op.paged {
+				return false
+			}
 			n, ok := opswire.ParseLimit(v)
 			if !ok {
 				return false
 			}
 			op.limit = n
 		case "status":
-			if !(op.key == "jobs" && jl.JobStatus(v).Valid() || op.key == "runs" && jl.RunStatus(v).Valid()) {
+			if !(op.key == "jobs" && jl.JobStatus(v).Valid() ||
+				op.key == "runs" && jl.RunStatus(v).Valid() ||
+				op.key == "workers" && jl.WorkerStatus(v).Valid()) {
 				return false
 			}
-		case "queue", "job_type", "run_id":
-			if op.key != "jobs" || k == "run_id" && !validID(v) {
+		case "queue", "job_type":
+			if op.key != "jobs" && op.key != "workers" {
+				return false
+			}
+		case "run_id":
+			if op.key != "jobs" || !validID(v) {
 				return false
 			}
 		default:

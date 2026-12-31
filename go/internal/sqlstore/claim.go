@@ -10,9 +10,9 @@ import (
 )
 
 type candidate struct {
-	id, parent string
-	priority   jl.Priority
-	at         time.Time
+	id, parent, concurrencyKey string
+	priority                   jl.Priority
+	at                         time.Time
 }
 
 const window = 64
@@ -20,7 +20,7 @@ const window = 64
 // Discover a page without pinning locks on its entire priority range. A
 // saturated batch or a page of locked rows cannot hide later eligible jobs.
 func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, after *candidate, pageSize int) ([]candidate, error) {
-	stmt := "SELECT j.id,coalesce(j.run_id,''),j.priority,j.run_at FROM " + q.jobs + ` j
+	stmt := "SELECT j.id,coalesce(j.run_id,''),coalesce(j.concurrency_key,''),j.priority,j.run_at FROM " + q.jobs + ` j
         WHERE j.queue=$1 AND j.status IN ('pending','retry_wait') AND j.run_at<=$2
         AND (j.run_id IS NULL OR EXISTS (SELECT 1 FROM ` + q.runs + ` r
          WHERE r.id=j.run_id AND r.control_status='active' AND r.running_items<r.run_concurrency))`
@@ -39,7 +39,7 @@ func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, after *candid
 	stmt += " ORDER BY j.priority DESC,j.run_at,j.id" + q.collation + " LIMIT " + args.bind(pageSize)
 	return query(q, func(row Row) (candidate, error) {
 		var c candidate
-		err := row.Scan(&c.id, &c.parent, &c.priority, required(&c.at))
+		err := row.Scan(&c.id, &c.parent, &c.concurrencyKey, &c.priority, required(&c.at))
 		return c, err
 	}, stmt, args...)
 }
@@ -89,26 +89,61 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 		if err != nil {
 			return nil, err
 		}
+		maxScanned := max(req.Limit*16, 256)
+		scanned := 0
+		saturated := map[string]bool{}
 		var after *candidate
-		for len(result) < req.Limit {
-			// SQLite already owns the writer lock. Avoid materializing 64
-			// candidates for every single-slot worker. PostgreSQL can skip
-			// many locked candidates and benefits from a full page.
+		for len(result) < req.Limit && scanned < maxScanned {
 			pageSize := window
-			if !q.pg {
-				pageSize = min(pageSize, req.Limit-len(result))
-			}
 			rows, err := q.candidates(req, cutoff, after, pageSize)
 			if err != nil {
 				return nil, err
 			}
 			for _, row := range rows {
+				if scanned >= maxScanned {
+					break
+				}
+				scanned++
+				if row.concurrencyKey != "" && saturated[row.concurrencyKey] {
+					continue
+				}
+				// Consistent lock order: ResourceLimit -> Run -> Job -> Attempt.
+				var rl *jl.ResourceLimit
+				if row.concurrencyKey != "" {
+					rl, err = q.lockResourceLimit(row.concurrencyKey)
+					if err != nil {
+						return nil, err
+					}
+					if rl != nil {
+						checkNow, err := q.now()
+						if err != nil {
+							return nil, err
+						}
+						if rl.NextAllowedAt != nil && rl.NextAllowedAt.After(checkNow) {
+							saturated[row.concurrencyKey] = true
+							continue
+						}
+						if rl.MaxConcurrency != nil {
+							var running int
+							if err := q.row("SELECT count(*) FROM "+q.jobs+" WHERE concurrency_key=$1 AND status='running'", row.concurrencyKey).Scan(&running); err != nil {
+								return nil, dbError(err)
+							}
+							if running >= *rl.MaxConcurrency {
+								saturated[row.concurrencyKey] = true
+								continue
+							}
+						}
+					}
+				}
 				j, r, err := q.pair(row.id, row.parent, true)
 				if errors.Is(err, jl.ErrNotFound) {
 					continue
 				}
 				if err != nil {
 					return nil, err
+				}
+				if j.ConcurrencyKey != row.concurrencyKey {
+					continue
 				}
 				if j.Status != jl.JobStatusPending && j.Status != jl.JobStatusRetryWait || j.RunAt.After(cutoff) ||
 					r != nil && (r.ControlStatus != jl.RunControlActive || r.RunningItems >= int64(r.RunConcurrency)) {
@@ -121,9 +156,23 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 				if j.RunAt.After(now) {
 					continue
 				}
+				if rl != nil && rl.NextAllowedAt != nil && rl.NextAllowedAt.After(now) {
+					saturated[row.concurrencyKey] = true
+					continue
+				}
 				claim, err := q.assign(j, r, req, now)
 				if err != nil {
 					return nil, err
+				}
+				if rl != nil && rl.MinInterval != nil {
+					nextAllowed := now.Add(*rl.MinInterval)
+					if !jl.ValidInstant(nextAllowed) {
+						return nil, jl.ErrInvalidArgument
+					}
+					if err := q.change(jl.ErrInvalidTransition, "UPDATE "+q.resourceLimits+" SET next_allowed_at=$1,updated_at=$2 WHERE resource_key=$3",
+						q.stamp(nextAllowed), q.stamp(now), rl.ResourceKey); err != nil {
+						return nil, err
+					}
 				}
 				result = append(result, claim)
 				if len(result) == req.Limit {

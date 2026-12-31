@@ -1,9 +1,11 @@
 package jobloom
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"math"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -55,7 +57,8 @@ func (r EnqueueRequest) Normalize() (EnqueueRequest, error) {
 		r.Payload = json.RawMessage("{}")
 	}
 	if !validName(r.JobType) || !validName(r.Queue) || r.MaxAttempts < 1 || r.MaxAttempts > math.MaxInt32 ||
-		!validJSON(r.Payload) || !r.RunAt.IsZero() && !ValidInstant(r.RunAt) {
+		!validJSON(r.Payload) || !r.RunAt.IsZero() && !ValidInstant(r.RunAt) ||
+		r.ConcurrencyKey != "" && !validName(r.ConcurrencyKey) {
 		return EnqueueRequest{}, ErrInvalidArgument
 	}
 	r.RunAt = instant(r.RunAt)
@@ -109,7 +112,7 @@ func (r SubmitRunRequest) Normalize() (SubmitRunRequest, error) {
 // Request expands an item with the enclosing Run's defaults.
 func (i SubmitRunItem) Request(r SubmitRunRequest) EnqueueRequest {
 	return EnqueueRequest{Queue: r.Queue, JobType: r.TaskType, MaxAttempts: r.MaxAttempts,
-		ItemKey: i.ItemKey, DedupKey: i.DedupKey, Priority: i.Priority, Payload: i.Payload,
+		ItemKey: i.ItemKey, DedupKey: i.DedupKey, ConcurrencyKey: i.ConcurrencyKey, Priority: i.Priority, Payload: i.Payload,
 		TraceParent: i.TraceParent, CacheKey: i.CacheKey}
 }
 
@@ -165,4 +168,148 @@ func (s RunStatus) Valid() bool {
 		return true
 	}
 	return false
+}
+
+// Valid reports whether the status is a defined worker presence state.
+func (s WorkerStatus) Valid() bool {
+	switch s {
+	case WorkerStatusOnline, WorkerStatusDraining, WorkerStatusOffline:
+		return true
+	}
+	return false
+}
+
+func validateNameList(items []string, maxLen int) ([]string, error) {
+	if len(items) > maxLen {
+		return nil, ErrInvalidArgument
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		if !validName(item) {
+			return nil, ErrInvalidArgument
+		}
+		out[i] = item
+	}
+	return out, nil
+}
+
+// NormalizeUpsert applies defaults and validates a worker registration.
+func (r WorkerRegistration) NormalizeUpsert() (WorkerRegistration, error) {
+	if !validID(r.WorkerID) {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
+	r.ServiceName = cmp.Or(r.ServiceName, "default")
+	r.Concurrency = cmp.Or(r.Concurrency, 1)
+	r.Status = cmp.Or(r.Status, WorkerStatusOnline)
+	if !validName(r.ServiceName) || r.Concurrency < 1 || r.Concurrency > 4096 || !r.Status.Valid() {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
+	var err error
+	if r.Queues, err = validateNameList(r.Queues, 64); err != nil {
+		return WorkerRegistration{}, err
+	}
+	if r.JobTypes, err = validateNameList(r.JobTypes, 1024); err != nil {
+		return WorkerRegistration{}, err
+	}
+	if len(r.Metadata) > 0 {
+		if !validJSON(r.Metadata) {
+			return WorkerRegistration{}, ErrInvalidArgument
+		}
+		r.Metadata = bytes.Clone(r.Metadata)
+	} else {
+		r.Metadata = nil
+	}
+	if r.TTL, err = NormalizeLease(r.TTL); err != nil {
+		return WorkerRegistration{}, err
+	}
+	return r, nil
+}
+
+// NormalizeHeartbeat validates a worker heartbeat refresh without overwriting
+// omitted optional slices or concurrency.
+func (r WorkerRegistration) NormalizeHeartbeat() (WorkerRegistration, error) {
+	if !validID(r.WorkerID) {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
+	if r.Status != "" && !r.Status.Valid() {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
+	if r.Concurrency != 0 && (r.Concurrency < 1 || r.Concurrency > 4096) {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
+	var err error
+	if r.Queues != nil {
+		if r.Queues, err = validateNameList(r.Queues, 64); err != nil {
+			return WorkerRegistration{}, err
+		}
+	}
+	if r.JobTypes != nil {
+		if r.JobTypes, err = validateNameList(r.JobTypes, 1024); err != nil {
+			return WorkerRegistration{}, err
+		}
+	}
+	if len(r.Metadata) > 0 {
+		if !validJSON(r.Metadata) {
+			return WorkerRegistration{}, ErrInvalidArgument
+		}
+		r.Metadata = bytes.Clone(r.Metadata)
+	} else {
+		r.Metadata = nil
+	}
+	if r.TTL, err = NormalizeLease(r.TTL); err != nil {
+		return WorkerRegistration{}, err
+	}
+	return r, nil
+}
+
+// Normalize validates exact worker filter predicates.
+func (f WorkerFilter) Normalize() (WorkerFilter, error) {
+	if f.Status != "" && !f.Status.Valid() {
+		return WorkerFilter{}, ErrInvalidArgument
+	}
+	if f.Queue != "" && !validName(f.Queue) {
+		return WorkerFilter{}, ErrInvalidArgument
+	}
+	if f.JobType != "" && !validName(f.JobType) {
+		return WorkerFilter{}, ErrInvalidArgument
+	}
+	return f, nil
+}
+
+// Normalize validates a shared resource limit configuration. At least one of
+// MaxConcurrency (>0) or MinInterval (>=0, whole milliseconds) must be set.
+func (l ResourceLimit) Normalize() (ResourceLimit, error) {
+	if !validName(l.ResourceKey) || (l.MaxConcurrency == nil && l.MinInterval == nil) {
+		return ResourceLimit{}, ErrInvalidArgument
+	}
+	out := ResourceLimit{ResourceKey: l.ResourceKey}
+	if l.MaxConcurrency != nil {
+		mc := *l.MaxConcurrency
+		if mc < 1 || mc > math.MaxInt32 {
+			return ResourceLimit{}, ErrInvalidArgument
+		}
+		out.MaxConcurrency = &mc
+	}
+	if l.MinInterval != nil {
+		mi := *l.MinInterval
+		if mi < 0 || mi%time.Millisecond != 0 {
+			return ResourceLimit{}, ErrInvalidArgument
+		}
+		out.MinInterval = &mi
+	}
+	return out, nil
+}
+
+// ValidWorkerID reports whether a worker identifier satisfies v1 ID rules.
+func ValidWorkerID(id string) bool { return validID(id) }
+
+// ValidResourceKey reports whether a concurrency_key / resource_key is valid.
+func ValidResourceKey(key string) bool { return validName(key) }
+
+// CloneStrings copies a string slice while guaranteeing a non-nil slice.
+func CloneStrings(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	return slices.Clone(items)
 }

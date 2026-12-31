@@ -41,7 +41,7 @@ func (c DatabaseNamingConfig) Table(mode BackendMode, logical string) (string, e
 		return "", err
 	}
 	switch logical {
-	case "runs", "jobs", "attempts", "schedules", "schedule_runs", "leader_leases", "cache", "schema_migrations":
+	case "runs", "jobs", "attempts", "schedules", "schedule_runs", "leader_leases", "cache", "schema_migrations", "workers", "resource_limits":
 	default:
 		return "", ErrInvalidArgument
 	}

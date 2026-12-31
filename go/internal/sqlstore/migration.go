@@ -8,22 +8,33 @@ import (
 	"github.com/mudssky/jobloom/go/internal/contracts"
 )
 
-var tables = []string{"schema_migrations", "jobs", "runs", "attempts", "schedules", "schedule_runs", "leader_leases", "cache"}
-var identifier = regexp.MustCompile(`\b(idx_|uq_)?jobloom_[a-z0-9_]+\b`)
+var (
+	tables0001 = []string{"schema_migrations", "jobs", "runs", "attempts", "schedules", "schedule_runs", "leader_leases", "cache"}
+	tables0002 = []string{"workers", "resource_limits"}
+	allTables  = append(append([]string(nil), tables0001...), tables0002...)
+	identifier = regexp.MustCompile(`\b(idx_|uq_)?jobloom_[a-z0-9_]+\b`)
+)
 
-func (s *Store) source() string {
+func (s *Store) source0001() string {
 	if s.pg {
 		return contracts.Postgres
 	}
 	return contracts.SQLite
 }
 
-// Only tokens from the embedded immutable baseline are substituted. Table
+func (s *Store) source0002() string {
+	if s.pg {
+		return contracts.Postgres0002
+	}
+	return contracts.SQLite0002
+}
+
+// Only tokens from the embedded immutable revisions are substituted. Table
 // suffixes go through the same allowlist as ordinary statements. A postgres
 // index name has no schema component, even when its table is qualified.
-func (s *Store) rendered() (string, error) {
+func (s *Store) render(source string) (string, error) {
 	var invalid bool
-	statement := identifier.ReplaceAllStringFunc(s.source(), func(token string) string {
+	statement := identifier.ReplaceAllStringFunc(source, func(token string) string {
 		if logical, found := strings.CutPrefix(token, "jobloom_"); found {
 			name, err := s.cfg.Naming.Table(s.cfg.Mode, logical)
 			if err != nil {
@@ -53,22 +64,27 @@ func (s *Store) schemaSQL() string {
 	return `CREATE SCHEMA IF NOT EXISTS "` + s.cfg.Naming.Schema + `"`
 }
 
-// UpgradeSQL emits a complete, fail-fast bootstrap for an EMPTY namespace.
-// This deliberately fails on existing tables. Use Open(AutoMigrate) to
-// verify an existing installation instead of blindly stamping it as 0001.
+// UpgradeSQL emits a complete, fail-fast bootstrap for an EMPTY namespace
+// covering revisions 0001 and 0002. This deliberately fails on existing tables.
+// Use Open(AutoMigrate) to verify or upgrade an existing installation instead
+// of blindly stamping it.
 func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, error) {
 	s, err := layout(Config{Mode: mode, Naming: naming})
 	if err != nil {
 		return "", err
 	}
-	body, err := s.rendered()
+	body1, err := s.render(s.source0001())
+	if err != nil {
+		return "", err
+	}
+	body2, err := s.render(s.source0002())
 	if err != nil {
 		return "", err
 	}
 	var sql strings.Builder
-	// These literals contain only normalized identifiers and a hex digest,
+	// These literals contain only normalized identifiers and hex digests,
 	// never a supplied value or an interpolated connection string.
-	sql.WriteString("-- JobLoom 0001. Empty namespace only. Stop on the first error.\n")
+	sql.WriteString("-- JobLoom 0002. Empty namespace only. Stop on the first error.\n")
 	now := "CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER)"
 	if s.pg {
 		sql.WriteString("BEGIN;\nSELECT pg_advisory_xact_lock(hashtextextended('jobloom:migrate:" + s.Namespace() + "',0));\n")
@@ -79,9 +95,58 @@ func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, er
 	} else {
 		sql.WriteString("BEGIN IMMEDIATE;\n")
 	}
-	sql.WriteString(body)
-	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0001','" + checksum(s.source()) + "'," + now + ");\nCOMMIT;\n")
+	sql.WriteString(body1)
+	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0001','" + checksum(s.source0001()) + "'," + now + ");\n")
+	sql.WriteString(body2)
+	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0002','" + checksum(s.source0002()) + "'," + now + ");\nCOMMIT;\n")
 	return sql.String(), nil
+}
+
+func (q session) applyRevision(version, source string) error {
+	ddl, err := q.render(source)
+	if err != nil {
+		return err
+	}
+	// Embedded revisions consist of simple statements only, no procedural
+	// blocks or semicolons in literals. Native PG accepts one per Exec.
+	for _, part := range strings.Split(ddl, ";") {
+		if step := strings.TrimSpace(part); step != "" {
+			if _, err = q.exec(step); err != nil {
+				return err
+			}
+		}
+	}
+	now, err := q.now()
+	if err != nil {
+		return err
+	}
+	return q.change(jl.ErrInvalidTransition, "INSERT INTO "+q.migrations+"(version,checksum,applied_at) VALUES ($1,$2,$3)", version, checksum(source), q.stamp(now))
+}
+
+func (q session) existingTables() (map[string]bool, error) {
+	var args params
+	names := make([]any, len(allTables))
+	for i, logical := range allTables {
+		names[i] = q.cfg.Naming.TablePrefix + logical
+	}
+	in := args.group(names...)
+	stmt := "SELECT name FROM sqlite_schema WHERE type='table' AND name IN " + in
+	if q.pg {
+		schema := args.bind(optional(q.cfg.Naming.Schema))
+		stmt = "SELECT tablename FROM pg_catalog.pg_tables WHERE tablename IN " + in + " AND schemaname=COALESCE(" + schema + "::text,current_schema()::text)"
+	}
+	found, err := query(q, func(r Row) (string, error) {
+		var name string
+		return name, r.Scan(&name)
+	}, stmt, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(found))
+	for _, name := range found {
+		out[name] = true
+	}
+	return out, nil
 }
 
 func (q session) prepare(migrate bool) error {
@@ -95,55 +160,69 @@ func (q session) prepare(migrate bool) error {
 			}
 		}
 	}
-	var args params
-	names := make([]any, len(tables))
-	for i, logical := range tables {
-		names[i] = q.cfg.Naming.TablePrefix + logical
+	existing, err := q.existingTables()
+	if err != nil {
+		return err
 	}
-	in := args.group(names...)
-	stmt := "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN " + in
-	if q.pg {
-		schema := args.bind(optional(q.cfg.Naming.Schema))
-		stmt = "SELECT count(*) FROM pg_catalog.pg_tables WHERE tablename IN " + in + " AND schemaname=COALESCE(" + schema + "::text,current_schema()::text)"
-	}
-	var count int
-	if err := q.row(stmt, args...).Scan(&count); err != nil {
-		return dbError(err)
-	}
-	sum := checksum(q.source())
-	if count > 0 {
-		if count != len(tables) {
+	sum1, sum2 := checksum(q.source0001()), checksum(q.source0002())
+	if len(existing) == 0 {
+		if !migrate {
 			return jl.ErrInvalidTransition
 		}
-		var total, matches int
-		err := q.row("SELECT count(*),count(*) FILTER (WHERE version='0001' AND checksum=$1) FROM "+q.migrations, sum).Scan(&total, &matches)
-		if err != nil {
-			return dbError(err)
+		if err := q.applyRevision("0001", q.source0001()); err != nil {
+			return err
 		}
-		if total != 1 || matches != 1 {
+		return q.applyRevision("0002", q.source0002())
+	}
+	if !existing[q.cfg.Naming.TablePrefix+"schema_migrations"] {
+		return jl.ErrInvalidTransition
+	}
+	type applied struct{ version, sum string }
+	revs, err := query(q, func(r Row) (applied, error) {
+		var a applied
+		return a, r.Scan(&a.version, &a.sum)
+	}, "SELECT version,checksum FROM "+q.migrations)
+	if err != nil {
+		return err
+	}
+	var has1, has2 bool
+	for _, r := range revs {
+		switch r.version {
+		case "0001":
+			if r.sum != sum1 || has1 {
+				return jl.ErrInvalidTransition
+			}
+			has1 = true
+		case "0002":
+			if r.sum != sum2 || has2 {
+				return jl.ErrInvalidTransition
+			}
+			has2 = true
+		default:
+			return jl.ErrInvalidTransition
+		}
+	}
+	if !has1 {
+		return jl.ErrInvalidTransition
+	}
+	if has2 {
+		if len(existing) != len(allTables) {
 			return jl.ErrInvalidTransition
 		}
 		return nil
 	}
+	// Existing 0001 installation: verify all baseline tables exist and no 0002
+	// tables pre-exist before applying additive revision 0002.
+	if len(existing) != len(tables0001) {
+		return jl.ErrInvalidTransition
+	}
+	for _, logical := range tables0001 {
+		if !existing[q.cfg.Naming.TablePrefix+logical] {
+			return jl.ErrInvalidTransition
+		}
+	}
 	if !migrate {
 		return jl.ErrInvalidTransition
 	}
-	ddl, err := q.rendered()
-	if err != nil {
-		return err
-	}
-	// The 0001 baseline consists of simple statements only, no procedural
-	// blocks or semicolons in literals. Native PG accepts one per Exec.
-	for _, part := range strings.Split(ddl, ";") {
-		if step := strings.TrimSpace(part); step != "" {
-			if _, err = q.exec(step); err != nil {
-				return err
-			}
-		}
-	}
-	now, err := q.now()
-	if err != nil {
-		return err
-	}
-	return q.change(jl.ErrInvalidTransition, "INSERT INTO "+q.migrations+"(version,checksum,applied_at) VALUES ('0001',$1,$2)", sum, q.stamp(now))
+	return q.applyRevision("0002", q.source0002())
 }

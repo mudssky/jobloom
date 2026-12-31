@@ -1,12 +1,16 @@
 package postgres
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/contracts"
 )
 
 func TestMigrationAndNamespace(t *testing.T) {
@@ -45,6 +49,42 @@ func TestMigrationAndNamespace(t *testing.T) {
 	}
 }
 
+func TestUpgradeFrom0001To0002(t *testing.T) {
+	cfg, c := namespace(t)
+	cfg.Naming.TablePrefix = "jobloom_"
+	ctx := t.Context()
+	if _, err := c.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS "`+cfg.Naming.Schema+`"`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `SET search_path TO "`+cfg.Naming.Schema+`"`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, contracts.Postgres); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(contracts.Postgres))
+	if _, err := c.Exec(ctx, `INSERT INTO jobloom_schema_migrations (version,checksum,applied_at) VALUES ('0001',$1,clock_timestamp())`, hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO jobloom_jobs (id,queue,job_type,priority,status,payload_json,attempts,max_attempts,fencing_token,run_at,created_at,updated_at)
+		VALUES ('job_legacy','default','fetch',0,'pending','{}'::jsonb,0,3,0,clock_timestamp(),clock_timestamp(),clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	cfg.AutoMigrate = false
+	if b, err := Open(ctx, cfg); !errors.Is(err, jl.ErrInvalidTransition) {
+		if b != nil {
+			_ = b.Close()
+		}
+		t.Fatalf("expected ErrInvalidTransition on 0001 PG without AutoMigrate, got %v", err)
+	}
+	cfg.AutoMigrate = true
+	upgraded := openTest(t, cfg)
+	j, err := upgraded.GetJob(ctx, "job_legacy")
+	if err != nil || j.ID != "job_legacy" || strings.TrimSpace(j.ConcurrencyKey) != "" {
+		t.Fatalf("legacy job corrupted during PG upgrade: %+v, %v", j, err)
+	}
+}
+
 func TestRejectMigrationDrift(t *testing.T) {
 	for _, tc := range []string{"unversioned", "unknown-version", "checksum"} {
 		t.Run(tc, func(t *testing.T) {
@@ -54,7 +94,7 @@ func TestRejectMigrationDrift(t *testing.T) {
 			stmt := "CREATE TABLE " + jobs + " (id text)"
 			if tc != "unversioned" {
 				_ = openTest(t, cfg).Close()
-				stmt = "UPDATE " + revisions + " SET version='9999'"
+				stmt = "UPDATE " + revisions + " SET version='9999' WHERE version='0001'"
 				if tc == "checksum" {
 					stmt = "UPDATE " + revisions + " SET checksum=repeat('0',64)"
 				}

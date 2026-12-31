@@ -50,17 +50,21 @@ type MemoryBackend struct {
 	occurrences     map[string]map[int64]bool
 	leaders         map[string]*memoryLeader
 	cache           map[string]cacheEntry
+	workers         map[string]*Worker
+	resourceLimits  map[string]*ResourceLimit
 	standaloneSweep sweep[Job]
 	runSweep        sweep[Run]
 	historySweep    sweep[ScheduleRun]
 }
 
 var (
-	_ Backend        = (*MemoryBackend)(nil)
-	_ LeaderLock     = (*MemoryBackend)(nil)
-	_ CacheStore     = (*MemoryBackend)(nil)
-	_ BatchEnqueuer  = (*MemoryBackend)(nil)
-	_ RetentionStore = (*MemoryBackend)(nil)
+	_ Backend            = (*MemoryBackend)(nil)
+	_ LeaderLock         = (*MemoryBackend)(nil)
+	_ CacheStore         = (*MemoryBackend)(nil)
+	_ BatchEnqueuer      = (*MemoryBackend)(nil)
+	_ RetentionStore     = (*MemoryBackend)(nil)
+	_ WorkerStore        = (*MemoryBackend)(nil)
+	_ ResourceLimitStore = (*MemoryBackend)(nil)
 )
 
 // NewMemoryBackend creates an isolated empty store with the host UTC clock.
@@ -78,6 +82,7 @@ func NewMemoryBackendWithClock(clock func() time.Time) *MemoryBackend {
 		schedules: make(map[string]*ScheduleState), history: make(map[string]map[string]*ScheduleRun),
 		live: make(map[string]*ScheduleRun), occurrences: make(map[string]map[int64]bool),
 		leaders: make(map[string]*memoryLeader), cache: make(map[string]cacheEntry),
+		workers: make(map[string]*Worker), resourceLimits: make(map[string]*ResourceLimit),
 	}
 }
 
@@ -143,7 +148,7 @@ func (m *MemoryBackend) insert(req EnqueueRequest, runID string, now time.Time) 
 	}
 	j := &Job{
 		ID: newID("job"), Queue: req.Queue, RunID: runID, JobType: req.JobType, ItemKey: req.ItemKey,
-		DedupKey: req.DedupKey, SubmissionID: req.SubmissionID, TraceParent: req.TraceParent,
+		DedupKey: req.DedupKey, ConcurrencyKey: req.ConcurrencyKey, SubmissionID: req.SubmissionID, TraceParent: req.TraceParent,
 		CacheKey: req.CacheKey, Priority: req.Priority, Status: JobStatusPending,
 		Payload: bytes.Clone(req.Payload), MaxAttempts: req.MaxAttempts, RunAt: req.RunAt,
 		CreatedAt: now, UpdatedAt: now,

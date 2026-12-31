@@ -20,18 +20,20 @@ import (
 // Store contains immutable layout and connection settings, never job state.
 // It uses the same SQL protocol on native pgx and database/sql SQLite.
 type Store struct {
-	db                                                                      DB
-	cfg                                                                     Config
-	pg                                                                      bool
-	jobs, runs, attempts, schedules, executions, leaders, cache, migrations string
-	collation, channel                                                      string
+	db                                                                                               DB
+	cfg                                                                                              Config
+	pg                                                                                               bool
+	jobs, runs, attempts, schedules, executions, leaders, cache, migrations, workers, resourceLimits string
+	collation, channel                                                                               string
 }
 
 var (
-	_ jl.Backend       = (*Store)(nil)
-	_ jl.BatchEnqueuer = (*Store)(nil)
-	_ jl.CacheStore    = (*Store)(nil)
-	_ jl.LeaderLock    = (*Store)(nil)
+	_ jl.Backend            = (*Store)(nil)
+	_ jl.BatchEnqueuer      = (*Store)(nil)
+	_ jl.CacheStore         = (*Store)(nil)
+	_ jl.LeaderLock         = (*Store)(nil)
+	_ jl.WorkerStore        = (*Store)(nil)
+	_ jl.ResourceLimitStore = (*Store)(nil)
 
 	// ErrBusySnapshot requires rollback of the complete caller-owned transaction.
 	ErrBusySnapshot = fmt.Errorf("%w: stale SQLite snapshot; restart the transaction", jl.ErrBackendUnavailable)
@@ -49,6 +51,7 @@ func layout(cfg Config) (*Store, error) {
 	for logical, dest := range map[string]*string{
 		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
 		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
+		"workers": &s.workers, "resource_limits": &s.resourceLimits,
 	} {
 		*dest, err = names.Table(cfg.Mode, logical)
 		if err != nil {
