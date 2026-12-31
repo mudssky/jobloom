@@ -1,13 +1,29 @@
 # JobLoom v0 多语言统一任务队列与定时调度路线图
 
-## 目标与范围
+以 `spec/v1` 为唯一公共行为和存储协议。M0.5 是 v0.1 发布前的前置批次，不改变五个正式里程碑的 ID 和版本；依赖以任务图为准。第二版原型获用户确认后开发正式 M3，不等于发布、部署或归档授权。没有执行的环境门禁必须显式报告。
 
-基于 spec/v1 开放规范，分四阶段落地纯 Rust、纯 Go（零 CGO + 配套 CLI）、共享/联邦监控 WebUI 与 Python/TypeScript SDK，覆盖 Memory/SQLite/PostgreSQL/Redis（含本地内存回退）四后端
+## v0-1-rust-core
 
-- Schema 版本：`v1`
-- 命名模式：`version`
-- 检查点策略：`milestone`
+- M0.5-A 先冻结领域、故障边界和 SQL；B/C/D 分别交付 HTTP、Redis 脚本与一致性场景；E/F/G/H 校准参考实现和分发资源；I 验证本地与 CI 门禁。
+- M1-A 先冻结 Rust 运行时和依赖，B/C/D 在独立文件边界实现 SQL、Redis、Ops。原 M1 任务对各能力的真实验收负责，不能以空 feature 或只跑 Memory 代替。
+- 不在 v1 许诺外部副作用恰好一次；降级非持久且不跨实例接管；默认只读运维。
 
-## 暂缓与非目标
+## v0-2-go-core-cli
 
-<!-- 记录本路线图明确不做或延后评估的方向；具体里程碑说明请按 `## <milestone_id>` 小节维护，单任务细节放在各自任务的 prd.md -->
+Go 运行时先行，两类 SQL 和 Redis 随后独立验收，CLI 后接入，M2 集成验证双向读写与重启。零 CGO 产品门禁和 race 分开运行。只读 CLI 不要求业务注册表。
+
+## v0-3-federated-webui
+
+交互原型独立验收，Askify 回执决定正式 React 界面后续设计。正式嵌入与生产构建是原 M3 的交付，不因原型通过而标记完成。
+
+## v0-4-python-ts-interop
+
+补齐 Python、TS Worker 及 ASGI/Fetch 适配，扩展双向互操作矩阵。客户端和多后端基础 CI 不等待 M4。
+
+## v0-5-observability-hardening
+
+按成本和负载验证流式大批次、公平策略、留存、低基数指标、SSE/Webhook 与故障演练。原始业务载荷保护、所有权、租约与恢复正确性从第一版执行。
+
+## 后端与界面分轨
+
+后端与界面独立推进。M4/M5 的后端批次使用 `task plan --scope backend --next`，以已验收的 M2 为依赖；版本号与发布次序不变。第二版原型已确认，M3 的 React 控制台、嵌入与集成按 frontend 范围推进；后端任务不修改 webui/，Rust 与 CI 共享文件按顺序处理。

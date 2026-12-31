@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "v0-polyglot-release",
   "title": "JobLoom v0 多语言统一任务队列与定时调度路线图",
-  "description": "基于 spec/v1 开放规范，分四阶段落地纯 Rust、纯 Go（零 CGO + 配套 CLI）、共享/联邦监控 WebUI 与 Python/TypeScript SDK，覆盖 Memory/SQLite/PostgreSQL/Redis（含本地内存回退）四后端",
+  "description": "M0.5 契约与参考实现校准 → M1 Rust → M2 Go/CLI 与双向互操作 → M3 原型验收及共享 WebUI → M4 Python/TS → M5 生产加固；按适用场景和真实后端留证。",
   "status": "active",
   "scope": null,
   "naming": "version",
@@ -18,7 +18,20 @@
       "checkpoint": null,
       "external_ref": null,
       "tasks": [
-        "12-31-m1-rust-backends-runtime"
+        "12-31-m1-rust-backends-runtime",
+        "12-31-m05-domain",
+        "12-31-m05-ops-contract",
+        "12-31-m05-redis-contract",
+        "12-31-m05-conformance",
+        "12-31-m05-rust-reference",
+        "12-31-m05-go-reference",
+        "12-31-m05-client-contracts",
+        "12-31-m05-storage-assets",
+        "12-31-m1-runtime",
+        "12-31-m1-sql",
+        "12-31-m1-redis",
+        "12-31-m1-http",
+        "12-31-m05-local-gates"
       ]
     },
     {
@@ -29,7 +42,12 @@
       "checkpoint": null,
       "external_ref": null,
       "tasks": [
-        "12-31-m2-go-backends-cli"
+        "12-31-m2-go-backends-cli",
+        "12-31-m2-runtime",
+        "12-31-m2-sql",
+        "12-31-m2-redis",
+        "12-31-m2-cli",
+        "12-31-m2-cache-deadline"
       ]
     },
     {
@@ -40,7 +58,11 @@
       "checkpoint": null,
       "external_ref": null,
       "tasks": [
-        "12-31-m3-shared-federated-webui"
+        "12-31-m3-shared-federated-webui",
+        "12-31-m3-prototype",
+        "12-31-m3-react-console",
+        "12-31-m3-ui-embed",
+        "12-31-m3-cli-cobra"
       ]
     },
     {
@@ -51,7 +73,14 @@
       "checkpoint": null,
       "external_ref": null,
       "tasks": [
-        "12-31-m4-python-ts-sdks-interop"
+        "12-31-m4-python-ts-sdks-interop",
+        "12-31-m4-sdk-contract",
+        "12-31-m4-python-runtime",
+        "12-31-m4-ts-runtime",
+        "12-31-m4-python-sql",
+        "12-31-m4-ts-sql",
+        "12-31-m4-python-redis",
+        "12-31-m4-ts-redis"
       ]
     },
     {
@@ -62,7 +91,15 @@
       "checkpoint": null,
       "external_ref": null,
       "tasks": [
-        "12-31-m5-observability-hardening"
+        "12-31-m5-observability-hardening",
+        "12-31-m5-extensions-contract",
+        "12-31-m5-go-observe",
+        "12-31-m5-rust-observe",
+        "12-31-m5-store-protocol",
+        "12-31-m5-go-hardening",
+        "12-31-m5-rust-hardening",
+        "12-31-m5-python-hardening",
+        "12-31-m5-ts-hardening"
       ]
     }
   ]
