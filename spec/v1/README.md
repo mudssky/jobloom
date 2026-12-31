@@ -1,90 +1,251 @@
-# JobLoom Specification v1 (`spec/v1`)
+# JobLoom Specification v1
 
-This directory is the **Single Source of Truth** for all JobLoom SDKs (`rust/`, `go/`, `python/`, `ts/`), the companion CLI, and the shared/federated WebUI.
+The normative contract for Rust, Go, Python, TypeScript, the CLI and the WebUI.
+This is a queue and a scheduler, not a workflow engine. A durable backend provides
+**at-least-once delivery within the retry budget**, not exactly-once side effects.
+A process may die between a side effect and its acknowledgement. Handlers must
+use an idempotent business key, an outbox, or a downstream conditional write;
+per-job fencing is not a global lock on an external resource.
 
-## 1. Core Domain Entities
+## 1. Domain and atomic transitions
 
-### 1.1 `Run` (Optional Batch Container)
-A `Run` groups a batch of related jobs (e.g., crawling 500 URLs, scraping 200 library tracks). Single ad-hoc jobs MAY omit `run_id` (`NULL`).
-- **Control status (`control_status`)**: `active | paused | cancelled`
-- **Lifecycle status (`status`)**: `pending | running | completed | failed | partial_failed | cancelled`
-- **Derived progress**: `total_items`, `completed_items`, `failed_items`, `retry_pending_items`, `running_items`, `pending_items`, throughput, and ETA.
-- **Control operations**:
-  - `pause`: sets `control_status = 'paused'`, preventing new claims for items in this run while letting in-flight attempts finish gracefully.
-  - `resume`: transitions `paused` back to `active`.
-  - `cancel`: sets `control_status = 'cancelled'`, marks non-terminal jobs `cancelled`, marks active attempts `lost`, and invalidates their `fencing_token`.
-  - `rerun-failed`: clones only `failed`/`dead` jobs from a source run into a new run with `parent_run_id` and `rerun_kind = 'failed'`.
-  - `clone`: clones all original job inputs from a source run into a new run with `rerun_kind = 'clone'`.
+### 1.1 Run (optional batch)
 
-### 1.2 `Job` (Durable Unit of Work)
-- **Identity**: `id` (UUID/ULID), `queue` (default `"default"`), `job_type`, optional `run_id`, optional `item_key`, optional `dedup_key`.
-- **Priority**: Signed integer where **higher value = higher priority**. Standard constants:
-  - `Low = -10`
-  - `Normal = 0`
-  - `High = 10`
-  - `Urgent = 100`
-- **Statuses**: `pending | running | retry_wait | completed | dead | cancelled`
-- **Deduplication & Priority Jump-Queue**:
-  - When enqueuing with a non-empty `dedup_key` and an active (`pending` or `retry_wait`) job with the same `(queue, dedup_key)` already exists:
-    - Do **NOT** create a duplicate row.
-    - If `incoming.priority > existing.priority`, **bump `existing.priority` in place** (and pull `run_at` forward to `min(existing.run_at, incoming.run_at)` if urgent/immediate), returning `deduplicated: true, priority_bumped: true`.
-    - If a matching job is currently `running`, return `deduplicated: true, priority_bumped: false` without disturbing the active attempt.
-- **Lease & Fencing**:
-  - `fencing_token` is a monotonically increasing 64-bit integer incremented on every claim.
-  - Every `heartbeat`, `complete`, `retry`, or `fail` MUST check `(job_id, attempt_id, fencing_token)`. Mismatches return `fencing_mismatch` and MUST NOT mutate terminal state.
-  - Reconciler rescues jobs in `running` whose `locked_until < now()` (incrementing `attempts` and moving to `retry_wait` or `dead` per retry budget, marking the stale attempt `lost`).
+A standalone Job has no run_id. A Run groups a nonempty batch of jobs of the
+same task_type and queue. Control is independent of lifecycle.
 
-### 1.3 `Attempt` (Execution History per Job)
-Records every execution attempt (`attempt_no`, `worker_id`, `fencing_token`, `phase`, `started_at`, `finished_at`, `status: running | completed | retry | failed | lost`, `error_code`, `error_message`, `result_summary_json`).
+| Operation | Preconditions | Atomic effect |
+|---|---|---|
+| submit_run | nonempty, valid inputs, no active key conflict | all jobs and Run become visible together or nothing changes |
+| pause | active, nonterminal | paused; existing attempts may finish, no new claims |
+| resume | paused, nonterminal | active |
+| cancel | nonterminal | cancelled control and lifecycle; only pending/retry_wait/running jobs become cancelled, running attempts become lost, their tokens invalidated |
+| rerun_failed | at least one dead item | child Run with dead inputs only, parent_run_id and rerun_kind=failed |
+| clone | nonempty | child Run with all original inputs and rerun_kind=clone |
 
-### 1.4 `Schedule` & `ScheduleRun` (First-Class Cron / Interval Control Plane)
-- **Trigger**: Either standard 5/6-field `cron_expr` (with optional `timezone`, default `"UTC"`) OR fixed `interval_seconds`.
-- **Control fields**: `enabled`, `paused`, `running_run_id` (re-entrancy guard), `next_run_at`, `last_run_at`, `last_status`, `last_duration_ms`, `last_summary`, `last_error`, `consecutive_failures`.
-- **Execution modes (Distributed Safety)**:
-  - `cas` (default): Any node atomically claims a due schedule via Compare-And-Swap (`WHERE id = ? AND enabled = 1 AND paused = 0 AND running_run_id IS NULL AND next_run_at <= now()`).
-  - `leader`: Runs only on the instance currently holding the `LeaderLock` (e.g., PostgreSQL advisory lock or lease table), matching single-leader observability (`leadership: leader | standby | unavailable`).
-- **Manual Trigger (`Run Now`)**: Creates a `ScheduleRun` with `trigger_source = 'manual'`, honoring the same `running_run_id` re-entrancy guard unless `allow_concurrent` is explicitly enabled.
+Preserve task, queue, metadata_json, item/dedup keys, trace context, priority,
+retry budget and run_concurrency in children. Generate fresh identities and
+clear execution state and submission receipts. Do not share membership across
+Runs. A batch, replay, or child with conflicting active keys fails atomically
+with already_exists; do not silently shrink the batch. Empty sets are
+invalid_argument. Reject unknown parent IDs. An existing Run is not an append
+target; no implicit attachment to a closed or unrelated Run.
+
+The number of running jobs must never exceed run_concurrency (default 1).
+Reserve/release a slot with the corresponding Job and Attempt transition.
+Expose total, completed, failed (=dead), cancelled and running counts; pending
+and retry_wait counts may be derived. The sum of the six disjoint Job states
+equals total. Before any start the Run is pending; after starting it is running
+while any nonterminal item remains, including retry waits. Terminal outcome:
+cancelled by Run control, otherwise completed if all succeeded, failed if none
+succeeded, partial_failed for a mix. Set finished_at only on transition into a
+terminal state. Only an explicit dead-job retry may reopen a terminal,
+non-cancelled parent: clear finished_at and recompute counters and status.
+Other terminal Run controls fail with invalid_state_transition.
+
+### 1.2 Job, deduplication and receipt
+
+Job IDs are opaque, globally unique ASCII strings (UUID, ULID or a typed
+random identifier); do not parse a timestamp from them. queue defaults to
+"default", job_type must be nonempty. Optional empty keys become null.
+Priority is signed int32 (Low -10, Normal 0, High 10, Urgent 100). Among
+eligible, unlocked rows order by priority DESC, run_at ASC, id ASC (byte
+order); restore that order after UPDATE RETURNING. Limit must be positive.
+A worker advertises its accepted types before claim; an unregistered handler
+must not consume another worker's retry budget. No empty registry wildcard.
+A raw backend claim with no type restriction is an explicit administrative
+primitive, not the default runtime behavior.
+
+* A nonempty (queue, dedup_key) is unique among pending, retry_wait and
+  running jobs. A single enqueue for an existing key returns the existing
+  job (deduplicated=true); never overwrite its payload or membership.
+  Running jobs remain untouched. Only a strictly higher priority bumps
+  pending/retry_wait jobs in place (priority_bumped=true); bring pending
+  run_at forward to min(old,new), never bypass a retry delay. Do not
+  conflate a dead item with an active one.
+* Optional submission_id identifies one standalone enqueue request per
+  queue for the retained lifetime of the row, including terminal states.
+  The same receipt returns the existing job without modifying it. A fresh
+  submission_id colliding with a different active dedup receipt is a
+  conflict, not a second receipt. Clients must reuse IDs only for identical
+  intent. Retrying an uncertain write is a lookup/retry on the **original**
+  authority, never a second enqueue on a different backend.
+* A nonempty batch enqueue must declare atomic or per-item semantics. Do
+  not simulate atomic submission with a loop over network calls. Large
+  streaming batches and non-strict priority policies are separate extensions.
+
+### 1.3 Attempts, leases and fencing
+
+| From | Operation | To and side effects |
+|---|---|---|
+| pending / retry_wait | eligible claim, run_at <= now | running; create one running Attempt, increment attempts **once** and fencing_token, retain active_attempt_id, owner and deadline |
+| running | heartbeat | renew both lease and attempt phase; deadline = max(old, now + lease) |
+| running | complete | completed, Attempt completed |
+| running | retryable failure with budget left | retry_wait at retry_at, Attempt retry |
+| running | permanent failure or no budget | dead, Attempt failed |
+| running | rescue when locked_until <= now | Attempt lost, retry_wait now or dead; no extra budget consumption |
+| pending / retry_wait / running | cancel | cancelled, invalidate token, active Attempt lost |
+| dead | manual retry | pending now, reset budget count only, clear terminal data, respect parent and active dedup rules |
+
+Every heartbeat, complete, fail or worker retry is a **single conditional
+transition** on running status, job_id, active_attempt_id, fencing_token and
+locked_until > backend_now. Otherwise fencing_mismatch and no changes, even
+before rescue. A missing ID is not_found. Clear owner, active attempt and
+deadline atomically on exit from running. Attempt records include worker,
+phase, started_at, finished_at, error_code, error_message and result_json.
+Attempt number is a lifetime ordinal (the claim token may be used); neither
+it nor the signed 64-bit token resets on DLQ replay. Never wrap a token.
+If any selected Job already has token **9223372036854775807**, reject the
+entire claim with `invalid_state_transition` before reserving a slot,
+creating an Attempt or changing any selected Job's ownership or budget.
+Cancellation, including whole-Run cancellation, is still allowed: increment
+the token unless already at that maximum, where it stays saturated. The
+terminal state, cleared ownership tuple and lost active Attempt revoke the
+old proof even when the numeric token cannot advance.
+A completion with an uncertain result must surface an error; do not re-run
+the handler just to retry writing the result.
+
+Default lease 30 seconds. A runtime claims only its free slots and renews
+automatically around lease/3, independently of progress reporting. Signal
+cancellation on loss; stop acquiring work on shutdown, drain with a bounded
+deadline and let unacknowledged leases expire. A run_once result must not
+silently count failed ownership/finalization as success.
+
+### 1.4 Schedule and ScheduleRun
+
+Use exactly one positive integral interval_seconds or a numeric 5-field cron
+(minute first) / 6-field cron (second first). Common grammar: *, lists, ranges,
+positive steps, Sunday=0, day-of-month OR weekday when both restricted.
+No vendor macros or embedded time zones. IANA timezone defaults to UTC.
+Skip nonexistent local times, choose the earlier UTC instant for a repeated
+wall time. Intervals are fixed-rate from the scheduled instant, not handler
+completion. Coalesce missed ticks into one fire and advance strictly beyond
+now. A definition change advances revision and recomputes next_run_at, not
+paused/enabled, ownership or history; identical registration is idempotent.
+
+An automatic claim compares observed revision and scheduled_for (= observed
+next_run_at) against an enabled, unpaused, non-null due schedule. Insert a
+unique (schedule_id, scheduled_for) occurrence and advance next_run_at in the
+same transaction. A stale CAS cannot occupy the next occurrence. The SDK
+computes cron outside the transaction; the store validates the expected
+revision, occurrence and proposed next time. A manual Run Now requires an
+enabled schedule, may bypass pause, does not move the automatic cursor and
+has no scheduled_for. A manual request requires a registered handler.
+trigger_source is schedule, manual or event.
+
+Default allow_concurrent=false: reserve running_run_id until the matching
+execution finishes or expires; reject reentry with schedule_already_running.
+For concurrent schedules use active ScheduleRun rows, not a single pointer.
+Each running ScheduleRun owns its own lease (unique run ID, instance and
+locked_until); renew while executing. Finish only once while live; late or
+repeated finishes must not change summaries or failure counts. Expired runs
+become failed with lease_expired and release their own guard, never another
+run's. This is one dispatch record per occurrence, not exactly-once execution.
+Keep active records separate from bounded finished history. Recovery skips
+the missed execution rather than creating another record for the same tick.
+
+Default mode cas. For leader mode the guard binds name, holder and a new
+generation per acquisition; compare identity and expiry on renew/release and
+on automatic dispatch in the same authority. Never infer leadership from a
+cached boolean. Session advisory locks require a dedicated session, loss
+notification and dispatch through that session or an independently verified
+lease generation. A lost guard stops new dispatch immediately. Leader mode
+still uses occurrence CAS; no leader/scheduler takeover via local fallback.
 
 ### 1.5 Policies
-- **`RetryPolicy`**: `max_attempts`, `backoff_mode: fixed | exponential`, `base_delay_ms`, `max_delay_ms`, `jitter_ms`. Handler-returned explicit `RetryAfter(duration)` takes highest precedence (no extra jitter added).
-- **`RateLimitPolicy`**: Resource-scoped `max_concurrency` and/or `min_start_interval_ms` (pacing).
-- **`CachePolicy`**: Optional `(cache_key, ttl_seconds)` lookup/store for idempotent crawl/scrape pipelines.
 
-## 2. Host Database Isolation (`DatabaseNamingConfig`)
+Defaults: max_attempts 3, exponential base_delay_ms 1000, max_delay_ms 60000,
+jitter_ms 250. Explicit enqueue override > registered policy > defaults;
+persist the effective budget. Clamp policy backoff (fixed or base times
+2^(attempts-1), overflow safe) plus uniform jitter to the maximum. Explicit
+RetryAfter overrides both and adds no jitter. Permanent failures skip retries.
+Reject invalid negative/out-of-range options. A Go zero-valued optional field
+means omitted, not an explicit zero duration. Duplicate job registration is
+already_exists, not silent replacement.
 
-SQL backends MUST support embedding JobLoom tables inside a host application's existing database without collisions:
-- `schema`: Optional PostgreSQL schema name (ignored on SQLite).
-- `table_prefix`: Optional prefix (default `"jobloom_"`). Logical table names:
-  - `<prefix>runs`
-  - `<prefix>jobs`
-  - `<prefix>attempts`
-  - `<prefix>schedules`
-  - `<prefix>schedule_runs`
-  - `<prefix>leader_leases`
-  - `<prefix>cache`
+RateLimitPolicy is process/runtime-scoped in v1: per-resource concurrency
+and minimum start interval. It must not be advertised as a cluster quota.
+Cache is opt-in with an explicit, versioned cache_key (or registered key
+extractor) and TTL, keyed separately from dedup. Cache hits within TTL skip
+the handler but finish the claimed Attempt; never persist a stale worker's
+result as a cache entry. Optional observers receive sanitized events after
+commit, not in a storage lock. Observer failure cannot change job outcome.
 
-## 3. Backends & Fallback Contract
+## 2. Storage and migration boundary
 
-| Mode | Identifier (`backend_mode`) | Notes |
-| --- | --- | --- |
-| In-Memory | `memory` | Zero-dep default; non-durable across restarts |
-| SQLite | `sqlite` | Single-file durable; WAL mode; supports transactional enqueue |
-| PostgreSQL | `postgres` | Distributed `FOR UPDATE SKIP LOCKED`, `LISTEN/NOTIFY`, advisory/lease leader lock, transactional enqueue |
-| Redis (Standalone) | `redis` | ZSET + Hash + Lua atomic claim/lease/dedup; bounded history |
-| Redis Fallback | `redis_memory_fallback` | Active ONLY when `FallbackPolicy::FallbackMemory` is configured and Redis is unreachable; `/api/v1/health` MUST report `degraded: true` |
+The seven domain tables and schema_migrations in schema/{sqlite,postgres}.sql
+are the revision 0001 baseline. Physical names default to jobloom_ + fixed
+logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
+matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
+default. SQLite ignores schema. Validate final table/index names at most 63
+bytes, use a fixed allowlist of logical names, quote identifiers separately,
+qualify PostgreSQL tables and references, and bind every value. Generate
+index names from the same prefix (PG index name itself is not qualified).
+Use namespace-isolated locks and a validated notification channel, never
+interpolate the queue or payload into SQL. Notifications are hints; poll
+even if LISTEN drops. Do not log payloads, URLs, credentials or raw DSNs.
 
-## 4. Machine Error Codes
+Explicit upgrade and opt-in auto_migrate share the same migrations. Lock
+per namespace during upgrade, store the lowercase SHA-256 of the unrendered
+canonical SQL bytes with version and applied_at, reject unknown revisions,
+checksum drift and unversioned preexisting JobLoom tables. No silent adoption
+of prototype schemas. CLI read-only access never upgrades. Future revisions
+are ordered, immutable and additive (expand, backfill, then contract only
+under a compatible version); do not edit a released revision in place.
+Redis keys have a compatible layout revision and must reject unknown writes.
+Release tags, storage revision and spec_version "v1" evolve independently.
 
-All SDKs and HTTP endpoints MUST emit stable machine-readable error codes:
-- `not_found`
-- `already_exists`
-- `fencing_mismatch`
-- `schedule_already_running`
-- `invalid_state_transition`
-- `rate_limited`
-- `backend_unavailable`
-- `registry_not_configured`
-- `invalid_argument`
+SQLite 3.37+ (STRICT tables) stores instants as INTEGER Unix milliseconds; PostgreSQL as
+TIMESTAMPTZ(3); Redis internal deadlines/scores as Unix milliseconds. Public
+date-times use UTC RFC3339 millisecond precision. Compare against the store
+clock after locking (PG clock_timestamp(), Redis TIME, SQLite host UTC);
+a deterministic test clock is not a production client timestamp. Signed
+64-bit fencing tokens use **decimal strings** on the HTTP/JSON boundary;
+do not round via JS numbers or Lua tonumber. Business JSON is valid UTF-8
+JSON; large application identifiers should be strings. Preserve optional
+W3C trace_parent from traceparent on enqueue and consumption, not as an
+index, log or metric label.
+
+SQLite: WAL for managed databases; set foreign_keys and bounded busy_timeout
+per connection. Short independent writes use BEGIN IMMEDIATE; bounded
+backoff for busy, restart the whole transaction on BUSY_SNAPSHOT. Never
+commit, roll back or replay a caller-owned enqueue_in_tx transaction.
+PostgreSQL: lock in consistent Run → Job → Attempt order, recheck eligibility
+under lock, FOR UPDATE SKIP LOCKED, atomic quota changes, never hold a
+transaction during a callback. A transaction's RETURNING order is not a
+claim-order guarantee. Do not report an ambiguous commit as a safe failure.
+
+Delete only terminal records, preserving a Run and its members as a group
+until its replay/clone window ends. DLQ retention is independent. Cleanup
+must be bounded; never detach active jobs or prune live schedule executions.
+See [retention and throughput](retention.md) for explicit windows, bounded
+maintenance, queue rotation, per-chunk atomicity and cache coalescing.
+
+## 3. Backends and fallback
+
+memory is volatile; sqlite is single-host; postgres is multi-instance; redis
+is standalone with deployment-dependent durability. Default FailClosed returns
+backend_unavailable. FallbackMemory is opt-in best effort: only newly
+submitted independent, disposable jobs not yet sent to Redis are eligible.
+Never switch an uncertain write, lease, batch, schedule or shared control to
+another authority. Redis recovery routes new work to Redis and drains all
+local pending/retry_wait/running work on its original owner. Keep the local
+view visible during drain. While serving local fallback health reports
+backend_mode=redis_memory_fallback and degraded=true even with no reason.
+No cross-instance dedup or durability is promised in this mode. See
+redis-model.md for the wire protocol and failure matrix.
+
+## 4. Stable machine error codes
+
+not_found, already_exists, fencing_mismatch, schedule_already_running,
+invalid_state_transition, rate_limited, backend_unavailable,
+registry_not_configured, invalid_argument, outcome_unknown, unauthorized,
+forbidden, internal_error. Errors exposed by Ops contain a safe message and
+code, not the original backend error. The HTTP contract is openapi.yaml.
+Reads require no handler registry. Mounting a handler does not authorize
+control: enable and authorize writes separately; scope replay independently.
+The [optional observability profile](observability.md) defines separate,
+authenticated metrics and SSE endpoints and opt-in outbound alerts.
 
 ## 5. Polyglot API Vocabulary (Mandatory Verb Parity)
 
@@ -95,16 +256,32 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | Register job handler | `register_job` | `RegisterJob` | `register_job` (+ `@app.task`) | `registerJob` |
 | Register schedule | `register_schedule` | `RegisterSchedule` | `register_schedule` (+ `@app.schedule`) | `registerSchedule` |
 | Enqueue / dedup bump | `enqueue` | `Enqueue` | `enqueue` | `enqueue` |
+| Atomic standalone batch | `enqueue_batch` | `EnqueueBatch` | `enqueue_batch` | `enqueueBatch` |
+| Stream of atomic chunks | `enqueue_chunks` | `EnqueueChunks` | `enqueue_chunks` | `enqueueChunks` |
 | Submit batch run | `submit_run` | `SubmitRun` | `submit_run` | `submitRun` |
 | Manual schedule run | `trigger_schedule_now` | `TriggerScheduleNow` | `trigger_schedule_now` | `triggerScheduleNow` |
 | Rerun failed items | `rerun_failed` | `RerunFailed` | `rerun_failed` | `rerunFailed` |
 | Process one batch / loop | `run_once` / `start` | `RunOnce` / `Start` | `run_once` / `start` | `runOnce` / `start` |
 | Health snapshot | `health` | `Health` | `health` | `health` |
+| Bounded cleanup (store) | `cleanup` | `Cleanup` | `cleanup` | `cleanup` |
+| Get local monitor | `monitor` | `Monitor` | `monitor` | `monitor` |
+| Collect metrics (monitor) | `metrics` | `Metrics` | `metrics` | `metrics` |
+
+The names apply to the corresponding capability, not to every custom
+adapter. In particular [retention and chunking](retention.md) do not add
+mutations to a reader, and [monitoring](observability.md) does not change
+the 18 core Ops operations.
 
 ## 6. Zero Web-Framework Lock-In
 
+See [SDK embedding and packaging](sdk.md) for the async Worker boundary,
+optional storage drivers and native test entry points. A host need not run
+the CLI or mount any HTTP route to enqueue or consume work.
+The [optional browser console](webui.md) shares one relative-path build
+across standalone and embedded hosts.
+
 Core SDK crates/packages MUST NOT depend on any opinionated Web framework:
-- **Go**: expose standard library `net/http` (`http.Handler`) — works with stdlib, Chi, Gin, Echo, Fiber.
+- **Go**: expose standard library `net/http` (`http.Handler`) — mount directly in stdlib and Chi; use a compatible adapter in other frameworks.
 - **Rust**: implement framework-agnostic `OpsService` and standard `http` / `tower::Service` adapter; framework glue (e.g. `axum`) MUST remain a thin, optional feature flag.
 - **Python**: expose a standard **ASGI 3.0** callable — works with FastAPI, Starlette, Litestar, Uvicorn with zero framework dependency.
 - **TypeScript**: expose a Web-standard Fetch API handler `(req: Request) => Promise<Response>` — works with Hono, Bun, Deno, Next.js, Node 20+.

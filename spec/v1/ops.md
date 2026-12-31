@@ -1,0 +1,196 @@
+# Ops v1: shared HTTP semantics
+
+[openapi.yaml](openapi.yaml) defines the method, path, permission, body and
+response of each operation. Apply these rules to every adapter, including
+the CLI and mounted or federated WebUI. [Domain rules](README.md) still
+apply: an HTTP success cannot bypass a claim, quota or transition guard.
+The two [observability extensions](observability.md) require a separate
+opt-in and explicit read authorization; they are not core API operations.
+
+## Mounting and authority
+
+A service base URL includes its entire mount prefix. For example, the
+health route of a host mounted at `/_jobloom` is `/_jobloom/api/v1/health`.
+Append the API path; resolving an absolute path against the origin would
+silently discard the mount. Encode each resource ID as one path segment.
+Reject empty, dot, slash and control-character segments after decoding;
+never decode user input twice.
+
+| Host permission | Scope |
+| --- | --- |
+| `ops:read` | All GETs, including health, stats and history. No business handlers needed. |
+| `ops:control` | Run Now, pause/resume and cancellation. |
+| `ops:replay` | Retry a job or a selection, rerun failed items, clone a Run. |
+
+Permissions are independent. A default embedded mount is **read-only**;
+reject POST with `403 forbidden` until a controller and explicit write
+authorization are configured. An adapter may trust reads on a trusted
+local mount. Before exposing it remotely the host must authenticate reads
+as well. For authenticated mounts, use a service-specific Bearer credential
+or the host's verified principal. When authentication is required, return
+401 for missing/invalid credentials and 403 for insufficient permission.
+Check authorization before returning resource information or executing
+handlers. Never use mere header presence as proof of permission. If the
+host authenticates via cookies it must also enforce CSRF protection on
+writes. A direct database viewer uses a read-only connection and must not
+migrate, register handlers or start workers.
+
+Federation is **routing**, not a shared authority. Key client state by
+configured service ID and resource kind as well as resource ID. Resolve
+only configured upstream IDs, not request-supplied URLs. Keep each
+upstream's credentials and grants separate; do not forward credentials
+across redirects, expose long-lived upstream tokens to browsers, or put
+credentials in query strings. A proxy authorizes both the caller and the
+target action. Default to read-only; a mutation must name a single target.
+Do not redirect or automatically repeat a write on another service or
+fallback store, even when the first response never arrives.
+
+## Safe wire views
+
+Use dedicated allowlisted DTOs for reads **and** mutations. Do not serialize
+storage objects. No payload, result, metadata, dedup/item/cache keys,
+submission receipt, trace context, lease details, handler text or backend
+diagnostics appear in the public views. Register only public service,
+instance, queue and task names. Phase and application error labels are
+optional: expose only reviewed public labels, otherwise omit or return
+null. A degradation reason is a fixed public explanation, not the original
+error. Do the same for logs, UI notifications and batch results.
+
+Return JSON for all defined responses. Empty collections are `[]`, not
+null. Optional nullable fields may be omitted or sent as null. Timestamps
+are UTC RFC 3339 with millisecond precision. Fencing tokens and lifetime
+attempt numbers are decimal strings; never convert them through a
+floating-point number. They convey no authorization. Queue counts cover
+retained jobs by state; pending includes future jobs. For enabled,
+unpaused schedules with a next time, display nonnegative lag relative to
+the service timestamp. Derive batch throughput and ETA from counts and
+elapsed time; show unknown until there is usable progress.
+
+## Lists and cursors
+
+Schedules and queue stats are small inventories, ordered by ID and queue
+name respectively (ascending byte order). The following lists are paged:
+
+| List | Exact, conjunctive filters | Order (both keys descending) |
+| --- | --- | --- |
+| `/jobs` | `queue`, `job_type`, `status`, `run_id` | created_at, id |
+| `/runs` | lifecycle `status` | created_at, id |
+| `/schedules/{id}/runs` | parent in path | started_at, id |
+| `/jobs/{id}/attempts` | parent in path | started_at, id |
+
+Use `limit` 1–200 (default 50) and optional `cursor`. Reject malformed
+limits, duplicate filter values, unknown statuses and invalid cursors with
+400. Apply filters **before** the boundary and limit. Use bytewise ID
+comparison, not locale collation. With a cursor, keep only rows with
+`time_ms < before_ms OR (time_ms = before_ms AND id < before_id)`.
+Fetch one extra matching row. Only if it exists, send `next_cursor` built
+from the last **returned** row; omit the field at the end. These are live
+views, not snapshots. A missing history parent is 404; an existing parent
+with no retained history returns an empty array.
+
+Clients treat cursors as opaque and use them only for the same service,
+path and filters. Servers encode the UTF-8 string
+`<signed Unix milliseconds>:<nonempty ID>` using unpadded base64url.
+Split on the first colon. Require canonical decimal milliseconds and an
+in-range timestamp. Never treat a cursor as authorization or an SQL string.
+For example, `1767225600000:job_b` becomes `MTc2NzIyNTYwMDAwMDpqb2JfYg`.
+A next page at the same millisecond can include `job_a`, not `job_b`.
+
+## Mutations and errors
+
+Single-resource commands carry no request body. Return the updated view
+on 200 and the newly created child Run on 201. Run Now checks that a
+handler is registered, atomically reserves the manual ScheduleRun, and
+returns **202** with its initial `running` view without waiting for the
+handler. Execution must be independent of the request lifetime; use
+schedule history to observe completion. Reject reentry before accepting
+the request unless allow_concurrent is set.
+
+`POST /api/v1/jobs/retry-batch` accepts only a JSON `job_ids` array inside
+an object, e.g. `{"job_ids":["job_a","job_b"]}`. Validate the whole
+selection (1–100 unique nonempty IDs, no other fields) before mutations.
+Bound the request body (64 KiB); reject invalid input with 400. For a valid
+request, retry each ID independently, as for the single retry operation,
+in input order. Return 200 with one result per ID in that order, even for
+mixed outcomes. `ok: true` means **requeued**, not executed. A failure has
+`ok: false` and a nested ErrorResponse. Never roll back successful items
+because another failed. If the response is lost, inspect state instead of
+blindly replaying the selection.
+
+All operation errors use `{"code":"...","message":"..."}`. Branch on the
+machine code, not message text; discard untrusted proxy response bodies.
+Messages must not echo arbitrary input, private hosts or exception details.
+
+| HTTP | Codes |
+| --- | --- |
+| 400 | invalid_argument |
+| 401 | unauthorized (Bearer challenge for Bearer authentication) |
+| 403 | forbidden |
+| 404 | not_found |
+| 409 | already_exists, invalid_state_transition, schedule_already_running, fencing_mismatch |
+| 429 | rate_limited |
+| 500 | internal_error |
+| 503 | backend_unavailable, registry_not_configured, outcome_unknown |
+
+An unavailable handler registry prevents **manual dispatch**, not reads.
+`outcome_unknown` means the write may have committed. Reconcile with the
+original service; HTTP status alone cannot prove that a retry is safe.
+
+## Companion CLI and local federation mount
+
+These are CLI transport conventions, not additional business operations in
+the shared OpenAPI. A direct `--endpoint` includes its mount prefix; the
+client appends a single known API route and uses `JOBLOOM_TOKEN` as a Bearer
+credential. The command itself selects the requested action; direct remote
+writes require the token and still depend on upstream authorization. An
+endpoint must use HTTPS or a literal loopback HTTP address. Do not accept
+userinfo, fragments, query strings or path traversal in endpoint bases.
+
+A direct `--dsn` (or `JOBLOOM_DSN`) read opens the selected SQL or Redis
+namespace read-only, with no upgrades, workers or scheduler. Only the explicit
+`db upgrade` command can initialize SQL storage. `db upgrade-sql` emits a
+fail-fast bootstrap for an **empty** namespace without connecting; never
+silently adopt old tables. SQL naming accepts `--schema` and `--prefix`;
+for Redis the prefix is the entire key namespace. Avoid passing credentials
+on command lines; prefer environment injection. Never include connection
+details in diagnostic output.
+
+`jobloom ui` is a loopback-only Ops server. Select exactly one source:
+`--dsn` mounts read-only `/api/v1/...` directly; `--endpoints` takes a fixed,
+comma-separated list of `id=baseURL` entries. Bare URLs use positional IDs
+`service1`, `service2`, etc. IDs are unique and match
+`^[a-z][a-z0-9_]{0,31}$`. The server exposes a GET inventory at
+`/services`: `{"services":[{"id":"books","base_path":"/services/books"}]}`.
+For a direct reader the sole ID is `local` with empty base_path. Federated
+routes are `/services/{id}/api/v1/...`. The inventory never contains
+upstream URLs or secrets. The [browser console](webui.md) uses the opt-in
+`GET /services?permissions=1` variant for per-target display hints. The
+inventory without a query is unchanged. The static entry and its bootstrap
+are separate from authorization on this inventory and all API routes.
+
+- `JOBLOOM_UI_TOKEN` enables caller Bearer authentication, including reads
+  and inventory. Upstream credentials are separate, using
+  `JOBLOOM_UPSTREAM_<UPPERCASE_ID>_TOKEN`. Never forward incoming headers,
+  cookies or the caller's credential to a target.
+- Caller and each upstream independently default to `ops:read`. Restrict via
+  comma-separated `JOBLOOM_UI_SCOPES` and
+  `JOBLOOM_UPSTREAM_<UPPERCASE_ID>_SCOPES`. Mutation requires
+  `--allow-writes`, both credentials and the required scope on both sides.
+  A read-only mount cannot enable mutations with credentials alone.
+- Do not proxy arbitrary URLs, unrecognized methods, resource paths, request
+  fields or redirects. Bound request and response sizes, forward only
+  the authorized operation and return sanitized v1 views. Unsafe or malformed
+  replies cannot confirm a write; signal `outcome_unknown` rather than retry.
+- `--json` returns a single safe JSON result or a machine error. A successful
+  manual dispatch is an acceptance, not a completed callback. Browser access
+  to a live installation requires its own trusted host and security policy.
+
+In the CLI use `health`, `queue stats`, `schedule list|run|pause|resume|runs`,
+`run list|pause|resume|cancel|rerun-failed|clone`, and
+`job list|attempts|retry|cancel|retry-batch`. Supply a single resource ID
+as a positional argument or with `--id`; batch retry takes 1–100 separate
+IDs. Page and filter flags match each operation's query parameters, using
+`--job-type` and `--run-id` for the two underscored names. Source flags are
+mutually exclusive; explicit sources take precedence over environment
+defaults. The local UI listener accepts only its own literal loopback Host,
+and rejects cross-origin browser access. This is not a public HTTP server.

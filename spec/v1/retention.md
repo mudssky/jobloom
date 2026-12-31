@@ -1,0 +1,90 @@
+# Opt-in retention and throughput policies
+
+These are separate capabilities, **off by default**. They do not weaken
+[ownership, atomic admission or priority](README.md). Read-only access never
+starts maintenance. No new public HTTP mutations or SQL revision are needed.
+
+## Bounded terminal cleanup
+
+An explicit store operation performs one pass. The host can run it on a
+cancellable interval or as a registered maintenance callback. Do not put a
+full sweep on the claim path. Use only the selected namespace. Policies use
+integral milliseconds (1 through 315360000000, inclusive); omission or zero
+means **retain indefinitely** for that class, not "purge now". Reject negative,
+fractional and out-of-range values before changing storage.
+
+| Policy | Applies to |
+| --- | --- |
+| jobs_ms | Completed and cancelled Jobs, and the replay/clone window of every terminal Run |
+| dead_ms | Dead Jobs; separate from ordinary terminal retention |
+| receipts_ms | Additional protection for Jobs with a nonempty submission_id |
+| schedule_runs_ms | Finished ScheduleRuns, independently of Job retention |
+| limit | 1–64, default 16, per class of deletion: standalone Jobs, whole Runs, ScheduleRuns |
+
+Use the authority clock under the write guard. A window is elapsed only when
+enabled, finished_at is present, and `finished_at <= now - window`. For
+receipt-bearing Jobs require **both** the appropriate Job and receipt windows
+to have elapsed. Removing the receipt ends submission idempotency. Choose a
+window longer than the longest retry/reconciliation horizon. Example: with
+one-day Jobs but unspecified receipts and DLQ, only non-receipted completed
+and cancelled work can expire; dead Jobs are retained.
+
+- A standalone Job and **all** its retained Attempts form one deletion unit.
+  Remove any receipt and private indexes atomically, never a subsequent
+  owner's dedup key. Do not clear an active claim or a pending retry.
+- A terminal Run and **all** its Jobs and Attempts form one deletion unit.
+  Require zero running members, exact membership equal to total_items and
+  all terminal states, including the Run. Apply each member's applicable
+  windows from the **later** of its own and the Run's finished_at. If even
+  one is protected, keep the entire group. Do not delete children when
+  deleting a parent: parent_run_id is provenance, not ownership. At most
+  1024 Run members can be removed per pass; an individual larger Run needs
+  explicit offline maintenance and must never be partially removed.
+- Delete only finished ScheduleRuns. Keep live guards, leader generations,
+  definitions, occurrence cursors, summaries and current failure counts.
+  TTL does not extend existing count-bounded histories.
+- Recheck all guards in the same transaction/lock/script as deletion;
+  PostgreSQL follows Run → Job order with SKIP LOCKED for candidates.
+  Concurrent retry, rescue, clone and cleanup serialize or skip; never leave
+  half a group. An ambiguous reply is not a confirmed removal. Report counts
+  `jobs` (including members), `runs` and `schedule_runs` for confirmed removals,
+  not for inspected candidates. Operations may remove less than a full page.
+- Redis uses the shared script and a bounded rolling scan of its own indexes.
+  No global key scan, cross-authority replay or transfer of local work.
+  Remote maintenance never runs against a fallback delegate instead. Normal
+  leader and cache expiry are unrelated to terminal record retention.
+
+## Fair queue rotation
+
+The default runtime consumes one configured queue in strict priority order.
+A separate opt-in queue list (1–64 distinct, nonempty queue names) rotates
+the first eligible queue across worker slots of the same runtime. Start from a
+shared rotating cursor; try each queue at most once per empty sweep. Skip
+empty, paused, saturated and unsupported work through normal claims; stop on
+infrastructure errors. Preserve priority order, eligibility, fencing and Run
+caps within each queue. Claim only a free slot. This is local fairness across
+queues, not a distributed quota or starvation protection within one queue.
+Separate latency-sensitive work and bulk imports into different queues.
+
+## Chunked admission
+
+A stream of standalone inputs can be split into bounded chunks of 1–1024
+items. The SDK consumes at most the next chunk before acknowledgement of
+the previous one. Use strict atomic batch enqueue **per chunk**; a stream
+is neither a single transaction nor an appendable Run. Expose the confirmed
+prefix via per-chunk results or a progress callback. Stop at the first
+input, storage, cancellation or delivery error. Never retry an uncertain
+chunk silently; reconcile submission IDs at their original authority.
+The Redis byte limit applies independently to each encoded chunk.
+
+## Cache request coalescing
+
+Optionally serialize fills within a runtime for the same explicit versioned
+cache key and cache authority. Keep every waiting Job's independent lease
+renewed, including while waiting on another fill. Check the cache again
+after acquiring the key. Publish only after a fenced, confirmed completion.
+On failure or cancellation release the key; a waiter retries the cache read
+and may take over the fill but never inherits another Job's failure, result
+or claim. Remove idle per-key state. A cancelled waiter must not release
+another owner's lock. No cache or no key means no coalescing. Never merge
+Redis and local fallback work or promise cross-process single flight.

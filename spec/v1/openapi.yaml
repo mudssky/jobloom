@@ -2,256 +2,544 @@ openapi: 3.1.0
 info:
   title: JobLoom Management & Federated Ops API
   version: 1.0.0
-  description: >
-    Standard HTTP JSON contract exposed by every JobLoom-enabled service (Rust, Go, Python, TS)
-    for embedded WebUI, companion CLI, and multi-service federated dashboards.
+  description: |
+    One service per base URL. Keep the host mount prefix when appending /api/v1.
+    Reads are available without business handlers; writes are disabled by default.
+    x-permission names an independent host capability, not an OAuth scope.
+    See ops.md for authorization, cursor encoding and the error mapping.
+security:
+  - Bearer: []
+  - {}
 paths:
   /api/v1/health:
     get:
-      summary: Service, backend, leadership, and degradation health snapshot
+      operationId: health
+      summary: Service, leadership and degradation snapshot
+      x-permission: ops:read
       responses:
         "200":
-          description: Health snapshot
+          description: Successful operation
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/HealthResponse"
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/schedules:
     get:
-      summary: List all registered schedules with last/next execution status and lag
+      operationId: listSchedules
+      summary: List schedules by ID, ascending
+      x-permission: ops:read
       responses:
         "200":
-          description: Schedule list
+          description: Successful operation
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  schedules:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/ScheduleView"
+              schema: { $ref: "#/components/schemas/ScheduleList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/schedules/{id}/run:
     post:
-      summary: Trigger a schedule immediately (manual Run Now)
+      operationId: triggerScheduleNow
+      summary: Accept an asynchronous manual run without changing the automatic cursor
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
         "202":
-          description: Manual schedule run accepted
+          description: Manual ScheduleRun accepted (running); poll schedule history
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/ScheduleRunView"
-        "409":
-          description: Schedule is already running (re-entrancy guard)
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
+              schema: { $ref: "#/components/schemas/ScheduleRunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/schedules/{id}/pause:
     post:
-      summary: Pause a schedule
+      operationId: pauseSchedule
+      summary: Pause automatic scheduling
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Paused }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/schedules/{id}/resume:
     post:
-      summary: Resume a paused schedule
+      operationId: resumeSchedule
+      summary: Resume automatic scheduling
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Resumed }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/schedules/{id}/runs:
     get:
-      summary: List execution history for a schedule
+      operationId: listScheduleRuns
+      summary: List retained schedule executions, newest first
+      x-permission: ops:read
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, default: 50, maximum: 200 }
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: Schedule run history
+          description: Successful operation
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  runs:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/ScheduleRunView"
+              schema: { $ref: "#/components/schemas/ScheduleRunPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs:
     get:
-      summary: List batch runs with progress snapshots
+      operationId: listRuns
+      summary: List batch runs by lifecycle status, newest first
+      x-permission: ops:read
       parameters:
-        - name: status
-          in: query
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, default: 50 }
+        - $ref: "#/components/parameters/RunStatus"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: Run list
+          description: Successful operation
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  runs:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/RunView"
+              schema: { $ref: "#/components/schemas/RunPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs/{id}/pause:
     post:
-      summary: Pause scheduling new jobs in a batch run
+      operationId: pauseRun
+      summary: Stop new claims without interrupting running attempts
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Run paused }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs/{id}/resume:
     post:
-      summary: Resume scheduling jobs in a paused batch run
+      operationId: resumeRun
+      summary: Resume a paused batch
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Run resumed }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs/{id}/cancel:
     post:
-      summary: Cancel a non-terminal batch run and invalidate active attempts
+      operationId: cancelRun
+      summary: Cancel a nonterminal batch and invalidate live attempts
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Run cancelled }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs/{id}/rerun-failed:
     post:
-      summary: Create a new run cloning only failed/dead jobs from the source run
+      operationId: rerunFailed
+      summary: Create a child batch from dead jobs only
+      x-permission: ops:replay
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
         "201":
-          description: Rerun created
+          description: New batch created
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/RunView"
+              schema: { $ref: "#/components/schemas/RunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/runs/{id}/clone:
     post:
-      summary: Clone all original job inputs from the source run into a new run
+      operationId: cloneRun
+      summary: Create a child batch from all original inputs
+      x-permission: ops:replay
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
         "201":
-          description: Cloned run created
+          description: New batch created
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/RunView"
+              schema: { $ref: "#/components/schemas/RunView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/jobs:
     get:
-      summary: Query jobs by queue, status, job_type, or run_id
+      operationId: listJobs
+      summary: List jobs matching all filters, newest first
+      x-permission: ops:read
       parameters:
-        - name: queue
-          in: query
-          schema: { type: string }
-        - name: status
-          in: query
-          schema: { type: string }
-        - name: run_id
-          in: query
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, default: 50 }
+        - $ref: "#/components/parameters/Queue"
+        - $ref: "#/components/parameters/JobStatus"
+        - $ref: "#/components/parameters/JobType"
+        - $ref: "#/components/parameters/RunId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: Job list
+          description: Successful operation
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  jobs:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/JobView"
+              schema: { $ref: "#/components/schemas/JobPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/jobs/{id}/attempts:
+    get:
+      operationId: listAttempts
+      summary: List retained execution attempts, newest first
+      x-permission: ops:read
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AttemptPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/jobs/{id}/retry:
     post:
-      summary: Re-queue a dead or failed job immediately
+      operationId: retryJob
+      summary: Requeue a dead job with a fresh retry budget
+      x-permission: ops:replay
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Job re-queued }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/jobs/retry-batch:
+    post:
+      operationId: retryJobs
+      summary: Retry selected dead jobs independently in request order
+      x-permission: ops:replay
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchRetryRequest" }
+            example: { job_ids: [job_a, job_b] }
+      responses:
+        "200":
+          description: One result per ID, including failures; not an atomic batch
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchRetryResponse" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/jobs/{id}/cancel:
     post:
-      summary: Cancel a pending, retry_wait, or running job
+      operationId: cancelJob
+      summary: Cancel a pending, retry_wait or running job
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: "#/components/parameters/Id"
       responses:
-        "200": { description: Job cancelled }
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /api/v1/queues/stats:
     get:
-      summary: Per-queue depth, running count, retry count, and DLQ counts
+      operationId: queueStats
+      summary: List retained counts by queue, ascending
+      x-permission: ops:read
       responses:
         "200":
-          description: Queue stats
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueueStatsResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
 components:
+  securitySchemes:
+    Bearer:
+      type: http
+      scheme: bearer
+      description: |
+        Credentials belong to one configured service. The host may substitute
+        a trusted authenticated principal at the adapter boundary. An empty
+        security alternative is for read-only embedding behind a trusted mount.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: Opaque identifier encoded as one path segment.
+      schema: { type: string, minLength: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque next_cursor from the same service, path and filters.
+      schema: { $ref: "#/components/schemas/Cursor" }
+    JobStatus:
+      name: status
+      in: query
+      schema: { $ref: "#/components/schemas/JobStatus" }
+    RunStatus:
+      name: status
+      in: query
+      schema: { $ref: "#/components/schemas/RunStatus" }
+    JobType:
+      name: job_type
+      in: query
+      schema: { type: string, minLength: 1 }
+    Queue:
+      name: queue
+      in: query
+      schema: { type: string, minLength: 1 }
+    RunId:
+      name: run_id
+      in: query
+      schema: { type: string, minLength: 1 }
+
+  responses:
+    InvalidArgument:
+      description: Invalid path, filter, cursor, limit, batch input or empty rerun set.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unauthorized:
+      description: Missing or invalid credentials on an authenticated mount.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+          example: Bearer
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Forbidden:
+      description: Writes disabled or required permission not granted.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    NotFound:
+      description: No such resource in this service.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Conflict:
+      description: Active key collision, invalid transition, lease mismatch or reentry.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    RateLimited:
+      description: Rate limit reached.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Internal:
+      description: Internal error without diagnostic details.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unavailable:
+      description: Backend or handler unavailable, or write outcome unknown. Do not blindly retry.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+
   schemas:
+    Cursor:
+      type: string
+      pattern: "^[A-Za-z0-9_-]+$"
+      maxLength: 1024
+      examples: [MTc2NzIyNTYwMDAwMDpqb2JfYg]
+    Instant:
+      type: string
+      format: date-time
+      description: UTC instant with millisecond precision.
+      examples: ["2026-01-01T00:00:00.000Z"]
+    OptionalInstant:
+      type: [string, "null"]
+      format: date-time
+    Count:
+      type: integer
+      minimum: 0
+    Ordinal:
+      type: string
+      description: Nonnegative signed 64-bit integer, exact base-10 representation.
+      pattern: "^(0|[1-9][0-9]{0,18})$"
+      examples: ["9007199254740993"]
+    PublicLabel:
+      type: [string, "null"]
+      description: Public phase or error code from a reviewed label vocabulary, not a message.
+      maxLength: 64
+    JobStatus:
+      type: string
+      enum: [pending, running, retry_wait, completed, dead, cancelled]
+    RunStatus:
+      type: string
+      enum: [pending, running, completed, failed, partial_failed, cancelled]
+
     HealthResponse:
       type: object
-      required: [service_name, instance_id, backend_mode, degraded, leadership, spec_version]
+      additionalProperties: false
+      required: [service_name, instance_id, backend_mode, degraded, leadership, spec_version, timestamp]
       properties:
         service_name: { type: string }
         instance_id: { type: string }
@@ -259,36 +547,60 @@ components:
           type: string
           enum: [memory, sqlite, postgres, redis, redis_memory_fallback]
         degraded: { type: boolean }
-        degraded_reason: { type: ["string", "null"] }
-        leadership:
-          type: string
-          enum: [single, leader, standby, unavailable]
-        spec_version: { type: string, example: "v1" }
-        timestamp: { type: string, format: date-time }
+        degraded_reason:
+          type: [string, "null"]
+          description: Fixed public reason, never a verbatim connection error.
+        leadership: { type: string, enum: [single, leader, standby, unavailable] }
+        spec_version: { type: string, const: v1 }
+        timestamp: { $ref: "#/components/schemas/Instant" }
+      if:
+        properties:
+          backend_mode: { const: redis_memory_fallback }
+      then:
+        properties:
+          degraded: { const: true }
 
     ScheduleView:
       type: object
-      required: [id, name, enabled, paused, mode]
+      additionalProperties: false
+      required: [id, name, timezone, mode, allow_concurrent, enabled, paused, consecutive_failures]
       properties:
         id: { type: string }
         name: { type: string }
-        cron_expr: { type: ["string", "null"] }
-        interval_seconds: { type: ["integer", "null"] }
+        cron_expr: { type: [string, "null"] }
+        interval_seconds: { type: [integer, "null"], minimum: 1 }
         timezone: { type: string }
         mode: { type: string, enum: [cas, leader] }
+        allow_concurrent: { type: boolean }
         enabled: { type: boolean }
         paused: { type: boolean }
-        running_run_id: { type: ["string", "null"] }
-        next_run_at: { type: ["string", "null"], format: date-time }
-        last_run_at: { type: ["string", "null"], format: date-time }
-        last_status: { type: ["string", "null"] }
-        last_duration_ms: { type: ["integer", "null"] }
-        last_summary: { type: ["string", "null"] }
-        last_error: { type: ["string", "null"] }
-        consecutive_failures: { type: integer }
+        running_run_id: { type: [string, "null"] }
+        next_run_at: { $ref: "#/components/schemas/OptionalInstant" }
+        last_run_at: { $ref: "#/components/schemas/OptionalInstant" }
+        last_status: { type: [string, "null"], enum: [completed, failed, skipped, null] }
+        last_duration_ms: { type: [integer, "null"], minimum: 0 }
+        consecutive_failures: { $ref: "#/components/schemas/Count" }
+      oneOf:
+        - required: [cron_expr]
+          properties:
+            cron_expr: { type: string, minLength: 1 }
+            interval_seconds: { type: "null" }
+        - required: [interval_seconds]
+          properties:
+            interval_seconds: { type: integer }
+            cron_expr: { type: "null" }
+    ScheduleList:
+      type: object
+      additionalProperties: false
+      required: [schedules]
+      properties:
+        schedules:
+          type: array
+          items: { $ref: "#/components/schemas/ScheduleView" }
 
     ScheduleRunView:
       type: object
+      additionalProperties: false
       required: [id, schedule_id, trigger_source, instance_id, status, started_at]
       properties:
         id: { type: string }
@@ -296,49 +608,183 @@ components:
         trigger_source: { type: string, enum: [schedule, manual, event] }
         instance_id: { type: string }
         status: { type: string, enum: [running, completed, failed, skipped] }
-        summary: { type: ["string", "null"] }
-        error_message: { type: ["string", "null"] }
-        started_at: { type: string, format: date-time }
-        finished_at: { type: ["string", "null"], format: date-time }
-        duration_ms: { type: ["integer", "null"] }
+        scheduled_for: { $ref: "#/components/schemas/OptionalInstant" }
+        started_at: { $ref: "#/components/schemas/Instant" }
+        finished_at: { $ref: "#/components/schemas/OptionalInstant" }
+        duration_ms: { type: [integer, "null"], minimum: 0 }
+    ScheduleRunPage:
+      type: object
+      additionalProperties: false
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/components/schemas/ScheduleRunView" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
 
     RunView:
       type: object
-      required: [id, task_type, queue, status, control_status, total_items, completed_items, failed_items]
+      additionalProperties: false
+      required: [id, task_type, queue, status, control_status, total_items, completed_items,
+                 failed_items, cancelled_items, running_items, run_concurrency, created_at]
       properties:
         id: { type: string }
         task_type: { type: string }
         queue: { type: string }
-        status: { type: string }
-        control_status: { type: string }
-        total_items: { type: integer }
-        completed_items: { type: integer }
-        failed_items: { type: integer }
-        cancelled_items: { type: integer }
-        created_at: { type: string, format: date-time }
+        status: { $ref: "#/components/schemas/RunStatus" }
+        control_status: { type: string, enum: [active, paused, cancelled] }
+        parent_run_id: { type: [string, "null"] }
+        rerun_kind: { type: [string, "null"], enum: [failed, clone, null] }
+        run_concurrency: { type: integer, minimum: 1 }
+        total_items: { type: integer, minimum: 1 }
+        completed_items: { $ref: "#/components/schemas/Count" }
+        failed_items: { $ref: "#/components/schemas/Count" }
+        cancelled_items: { $ref: "#/components/schemas/Count" }
+        running_items: { $ref: "#/components/schemas/Count" }
+        created_at: { $ref: "#/components/schemas/Instant" }
+        started_at: { $ref: "#/components/schemas/OptionalInstant" }
+        finished_at: { $ref: "#/components/schemas/OptionalInstant" }
+    RunPage:
+      type: object
+      additionalProperties: false
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/components/schemas/RunView" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
 
     JobView:
       type: object
-      required: [id, queue, job_type, priority, status, attempts, max_attempts, fencing_token]
+      additionalProperties: false
+      required: [id, queue, job_type, priority, status, attempts, max_attempts, fencing_token, created_at, run_at]
       properties:
         id: { type: string }
-        run_id: { type: ["string", "null"] }
+        run_id: { type: [string, "null"] }
         queue: { type: string }
         job_type: { type: string }
-        item_key: { type: ["string", "null"] }
-        dedup_key: { type: ["string", "null"] }
-        priority: { type: integer }
-        status: { type: string }
-        phase: { type: ["string", "null"] }
-        attempts: { type: integer }
-        max_attempts: { type: integer }
-        fencing_token: { type: integer }
-        last_error_code: { type: ["string", "null"] }
-        last_error_message: { type: ["string", "null"] }
+        priority: { type: integer, format: int32 }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        phase: { $ref: "#/components/schemas/PublicLabel" }
+        attempts: { $ref: "#/components/schemas/Count" }
+        max_attempts: { type: integer, minimum: 1 }
+        fencing_token: { $ref: "#/components/schemas/Ordinal" }
+        last_error_code: { $ref: "#/components/schemas/PublicLabel" }
+        created_at: { $ref: "#/components/schemas/Instant" }
+        run_at: { $ref: "#/components/schemas/Instant" }
+        started_at: { $ref: "#/components/schemas/OptionalInstant" }
+        finished_at: { $ref: "#/components/schemas/OptionalInstant" }
+    JobPage:
+      type: object
+      additionalProperties: false
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/components/schemas/JobView" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+
+    AttemptView:
+      type: object
+      additionalProperties: false
+      required: [id, job_id, attempt_no, fencing_token, status, started_at]
+      properties:
+        id: { type: string }
+        job_id: { type: string }
+        attempt_no: { $ref: "#/components/schemas/Ordinal" }
+        fencing_token: { $ref: "#/components/schemas/Ordinal" }
+        status: { type: string, enum: [running, completed, retry, failed, lost] }
+        phase: { $ref: "#/components/schemas/PublicLabel" }
+        error_code: { $ref: "#/components/schemas/PublicLabel" }
+        started_at: { $ref: "#/components/schemas/Instant" }
+        finished_at: { $ref: "#/components/schemas/OptionalInstant" }
+    AttemptPage:
+      type: object
+      additionalProperties: false
+      required: [attempts]
+      properties:
+        attempts:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/components/schemas/AttemptView" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+
+    BatchRetryRequest:
+      type: object
+      additionalProperties: false
+      required: [job_ids]
+      properties:
+        job_ids:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 255 }
+    BatchRetryItem:
+      type: object
+      additionalProperties: false
+      required: [id, ok]
+      properties:
+        id: { type: string }
+        ok: { type: boolean }
+        error: { $ref: "#/components/schemas/ErrorResponse" }
+      if:
+        properties:
+          ok: { const: false }
+      then: { required: [error] }
+      else: { not: { required: [error] } }
+    BatchRetryResponse:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: "#/components/schemas/BatchRetryItem" }
+      examples:
+        - results:
+            - { id: job_a, ok: true }
+            - id: job_b
+              ok: false
+              error: { code: invalid_state_transition, message: Job is not dead }
+
+    QueueStatsView:
+      type: object
+      additionalProperties: false
+      required: [queue, pending, running, retry_wait, completed, dead, cancelled]
+      properties:
+        queue: { type: string }
+        pending: { $ref: "#/components/schemas/Count" }
+        running: { $ref: "#/components/schemas/Count" }
+        retry_wait: { $ref: "#/components/schemas/Count" }
+        completed: { $ref: "#/components/schemas/Count" }
+        dead: { $ref: "#/components/schemas/Count" }
+        cancelled: { $ref: "#/components/schemas/Count" }
+    QueueStatsResponse:
+      type: object
+      additionalProperties: false
+      required: [queues]
+      properties:
+        queues:
+          type: array
+          items: { $ref: "#/components/schemas/QueueStatsView" }
 
     ErrorResponse:
       type: object
+      additionalProperties: false
       required: [code, message]
       properties:
-        code: { type: string }
-        message: { type: string }
+        code:
+          type: string
+          enum: [not_found, already_exists, fencing_mismatch, schedule_already_running,
+                 invalid_state_transition, rate_limited, backend_unavailable,
+                 registry_not_configured, invalid_argument, outcome_unknown,
+                 unauthorized, forbidden, internal_error]
+        message:
+          type: string
+          description: Public explanation without interpolated input, backend details or stack traces.

@@ -1,0 +1,1229 @@
+-- JobLoom Redis 0001: EVALSHA sha 1 prefix operation request_json.
+-- Standalone only. See ../redis-model.md for layout, wire types and limits.
+-- Validate application inputs before writes: Redis scripts do not roll back.
+local call, encode, decode = redis.call, cjson.encode, cjson.decode
+local op, raw = ARGV[1], ARGV[2]
+local p, req, now, revision, writing
+local handlers = {}
+local max_time, max_int = 99999999999999, 2147483647
+local max_token = '9223372036854775807'
+
+local function check(condition, code)
+    if not condition then error({code = code or 'invalid_argument'}, 0) end
+end
+
+local function object(t)
+    check(type(t) == 'table')
+    -- Optional fields sent as JSON null have the same meaning as omission.
+    for k, v in pairs(t) do
+        check(type(k) == 'string')
+        if v == cjson.null then t[k] = nil end
+    end
+    return t
+end
+
+local function array(t, min, max)
+    check(type(t) == 'table' and #t >= min and #t <= max)
+    for k in pairs(t) do check(type(k) == 'number' and k >= 1 and k <= #t) end
+    return t
+end
+
+local function text(v, default)
+    if v == nil then v = default end
+    check(type(v) == 'string' and v ~= '')
+    return v
+end
+
+local function optional(v)
+    if v == nil or v == '' then return nil end
+    return text(v)
+end
+
+local function id(v)
+    check(not string.find(text(v), '[^!-~]'))
+    return v
+end
+
+local function number(v, low, high, default)
+    if v == nil then v = default end
+    check(type(v) == 'number' and v >= low and v <= high and math.floor(v) == v)
+    return v
+end
+
+local function instant(v)
+    if v == nil then return nil end
+    return number(v, 0, max_time)
+end
+
+local function deadline()
+    return now + number(req.lease_duration_ms, 1, max_time - now, 30000)
+end
+
+-- Never route an int64 through floating-point arithmetic or cjson numbers.
+local function token(s)
+    check(type(s) == 'string' and (s == '0' or string.match(s, '^[1-9]%d*$'))
+        and (#s < 19 or (#s == 19 and s <= max_token)))
+    return s
+end
+
+local function increment(s)
+    check(token(s) ~= max_token, 'invalid_state_transition')
+    local i = #s
+    while i > 0 and s:sub(i,i) == '9' do i = i - 1 end
+    if i == 0 then return '1' .. string.rep('0', #s) end
+    return s:sub(1, i - 1) .. string.char(s:byte(i) + 1) .. string.rep('0', #s - i)
+end
+
+local function begin_write()
+    if not writing then
+        writing = true
+        if not revision then call('SET', p .. 'version', '0001') end
+    end
+end
+
+local function fetch(kind, key)
+    local row = call('HGET', p .. kind, key)
+    if row then return decode(row) end
+end
+
+local function get(kind, key)
+    local row = fetch(kind, text(key))
+    check(row, 'not_found')
+    return row
+end
+
+local function put(kind, row)
+    call('HSET', p .. kind, row.id, encode(row))
+end
+
+local function part(value)
+    if not value then return '-' end
+    return #value .. ':' .. value
+end
+
+local function member(ms, key)
+    return string.format('%014.0f', ms) .. key
+end
+
+local function row_id(entry)
+    return entry:sub(15)
+end
+
+local function page()
+    check((req.before_ms == nil) == (req.before_id == nil))
+    local before = req.before_ms and member(instant(req.before_ms), text(req.before_id))
+    return number(req.limit, 1, 201, 50), before
+end
+
+local function list(kind, index, filter)
+    local limit, before = page()
+    -- A residual predicate is used only on bounded Run membership.
+    local rows = call('ZREVRANGEBYLEX', index, before and '(' .. before or '+',
+                      '-', 'LIMIT', 0, filter and 1024 or limit)
+    local out = {}
+    for _, entry in ipairs(rows) do
+        local row = get(kind, row_id(entry))
+        if not filter or filter(row) then out[#out + 1] = row end
+        if #out == limit then break end
+    end
+    return out, true
+end
+
+function handlers.time() return now end
+
+-- Run summaries and ready-set representation. Only the first ready Job of
+-- each active, unsaturated Run is published in the two outer queue indexes.
+local function qkey(queue)
+    return p .. 'q:' .. part(queue)
+end
+
+local function run_jobs(rid)
+    return p .. 'run:members:' .. rid
+end
+
+local function run_ready(rid)
+    return p .. 'run:ready:' .. rid
+end
+
+local function ready(queue, job_type)
+    return qkey(queue) .. ':ready:' .. part(job_type)
+end
+
+local function publish_head(queue, job_type, entry, score)
+    local all, typed = ready(queue), ready(queue, job_type)
+    if score then
+        call('ZADD', all, score, entry)
+        call('ZADD', typed, score, entry)
+    else
+        call('ZREM', all, entry)
+        call('ZREM', typed, entry)
+    end
+end
+
+local function head(run, show)
+    if not run then return end
+    if show and (run.control_status ~= 'active' or run.running_items >= run.run_concurrency) then
+        return
+    end
+    local top = call('ZRANGE', run_ready(run.id), 0, 0, 'WITHSCORES')
+    if top[1] then publish_head(run.queue, run.task_type, top[1], show and top[2]) end
+end
+
+local function save_run(run, previous)
+    local entry = member(run.created_at, run.id)
+    if not previous then call('ZADD', p .. 'runs:all', 0, entry) end
+    if run.status ~= previous then
+        if previous then call('ZREM', p .. 'runs:' .. previous, entry) end
+        call('ZADD', p .. 'runs:' .. run.status, 0, entry)
+    end
+    run.updated_at = now
+    put('runs', run)
+end
+
+local counter = {running='running_items', completed='completed_items',
+                 dead='failed_items', cancelled='cancelled_items'}
+
+local function update_run(run, old, new)
+    if not run then return end
+    local previous = run.status
+    if counter[old] then run[counter[old]] = run[counter[old]] - 1 end
+    if counter[new] then run[counter[new]] = run[counter[new]] + 1 end
+    if new == 'running' and not run.started_at then run.started_at = now end
+    if run.completed_items + run.failed_items + run.cancelled_items == run.total_items then
+        if run.completed_items == run.total_items then run.status = 'completed'
+        elseif run.completed_items == 0 then run.status = 'failed'
+        else run.status = 'partial_failed' end
+        run.finished_at = run.finished_at or now
+    else
+        run.status = run.started_at and 'running' or 'pending'
+        run.finished_at = nil
+    end
+    save_run(run, previous)
+    head(run, true)
+end
+
+local function waiting(state)
+    return state == 'pending' or state == 'retry_wait'
+end
+
+local function add_waiting(j)
+    if j.run_at > now then
+        call('ZADD', qkey(j.queue) .. ':delayed', j.run_at, j.id)
+    elseif j.run_id then
+        call('ZADD', run_ready(j.run_id), -j.priority, member(j.run_at, j.id))
+    else
+        publish_head(j.queue, j.job_type, member(j.run_at, j.id), -j.priority)
+    end
+end
+
+local function remove_waiting(j)
+    call('ZREM', qkey(j.queue) .. ':delayed', j.id)
+    if j.run_id then
+        call('ZREM', run_ready(j.run_id), member(j.run_at, j.id))
+    else
+        publish_head(j.queue, j.job_type, member(j.run_at, j.id))
+    end
+end
+
+local function reposition(j, priority, at)
+    local run = j.run_id and get('runs', j.run_id)
+    head(run, false)
+    remove_waiting(j)
+    j.priority, j.run_at, j.updated_at = priority, at, now
+    add_waiting(j)
+    head(run, true)
+    put('jobs', j)
+end
+
+-- Composite indexes cover every combination of queue, job_type and status.
+-- No scan through unrelated tenants or terminal rows on filtered reads.
+local function job_index(queue, kind, status)
+    return p .. 'list:' .. part(queue) .. part(kind) .. part(status)
+end
+
+local function index_job(j, status, add)
+    local entry = member(j.created_at, j.id)
+    local function change(key)
+        if add then call('ZADD', key, 0, entry) else call('ZREM', key, entry) end
+    end
+    change(job_index(nil, nil, status))
+    change(job_index(j.queue, nil, status))
+    change(job_index(nil, j.job_type, status))
+    change(job_index(j.queue, j.job_type, status))
+end
+
+local function insert(j)
+    local q = qkey(j.queue)
+    call('ZADD', p .. 'queues', 0, j.queue)
+    if j.dedup_key then call('HSET', q .. ':dedup', j.dedup_key, j.id) end
+    if j.submission_id then call('HSET', q .. ':receipts', j.submission_id, j.id) end
+    if j.run_id then call('ZADD', run_jobs(j.run_id), 0, member(j.created_at, j.id)) end
+    call('HINCRBY', q .. ':counts', j.status, 1)
+    index_job(j, nil, true)
+    index_job(j, j.status, true)
+    add_waiting(j)
+    put('jobs', j)
+end
+
+-- Caller has already updated the execution-specific fields of the Job.
+-- Move all secondary indexes, revoke or reserve a slot and update the Run.
+local function transition(j, target)
+    local q, old = qkey(j.queue), j.status
+    local run = j.run_id and get('runs', j.run_id)
+    head(run, false)
+    if waiting(old) then remove_waiting(j)
+    elseif old == 'running' then call('ZREM', p .. 'leases', j.id)
+    elseif old == 'dead' then call('ZREM', q .. ':dlq', j.id) end
+    if waiting(target) then add_waiting(j)
+    elseif target == 'running' then call('ZADD', p .. 'leases', j.locked_until, j.id)
+    elseif target == 'dead' then call('ZADD', q .. ':dlq', now, j.id) end
+    if j.dedup_key then
+        if waiting(target) or target == 'running' then
+            call('HSET', q .. ':dedup', j.dedup_key, j.id)
+        elseif call('HGET', q .. ':dedup', j.dedup_key) == j.id then
+            call('HDEL', q .. ':dedup', j.dedup_key)
+        end
+    end
+    index_job(j, old, false)
+    index_job(j, target, true)
+    call('HINCRBY', q .. ':counts', old, -1)
+    call('HINCRBY', q .. ':counts', target, 1)
+    j.status, j.updated_at = target, now
+    put('jobs', j)
+    update_run(run, old, target)
+    return j
+end
+
+local function prepare_job(item, key, run, budget)
+    local queue, kind, at
+    if run then
+        queue, kind, at = run.queue, run.task_type, now
+    else
+        check(item.run_id == nil, 'invalid_state_transition')
+        queue, kind, at = text(item.queue, 'default'), text(item.job_type), instant(item.run_at) or now
+    end
+    return {id=id(key), queue=queue, job_type=kind, run_id=run and run.id,
+            item_key=optional(item.item_key), dedup_key=optional(item.dedup_key),
+            submission_id=optional(item.submission_id), cache_key=optional(item.cache_key),
+            trace_parent=optional(item.trace_parent), priority=number(item.priority, -2147483648, max_int, 0),
+            payload_json=text(item.payload_json, '{}'), max_attempts=number(budget, 1, max_int, 3),
+            attempts=0, fencing_token='0', status='pending', run_at=at, created_at=now, updated_at=now}
+end
+
+local function outcome(j, dedup, bump)
+    return {job=j, deduplicated=dedup, priority_bumped=bump}
+end
+
+function handlers.enqueue()
+    local j = prepare_job(req, req.id, nil, req.max_attempts)
+    local q = qkey(j.queue)
+    local receipt = j.submission_id and call('HGET', q .. ':receipts', j.submission_id)
+    if receipt then return outcome(get('jobs', receipt), true, false) end
+    local current = j.dedup_key and call('HGET', q .. ':dedup', j.dedup_key)
+    if current then
+        check(not j.submission_id, 'already_exists')
+        local found = get('jobs', current)
+        local bump = waiting(found.status) and j.priority > found.priority
+        if bump then
+            begin_write()
+            local at = found.status == 'pending' and math.min(found.run_at, j.run_at) or found.run_at
+            reposition(found, j.priority, at)
+        end
+        return outcome(found, true, bump)
+    end
+    check(call('HEXISTS', p .. 'jobs', j.id) == 0, 'already_exists')
+    begin_write()
+    insert(j)
+    return outcome(j, false, false)
+end
+
+local function preflight(jobs)
+    local seen = {}
+    local function reserve(index, key)
+        if not key then return end
+        local key_id = part(index) .. key
+        check(not seen[key_id] and call('HEXISTS', index, key) == 0, 'already_exists')
+        seen[key_id] = true
+    end
+    for _, j in ipairs(jobs) do
+        local q = qkey(j.queue)
+        reserve(p .. 'jobs', j.id)
+        reserve(q .. ':dedup', j.dedup_key)
+        reserve(q .. ':receipts', j.submission_id)
+    end
+end
+
+function handlers.enqueue_batch()
+    local jobs = {}
+    for i, item in ipairs(array(req.items, 1, 1024)) do
+        object(item)
+        jobs[i] = prepare_job(item, item.id, nil, item.max_attempts)
+    end
+    preflight(jobs)
+    begin_write()
+    for _, j in ipairs(jobs) do insert(j) end
+    return jobs, true
+end
+
+-- Promote a bounded prefix before looking at priorities. If there is more,
+-- the client must repeat; not even one low-priority row may leapfrog it.
+local function promote(queue)
+    local delayed = qkey(queue) .. ':delayed'
+    local rows = call('ZRANGEBYSCORE', delayed, '-inf', now, 'LIMIT', 0, 513)
+    if #rows == 0 then return false end
+    begin_write()
+    for i = 1, math.min(#rows, 512) do
+        local j = get('jobs', rows[i])
+        local run = j.run_id and get('runs', j.run_id)
+        head(run, false)
+        call('ZREM', delayed, j.id)
+        if waiting(j.status) then add_waiting(j) end
+        head(run, true)
+    end
+    return #rows > 512
+end
+
+-- K-way merge of one stream per accepted type (or the whole queue) and
+-- one stream per selected Run. Read all selected tokens BEFORE any claim.
+local function select_jobs(queue, accepted, limit)
+    local streams, chosen = {}, {}
+    local function advance(key, offset, cap, inner)
+        if offset >= cap then return end
+        local first = call('ZRANGE', key, offset, offset, 'WITHSCORES')
+        if first[1] then
+            streams[#streams + 1] = {key=key, offset=offset, cap=cap, inner=inner,
+                                     entry=first[1], score=tonumber(first[2])}
+        end
+    end
+    if accepted then
+        for kind in pairs(accepted) do advance(ready(queue, kind), 0, limit) end
+    else
+        advance(ready(queue), 0, limit)
+    end
+    while #chosen < limit and #streams > 0 do
+        local best, idx = streams[1], 1
+        for i = 2, #streams do
+            local s = streams[i]
+            if s.score < best.score or (s.score == best.score and s.entry < best.entry) then
+                best, idx = s, i
+            end
+        end
+        streams[idx] = streams[#streams]
+        streams[#streams] = nil
+        local j = get('jobs', row_id(best.entry))
+        check(waiting(j.status) and j.queue == queue and (not accepted or accepted[j.job_type]),
+              'invalid_state_transition')
+        if j.run_at > now then  -- backwards server clock: defer without claiming
+            begin_write()
+            reposition(j, j.priority, j.run_at)
+            return nil
+        end
+        if not best.inner and j.run_id then
+            local run = get('runs', j.run_id)
+            local free = run.run_concurrency - run.running_items
+            check(free > 0 and run.control_status == 'active', 'invalid_state_transition')
+            advance(run_ready(j.run_id), 1, free, true)
+        end
+        advance(best.key, best.offset + 1, best.cap, best.inner)
+        j.fencing_token = increment(j.fencing_token)
+        chosen[#chosen + 1] = j
+    end
+    return chosen
+end
+
+local function attempts(jid)
+    return p .. 'attempts:' .. jid
+end
+
+function handlers.claim()
+    local queue, worker, due = text(req.queue, 'default'), text(req.worker_id), deadline()
+    local limit = number(req.limit, 1, 256, 1)
+    local cap = number(req.attempt_limit, 1, 1000, 20)
+    local accepted
+    if req.accepted_job_types ~= nil then
+        accepted = {}
+        for _, kind in ipairs(array(req.accepted_job_types, 0, 1024)) do accepted[text(kind)] = true end
+        if not next(accepted) then return {}, true end
+    end
+    if promote(queue) then return {}, true, true end
+    local chosen = select_jobs(queue, accepted, limit)
+    if not chosen then return {}, true, true end
+    local out = {}
+    if #chosen > 0 then begin_write() end
+    for i, j in ipairs(chosen) do
+        local a = {id='att_' .. j.id .. '_' .. j.fencing_token, job_id=j.id,
+                   attempt_no=j.fencing_token, fencing_token=j.fencing_token,
+                   worker_id=worker, status='running', started_at=now}
+        j.attempts, j.active_attempt_id = j.attempts + 1, a.id
+        j.started_at, j.locked_by, j.locked_until, j.phase = j.started_at or now, worker, due, nil
+        call('LPUSH', attempts(j.id), encode(a))
+        call('LTRIM', attempts(j.id), 0, cap - 1)
+        transition(j, 'running')
+        out[i] = {job=j, attempt=a}
+    end
+    return out, true
+end
+
+local function current(j)
+    local row = call('LINDEX', attempts(j.id), 0)
+    local a = row and decode(row)
+    check(a and a.status == 'running' and a.id == j.active_attempt_id
+          and a.fencing_token == j.fencing_token, 'fencing_mismatch')
+    return a
+end
+
+local function owner()
+    local j = get('jobs', req.job_id)
+    local expected = token(req.fencing_token)
+    check(j.status == 'running' and j.locked_until > now and j.fencing_token == expected
+          and j.active_attempt_id == req.attempt_id, 'fencing_mismatch')
+    return j, current(j)
+end
+
+function handlers.heartbeat()
+    local j, a = owner()
+    local phase = optional(req.phase)
+    j.locked_until, j.updated_at = math.max(j.locked_until, deadline()), now
+    if phase then j.phase, a.phase = phase, phase end
+    begin_write()
+    call('LSET', attempts(j.id), 0, encode(a))
+    call('ZADD', p .. 'leases', j.locked_until, j.id)
+    put('jobs', j)
+    return true
+end
+
+local function end_attempt(j, a, status)
+    a.status, a.finished_at = status, now
+    call('LSET', attempts(j.id), 0, encode(a))
+    j.active_attempt_id, j.locked_by, j.locked_until = nil, nil, nil
+end
+
+function handlers.complete()
+    local j, a = owner()
+    local result = optional(req.result_json)
+    j.result_json, j.finished_at, a.result_json = result, now, result
+    begin_write()
+    end_attempt(j, a, 'completed')
+    return transition(j, 'completed')
+end
+
+local function fail(j, a, code, message, retry, lost)
+    local allowed = retry ~= nil and j.attempts < j.max_attempts
+    j.last_error_code, j.last_error_message = code, message
+    a.error_code, a.error_message = code, message
+    end_attempt(j, a, lost and 'lost' or (allowed and 'retry' or 'failed'))
+    if allowed then
+        j.run_at = retry
+        return transition(j, 'retry_wait')
+    end
+    j.finished_at = now
+    return transition(j, 'dead')
+end
+
+function handlers.fail_or_retry()
+    local j, a = owner()
+    local code, message, retry = optional(req.error_code), text(req.error_message), instant(req.retry_at)
+    begin_write()
+    return fail(j, a, code, message, retry, false)
+end
+
+local function expired(index)
+    return call('ZRANGEBYSCORE', p .. index, '-inf', now, 'LIMIT', 0, number(req.limit, 1, 1024, 256))
+end
+
+function handlers.rescue_expired_leases()
+    local rows, victims, out = expired('leases'), {}, {}
+    for _, key in ipairs(rows) do
+        local j = get('jobs', key)
+        if j.status == 'running' and j.locked_until <= now then
+            victims[key] = {job=j, attempt=current(j)}
+        end
+    end
+    if #rows > 0 then begin_write() end
+    for _, key in ipairs(rows) do
+        local v = victims[key]
+        if v then
+            fail(v.job, v.attempt, 'lease_expired', 'worker lease expired', now, true)
+            out[#out + 1] = key
+        else
+            -- A stale secondary entry is not evidence of ownership loss.
+            local j = get('jobs', key)
+            if j.status == 'running' then call('ZADD', p .. 'leases', j.locked_until, key)
+            else call('ZREM', p .. 'leases', key) end
+        end
+    end
+    return out, true
+end
+
+function handlers.retry_dead_job()
+    local j = get('jobs', req.job_id)
+    check(j.status == 'dead', 'invalid_state_transition')
+    if j.run_id then
+        check(get('runs', j.run_id).control_status ~= 'cancelled', 'invalid_state_transition')
+    end
+    if j.dedup_key then
+        check(call('HEXISTS', qkey(j.queue) .. ':dedup', j.dedup_key) == 0, 'already_exists')
+    end
+    j.attempts, j.run_at, j.finished_at, j.phase = 0, now, nil, nil
+    j.last_error_code, j.last_error_message = nil, nil
+    begin_write()
+    return transition(j, 'pending')
+end
+
+local function prepare_cancel(j)
+    check(waiting(j.status) or j.status == 'running', 'invalid_state_transition')
+    -- Unlike acquisition, revocation needs no new proof. At the ceiling the
+    -- terminal state and cleared owner already invalidate the old Attempt.
+    local next_token = j.fencing_token == max_token and max_token or increment(j.fencing_token)
+    return {job=j, attempt=j.status == 'running' and current(j), next_token=next_token}
+end
+
+local function cancel(plan)
+    local j = plan.job
+    if plan.attempt then end_attempt(j, plan.attempt, 'lost') end
+    j.finished_at, j.fencing_token = now, plan.next_token
+    return transition(j, 'cancelled')
+end
+
+function handlers.cancel_job()
+    local plan = prepare_cancel(get('jobs', req.job_id))
+    begin_write()
+    return cancel(plan)
+end
+
+function handlers.get_job() return get('jobs', req.job_id) end
+
+function handlers.list_jobs()
+    local queue, kind = optional(req.queue), optional(req.job_type)
+    local run, state = optional(req.run_id), optional(req.status)
+    if state then check(waiting(state) or counter[state]) end
+    if run then
+        return list('jobs', run_jobs(run), function(j)
+            return (not queue or j.queue == queue) and (not kind or j.job_type == kind)
+                and (not state or j.status == state)
+        end)
+    end
+    return list('jobs', job_index(queue, kind, state))
+end
+
+function handlers.list_attempts()
+    local j = get('jobs', req.job_id)
+    local limit, before = page()
+    local out = {}
+    for _, row in ipairs(call('LRANGE', attempts(j.id), 0, -1)) do
+        local a = decode(row)
+        if not before or member(a.started_at, a.id) < before then out[#out + 1] = a end
+    end
+    table.sort(out, function(a,b)
+        return a.started_at > b.started_at or (a.started_at == b.started_at and a.id > b.id)
+    end)
+    for i = #out, limit + 1, -1 do out[i] = nil end
+    return out, true
+end
+
+function handlers.queue_stats()
+    local out = {}
+    for _, queue in ipairs(call('ZRANGE', p .. 'queues', 0, -1)) do
+        local stats = {queue=queue, pending=0, retry_wait=0, running=0, completed=0, dead=0, cancelled=0}
+        local fields = call('HGETALL', qkey(queue) .. ':counts')
+        for i = 1, #fields, 2 do stats[fields[i]] = tonumber(fields[i + 1]) end
+        out[#out + 1] = stats
+    end
+    return out, true
+end
+
+-- A Run is bounded by the atomic submission size. Clone and cancellation
+-- preflight every member; no cross-Run reuse of an active Job.
+local function members(rid)
+    return call('ZRANGE', run_jobs(rid), 0, -1)
+end
+
+local function new_run(key, kind, queue, concurrency, metadata)
+    check(call('HEXISTS', p .. 'runs', id(key)) == 0, 'already_exists')
+    return {id=key, task_type=text(kind), queue=text(queue, 'default'),
+            status='pending', control_status='active', metadata_json=optional(metadata),
+            run_concurrency=number(concurrency, 1, max_int, 1), running_items=0,
+            total_items=0, completed_items=0, failed_items=0, cancelled_items=0, created_at=now}
+end
+
+local function commit_run(run, items, clone)
+    local jobs = {}
+    for i, item in ipairs(array(items, 1, 1024)) do
+        object(item)
+        if not clone then check(item.submission_id == nil and item.run_id == nil) end
+        local budget = clone and item.max_attempts or req.max_attempts
+        jobs[i] = prepare_job(item, run.id .. '_j_' .. string.format('%04d', i), run, budget)
+        jobs[i].submission_id = nil
+    end
+    preflight(jobs)
+    begin_write()
+    run.total_items = #jobs
+    save_run(run)
+    for _, j in ipairs(jobs) do insert(j) end
+    head(run, true)
+    return run
+end
+
+function handlers.submit_run()
+    local run = new_run(req.id, req.task_type, req.queue, req.run_concurrency, req.metadata_json)
+    return commit_run(run, req.items, false)
+end
+
+local function clone(failed)
+    local old = get('runs', req.source_run_id)
+    local run = new_run(req.id, old.task_type, old.queue, old.run_concurrency, old.metadata_json)
+    run.parent_run_id, run.rerun_reason = old.id, optional(req.reason)
+    run.rerun_kind = failed and 'failed' or 'clone'
+    local inputs = {}
+    for _, entry in ipairs(members(old.id)) do
+        local j = get('jobs', row_id(entry))
+        if not failed or j.status == 'dead' then inputs[#inputs + 1] = j end
+    end
+    return commit_run(run, inputs, true)
+end
+
+function handlers.clone_run() return clone(false) end
+function handlers.rerun_failed() return clone(true) end
+
+function handlers.get_run() return get('runs', req.run_id) end
+
+function handlers.list_runs()
+    local state = optional(req.status)
+    if state then
+        check(state == 'pending' or state == 'running' or state == 'completed'
+              or state == 'partial_failed' or state == 'failed' or state == 'cancelled')
+    end
+    return list('runs', p .. 'runs:' .. (state or 'all'))
+end
+
+local function mutable_run()
+    local run = get('runs', req.run_id)
+    check(run.status == 'pending' or run.status == 'running', 'invalid_state_transition')
+    return run
+end
+
+local function control(expected, target)
+    local run = mutable_run()
+    check(run.control_status == expected, 'invalid_state_transition')
+    begin_write()
+    head(run, false)
+    run.control_status = target
+    save_run(run, run.status)
+    head(run, true)
+    return run
+end
+
+function handlers.pause_run() return control('active', 'paused') end
+function handlers.resume_run() return control('paused', 'active') end
+
+function handlers.cancel_run()
+    local run, plans = mutable_run(), {}
+    for _, entry in ipairs(members(run.id)) do
+        local j = get('jobs', row_id(entry))
+        if waiting(j.status) or j.status == 'running' then
+            plans[#plans + 1] = prepare_cancel(j)
+        end
+    end
+    begin_write()
+    for _, plan in ipairs(plans) do cancel(plan) end
+    run = get('runs', run.id)
+    local previous = run.status
+    run.control_status, run.status, run.finished_at = 'cancelled', 'cancelled', now
+    save_run(run, previous)
+    return run
+end
+
+function handlers.cache_get()
+    local key = p .. 'cache:' .. text(req.key)
+    -- Redis may return the value for the last millisecond (PTTL == 0).
+    -- Do not extend the contract by a tick or mutate the read-only path.
+    local expiry = call('PEXPIRETIME', key)
+    if expiry == -2 or (expiry >= 0 and expiry <= now) then return cjson.null end
+    return call('GET', key) or cjson.null
+end
+
+function handlers.cache_set()
+    local key, value, expiry = p .. 'cache:' .. text(req.key), text(req.value_json), instant(req.expires_at)
+    begin_write()
+    if not expiry then call('SET', key, value)
+    elseif expiry <= now then call('DEL', key)
+    else call('SET', key, value, 'PXAT', expiry) end
+    return true
+end
+
+-- Keep generation separately from the expiring authority to reject ABA
+-- even when an instance reuses its holder_id after a disconnect.
+local function guard(name)
+    local value = call('GET', p .. 'leader:' .. name)
+    local g = value and decode(value)
+    if g and g.expires_at > now then return g end
+end
+
+local function matches(name, holder, generation)
+    local g = guard(name)
+    return g and g.holder_id == holder and g.generation == generation
+end
+
+local function grant(name, holder, generation, expiry)
+    local g = {lock_name=name, holder_id=holder, generation=generation, expires_at=expiry}
+    call('SET', p .. 'leader:' .. name, encode(g), 'PXAT', expiry)
+    return g
+end
+
+function handlers.try_acquire()
+    local name, holder = text(req.lock_name), text(req.holder_id)
+    local expiry = now + number(req.ttl_ms, 1, max_time - now)
+    if guard(name) then return cjson.null end
+    local generation = increment(call('HGET', p .. 'generations', name) or '0')
+    begin_write()
+    call('HSET', p .. 'generations', name, generation)
+    return grant(name, holder, generation, expiry)
+end
+
+function handlers.renew()
+    local name, holder, generation = text(req.lock_name), text(req.holder_id), token(req.generation)
+    local expiry = now + number(req.ttl_ms, 1, max_time - now)
+    if not matches(name, holder, generation) then return cjson.null end
+    begin_write()
+    return grant(name, holder, generation, expiry)
+end
+
+function handlers.release()
+    local name, holder, generation = text(req.lock_name), text(req.holder_id), token(req.generation)
+    if not matches(name, holder, generation) then return false end
+    begin_write()
+    call('DEL', p .. 'leader:' .. name)
+    return true
+end
+
+local function save_schedule(s)
+    s.updated_at = now
+    put('schedules', s)
+end
+
+function handlers.upsert_schedule()
+    local key = text(req.id)
+    local def = {id=key, name=text(req.name), description=optional(req.description),
+                 cron_expr=optional(req.cron_expr), timezone=text(req.timezone, 'UTC'),
+                 mode=text(req.mode, 'cas'), allow_concurrent=req.allow_concurrent}
+    if def.allow_concurrent == nil then def.allow_concurrent = false end
+    check(type(def.allow_concurrent) == 'boolean')
+    check(def.mode == 'cas' or def.mode == 'leader')
+    if def.cron_expr then
+        check(req.interval_seconds == nil and not def.cron_expr:find('[^%d%*/,%s%-]'))
+        local fields = 0
+        for _ in def.cron_expr:gmatch('%S+') do fields = fields + 1 end
+        check(fields == 5 or fields == 6)
+    else
+        def.interval_seconds = number(req.interval_seconds, 1, max_int)
+    end
+    local initial = instant(req.initial_next_run_at)
+    local s = fetch('schedules', key)
+    if s then
+        local changed = false
+        for _, field in ipairs({'name','description','cron_expr','interval_seconds','timezone',
+                                'mode','allow_concurrent'}) do
+            if def[field] ~= s[field] then changed = true end
+            s[field] = def[field]
+        end
+        if not changed then return s end
+        check(s.revision < max_int, 'invalid_state_transition')
+        s.revision = s.revision + 1
+    else
+        s = def
+        s.enabled, s.paused, s.revision, s.consecutive_failures = true, false, 1, 0
+    end
+    s.next_run_at = initial
+    begin_write()
+    call('ZADD', p .. 'schedule_ids', 0, key)
+    save_schedule(s)
+    return s
+end
+
+function handlers.get_schedule() return get('schedules', req.schedule_id) end
+
+function handlers.list_schedules()
+    local out = {}
+    for i, key in ipairs(call('ZRANGE', p .. 'schedule_ids', 0, -1)) do
+        out[i] = get('schedules', key)
+    end
+    return out, true
+end
+
+local function pause_schedule(value)
+    local s = get('schedules', req.schedule_id)
+    begin_write()
+    s.paused = value
+    save_schedule(s)
+    return s
+end
+
+function handlers.pause_schedule() return pause_schedule(true) end
+function handlers.resume_schedule() return pause_schedule(false) end
+
+local function active(sid)
+    return p .. 'schedule:active:' .. sid
+end
+
+local function history(sid)
+    return p .. 'schedule:history:' .. sid
+end
+
+local function finished(sid)
+    return p .. 'schedule:finished:' .. sid
+end
+
+function handlers.claim_schedule_run()
+    local s = get('schedules', req.schedule_id)
+    local run = {id=id(req.run_id), schedule_id=s.id, instance_id=text(req.instance_id),
+                 trigger_source=text(req.trigger_source), status='running',
+                 locked_until=deadline(), started_at=now}
+    check(s.enabled, 'invalid_state_transition')
+    if run.trigger_source == 'schedule' then
+        local scheduled, next_at = instant(req.scheduled_for), instant(req.next_run_at)
+        local revision_seen = number(req.expected_revision, 1, max_int)
+        check(scheduled and next_at)
+        check(not s.paused and s.revision == revision_seen and s.next_run_at == scheduled
+              and scheduled <= now and next_at > now, 'invalid_state_transition')
+        local last = call('HGET', p .. 'last_tick', s.id)
+        check(not last or scheduled > tonumber(last), 'invalid_state_transition')
+        if s.mode == 'leader' then
+            check(matches('scheduler', run.instance_id, token(req.generation)), 'fencing_mismatch')
+        end
+        run.scheduled_for, s.next_run_at = scheduled, next_at
+    else
+        check(run.trigger_source == 'manual' or run.trigger_source == 'event')
+        check(req.scheduled_for == nil)
+    end
+    if not s.allow_concurrent then
+        check(call('SCARD', active(s.id)) == 0, 'schedule_already_running')
+        s.running_run_id = run.id
+    end
+    check(call('HEXISTS', p .. 'schedule_runs', run.id) == 0, 'already_exists')
+    begin_write()
+    if run.scheduled_for then call('HSET', p .. 'last_tick', s.id, run.scheduled_for) end
+    call('SADD', active(s.id), run.id)
+    call('ZADD', history(s.id), 0, member(now, run.id))
+    call('ZADD', p .. 'schedule_leases', run.locked_until, run.id)
+    put('schedule_runs', run)
+    save_schedule(s)
+    return run
+end
+
+local function live_execution()
+    local run = get('schedule_runs', req.run_id)
+    check(run.schedule_id == req.schedule_id and run.instance_id == req.instance_id
+          and run.status == 'running' and run.locked_until > now, 'fencing_mismatch')
+    return run
+end
+
+function handlers.heartbeat_schedule_run()
+    local run = live_execution()
+    run.locked_until = math.max(run.locked_until, deadline())
+    begin_write()
+    call('ZADD', p .. 'schedule_leases', run.locked_until, run.id)
+    put('schedule_runs', run)
+    return true
+end
+
+local function finish_schedule(run, state, summary, message, cap)
+    local s = get('schedules', run.schedule_id)
+    run.status, run.finished_at, run.locked_until = state, now, nil
+    run.duration_ms = math.max(0, now - run.started_at)
+    run.summary, run.error_message = summary, message
+    if s.running_run_id == run.id then s.running_run_id = nil end
+    s.last_run_at, s.last_duration_ms, s.last_status = now, run.duration_ms, state
+    s.last_summary, s.last_error = summary, message
+    if state == 'failed' then s.consecutive_failures = s.consecutive_failures + 1
+    elseif state == 'completed' then s.consecutive_failures = 0 end
+    save_schedule(s)
+    put('schedule_runs', run)
+    call('SREM', active(s.id), run.id)
+    call('ZREM', p .. 'schedule_leases', run.id)
+    -- Retention applies to completed executions only, never a live lease.
+    local done = finished(s.id)
+    call('ZADD', done, 0, member(run.started_at, run.id))
+    local surplus = call('ZCARD', done) - cap
+    if surplus > 0 then
+        for _, entry in ipairs(call('ZRANGE', done, 0, surplus - 1)) do
+            call('HDEL', p .. 'schedule_runs', row_id(entry))
+            call('ZREM', done, entry)
+            call('ZREM', history(s.id), entry)
+        end
+    end
+    return run
+end
+
+function handlers.finish_schedule_run()
+    local run, state = live_execution(), text(req.status)
+    check(state == 'completed' or state == 'failed' or state == 'skipped')
+    local summary, message = optional(req.summary), optional(req.error_message)
+    local cap = number(req.history_limit, 1, 1000, 100)
+    begin_write()
+    return finish_schedule(run, state, summary, message, cap)
+end
+
+function handlers.rescue_schedule_leases()
+    local cap = number(req.history_limit, 1, 1000, 100)
+    local rows, out = expired('schedule_leases'), {}
+    if #rows > 0 then begin_write() end
+    for _, key in ipairs(rows) do
+        local run = fetch('schedule_runs', key)
+        if not run or run.status ~= 'running' then
+            call('ZREM', p .. 'schedule_leases', key)
+        elseif run.locked_until <= now then
+            finish_schedule(run, 'failed', nil, 'lease_expired', cap)
+            out[#out + 1] = key
+        else
+            call('ZADD', p .. 'schedule_leases', run.locked_until, key)
+        end
+    end
+    return out, true
+end
+
+function handlers.list_schedule_runs()
+    local s = get('schedules', req.schedule_id)
+    return list('schedule_runs', history(s.id))
+end
+
+-- Walk existing score-zero indexes, including namespaces written by older
+-- SDKs. The fixed high key prevents new arrivals from extending a sweep
+-- forever. A false visitor result defers the *unconsumed* entry.
+local function walk(index, cursor, budget, visit)
+    local high = cursor and cursor.high or call('ZREVRANGE', index, 0, 0)[1]
+    if not high then return nil end
+    local after = cursor and cursor.after
+    local rows = call('ZRANGEBYLEX', index, after and '(' .. after or '-', '[' .. high,
+                      'LIMIT', 0, budget)
+    for _, entry in ipairs(rows) do
+        if not visit(entry) then return {high=high, after=after} end
+        after = entry
+    end
+    if #rows == budget and after ~= high then return {high=high, after=after} end
+end
+
+local function elapsed(at, window, group)
+    -- A member's window starts only once both it and its Run have finished.
+    return window > 0 and type(at) == 'number' and at >= 0 and at == math.floor(at)
+        and at <= now - window and (not group or group.finished_at <= now - window)
+end
+
+local function indexed(row, field, entry)
+    return row and type(row.id) == 'string' and type(row[field]) == 'number'
+        and member(row[field], row.id) == entry
+end
+
+-- Return just the keys needed to delete this row, not its payload/result.
+local function removable(entry, policy, run)
+    local j = fetch('jobs', row_id(entry))
+    if not indexed(j, 'created_at', entry) or j.run_id ~= (run and run.id)
+       or j.locked_until or j.active_attempt_id or j.locked_by or type(j.run_at) ~= 'number'
+       or type(j.queue) ~= 'string' or type(j.job_type) ~= 'string' then return end
+    if run and (j.queue ~= run.queue or j.job_type ~= run.task_type) then return end
+    local window = j.status == 'dead' and policy.dead
+        or (j.status == 'completed' or j.status == 'cancelled') and policy.jobs
+    if not window or not elapsed(j.finished_at, window, run)
+       or (j.submission_id and not elapsed(j.finished_at, policy.receipts, run)) then return end
+    return {id=j.id, queue=j.queue, job_type=j.job_type, status=j.status,
+            created_at=j.created_at, run_at=j.run_at, dedup_key=j.dedup_key,
+            submission_id=j.submission_id}
+end
+
+local terminal_run = {completed=true, failed=true, partial_failed=true, cancelled=true}
+
+local function collect_runs(plan, cursor)
+    local budget = 1024
+    return walk(p .. 'runs:all', cursor, 64, function(entry)
+        if #plan.runs >= plan.limit or budget == 0 then return false end
+        local r = fetch('runs', row_id(entry))
+        if not indexed(r, 'created_at', entry) or not terminal_run[r.status] or r.running_items ~= 0
+           or not elapsed(r.finished_at, plan.jobs) or type(r.total_items) ~= 'number'
+           or r.total_items < 1 or r.total_items > 1024
+           or call('ZCARD', run_jobs(r.id)) ~= r.total_items then return true end
+        if r.total_items > budget then return false end
+        -- Charge inspected members too, even if the very last one protects
+        -- the group. Never repeatedly expand 64 full Runs in one pass.
+        budget = budget - r.total_items
+        local group, counts = {}, {completed=0, dead=0, cancelled=0}
+        for _, key in ipairs(call('ZRANGE', run_jobs(r.id), 0, r.total_items - 1)) do
+            local j = removable(key, plan, r)
+            if not j then return true end
+            group[#group + 1] = j
+            counts[j.status] = counts[j.status] + 1
+        end
+        if #group ~= r.total_items or r.completed_items ~= counts.completed
+           or r.failed_items ~= counts.dead or r.cancelled_items ~= counts.cancelled then return true end
+        plan.runs[#plan.runs + 1] = {id=r.id, status=r.status, entry=entry}
+        for _, j in ipairs(group) do plan.rows[#plan.rows + 1] = j end
+        return true
+    end)
+end
+
+-- Finished indexes are per Schedule in layout 0001. Resume a partially
+-- walked history before advancing the outer cursor. Both budgets are global
+-- to this pass, not 64 histories of 64 entries each.
+local function collect_executions(plan, cursor)
+    local remaining, schedules = 64, 64
+    local ids, pending = cursor and cursor.ids, nil
+    local function visit(sid, position)
+        if pending or remaining == 0 or #plan.executions >= plan.limit then return false end
+        local s = fetch('schedules', sid)
+        if not s then return true end
+        local next_page = walk(finished(sid), position, remaining, function(entry)
+            if #plan.executions >= plan.limit then return false end
+            remaining = remaining - 1
+            local run = fetch('schedule_runs', row_id(entry))
+            if indexed(run, 'started_at', entry) and run.schedule_id == sid
+               and (run.status == 'completed' or run.status == 'failed' or run.status == 'skipped')
+               and elapsed(run.finished_at, plan.history) and not run.locked_until
+               and s.running_run_id ~= run.id and call('SISMEMBER', active(sid), run.id) == 0 then
+                plan.executions[#plan.executions + 1] = {id=run.id, sid=sid, entry=entry}
+            end
+            return true
+        end)
+        if next_page then pending = {id=sid, position=next_page} end
+        return true
+    end
+    if cursor and cursor.pending then
+        schedules = schedules - 1
+        visit(cursor.pending.id, cursor.pending.position)
+        if pending or not ids then return pending and {ids=ids, pending=pending} end
+    end
+    ids = walk(p .. 'schedule_ids', ids, schedules, visit)
+    if ids or pending then return {ids=ids, pending=pending} end
+end
+
+local function delete_job(j)
+    local q = qkey(j.queue)
+    -- A newer active Job may own the same dedup key.
+    if j.dedup_key and call('HGET', q .. ':dedup', j.dedup_key) == j.id then
+        call('HDEL', q .. ':dedup', j.dedup_key)
+    end
+    if j.submission_id and call('HGET', q .. ':receipts', j.submission_id) == j.id then
+        call('HDEL', q .. ':receipts', j.submission_id)
+    end
+    index_job(j, nil, false)
+    index_job(j, j.status, false)
+    publish_head(j.queue, j.job_type, member(j.run_at, j.id))
+    call('ZREM', q .. ':delayed', j.id)
+    call('ZREM', q .. ':dlq', j.id)
+    call('ZREM', p .. 'leases', j.id)
+    call('UNLINK', attempts(j.id))
+    call('HDEL', p .. 'jobs', j.id)
+end
+
+local function queue_deltas(rows)
+    local deltas = {}
+    for _, j in ipairs(rows) do
+        local d = deltas[j.queue] or {dead=0, completed=0, cancelled=0}
+        d[j.status] = d[j.status] + 1
+        deltas[j.queue] = d
+    end
+    for queue, d in pairs(deltas) do
+        local counts = call('HMGET', qkey(queue) .. ':counts',
+                            'pending', 'running', 'retry_wait', 'dead', 'completed', 'cancelled')
+        local total = 0
+        for i, value in ipairs(counts) do
+            counts[i] = tonumber(value or 0)
+            total = total + counts[i]
+        end
+        check(counts[4] >= d.dead and counts[5] >= d.completed and counts[6] >= d.cancelled,
+              'invalid_state_transition')
+        d.empty = total == d.dead + d.completed + d.cancelled
+    end
+    return deltas
+end
+
+function handlers.cleanup()
+    local function window(value) return number(value, 0, 315360000000, 0) end
+    local plan = {jobs=window(req.jobs_ms), dead=window(req.dead_ms),
+                  receipts=window(req.receipts_ms), history=window(req.schedule_runs_ms),
+                  limit=number(req.limit, 1, 64, 16), rows={}, runs={}, executions={}}
+    local counts = {jobs=0, runs=0, schedule_runs=0}
+    if not revision or (plan.jobs == 0 and plan.dead == 0 and plan.history == 0) then return counts end
+    local key, positions = p .. 'cleanup:cursors', {}
+    local function advance(field, collect)
+        local old = call('HGET', key, field)
+        local cursor = collect(plan, old and decode(old) or nil)
+        if cursor then positions[field] = encode(cursor)
+        elseif old then positions[field] = false end
+    end
+    if plan.jobs > 0 or plan.dead > 0 then
+        advance('jobs', function(batch, cursor)
+            return walk(job_index(nil, nil, nil), cursor, 64, function(entry)
+                if #batch.rows >= batch.limit then return false end
+                local j = removable(entry, batch)
+                if j then batch.rows[#batch.rows + 1] = j end
+                return true
+            end)
+        end)
+    end
+    if plan.jobs > 0 then advance('runs', collect_runs) end
+    if plan.history > 0 then advance('schedule_runs', collect_executions) end
+    counts.jobs, counts.runs, counts.schedule_runs = #plan.rows, #plan.runs, #plan.executions
+    if counts.jobs == 0 and counts.schedule_runs == 0 and not next(positions) then return counts end
+    local deltas = queue_deltas(plan.rows)
+    -- No policy/eligibility errors past this boundary: Lua isolates commands
+    -- but cannot roll back a partial write after a server fault.
+    begin_write()
+    for _, j in ipairs(plan.rows) do delete_job(j) end
+    for queue, d in pairs(deltas) do
+        local stats = qkey(queue) .. ':counts'
+        if d.empty then
+            call('DEL', stats)
+            call('ZREM', p .. 'queues', queue)
+        else
+            for _, state in ipairs({'dead', 'completed', 'cancelled'}) do
+                if d[state] > 0 then call('HINCRBY', stats, state, -d[state]) end
+            end
+        end
+    end
+    for _, r in ipairs(plan.runs) do
+        call('ZREM', p .. 'runs:all', r.entry)
+        call('ZREM', p .. 'runs:' .. r.status, r.entry)
+        call('UNLINK', run_jobs(r.id), run_ready(r.id))
+        call('HDEL', p .. 'runs', r.id)
+    end
+    for _, run in ipairs(plan.executions) do
+        call('ZREM', history(run.sid), run.entry)
+        call('ZREM', finished(run.sid), run.entry)
+        call('ZREM', p .. 'schedule_leases', run.id)
+        call('HDEL', p .. 'schedule_runs', run.id)
+    end
+    for field, position in pairs(positions) do
+        if position then call('HSET', key, field, position)
+        else call('HDEL', key, field) end
+    end
+    return counts
+end
+
+local function dispatch()
+    check(#KEYS == 1 and #KEYS[1] <= 128 and KEYS[1]:match('^[%w_%.:%-]+$'))
+    check(#ARGV == 2 and handlers[op] and #raw <= 8388608 and raw:match('^%s*{'))
+    p = KEYS[1] .. ':v1/'
+    revision = call('GET', p .. 'version')
+    check(not revision or revision == '0001', 'invalid_state_transition')
+    if not revision then
+        -- A missing marker alongside persistent rows must not silently
+        -- reset a namespace (in particular leadership generations).
+        check(call('EXISTS', p .. 'jobs', p .. 'runs', p .. 'schedules',
+                   p .. 'schedule_runs', p .. 'generations') == 0, 'invalid_state_transition')
+    end
+    local ok, decoded = pcall(decode, raw)
+    check(ok)
+    req = object(decoded)
+    local clock = call('TIME')
+    now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+    local data, is_list, again = handlers[op]()
+    -- Redis' bundled cjson encodes an empty Lua table as {}, not [].
+    if again then return '{"data":[],"again":true}' end
+    if is_list and #data == 0 then return '{"data":[]}' end
+    return encode({data=data})
+end
+
+local ok, result = pcall(dispatch)
+if ok then return result end
+if type(result) == 'table' and result.code then return encode({error=result.code}) end
+-- A Redis/configuration fault after begin_write is NOT proof of rollback.
+-- Do not send raw Lua or Redis messages (they may contain business data).
+return encode({error=writing and 'outcome_unknown' or 'internal_error'})

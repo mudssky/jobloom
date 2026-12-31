@@ -1,0 +1,85 @@
+openapi: 3.1.0
+info:
+  title: JobLoom optional operations extensions
+  version: 1.0.0
+  description: >
+    Separate opt-in handlers. The host must authorize reads. No automatic
+    federation or writes. See observability.md for framing and delivery.
+security:
+  - Bearer: []
+paths:
+  /api/v1/metrics:
+    get:
+      operationId: scrapeMetrics
+      x-permission: ops:read
+      responses:
+        "200":
+          description: Prometheus text exposition version 0.0.4
+          content:
+            text/plain:
+              schema: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/events:
+    get:
+      operationId: streamEvents
+      x-permission: ops:read
+      responses:
+        "200":
+          description: Best-effort invalidations, without replay
+          content:
+            text/event-stream:
+              schema: { type: string }
+              x-event-name: jobloom
+              x-data-schema: { $ref: "#/components/schemas/Invalidation" }
+        default: { $ref: "#/components/responses/Problem" }
+webhooks:
+  anomaly:
+    post:
+      operationId: receiveJobLoomAlert
+      description: Fixed operator-configured target, outbound only.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Alert" }
+      responses:
+        "2XX": { description: Accepted by the receiving service }
+        default: { description: "Delivery failed, no automatic retry or redirect" }
+components:
+  securitySchemes:
+    Bearer: { type: http, scheme: bearer }
+  responses:
+    Problem:
+      description: Sanitized Ops failure
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code, message]
+            properties:
+              code:
+                type: string
+                enum: [unauthorized, forbidden, invalid_argument, rate_limited, backend_unavailable, internal_error, not_found]
+              message: { type: string }
+  schemas:
+    Invalidation:
+      type: object
+      additionalProperties: false
+      required: [spec_version, kind]
+      properties:
+        spec_version: { type: string, const: v1 }
+        kind:
+          type: string
+          enum: [job_settled, schedule_settled, rescued, leadership, error]
+    Alert:
+      type: object
+      additionalProperties: false
+      required: [spec_version, kind, count]
+      properties:
+        spec_version: { type: string, const: v1 }
+        kind:
+          type: string
+          enum: [job_dead, schedule_consecutive_failures, backend_degraded, lease_rescued_spike]
+        count: { type: integer, minimum: 1 }
