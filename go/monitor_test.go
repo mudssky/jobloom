@@ -1,0 +1,221 @@
+package jobloom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func monitorSample(t *testing.T, name, body string) {
+	t.Helper()
+	if strings.Contains(body, "PRIVATE") {
+		t.Fatal("private data in public telemetry")
+	}
+	if dir := os.Getenv("JOBLOOM_MONITOR_EVIDENCE"); dir != "" {
+		checked(t, os.MkdirAll(dir, 0700))
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		checked(t, err)
+		_, err = f.WriteString(body)
+		checked(t, f.Close())
+		checked(t, err)
+	}
+}
+
+func monitorMetrics(t *testing.T, m *Monitor, lines ...string) string {
+	t.Helper()
+	data, err := m.Metrics(t.Context())
+	checked(t, err)
+	if strings.Contains(data, "PRIVATE") || strings.Count(data, "# TYPE ") != 7 || !strings.HasSuffix(data, "\n") {
+		t.Fatal("unexpected registry shape or leaked input")
+	}
+	for _, line := range strings.Split(data, "\n") {
+		if strings.Contains(line, "{") && !strings.Contains(line, "{le=") {
+			t.Fatal("unexpected metric label")
+		}
+	}
+	for _, line := range lines {
+		if !strings.Contains(data, "\n"+line+"\n") {
+			t.Fatalf("missing metric %q", line)
+		}
+	}
+	return data
+}
+
+func TestMonitorPerAttemptWaitDurationAndCache(t *testing.T) {
+	ctx := t.Context()
+	store, advance := controlledStore()
+	app := New(WithServiceName("PRIVATE"), WithBackend(store))
+	monitor := app.Monitor()
+	initial := monitorMetrics(t, monitor, "jobloom_queue_wait_seconds_count 0", "jobloom_job_duration_seconds_count 0")
+	var calls int
+	checked(t, app.RegisterJob("PRIVATE-work", func(_ context.Context, j *Job) error {
+		if j.TraceParent != "PRIVATE-trace" {
+			t.Fatal("lost private trace")
+		}
+		calls++
+		advance(3 * time.Second)
+		if j.Attempts == 1 {
+			return RetryAfter(time.Second, errors.New("PRIVATE"))
+		}
+		j.Result = json.RawMessage(`"PRIVATE"`)
+		return nil
+	}, WithCache(CachePolicy{TTL: time.Minute})))
+	now, err := store.Now(ctx)
+	checked(t, err)
+	for _, s := range []struct {
+		id      string
+		seconds int
+	}{{"PRIVATE-early", 1}, {"PRIVATE-late", 4}} {
+		next := now.Add(time.Duration(s.seconds) * time.Second)
+		_, err := store.UpsertSchedule(ctx, Every(s.id, time.Minute), &next)
+		checked(t, err)
+	}
+	_, err = store.PauseSchedule(ctx, "PRIVATE-early")
+	checked(t, err)
+	enqueue := func(at time.Time) {
+		_, err := app.Enqueue(ctx, "PRIVATE-work", "PRIVATE", WithQueue("PRIVATE-q"), WithTraceParent("PRIVATE-trace"), WithCacheKey("PRIVATE-key"), WithRunAt(at))
+		checked(t, err)
+	}
+	run := func() {
+		n, err := app.RunOnce(ctx, "PRIVATE-q", 1)
+		checked(t, err)
+		if n != 1 {
+			t.Fatal("missing attempt")
+		}
+	}
+	enqueue(now)
+	enqueue(now.Add(time.Hour))
+	advance(2 * time.Second)
+	run()
+	monitorMetrics(t, monitor, "jobloom_queue_depth 2")
+	advance(6 * time.Second)
+	run()
+	at, err := store.Now(ctx)
+	checked(t, err)
+	enqueue(at)
+	run()
+	if calls != 2 {
+		t.Fatal("unexpected cache miss")
+	}
+	// Wait 2s, then 11-6=5s on retry, then 0s on a cache hit.
+	metrics := monitorMetrics(t, app.Monitor(),
+		"jobloom_queue_wait_seconds_sum 7", "jobloom_queue_wait_seconds_count 3",
+		"jobloom_queue_wait_seconds_bucket{le=\"1\"} 1",
+		"jobloom_queue_wait_seconds_bucket{le=\"10\"} 3",
+		"jobloom_job_duration_seconds_count 3", "jobloom_job_duration_seconds_sum 6",
+		"jobloom_queue_depth 1", "jobloom_schedule_lag_seconds 10")
+	if monitorMetrics(t, monitor) != metrics || monitorMetrics(t, New().Monitor()) != initial {
+		t.Fatal("registry scope is not per Loom")
+	}
+}
+
+func TestMonitorFencingCountedOnceForOneShotAndContinuousWorkers(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		app := New()
+		monitor := app.Monitor()
+		checked(t, app.RegisterJob("lost", func(ctx context.Context, j *Job) error {
+			_, err := app.Backend().CancelJob(ctx, j.ID)
+			return err
+		}))
+		_, err := app.Enqueue(t.Context(), "lost", nil)
+		checked(t, err)
+		if background {
+			stop, done := startTest(t, app)
+			if e := receive(t, app.Observe()); e.Kind != ObservedError || e.Code != "fencing_mismatch" {
+				t.Fatal("missing fenced background rejection")
+			}
+			stop()
+			checked(t, receive(t, done))
+		} else if n, err := app.RunOnce(t.Context(), "default", 1); n != 0 || !errors.Is(err, ErrFencingMismatch) {
+			t.Fatal("stale settlement reported as success")
+		}
+		monitorMetrics(t, monitor, "jobloom_fencing_mismatch_total 1",
+			"jobloom_queue_wait_seconds_count 1", "jobloom_job_duration_seconds_count 0")
+	}
+}
+
+func recoverPair(t *testing.T, l *Loom, advance func(time.Duration)) {
+	t.Helper()
+	ctx := t.Context()
+	store := l.Backend()
+	_, err := store.Enqueue(ctx, EnqueueRequest{JobType: "PRIVATE"})
+	checked(t, err)
+	_, err = store.Claim(ctx, ClaimRequest{WorkerID: "PRIVATE", LeaseDuration: time.Second})
+	checked(t, err)
+	_, err = store.UpsertSchedule(ctx, Every("expired", time.Minute), nil)
+	checked(t, err)
+	_, err = store.ClaimScheduleRun(ctx, ScheduleClaim{ScheduleID: "expired", TriggerSource: TriggerManual, InstanceID: "PRIVATE", LeaseDuration: time.Second})
+	checked(t, err)
+	advance(time.Second)
+	stop, done := startTest(t, l)
+	eventually(t, func() bool {
+		row, err := store.GetSchedule(ctx, "expired")
+		return err == nil && row.LastStatus == ScheduleRunFailed
+	})
+	stop()
+	checked(t, receive(t, done))
+}
+
+func TestMonitorRecoveryAndDegradation(t *testing.T) {
+	store, advance := controlledStore()
+	l := New(WithBackend(store), WithRuntime(RuntimeOptions{SchedulerOnly: true}))
+	monitor := l.Monitor()
+	recoverPair(t, l, advance)
+	monitorMetrics(t, monitor, "jobloom_lease_rescued_total 2", "jobloom_queue_wait_seconds_count 0")
+	monitorMetrics(t, New(WithBackend(NewRedisMemoryFallback("PRIVATE"))).Monitor(), "jobloom_backend_degraded 1")
+}
+
+func TestMonitorDetachedPrivateFilter(t *testing.T) {
+	j := Job{Payload: json.RawMessage(`{"PRIVATE":1}`)}
+	monitor := New().Monitor()
+	if monitor.PrivatePayload(j) != nil {
+		t.Fatal("private filter must be opt-in")
+	}
+	var retained json.RawMessage
+	copy := monitor.WithPayloadRedactor(func(v json.RawMessage) (json.RawMessage, error) {
+		v[11] = '2'
+		retained = v
+		return v, nil
+	}).PrivatePayload(j)
+	retained[11] = '3'
+	if string(j.Payload) != `{"PRIVATE":1}` || string(copy) != `{"PRIVATE":2}` {
+		t.Fatal("payload aliases diagnostic input or output")
+	}
+	for _, fn := range []func(json.RawMessage) (json.RawMessage, error){
+		func(v json.RawMessage) (json.RawMessage, error) { return v, errors.New("PRIVATE") },
+		func(json.RawMessage) (json.RawMessage, error) { panic("PRIVATE") },
+		func(json.RawMessage) (json.RawMessage, error) { return json.RawMessage("PRIVATE"), nil },
+	} {
+		if monitor.WithPayloadRedactor(fn).PrivatePayload(j) != nil {
+			t.Fatal("filter did not fail closed")
+		}
+	}
+}
+
+type sampledStore struct {
+	*MemoryBackend
+	samples     atomic.Int64
+	readFailure atomic.Bool
+	degraded    atomic.Bool
+}
+
+func (s *sampledStore) ListSchedules(ctx context.Context) ([]ScheduleState, error) {
+	defer s.samples.Add(1)
+	if s.readFailure.Load() {
+		return nil, errors.New("PRIVATE database error")
+	}
+	return s.MemoryBackend.ListSchedules(ctx)
+}
+
+func (s *sampledStore) DegradedReason() string {
+	if s.degraded.Load() {
+		return "PRIVATE backend error"
+	}
+	return ""
+}

@@ -17,6 +17,7 @@ const (
 	PriorityUrgent Priority = 100
 )
 
+// JobStatus is the lifecycle state of a queue item.
 type JobStatus string
 
 const (
@@ -28,6 +29,7 @@ const (
 	JobStatusCancelled JobStatus = "cancelled"
 )
 
+// AttemptStatus describes one claim, not the lifetime of its job.
 type AttemptStatus string
 
 const (
@@ -38,6 +40,7 @@ const (
 	AttemptStatusLost      AttemptStatus = "lost"
 )
 
+// RunStatus is the lifecycle of a batch, independent of its control status.
 type RunStatus string
 
 const (
@@ -49,6 +52,7 @@ const (
 	RunStatusCancelled     RunStatus = "cancelled"
 )
 
+// RunControlStatus governs whether a batch can issue new claims.
 type RunControlStatus string
 
 const (
@@ -57,6 +61,7 @@ const (
 	RunControlCancelled RunControlStatus = "cancelled"
 )
 
+// ScheduleMode selects CAS-only or leader-guarded CAS dispatch.
 type ScheduleMode string
 
 const (
@@ -64,6 +69,7 @@ const (
 	ScheduleModeLeader ScheduleMode = "leader"
 )
 
+// TriggerSource identifies why an execution was admitted.
 type TriggerSource string
 
 const (
@@ -72,6 +78,7 @@ const (
 	TriggerEvent    TriggerSource = "event"
 )
 
+// ScheduleRunStatus is the state of one schedule execution.
 type ScheduleRunStatus string
 
 const (
@@ -81,6 +88,7 @@ const (
 	ScheduleRunSkipped   ScheduleRunStatus = "skipped"
 )
 
+// BackendMode is the currently active storage mode.
 type BackendMode string
 
 const (
@@ -91,6 +99,7 @@ const (
 	BackendModeRedisMemoryFallback BackendMode = "redis_memory_fallback"
 )
 
+// LeadershipState reports the current local scheduler role.
 type LeadershipState string
 
 const (
@@ -100,6 +109,7 @@ const (
 	LeadershipUnavailable LeadershipState = "unavailable"
 )
 
+// FallbackPolicy specifies whether new disposable work may use local memory.
 type FallbackPolicy string
 
 const (
@@ -117,7 +127,15 @@ func (e *CodedError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
 }
 
+// Stable API errors may be wrapped. Use errors.Is or IsCode rather than
+// comparing serialized error messages.
 var (
+	ErrInvalidArgument        = &CodedError{Code: "invalid_argument", Message: "invalid argument"}
+	ErrRateLimited            = &CodedError{Code: "rate_limited", Message: "rate limit exceeded"}
+	ErrOutcomeUnknown         = &CodedError{Code: "outcome_unknown", Message: "write outcome unknown"}
+	ErrUnauthorized           = &CodedError{Code: "unauthorized", Message: "authentication required"}
+	ErrForbidden              = &CodedError{Code: "forbidden", Message: "operation forbidden"}
+	ErrInternal               = &CodedError{Code: "internal_error", Message: "internal error"}
 	ErrNotFound               = &CodedError{Code: "not_found", Message: "resource not found"}
 	ErrAlreadyExists          = &CodedError{Code: "already_exists", Message: "resource already exists"}
 	ErrFencingMismatch        = &CodedError{Code: "fencing_mismatch", Message: "fencing token or active attempt mismatch"}
@@ -127,36 +145,16 @@ var (
 	ErrRegistryNotConfigured  = &CodedError{Code: "registry_not_configured", Message: "handler registry not configured"}
 )
 
+// IsCode recognizes a stable code even on a wrapped backend error.
 func IsCode(err error, code string) bool {
 	var ce *CodedError
-	if errors.As(err, &ce) {
+	if errors.As(err, &ce) && ce != nil {
 		return ce.Code == code
 	}
 	return false
 }
 
-// DatabaseNamingConfig isolates JobLoom tables inside a host application database.
-type DatabaseNamingConfig struct {
-	Schema      string `json:"schema,omitempty"`
-	TablePrefix string `json:"table_prefix"`
-}
-
-func DefaultDatabaseNaming() DatabaseNamingConfig {
-	return DatabaseNamingConfig{TablePrefix: "jobloom_"}
-}
-
-func (c DatabaseNamingConfig) Table(logical string) string {
-	prefix := c.TablePrefix
-	if prefix == "" {
-		prefix = "jobloom_"
-	}
-	base := prefix + logical
-	if c.Schema != "" {
-		return c.Schema + "." + base
-	}
-	return base
-}
-
+// Run is a batch snapshot with disjoint terminal counters.
 type Run struct {
 	ID             string           `json:"id"`
 	TaskType       string           `json:"task_type"`
@@ -166,6 +164,8 @@ type Run struct {
 	ParentRunID    string           `json:"parent_run_id,omitempty"`
 	RerunKind      string           `json:"rerun_kind,omitempty"`
 	RerunReason    string           `json:"rerun_reason,omitempty"`
+	RunningItems   int64            `json:"running_items"`
+	Metadata       json.RawMessage  `json:"metadata_json,omitempty"`
 	RunConcurrency int              `json:"run_concurrency"`
 	TotalItems     int64            `json:"total_items"`
 	CompletedItems int64            `json:"completed_items"`
@@ -177,6 +177,7 @@ type Run struct {
 	UpdatedAt      time.Time        `json:"updated_at"`
 }
 
+// Job is a private worker record; never serialize it as a public Ops view.
 type Job struct {
 	ID               string          `json:"id"`
 	RunID            string          `json:"run_id,omitempty"`
@@ -184,6 +185,9 @@ type Job struct {
 	JobType          string          `json:"job_type"`
 	ItemKey          string          `json:"item_key,omitempty"`
 	DedupKey         string          `json:"dedup_key,omitempty"`
+	SubmissionID     string          `json:"submission_id,omitempty"`
+	TraceParent      string          `json:"trace_parent,omitempty"`
+	CacheKey         string          `json:"cache_key,omitempty"`
 	Priority         Priority        `json:"priority"`
 	Status           JobStatus       `json:"status"`
 	Payload          json.RawMessage `json:"payload_json"`
@@ -191,7 +195,7 @@ type Job struct {
 	Phase            string          `json:"phase,omitempty"`
 	Attempts         int             `json:"attempts"`
 	MaxAttempts      int             `json:"max_attempts"`
-	FencingToken     int64           `json:"fencing_token"`
+	FencingToken     int64           `json:"fencing_token,string"`
 	ActiveAttemptID  string          `json:"active_attempt_id,omitempty"`
 	LockedBy         string          `json:"locked_by,omitempty"`
 	LockedUntil      *time.Time      `json:"locked_until,omitempty"`
@@ -204,11 +208,12 @@ type Job struct {
 	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
+// Attempt records one lifetime execution of a Job.
 type Attempt struct {
 	ID           string          `json:"id"`
 	JobID        string          `json:"job_id"`
-	AttemptNo    int             `json:"attempt_no"`
-	FencingToken int64           `json:"fencing_token"`
+	AttemptNo    int64           `json:"attempt_no,string"`
+	FencingToken int64           `json:"fencing_token,string"`
 	WorkerID     string          `json:"worker_id"`
 	Status       AttemptStatus   `json:"status"`
 	Phase        string          `json:"phase,omitempty"`
@@ -219,6 +224,7 @@ type Attempt struct {
 	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
 }
 
+// ScheduleDef declares one interval or cron schedule.
 type ScheduleDef struct {
 	ID              string       `json:"id"`
 	Name            string       `json:"name"`
@@ -230,10 +236,11 @@ type ScheduleDef struct {
 	AllowConcurrent bool         `json:"allow_concurrent"`
 }
 
+// Every creates an interval definition. Registration requires positive whole seconds.
 func Every(id string, d time.Duration) ScheduleDef {
-	secs := int64(d.Seconds())
-	if secs < 1 {
-		secs = 1
+	secs := int64(d / time.Second)
+	if d%time.Second != 0 {
+		secs = 0
 	}
 	return ScheduleDef{
 		ID:              id,
@@ -244,6 +251,7 @@ func Every(id string, d time.Duration) ScheduleDef {
 	}
 }
 
+// Cron creates a UTC cron definition. Override Timezone with an IANA name if needed.
 func Cron(id, expr string) ScheduleDef {
 	return ScheduleDef{
 		ID:       id,
@@ -254,14 +262,10 @@ func Cron(id, expr string) ScheduleDef {
 	}
 }
 
+// ScheduleState contains the persisted definition, cursor and last outcome.
 type ScheduleState struct {
-	ID                  string            `json:"id"`
-	Name                string            `json:"name"`
-	CronExpr            string            `json:"cron_expr,omitempty"`
-	IntervalSeconds     int64             `json:"interval_seconds,omitempty"`
-	Timezone            string            `json:"timezone"`
-	Mode                ScheduleMode      `json:"mode"`
-	AllowConcurrent     bool              `json:"allow_concurrent"`
+	ScheduleDef
+	Revision            int64             `json:"revision"`
 	Enabled             bool              `json:"enabled"`
 	Paused              bool              `json:"paused"`
 	RunningRunID        string            `json:"running_run_id,omitempty"`
@@ -275,7 +279,10 @@ type ScheduleState struct {
 	UpdatedAt           time.Time         `json:"updated_at"`
 }
 
+// ScheduleRun records one leased schedule execution.
 type ScheduleRun struct {
+	ScheduledFor  *time.Time        `json:"scheduled_for,omitempty"`
+	LockedUntil   *time.Time        `json:"locked_until,omitempty"`
 	ID            string            `json:"id"`
 	ScheduleID    string            `json:"schedule_id"`
 	TriggerSource TriggerSource     `json:"trigger_source"`
@@ -288,6 +295,7 @@ type ScheduleRun struct {
 	DurationMs    *int64            `json:"duration_ms,omitempty"`
 }
 
+// HealthSnapshot describes one instance and its storage mode.
 type HealthSnapshot struct {
 	ServiceName    string          `json:"service_name"`
 	InstanceID     string          `json:"instance_id"`
@@ -299,6 +307,7 @@ type HealthSnapshot struct {
 	Timestamp      time.Time       `json:"timestamp"`
 }
 
+// QueueStats reports retained job counts by status.
 type QueueStats struct {
 	Queue     string `json:"queue"`
 	Pending   int64  `json:"pending"`

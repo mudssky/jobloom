@@ -1,187 +1,380 @@
 package jobloom
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+// Permission identifies an independent host-authorized capability.
+type Permission string
+
+const (
+	OpsRead    Permission = "ops:read"
+	OpsControl Permission = "ops:control"
+	OpsReplay  Permission = "ops:replay"
+)
+
+// HTTPOption configures one mount independently of other handlers.
+type HTTPOption func(*ops)
+
+// WithOpsWrites explicitly enables the write routes. Without a non-nil
+// authorizer or controller this option grants no permission.
+func WithOpsWrites() HTTPOption { return func(o *ops) { o.writes = true } }
+
+// WithOpsAuthorizer requires a host decision before all resource access.
+// Return nil to grant just the requested capability, ErrUnauthorized for
+// missing credentials or any other error to deny. Cookie-based mounts must
+// enforce CSRF protection in the host as well.
+func WithOpsAuthorizer(fn func(*http.Request, Permission) error) HTTPOption {
+	return func(o *ops) { o.authorize = fn }
+}
+
+// WithPublicLabels allows the reviewed phase/error labels to appear in Ops
+// views. By default all handler-provided labels and messages are private.
+func WithPublicLabels(labels ...string) HTTPOption {
+	return func(o *ops) {
+		for _, v := range labels {
+			if len(v) <= 64 && validName(v) {
+				o.labels[v] = true
+			}
+		}
+	}
+}
+
+type ops struct {
+	reader    OpsReader
+	control   *Loom
+	health    func() HealthSnapshot
+	authorize func(*http.Request, Permission) error
+	writes    bool
+	labels    map[string]bool
+}
+
+// HTTPHandler returns a net/http handler with read-only access by default.
+// Mount with http.StripPrefix("/_jobloom", loom.HTTPHandler(...)).
+func (l *Loom) HTTPHandler(options ...HTTPOption) http.Handler {
+	return (&ops{reader: l.backend, control: l, health: l.Health}).routes(options)
+}
+
+// ReadOnlyHTTPHandler mounts an OpsReader without a worker, registry or
+// mutation capability. Even WithOpsWrites cannot enable control routes.
+func ReadOnlyHTTPHandler(reader OpsReader, health func() HealthSnapshot, options ...HTTPOption) http.Handler {
+	return (&ops{reader: reader, health: health}).routes(options)
+}
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func writeErr(w http.ResponseWriter, err error) {
-	status := http.StatusInternalServerError
-	code := "internal_error"
-	switch {
-	case IsCode(err, "not_found"):
-		status = http.StatusNotFound
-		code = "not_found"
-	case IsCode(err, "schedule_already_running"):
-		status = http.StatusConflict
-		code = "schedule_already_running"
-	case IsCode(err, "invalid_state_transition"), IsCode(err, "fencing_mismatch"):
-		status = http.StatusConflict
-		code = err.(*CodedError).Code
-	case IsCode(err, "registry_not_configured"):
-		status = http.StatusServiceUnavailable
-		code = "registry_not_configured"
-	}
-	writeJSON(w, status, CodedError{Code: code, Message: err.Error()})
+// Only public literal messages may cross the HTTP boundary. In particular,
+// never forward arbitrary text from a wrapped CodedError or backend driver.
+type problem struct {
+	status int
+	body   CodedError
 }
 
-// HTTPHandler returns a standard net/http handler implementing spec/v1/openapi.yaml.
-// Mount with http.StripPrefix("/_jobloom", loom.HTTPHandler()).
-func (l *Loom) HTTPHandler() http.Handler {
+var problems = map[string]problem{
+	ErrNotFound.Code:               {404, *ErrNotFound},
+	ErrAlreadyExists.Code:          {409, *ErrAlreadyExists},
+	ErrFencingMismatch.Code:        {409, *ErrFencingMismatch},
+	ErrScheduleAlreadyRunning.Code: {409, *ErrScheduleAlreadyRunning},
+	ErrInvalidTransition.Code:      {409, *ErrInvalidTransition},
+	ErrRateLimited.Code:            {429, *ErrRateLimited},
+	ErrBackendUnavailable.Code:     {503, *ErrBackendUnavailable},
+	ErrRegistryNotConfigured.Code:  {503, *ErrRegistryNotConfigured},
+	ErrOutcomeUnknown.Code:         {503, *ErrOutcomeUnknown},
+	ErrInternal.Code:               {500, *ErrInternal},
+	ErrInvalidArgument.Code:        {400, *ErrInvalidArgument},
+	ErrUnauthorized.Code:           {401, *ErrUnauthorized},
+	ErrForbidden.Code:              {403, *ErrForbidden},
+}
+
+func publicProblem(err error) problem {
+	var ce *CodedError
+	if errors.As(err, &ce) && ce != nil {
+		if p, ok := problems[ce.Code]; ok {
+			return p
+		}
+	}
+	return problems["internal_error"]
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	p := publicProblem(err)
+	if p.status == 401 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	writeJSON(w, p.status, p.body)
+}
+
+func (o *ops) allowed(r *http.Request, p Permission) error {
+	if p != OpsRead && (!o.writes || o.control == nil || o.authorize == nil) {
+		return ErrForbidden
+	}
+	if o.authorize != nil {
+		if err := o.authorize(r, p); err != nil {
+			if IsCode(err, ErrUnauthorized.Code) {
+				return ErrUnauthorized
+			}
+			return ErrForbidden
+		}
+	}
+	return nil
+}
+
+type action func(*http.Request) (any, error)
+
+func (o *ops) routes(options []HTTPOption) http.Handler {
+	o.labels = make(map[string]bool)
+	for _, opt := range options {
+		opt(o)
+	}
 	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, l.Health())
-	})
-
-	mux.HandleFunc("GET /api/v1/schedules", func(w http.ResponseWriter, r *http.Request) {
-		list, err := l.backend.ListSchedules(r.Context())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"schedules": list})
-	})
-
-	mux.HandleFunc("POST /api/v1/schedules/{id}/run", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.TriggerScheduleNow(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusAccepted, run)
-	})
-
-	mux.HandleFunc("POST /api/v1/schedules/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
-		s, err := l.backend.PauseSchedule(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, s)
-	})
-
-	mux.HandleFunc("POST /api/v1/schedules/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
-		s, err := l.backend.ResumeSchedule(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, s)
-	})
-
-	mux.HandleFunc("GET /api/v1/schedules/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
-		runs, err := l.backend.ListScheduleRuns(r.Context(), r.PathValue("id"), 50)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
-	})
-
-	mux.HandleFunc("GET /api/v1/runs", func(w http.ResponseWriter, r *http.Request) {
-		runs, err := l.backend.ListRuns(r.Context(), 50)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
-	})
-
-	mux.HandleFunc("POST /api/v1/runs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.backend.PauseRun(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, run)
-	})
-
-	mux.HandleFunc("POST /api/v1/runs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.backend.ResumeRun(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, run)
-	})
-
-	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.backend.CancelRun(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, run)
-	})
-
-	mux.HandleFunc("POST /api/v1/runs/{id}/rerun-failed", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.backend.RerunFailed(r.Context(), r.PathValue("id"), "api rerun-failed", time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, run)
-	})
-
-	mux.HandleFunc("POST /api/v1/runs/{id}/clone", func(w http.ResponseWriter, r *http.Request) {
-		run, err := l.backend.CloneRun(r.Context(), r.PathValue("id"), "api clone", time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, run)
-	})
-
-	mux.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		jobs, err := l.backend.ListJobs(r.Context(), JobFilter{
-			Queue:  strings.TrimSpace(q.Get("queue")),
-			Status: JobStatus(strings.TrimSpace(q.Get("status"))),
-			RunID:  strings.TrimSpace(q.Get("run_id")),
-			Limit:  50,
+	mount := func(pattern string, p Permission, status int, fn action) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if err := o.allowed(r, p); err != nil {
+				writeErr(w, err)
+				return
+			}
+			if strings.Contains(pattern, "{id}") && !validID(r.PathValue("id")) {
+				writeErr(w, ErrInvalidArgument)
+				return
+			}
+			if r.Method == http.MethodPost && pattern != "POST /api/v1/jobs/retry-batch" && r.ContentLength != 0 {
+				writeErr(w, ErrInvalidArgument)
+				return
+			}
+			v, err := fn(r)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			writeJSON(w, status, v)
 		})
-		if err != nil {
-			writeErr(w, err)
-			return
+	}
+	mount("GET /api/v1/health", OpsRead, 200, func(*http.Request) (any, error) {
+		s := o.health()
+		// Even a directly provided snapshot may include a private reason.
+		if s.BackendMode == BackendModeRedisMemoryFallback {
+			s.Degraded, s.DegradedReason = true, "local memory fallback"
+		} else if s.Degraded {
+			s.DegradedReason = "backend degraded"
+		} else {
+			s.DegradedReason = ""
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+		s.Timestamp = instant(s.Timestamp)
+		return s, nil
 	})
-
-	mux.HandleFunc("POST /api/v1/jobs/{id}/retry", func(w http.ResponseWriter, r *http.Request) {
-		job, err := l.backend.RetryDeadJob(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
+	mount("GET /api/v1/queues/stats", OpsRead, 200, func(r *http.Request) (any, error) {
+		stats, err := o.reader.QueueStats(r.Context())
+		if stats == nil {
+			stats = []QueueStats{}
 		}
-		writeJSON(w, http.StatusOK, job)
+		return map[string]any{"queues": stats}, err
 	})
-
-	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		job, err := l.backend.CancelJob(r.Context(), r.PathValue("id"), time.Now().UTC())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, job)
+	mount("GET /api/v1/schedules", OpsRead, 200, func(r *http.Request) (any, error) {
+		items, err := o.reader.ListSchedules(r.Context())
+		return map[string]any{"schedules": project(items, scheduleDTO)}, err
 	})
+	mount("GET /api/v1/schedules/{id}/runs", OpsRead, 200, o.listExecutions)
+	mount("GET /api/v1/jobs", OpsRead, 200, o.listJobs)
+	mount("GET /api/v1/jobs/{id}/attempts", OpsRead, 200, o.listAttempts)
+	mount("GET /api/v1/runs", OpsRead, 200, o.listRuns)
 
-	mux.HandleFunc("GET /api/v1/queues/stats", func(w http.ResponseWriter, r *http.Request) {
-		stats, err := l.backend.QueueStats(r.Context())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"queues": stats})
+	// Handlers stay registered even on a read-only mount so a forbidden
+	// operation returns the same JSON response regardless of resource ID.
+	mount("POST /api/v1/schedules/{id}/run", OpsControl, 202, o.runNow)
+	mount("POST /api/v1/schedules/{id}/pause", OpsControl, 200, func(r *http.Request) (any, error) {
+		s, err := o.control.backend.PauseSchedule(r.Context(), r.PathValue("id"))
+		return scheduleDTO(s), err
 	})
-
+	mount("POST /api/v1/schedules/{id}/resume", OpsControl, 200, func(r *http.Request) (any, error) {
+		s, err := o.control.backend.ResumeSchedule(r.Context(), r.PathValue("id"))
+		return scheduleDTO(s), err
+	})
+	mount("POST /api/v1/runs/{id}/pause", OpsControl, 200, func(r *http.Request) (any, error) {
+		v, err := o.control.backend.PauseRun(r.Context(), r.PathValue("id"))
+		return runDTO(v), err
+	})
+	mount("POST /api/v1/runs/{id}/resume", OpsControl, 200, func(r *http.Request) (any, error) {
+		v, err := o.control.backend.ResumeRun(r.Context(), r.PathValue("id"))
+		return runDTO(v), err
+	})
+	mount("POST /api/v1/runs/{id}/cancel", OpsControl, 200, func(r *http.Request) (any, error) {
+		v, err := o.control.backend.CancelRun(r.Context(), r.PathValue("id"))
+		return runDTO(v), err
+	})
+	mount("POST /api/v1/runs/{id}/rerun-failed", OpsReplay, 201, func(r *http.Request) (any, error) {
+		v, err := o.control.RerunFailed(r.Context(), r.PathValue("id"), "api rerun-failed")
+		return runDTO(v), err
+	})
+	mount("POST /api/v1/runs/{id}/clone", OpsReplay, 201, func(r *http.Request) (any, error) {
+		v, err := o.control.backend.CloneRun(r.Context(), r.PathValue("id"), "api clone")
+		return runDTO(v), err
+	})
+	mount("POST /api/v1/jobs/{id}/retry", OpsReplay, 200, func(r *http.Request) (any, error) {
+		j, err := o.control.backend.RetryDeadJob(r.Context(), r.PathValue("id"))
+		return o.job(j), err
+	})
+	mount("POST /api/v1/jobs/{id}/cancel", OpsControl, 200, func(r *http.Request) (any, error) {
+		j, err := o.control.backend.CancelJob(r.Context(), r.PathValue("id"))
+		return o.job(j), err
+	})
+	mount("POST /api/v1/jobs/retry-batch", OpsReplay, 200, o.retryBatch)
 	return mux
+}
+
+func (o *ops) runNow(r *http.Request) (any, error) {
+	run, err := o.control.AcceptScheduleNow(r.Context(), r.PathValue("id"))
+	return executionDTO(run), err
+}
+
+func queryPage(r *http.Request, filters ...string) (Page, url.Values, error) {
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return Page{}, nil, ErrInvalidArgument
+	}
+	allowed := map[string]bool{"limit": true, "cursor": true}
+	for _, k := range filters {
+		allowed[k] = true
+	}
+	for k, values := range v {
+		if !allowed[k] || len(values) != 1 || !validName(values[0]) {
+			return Page{}, nil, ErrInvalidArgument
+		}
+	}
+	limit := 50
+	if s := v.Get("limit"); s != "" {
+		limit, err = strconv.Atoi(s)
+		if err != nil || limit < 1 || limit > 200 || strconv.Itoa(limit) != s {
+			return Page{}, nil, ErrInvalidArgument
+		}
+	}
+	p := Page{Limit: limit + 1}
+	if cursor := v.Get("cursor"); cursor != "" {
+		if len(cursor) > 1024 {
+			return Page{}, nil, ErrInvalidArgument
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil || base64.RawURLEncoding.EncodeToString(raw) != cursor {
+			return Page{}, nil, ErrInvalidArgument
+		}
+		num, id, ok := strings.Cut(string(raw), ":")
+		ms, err := strconv.ParseInt(num, 10, 64)
+		t := time.UnixMilli(ms).UTC()
+		if !ok || !validID(id) || err != nil || strconv.FormatInt(ms, 10) != num || !ValidInstant(t) {
+			return Page{}, nil, ErrInvalidArgument
+		}
+		p.Before = &PageCursor{Time: t, ID: id}
+	}
+	return p, v, nil
+}
+
+func (o *ops) listJobs(r *http.Request) (any, error) {
+	p, q, err := queryPage(r, "queue", "status", "job_type", "run_id")
+	status := JobStatus(q.Get("status"))
+	if err != nil || status != "" && !status.Valid() {
+		return nil, ErrInvalidArgument
+	}
+	rows, err := o.reader.ListJobs(r.Context(), JobFilter{Page: p, Status: status, Queue: q.Get("queue"), JobType: q.Get("job_type"), RunID: q.Get("run_id")})
+	return pageDTO("jobs", p, rows, o.job, func(j Job) (time.Time, string) { return j.CreatedAt, j.ID }), err
+}
+
+func (o *ops) listAttempts(r *http.Request) (any, error) {
+	p, _, err := queryPage(r)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := o.reader.ListAttempts(r.Context(), r.PathValue("id"), p)
+	return pageDTO("attempts", p, rows, o.attempt, func(a Attempt) (time.Time, string) { return a.StartedAt, a.ID }), err
+}
+
+func (o *ops) listRuns(r *http.Request) (any, error) {
+	p, q, err := queryPage(r, "status")
+	status := RunStatus(q.Get("status"))
+	if err != nil || status != "" && !status.Valid() {
+		return nil, ErrInvalidArgument
+	}
+	rows, err := o.reader.ListRuns(r.Context(), RunFilter{Page: p, Status: status})
+	return pageDTO("runs", p, rows, runDTO, func(v Run) (time.Time, string) { return v.CreatedAt, v.ID }), err
+}
+
+func (o *ops) listExecutions(r *http.Request) (any, error) {
+	p, _, err := queryPage(r)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := o.reader.ListScheduleRuns(r.Context(), r.PathValue("id"), p)
+	return pageDTO("runs", p, rows, executionDTO, func(s ScheduleRun) (time.Time, string) { return s.StartedAt, s.ID }), err
+}
+
+type retryResult struct {
+	ID    string      `json:"id"`
+	OK    bool        `json:"ok"`
+	Error *CodedError `json:"error,omitempty"`
+}
+
+// Decode exactly one job_ids key. Normal struct unmarshalling accepts
+// duplicate or differently cased keys, which would obscure the selection.
+func batchIDs(r *http.Request) ([]string, error) {
+	const maxBytes = 64 << 10
+	if content := r.Header.Get("Content-Type"); content != "" {
+		if typ, _, err := mime.ParseMediaType(content); err != nil || typ != "application/json" {
+			return nil, ErrInvalidArgument
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil || len(raw) > maxBytes || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, ErrInvalidArgument
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, _ := d.Token(); tok != json.Delim('{') {
+		return nil, ErrInvalidArgument
+	}
+	if tok, _ := d.Token(); tok != "job_ids" {
+		return nil, ErrInvalidArgument
+	}
+	var ids []string
+	if err := d.Decode(&ids); err != nil || d.More() || len(ids) < 1 || len(ids) > 100 {
+		return nil, ErrInvalidArgument
+	}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if !validID(id) || len(id) > 255 || seen[id] {
+			return nil, ErrInvalidArgument
+		}
+		seen[id] = true
+	}
+	return ids, nil
+}
+
+func (o *ops) retryBatch(r *http.Request) (any, error) {
+	ids, err := batchIDs(r)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]retryResult, len(ids))
+	for i, id := range ids {
+		_, err := o.control.backend.RetryDeadJob(r.Context(), id)
+		results[i] = retryResult{ID: id, OK: err == nil}
+		if err != nil {
+			p := publicProblem(err)
+			results[i].Error = &p.body
+		}
+	}
+	return map[string]any{"results": results}, nil
 }

@@ -1,17 +1,26 @@
+// Package jobloom provides the framework-independent v1 job and schedule API.
 package jobloom
 
 import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-type JobHandler func(ctx context.Context, job *Job) error
-type ScheduleHandler func(ctx context.Context) (summary string, err error)
+// JobHandler processes a snapshot, never a mutable backend record. Set
+// job.Result to a JSON value on success. Return RetryAfter or Permanent to
+// override normal retry behavior. Honor ctx cancellation on lease loss.
+type JobHandler func(context.Context, *Job) error
 
+// ScheduleHandler returns an optional private summary.
+type ScheduleHandler func(context.Context) (summary string, err error)
+
+// Option configures a Loom instance.
 type Option func(*Loom)
 
+// WithServiceName identifies this service to Ops clients.
 func WithServiceName(name string) Option {
 	return func(l *Loom) {
 		if name != "" {
@@ -20,6 +29,7 @@ func WithServiceName(name string) Option {
 	}
 }
 
+// WithBackend embeds an existing backend. Its lifetime belongs to the caller.
 func WithBackend(b Backend) Option {
 	return func(l *Loom) {
 		if b != nil {
@@ -28,148 +38,217 @@ func WithBackend(b Backend) Option {
 	}
 }
 
-func WithMemory() Option {
-	return WithBackend(NewMemoryBackend())
-}
+// WithMemory selects a fresh local store, also the default for New.
+func WithMemory() Option { return func(l *Loom) { l.backend = NewMemoryBackend() } }
 
-// Loom is the primary Go facade unifying queue, batch runs, schedules, and Ops HTTP API.
+// Loom is the Go facade for queues, runs, schedules and the Ops API.
 type Loom struct {
-	serviceName      string
-	instanceID       string
-	backend          Backend
-	leaseDuration    time.Duration
+	serviceName string
+	instanceID  string
+	backend     Backend
+	options     RuntimeOptions
+	events      chan Observation
+	monitor     atomic.Pointer[monitorState]
+	queues      *queueRotation
+	fills       cacheFills
+
 	mu               sync.RWMutex
-	jobHandlers      map[string]JobHandler
+	leadership       LeadershipState
+	running          *runGroup
+	jobHandlers      map[string]registeredJob
 	scheduleHandlers map[string]ScheduleHandler
+	registerSchedule sync.Mutex
 }
 
+// New constructs an instance. It starts no workers or network listeners.
 func New(opts ...Option) *Loom {
-	l := &Loom{
-		serviceName:      "default",
-		instanceID:       newID("inst"),
-		backend:          NewMemoryBackend(),
-		leaseDuration:    30 * time.Second,
-		jobHandlers:      make(map[string]JobHandler),
-		scheduleHandlers: make(map[string]ScheduleHandler),
-	}
+	l := &Loom{serviceName: "default", instanceID: newID("inst"), leadership: LeadershipSingle, events: make(chan Observation, 256),
+		jobHandlers: make(map[string]registeredJob), scheduleHandlers: make(map[string]ScheduleHandler)}
 	for _, opt := range opts {
 		opt(l)
 	}
+	if l.backend == nil {
+		l.backend = NewMemoryBackend()
+	}
+	l.options = l.options.defaults()
 	return l
 }
 
-func (l *Loom) Backend() Backend {
-	return l.backend
-}
+// Backend exposes the store for advanced use and direct operations.
+func (l *Loom) Backend() Backend { return l.backend }
 
+// Health reports public state without exposing backend connection details.
 func (l *Loom) Health() HealthSnapshot {
-	reason := l.backend.DegradedReason()
-	return HealthSnapshot{
-		ServiceName:    l.serviceName,
-		InstanceID:     l.instanceID,
-		BackendMode:    l.backend.Mode(),
-		Degraded:       reason != "",
-		DegradedReason: reason,
-		Leadership:     LeadershipSingle,
-		SpecVersion:    "v1",
-		Timestamp:      time.Now().UTC(),
+	mode := l.backend.Mode()
+	degraded := mode == BackendModeRedisMemoryFallback || l.backend.DegradedReason() != ""
+	reason := ""
+	if mode == BackendModeRedisMemoryFallback {
+		reason = "local memory fallback"
+	} else if degraded {
+		reason = "backend degraded"
 	}
+	l.mu.RLock()
+	leadership := l.leadership
+	l.mu.RUnlock()
+	return HealthSnapshot{ServiceName: l.serviceName, InstanceID: l.instanceID, BackendMode: mode,
+		Degraded: degraded, DegradedReason: reason, Leadership: leadership,
+		SpecVersion: "v1", Timestamp: instant(time.Now())}
 }
 
-func (l *Loom) RegisterJob(jobType string, fn JobHandler) {
+// RegisterJob registers a unique handler. Duplicate registration returns ErrAlreadyExists.
+func (l *Loom) RegisterJob(jobType string, fn JobHandler, opts ...JobOption) error {
+	if !validName(jobType) || fn == nil {
+		return ErrInvalidArgument
+	}
+	var cfg jobOptions
+	for _, opt := range opts {
+		if opt == nil {
+			return ErrInvalidArgument
+		}
+		opt(&cfg)
+	}
+	retry, err := cfg.retry.normalized()
+	if err != nil {
+		return err
+	}
+	registered := registeredJob{handler: fn, retry: retry}
+	if cfg.cache != nil {
+		_, ordinary := l.backend.(CacheStore)
+		_, routed := l.backend.(JobCacheProvider)
+		if !ordinary && !routed || cfg.cache.TTL < time.Millisecond || cfg.cache.TTL > 2147483647*time.Second {
+			return ErrInvalidArgument
+		}
+		registered.cacheTTL = cfg.cache.TTL.Truncate(time.Millisecond)
+		registered.coalesce = cfg.coalesce
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.jobHandlers[jobType] = fn
+	if _, exists := l.jobHandlers[jobType]; exists {
+		return ErrAlreadyExists
+	}
+	if cfg.rate != nil {
+		registered.gate, err = l.sharedGate(*cfg.rate)
+		if err != nil {
+			return err
+		}
+	}
+	l.jobHandlers[jobType] = registered
+	return nil
 }
 
+// RegisterSchedule publishes a definition and binds its local callback.
+// A failed upsert must not replace an already-working handler.
 func (l *Loom) RegisterSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler) (ScheduleState, error) {
+	def, err := def.Normalize()
+	if err != nil || fn == nil {
+		return ScheduleState{}, ErrInvalidArgument
+	}
+	l.registerSchedule.Lock()
+	defer l.registerSchedule.Unlock()
+	now, err := l.backend.Now(ctx)
+	if err != nil {
+		return ScheduleState{}, err
+	}
+	next, err := def.NextAfter(now, now)
+	if err != nil {
+		return ScheduleState{}, err
+	}
+	s, err := l.backend.UpsertSchedule(ctx, def, &next)
+	if err != nil {
+		return ScheduleState{}, err
+	}
 	l.mu.Lock()
 	l.scheduleHandlers[def.ID] = fn
 	l.mu.Unlock()
-
-	now := time.Now().UTC()
-	var next *time.Time
-	if def.IntervalSeconds > 0 {
-		t := now.Add(time.Duration(def.IntervalSeconds) * time.Second)
-		next = &t
-	}
-	return l.backend.UpsertSchedule(ctx, def, next, now)
+	return s, nil
 }
 
+// EnqueueOption specifies a per-submission override.
 type EnqueueOption func(*EnqueueRequest)
 
-func WithQueue(q string) EnqueueOption       { return func(r *EnqueueRequest) { r.Queue = q } }
-func WithDedupKey(k string) EnqueueOption    { return func(r *EnqueueRequest) { r.DedupKey = k } }
-func WithPriority(p Priority) EnqueueOption  { return func(r *EnqueueRequest) { r.Priority = p } }
-func WithMaxAttempts(n int) EnqueueOption    { return func(r *EnqueueRequest) { r.MaxAttempts = n } }
-func WithRunAt(t time.Time) EnqueueOption    { return func(r *EnqueueRequest) { r.RunAt = t } }
+// WithQueue selects a named queue instead of "default".
+func WithQueue(q string) EnqueueOption { return func(r *EnqueueRequest) { r.Queue = q } }
 
+// WithDedupKey reuses an active job with this key on the same queue.
+func WithDedupKey(key string) EnqueueOption { return func(r *EnqueueRequest) { r.DedupKey = key } }
+
+// WithSubmissionID attaches a retained request receipt.
+func WithSubmissionID(id string) EnqueueOption {
+	return func(r *EnqueueRequest) { r.SubmissionID = id }
+}
+
+// WithTraceParent passes through the host's W3C traceparent.
+func WithTraceParent(parent string) EnqueueOption {
+	return func(r *EnqueueRequest) { r.TraceParent = parent }
+}
+
+// WithCacheKey specifies a versioned result-cache key.
+func WithCacheKey(key string) EnqueueOption { return func(r *EnqueueRequest) { r.CacheKey = key } }
+
+// WithDisposable allows a new unsent job on an explicitly configured local fallback.
+func WithDisposable() EnqueueOption { return func(r *EnqueueRequest) { r.Disposable = true } }
+
+// WithPriority selects the job's signed priority.
+func WithPriority(p Priority) EnqueueOption { return func(r *EnqueueRequest) { r.Priority = p } }
+
+// WithMaxAttempts overrides the retry budget, including the initial claim.
+func WithMaxAttempts(n int) EnqueueOption { return func(r *EnqueueRequest) { r.MaxAttempts = n } }
+
+// WithRunAt defers eligibility until at least the provided instant.
+func WithRunAt(t time.Time) EnqueueOption { return func(r *EnqueueRequest) { r.RunAt = t } }
+
+func (l *Loom) budget(typ string, override int) int {
+	if override != 0 {
+		return override
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if r, ok := l.jobHandlers[typ]; ok {
+		return r.retry.MaxAttempts
+	}
+	return DefaultRetryPolicy().MaxAttempts
+}
+
+// Enqueue marshals a payload and submits an independent job.
 func (l *Loom) Enqueue(ctx context.Context, jobType string, payload any, opts ...EnqueueOption) (EnqueueOutcome, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return EnqueueOutcome{}, err
+		return EnqueueOutcome{}, ErrInvalidArgument
 	}
-	req := EnqueueRequest{
-		Queue:       "default",
-		JobType:     jobType,
-		Payload:     raw,
-		Priority:    PriorityNormal,
-		MaxAttempts: 3,
-	}
+	req := EnqueueRequest{JobType: jobType, Payload: raw}
 	for _, opt := range opts {
 		opt(&req)
+	}
+	req.MaxAttempts = l.budget(req.JobType, req.MaxAttempts)
+	req, err = req.Normalize()
+	if err != nil {
+		return EnqueueOutcome{}, err
 	}
 	return l.backend.Enqueue(ctx, req)
 }
 
-// RunOnce claims and executes up to limit jobs on queue (deterministic worker step).
-func (l *Loom) RunOnce(ctx context.Context, queue string, limit int) (int, error) {
-	claimed, err := l.backend.Claim(ctx, ClaimRequest{
-		Queue:         queue,
-		WorkerID:      l.instanceID,
-		Limit:         limit,
-		LeaseDuration: l.leaseDuration,
-		Now:           time.Now().UTC(),
-	})
-	if err != nil {
-		return 0, err
-	}
-	for _, c := range claimed {
-		l.mu.RLock()
-		fn := l.jobHandlers[c.Job.JobType]
-		l.mu.RUnlock()
-
-		now := time.Now().UTC()
-		if fn == nil {
-			_, _ = l.backend.FailOrRetry(ctx, c.Job.ID, c.Attempt.ID, c.Job.FencingToken, "registry_not_configured", "no handler registered", nil, now)
-			continue
-		}
-		jobCopy := c.Job
-		if err := fn(ctx, &jobCopy); err != nil {
-			retryAt := time.Now().UTC().Add(time.Second)
-			_, _ = l.backend.FailOrRetry(ctx, c.Job.ID, c.Attempt.ID, c.Job.FencingToken, "handler_error", err.Error(), &retryAt, time.Now().UTC())
-			continue
-		}
-		_, _ = l.backend.Complete(ctx, c.Job.ID, c.Attempt.ID, c.Job.FencingToken, nil, time.Now().UTC())
-	}
-	return len(claimed), nil
+// SubmitRun atomically creates a nonempty batch.
+func (l *Loom) SubmitRun(ctx context.Context, req SubmitRunRequest) (Run, error) {
+	req.MaxAttempts = l.budget(req.TaskType, req.MaxAttempts)
+	return l.backend.SubmitRun(ctx, req)
 }
 
-// TriggerScheduleNow executes a registered schedule immediately with re-entrancy protection.
-func (l *Loom) TriggerScheduleNow(ctx context.Context, scheduleID string) (ScheduleRun, error) {
-	l.mu.RLock()
-	fn := l.scheduleHandlers[scheduleID]
-	l.mu.RUnlock()
-	if fn == nil {
-		return ScheduleRun{}, ErrRegistryNotConfigured
+// RerunFailed creates a child Run containing only dead inputs.
+func (l *Loom) RerunFailed(ctx context.Context, sourceRunID, reason string) (Run, error) {
+	return l.backend.RerunFailed(ctx, sourceRunID, reason)
+}
+
+// EnqueueBatch atomically submits independent jobs, rejecting all duplicate
+// active keys and receipts. It never emulates a transaction with single writes.
+func (l *Loom) EnqueueBatch(ctx context.Context, items []EnqueueRequest) ([]Job, error) {
+	store, ok := l.backend.(BatchEnqueuer)
+	if !ok {
+		return nil, ErrBackendUnavailable
 	}
-	run, err := l.backend.ClaimScheduleRun(ctx, scheduleID, TriggerManual, l.instanceID, nil, time.Now().UTC())
-	if err != nil {
-		return ScheduleRun{}, err
+	prepared := make([]EnqueueRequest, len(items))
+	for i, item := range items {
+		item.MaxAttempts = l.budget(item.JobType, item.MaxAttempts)
+		prepared[i] = item
 	}
-	summary, runErr := fn(ctx)
-	if runErr != nil {
-		return l.backend.FinishScheduleRun(ctx, scheduleID, run.ID, ScheduleRunFailed, "", runErr.Error(), time.Now().UTC())
-	}
-	return l.backend.FinishScheduleRun(ctx, scheduleID, run.ID, ScheduleRunCompleted, summary, "", time.Now().UTC())
+	return store.EnqueueBatch(ctx, prepared)
 }

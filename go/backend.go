@@ -6,97 +6,238 @@ import (
 	"time"
 )
 
+// EnqueueRequest describes a standalone job. SubmissionID is a retained request
+// receipt; DedupKey only protects active work. Only an explicitly Disposable
+// admission may be considered for opt-in Redis fallback before any send.
 type EnqueueRequest struct {
-	Queue       string
-	JobType     string
-	Payload     json.RawMessage
-	RunID       string
-	ItemKey     string
-	DedupKey    string
-	Priority    Priority
-	MaxAttempts int
-	RunAt       time.Time
+	Queue        string
+	JobType      string
+	Payload      json.RawMessage
+	ItemKey      string
+	DedupKey     string
+	SubmissionID string
+	TraceParent  string
+	CacheKey     string
+	Disposable   bool
+	Priority     Priority
+	MaxAttempts  int
+	RunAt        time.Time
 }
 
+// EnqueueOutcome describes a fresh admission or reuse of an existing job.
 type EnqueueOutcome struct {
 	Job            Job  `json:"job"`
 	Deduplicated   bool `json:"deduplicated"`
 	PriorityBumped bool `json:"priority_bumped"`
 }
 
+// ClaimRequest reserves up to Limit jobs. A nil AcceptedJobTypes explicitly
+// allows any type at the low-level API; an empty non-nil slice accepts none.
 type ClaimRequest struct {
-	Queue         string
-	WorkerID      string
-	Limit         int
-	LeaseDuration time.Duration
-	Now           time.Time
+	Queue            string
+	WorkerID         string
+	Limit            int
+	LeaseDuration    time.Duration
+	AcceptedJobTypes []string
 }
 
+// ClaimedJob holds the original identity for all fenced worker writes.
 type ClaimedJob struct {
 	Job     Job
 	Attempt Attempt
 }
 
-type JobFilter struct {
-	Queue  string
-	Status JobStatus
-	RunID  string
+// PageCursor is an exclusive (millisecond timestamp, bytewise ID) boundary.
+type PageCursor struct {
+	Time time.Time
+	ID   string
+}
+
+// Page selects a descending slice of rows, not a numeric offset.
+type Page struct {
 	Limit  int
+	Before *PageCursor
 }
 
+// JobFilter combines exact predicates before applying the page boundary.
+type JobFilter struct {
+	Queue   string
+	JobType string
+	Status  JobStatus
+	RunID   string
+	Page
+}
+
+// RunFilter selects a page of batches by lifecycle status.
+type RunFilter struct {
+	Status RunStatus
+	Page
+}
+
+// SubmitRunItem is one independent input in an atomic batch.
 type SubmitRunItem struct {
-	ItemKey  string
-	DedupKey string
-	Payload  json.RawMessage
-	Priority Priority
+	ItemKey     string
+	DedupKey    string
+	Payload     json.RawMessage
+	Priority    Priority
+	TraceParent string
+	CacheKey    string
 }
 
+// SubmitRunRequest describes a nonempty batch with a single queue and type.
 type SubmitRunRequest struct {
 	TaskType       string
 	Queue          string
 	RunConcurrency int
 	MaxAttempts    int
 	Items          []SubmitRunItem
+	Metadata       json.RawMessage
 }
 
-// Backend is the unified storage & dispatch interface for Memory, SQLite, PostgreSQL, and Redis.
-type Backend interface {
+// ScheduleClaim consumes an observed tick, or admits a manual/event execution.
+// Only automatic dispatch may advance the cursor. Both observed values and
+// the leader proof (where applicable) are checked inside the same operation.
+type ScheduleClaim struct {
+	ScheduleID       string
+	TriggerSource    TriggerSource
+	InstanceID       string
+	LeaseDuration    time.Duration
+	ExpectedRevision int64
+	ScheduledFor     *time.Time
+	NextRunAt        *time.Time
+	Leader           *LeaderGuard
+}
+
+// ScheduleOwner fences the execution separately from its parent definition.
+type ScheduleOwner struct {
+	ScheduleID string
+	RunID      string
+	InstanceID string
+}
+
+// Owner returns the exact execution tuple to retain for heartbeat and finish.
+func (r ScheduleRun) Owner() ScheduleOwner {
+	return ScheduleOwner{ScheduleID: r.ScheduleID, RunID: r.ID, InstanceID: r.InstanceID}
+}
+
+// BackendInfo exposes the store's mode and authoritative clock. The clock
+// helps plan ticks; it does not authorize a write or replace an in-lock check.
+type BackendInfo interface {
 	Mode() BackendMode
 	DegradedReason() string
-
-	Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueOutcome, error)
-	Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJob, error)
-	Heartbeat(ctx context.Context, jobID, attemptID string, fencingToken int64, lease time.Duration, phase string, now time.Time) error
-	Complete(ctx context.Context, jobID, attemptID string, fencingToken int64, result json.RawMessage, now time.Time) (Job, error)
-	FailOrRetry(ctx context.Context, jobID, attemptID string, fencingToken int64, errCode, errMsg string, retryAt *time.Time, now time.Time) (Job, error)
-	RescueExpiredLeases(ctx context.Context, now time.Time) ([]string, error)
-	RetryDeadJob(ctx context.Context, jobID string, now time.Time) (Job, error)
-	CancelJob(ctx context.Context, jobID string, now time.Time) (Job, error)
-	GetJob(ctx context.Context, jobID string) (Job, error)
-	ListJobs(ctx context.Context, filter JobFilter) ([]Job, error)
-	QueueStats(ctx context.Context) ([]QueueStats, error)
-
-	SubmitRun(ctx context.Context, req SubmitRunRequest, now time.Time) (Run, error)
-	GetRun(ctx context.Context, runID string) (Run, error)
-	ListRuns(ctx context.Context, limit int) ([]Run, error)
-	PauseRun(ctx context.Context, runID string, now time.Time) (Run, error)
-	ResumeRun(ctx context.Context, runID string, now time.Time) (Run, error)
-	CancelRun(ctx context.Context, runID string, now time.Time) (Run, error)
-	RerunFailed(ctx context.Context, sourceRunID, reason string, now time.Time) (Run, error)
-	CloneRun(ctx context.Context, sourceRunID, reason string, now time.Time) (Run, error)
-
-	UpsertSchedule(ctx context.Context, def ScheduleDef, initialNext *time.Time, now time.Time) (ScheduleState, error)
-	ListSchedules(ctx context.Context) ([]ScheduleState, error)
-	PauseSchedule(ctx context.Context, scheduleID string, now time.Time) (ScheduleState, error)
-	ResumeSchedule(ctx context.Context, scheduleID string, now time.Time) (ScheduleState, error)
-	ClaimScheduleRun(ctx context.Context, scheduleID string, trigger TriggerSource, instanceID string, nextRunAt *time.Time, now time.Time) (ScheduleRun, error)
-	FinishScheduleRun(ctx context.Context, scheduleID, runID string, status ScheduleRunStatus, summary, errMsg string, now time.Time) (ScheduleRun, error)
-	ListScheduleRuns(ctx context.Context, scheduleID string, limit int) ([]ScheduleRun, error)
+	Now(context.Context) (time.Time, error)
 }
 
-// LeaderLock supports ScheduleModeLeader (compatible with PostgreSQL advisory lock / lease table).
+// OpsReader is sufficient to inspect a store without a handler registry.
+type OpsReader interface {
+	GetJob(ctx context.Context, jobID string) (Job, error)
+	ListJobs(ctx context.Context, filter JobFilter) ([]Job, error)
+	ListAttempts(ctx context.Context, jobID string, page Page) ([]Attempt, error)
+	QueueStats(ctx context.Context) ([]QueueStats, error)
+	GetRun(ctx context.Context, runID string) (Run, error)
+	ListRuns(ctx context.Context, filter RunFilter) ([]Run, error)
+	GetSchedule(ctx context.Context, scheduleID string) (ScheduleState, error)
+	ListSchedules(ctx context.Context) ([]ScheduleState, error)
+	ListScheduleRuns(ctx context.Context, scheduleID string, page Page) ([]ScheduleRun, error)
+}
+
+// QueueStore transitions a job, attempt, dedup key and any Run slot atomically.
+type QueueStore interface {
+	Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueOutcome, error)
+	Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJob, error)
+	Heartbeat(ctx context.Context, jobID, attemptID string, fencingToken int64, lease time.Duration, phase string) error
+	Complete(ctx context.Context, jobID, attemptID string, fencingToken int64, result json.RawMessage) (Job, error)
+	FailOrRetry(ctx context.Context, jobID, attemptID string, fencingToken int64, errCode, errMsg string, retryAt *time.Time) (Job, error)
+	RescueExpiredLeases(ctx context.Context) ([]string, error)
+	RetryDeadJob(ctx context.Context, jobID string) (Job, error)
+	CancelJob(ctx context.Context, jobID string) (Job, error)
+}
+
+// RunStore owns atomic batch admission, controls and child creation.
+type RunStore interface {
+	SubmitRun(ctx context.Context, req SubmitRunRequest) (Run, error)
+	PauseRun(ctx context.Context, runID string) (Run, error)
+	ResumeRun(ctx context.Context, runID string) (Run, error)
+	CancelRun(ctx context.Context, runID string) (Run, error)
+	RerunFailed(ctx context.Context, sourceRunID, reason string) (Run, error)
+	CloneRun(ctx context.Context, sourceRunID, reason string) (Run, error)
+}
+
+// ScheduleStore admits, renews and finalizes leased schedule executions.
+type ScheduleStore interface {
+	UpsertSchedule(ctx context.Context, def ScheduleDef, initialNext *time.Time) (ScheduleState, error)
+	PauseSchedule(ctx context.Context, scheduleID string) (ScheduleState, error)
+	ResumeSchedule(ctx context.Context, scheduleID string) (ScheduleState, error)
+	ClaimScheduleRun(ctx context.Context, req ScheduleClaim) (ScheduleRun, error)
+	HeartbeatScheduleRun(ctx context.Context, owner ScheduleOwner, lease time.Duration) error
+	FinishScheduleRun(ctx context.Context, owner ScheduleOwner, status ScheduleRunStatus, summary, errMsg string) (ScheduleRun, error)
+	RescueScheduleLeases(ctx context.Context) ([]string, error)
+}
+
+// Backend combines the required v1 capabilities. Optional features must not
+// be emulated by splitting a single atomic operation across stores.
+type Backend interface {
+	BackendInfo
+	OpsReader
+	QueueStore
+	RunStore
+	ScheduleStore
+}
+
+// BatchEnqueuer admits standalone jobs in one atomic operation. It rejects
+// duplicate active keys or receipts rather than reusing work.
+type BatchEnqueuer interface {
+	EnqueueBatch(ctx context.Context, items []EnqueueRequest) ([]Job, error)
+}
+
+// CacheStore provides optional versioned result caching; nil means a miss.
+type CacheStore interface {
+	CacheGet(ctx context.Context, key string) (json.RawMessage, error)
+	CacheSet(ctx context.Context, key string, value json.RawMessage, expiresAt *time.Time) error
+}
+
+// LeaderGuard proves an acquisition, not simply a holder name. Each new
+// acquisition receives a higher generation. LostSignal is process-local.
+type LeaderGuard struct {
+	LockName   string          `json:"lock_name"`
+	HolderID   string          `json:"holder_id"`
+	Generation int64           `json:"generation,string"`
+	ExpiresAt  time.Time       `json:"expires_at"`
+	LostSignal <-chan struct{} `json:"-"`
+}
+
+// Lost signals detected loss of this acquisition. It is a cancellation hint;
+// the authority must still check the generation at dispatch.
+func (g LeaderGuard) Lost() <-chan struct{} { return g.LostSignal }
+
+// LeaderLock returns nil guards on contention/loss, never on success.
 type LeaderLock interface {
-	TryAcquire(ctx context.Context, lockName, holderID string, ttl time.Duration) (bool, error)
-	Renew(ctx context.Context, lockName, holderID string, ttl time.Duration) (bool, error)
-	Release(ctx context.Context, lockName, holderID string) error
+	TryAcquire(ctx context.Context, lockName, holderID string, ttl time.Duration) (*LeaderGuard, error)
+	Renew(ctx context.Context, guard LeaderGuard, ttl time.Duration) (*LeaderGuard, error)
+	Release(ctx context.Context, guard LeaderGuard) (bool, error)
+}
+
+// JobClock keeps retry deadlines anchored to the original admission
+// authority, including local jobs draining after Redis has recovered.
+type JobClock interface {
+	JobNow(ctx context.Context, jobID string) (time.Time, error)
+}
+
+// JobCacheProvider pins cache access by origin. Returning nil opts out of
+// shared cache reads and writes for this job (for example, local fallback).
+type JobCacheProvider interface {
+	JobCache(jobID string) CacheStore
+}
+
+// WakeupSource is an optional lossy notification hint, not a work queue.
+// Workers also poll on a bounded interval even when notifications stop.
+type WakeupSource interface {
+	Wakeups() <-chan struct{}
+}
+
+// ScheduleAuthority distinguishes reachability of the original scheduling
+// authority from degraded health while disconnected local jobs drain. A true
+// signal never substitutes for an atomic ownership check at the authority.
+type ScheduleAuthority interface {
+	ScheduleAvailable() bool
 }
