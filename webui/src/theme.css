@@ -1,0 +1,113 @@
+:root {
+  color-scheme: light;
+  --host-edge:#dde4e8;
+  --chrome:var(--surface);
+  --tab-ink:var(--text);
+  --mark:var(--accent);
+  --nav-ink:#4a5861;
+  --hover:#eef2f4;
+  --focus-ring:#acd9e1;
+  --selected:#edf6f8;
+  --counter:#96252b;
+  --counter-bg:#f9e5e5;
+  --switch-track:#eef1f3;
+  --switch-on:var(--surface);
+  --alert-bg:#fff8e9;
+  --alert-edge:#f0e0bb;
+}
+:root[data-tone="dark"] {
+  color-scheme:dark;
+  --ground:#191a1b;
+  --surface:#191a1b;
+  --chrome:#191a1b;
+  --host-edge:#303133;
+  --tab-ink:#fafafa;
+  --raised:#262729;
+  --active:#303235;
+  --border:#343638;
+  --rule:#292b2d;
+  --control:#505256;
+  --text:#f3f4f4;
+  --nav-ink:#c1c5c8;
+  --muted:#b2b7bb;
+  --faint:#a3a9ad;
+  --accent:#69c2cf;
+  --positive:#67cf9e;
+  --negative:#ff8686;
+  --warning:#f3bd70;
+  --primary:#eceeee;
+  --hover:#26282a;
+  --focus-ring:#325c63;
+  --selected:#1f3337;
+  --counter:#ff9a99;
+  --counter-bg:#402426;
+  --switch-track:#111213;
+  --switch-on:#303235;
+  --alert-bg:#30261a;
+  --alert-edge:#53402a;
+}
+
+:root button:disabled,:root input:disabled { opacity:1 }
+:root .btn:disabled { border-color:var(--border); color:var(--muted); background:var(--raised) }
+:root .dead-count { background:var(--counter-bg); color:var(--counter) }
+:root .warning { color:var(--warning); border-color:var(--alert-edge); background:var(--alert-bg) }
+:root .data-row.selected { background:var(--selected) }
+:root .local-search:focus-within { outline-color:var(--focus-ring) }
+
+/* Night surfaces use the same semantic tokens throughout, including native
+   form controls, dialog top layers, SVG marks, toasts and disabled actions. */
+[data-tone="dark"] {
+  --panel:#121314;
+  --critical-bg:#3c2224;
+  --safe-bg:#163128;
+  --info-bg:#193339;
+  --badge-neutral:#292b2d;
+}
+[data-tone="dark"] .sheet { border-color:var(--border) }
+[data-tone="dark"][data-layout="standalone"] .sheet { background:var(--panel) }
+[data-tone="dark"] :is(.metrics,.panel,.listing) { background:var(--panel); border-color:var(--border) }
+[data-tone="dark"] :is(.metrics button,.health-row,.spot-row,.tick,.lane[data-row],.data-row[data-open]):hover { background:var(--hover) }
+[data-tone="dark"] .data-row[data-open].selected:hover { background:var(--selected) }
+[data-tone="dark"] .pill.neutral { background:var(--badge-neutral); color:var(--muted) }
+[data-tone="dark"] .pill.action { background:var(--info-bg); color:var(--accent) }
+[data-tone="dark"] .pill.warn { background:var(--alert-bg); color:var(--warning) }
+[data-tone="dark"] .pill.good,[data-tone="dark"] .inline-ok { background:var(--safe-bg); color:var(--positive) }
+[data-tone="dark"] .pill.bad,[data-tone="dark"] .inline-error { color:var(--negative); background:var(--critical-bg) }
+[data-tone="dark"] .dot.neutral { color:var(--faint) }
+[data-tone="dark"] .dot.warn { color:var(--warning) }
+[data-tone="dark"] .dot.good { color:var(--positive) }
+[data-tone="dark"] .dot.bad { color:var(--negative) }
+[data-tone="dark"] .zero { fill:#3b4e51 }
+[data-tone="dark"] .break { fill:var(--negative) }
+[data-tone="dark"] .hit:hover { fill:rgba(225,250,252,.15) }
+[data-tone="dark"] .bar { background:#383b3d }
+[data-tone="dark"] .bar .part-cancel { background:var(--faint) }
+[data-tone="dark"] .bar .part-bad,[data-tone="dark"] .legend i+i { background:var(--negative) }
+[data-tone="dark"] .service-meta span,[data-tone="dark"] .rule { border-color:var(--border) }
+[data-tone="dark"] .nav-content { color:var(--nav-ink) }
+[data-tone="dark"] .nav-item:hover { color:var(--text); background:var(--hover) }
+[data-tone="dark"] :is(.nav-item)[aria-current] { background:none; color:var(--text) }
+[data-tone="dark"] :is(.nav-item)[aria-current] svg { color:var(--mark) }
+[data-tone="dark"]:not([data-layout="standalone"]) .rail .nav-item[aria-current]::after { height:1px; background:var(--mark) }
+[data-tone="dark"] :is(.btn,.select select,.local-search,.mode-button,.global-search) {
+  background:var(--surface); border-color:var(--control);
+}
+[data-tone="dark"] .select.small select,[data-tone="dark"] .global-search { border-color:var(--border) }
+[data-tone="dark"] :is(.global-search,.mode-button,.select select,.btn:not(:disabled)):hover {
+  border-color:var(--faint); background:var(--raised);
+}
+[data-tone="dark"] .btn.ghost { background:transparent; border-color:transparent }
+[data-tone="dark"] .btn.primary:not(:disabled) { background:var(--primary); color:var(--panel); border-color:var(--primary) }
+[data-tone="dark"] .btn.primary:not(:disabled):hover { background:#fff }
+[data-tone="dark"] .btn.danger-outline:not(:disabled) { color:var(--negative); border-color:#8e4c4f }
+[data-tone="dark"] .btn.danger:not(:disabled) { color:#fff; background:#ad272e; border-color:#ad272e }
+[data-tone="dark"] .btn.danger:not(:disabled):hover { background:#992128 }
+[data-tone="dark"] .btn:disabled { color:var(--muted); background:var(--raised); border-color:var(--border) }
+[data-tone="dark"] .access-note { color:var(--muted); background:var(--raised); border-color:var(--border) }
+[data-tone="dark"] dialog { color:var(--text); background:var(--surface) }
+[data-tone="dark"] dialog::backdrop { background:rgba(0,0,0,.55) }
+[data-tone="dark"] .dialog-body p:not(.soft,.inline-error) { color:#d4d6d8 }
+[data-tone="dark"] :is(.related,.receipt,.choice-list button,.search-row):hover { background:var(--active) }
+[data-tone="dark"] .history-item:not(:last-child) { border-color:var(--control) }
+[data-tone="dark"] .history-item::before { border-color:var(--faint); background:var(--surface) }
+[data-tone="dark"] :is(#notice,#tip) { color:var(--panel); background:var(--primary) }

@@ -1,0 +1,23 @@
+@import "tailwindcss" source(none);
+@import "./base.css";
+@import "./theme.css";
+@import "./console.css";
+
+@source "./**/*.tsx";
+@custom-variant dark (&:is([data-tone=dark] *));
+@theme inline {
+  --font-sans:var(--font);
+  --color-background:var(--surface);
+  --color-foreground:var(--text);
+  --color-muted:var(--raised);
+  --color-muted-foreground:var(--muted);
+  --color-primary:var(--primary);
+  --color-primary-foreground:var(--surface);
+  --color-accent:var(--active);
+  --color-link:var(--accent);
+  --color-destructive:var(--negative);
+  --color-input:var(--control);
+  --color-ring:var(--focus-ring);
+  --color-border:var(--border);
+  --radius-control:6px;
+}

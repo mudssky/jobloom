@@ -1,0 +1,101 @@
+import type {
+  AttemptView,
+  HealthSnapshot,
+  JobView,
+  QueueStatsView,
+  RunView,
+  ScheduleRunView,
+  ScheduleView,
+} from 'jobloom'
+
+export const stamp = '2026-03-04T05:06:07.000Z'
+export const health: HealthSnapshot = {
+  service_name: 'Reader',
+  instance_id: 'reader-01',
+  backend_mode: 'sqlite',
+  degraded: false,
+  spec_version: 'v1',
+  leadership: 'single',
+  timestamp: stamp,
+}
+export const schedule: ScheduleView = {
+  id: 'hourly',
+  name: 'Hourly',
+  interval_seconds: 3600,
+  enabled: true,
+  paused: false,
+  timezone: 'UTC',
+  mode: 'cas',
+  allow_concurrent: false,
+  next_run_at: stamp,
+  consecutive_failures: 0,
+}
+export const event: ScheduleRunView = {
+  id: 'fire',
+  schedule_id: schedule.id,
+  trigger_source: 'manual',
+  instance_id: 'reader-01',
+  status: 'running',
+  started_at: stamp,
+}
+export const job: JobView = {
+  id: 'id-1',
+  queue: 'normal',
+  job_type: 'fetch',
+  priority: 0,
+  status: 'dead',
+  attempts: 3,
+  max_attempts: 3,
+  fencing_token: '9007199254740993',
+  created_at: stamp,
+  run_at: stamp,
+  finished_at: stamp,
+}
+export const attempt: AttemptView = {
+  id: 'attempt',
+  job_id: job.id,
+  attempt_no: '9007199254740993',
+  fencing_token: job.fencing_token,
+  status: 'failed',
+  started_at: stamp,
+  finished_at: stamp,
+}
+export const run: RunView = {
+  id: 'batch',
+  task_type: 'collect',
+  queue: 'normal',
+  status: 'running',
+  control_status: 'active',
+  run_concurrency: 2,
+  total_items: 10,
+  completed_items: 2,
+  failed_items: 1,
+  cancelled_items: 1,
+  running_items: 1,
+  created_at: stamp,
+  started_at: stamp,
+}
+export const queue: QueueStatsView = {
+  queue: 'normal',
+  pending: 5,
+  running: 1,
+  retry_wait: 2,
+  dead: 2,
+  cancelled: 0,
+  completed: 8,
+}
+
+export function json(value: unknown, status = 200) {
+  return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+}
+export const single = {
+  source: 'single',
+  layout: 'embed',
+  permissions: ['ops:read', 'ops:control', 'ops:replay'],
+}
+export const gateway = { source: 'gateway', layout: 'standalone' }
+export const services = ['east', 'west'].map((id) => ({
+  id,
+  base_path: `/services/${id}`,
+  permissions: single.permissions,
+}))

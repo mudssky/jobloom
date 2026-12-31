@@ -1,0 +1,4 @@
+minimumReleaseAgeStrict: true
+# The app consumes the router as a library, not as an installer of agent skills.
+allowBuilds:
+  '@tanstack/react-router': false
