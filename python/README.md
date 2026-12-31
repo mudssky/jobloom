@@ -1,0 +1,319 @@
+# JobLoom for Python
+
+Python 3.10+ development checkout. The core has no mandatory dependencies:
+it includes a volatile Memory store, async workers, batch Runs, schedules,
+and a framework-independent ASGI 3.0 Ops mount. Importing the package or
+constructing a mount does not open a listener or run a worker.
+
+From the `python/` directory install locally with `python -m pip install .`.
+Install the `progress` extra for Rich terminal rendering, and `tzdata` on
+systems without an IANA time-zone database. Install the `sqlite`, `postgres` or
+`redis` extra only when selecting that backend.
+
+## Run a single pass
+
+```python
+import asyncio
+
+from jobloom import JobLoom, RetryPolicy
+
+app = JobLoom()
+
+
+@app.task("catalog.refresh", retry=RetryPolicy(max_attempts=3))
+async def refresh(job):
+    # Use a stable business key for idempotent external effects.
+    return {"refreshed": job.payload_json["item"]}
+
+
+async def main():
+    admission = await app.enqueue("catalog.refresh", {"item": 42})
+    assert await app.run_once(limit=1) == 1
+    row = await app.backend.get_job(admission.job.id)
+    print(row.status, row.result_json)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+`register_job(name, handler, retry=..., limit=..., cache=...)` is equivalent
+to the decorator. A handler receives a detached `Job`; return a JSON value
+or `ExecutionResult.completed(...)`. Use `ExecutionResult.retry(message,
+retry_after_ms=...)` to override policy delay and jitter, or
+`ExecutionResult.failed(message)` for a permanent failure. An uncaught
+exception consumes the retry budget. Never include secrets in error text.
+
+- `run_once` counts acknowledged transitions, including retries. A failed
+  acknowledgement raises rather than rerunning the handler. Check
+  `JobLoomError.code`; reconcile `outcome_unknown` with the original store.
+- `dedup_key` applies to active jobs; `submission_id` is a retained receipt.
+  A receipt is not an exactly-once guarantee for external effects. Use
+  `enqueue_batch([EnqueueRequest(...), ...])` for strict atomic admission.
+  For shared controls and a batch concurrency limit, use
+  `submit_run("catalog.refresh", [RunItem(payload_json={"item": 42})])`.
+- A `RateLimitPolicy` is shared by resource name within one app, not the
+  cluster. A `CachePolicy(enabled=True, ttl_seconds=60)` needs an explicit,
+  versioned `cache_key` on the job. Publication follows a fenced completion.
+  Add `coalesce=True` to serialize fills for the same key and cache authority
+  in this runtime. Waiters keep independent lease heartbeats and check the
+  cache after acquiring the key. A failed fill does not become their result.
+
+## Durable SQL stores
+
+Select a native async driver explicitly. No driver is imported by the package
+root. The following example initializes a new single-host SQLite file:
+
+```python
+import asyncio
+
+from jobloom import DatabaseNamingConfig, JobLoom
+from jobloom.sqlite import SQLiteBackend
+
+
+async def main():
+    names = DatabaseNamingConfig(table_prefix="catalog_")
+    async with await SQLiteBackend.open("queue.db", naming=names, auto_migrate=True) as store:
+        app = JobLoom(store)
+        await app.enqueue("catalog.refresh", {"item": 42}, submission_id="change:42:v1")
+        print(await store.queue_stats())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- For PostgreSQL use `from jobloom.postgres import PostgresBackend`, then
+  `await PostgresBackend.open(dsn, naming=names)`. Pass a validated
+  `schema` in `DatabaseNamingConfig` for namespace isolation. The bounded
+  query pool defaults to four connections. Each active leader term has
+  its own monitored connection; dispatch also checks the persisted
+  generation in the same transaction as the occurrence CAS. Workers poll.
+- `auto_migrate` is off by default. Enable it for controlled initialization
+  or use the Go CLI's `db upgrade`. Both SDKs check the same revision and
+  checksum. `SQLiteBackend.upgrade_sql(naming=names)` and its PostgreSQL
+  equivalent emit SQL for **empty** namespaces only. A viewer can use
+  `read_only=True`; provision a least-privilege database role as well.
+- For atomic business writes call
+  `await store.enqueue_in_tx(connection, EnqueueRequest("catalog.refresh", payload))`
+  inside the host's existing transaction on the same database. Supply the
+  native aiosqlite or psycopg async **connection**, not a cursor. The
+  caller alone commits, rolls back or retries it. Ambiguous commit errors
+  require reconciliation at that database, never a second admission elsewhere.
+- SQLite 3.37+ uses one serialized connection per backend, foreign keys,
+  a bounded busy timeout and WAL on managed files. For a host-owned journal
+  choose `preserve_journal_mode=True`. Restart the entire transaction on
+  `jobloom.sqlite.SQLiteBusyError`. Python 3.11+ reports extended
+  `sqlite_code` (517 for BUSY_SNAPSHOT); 3.10 can report only the base
+  BUSY code 5 and conservatively requires the same restart.
+
+Use `python -m pytest` with the `dev` extra for Memory and SQLite. PostgreSQL
+tests also need the `postgres` extra, `JOBLOOM_TEST_EPHEMERAL=1` and
+`JOBLOOM_TEST_PG_DSN` pointing at a disposable server. Each creates and
+removes its own temporary schema. Never target a production database.
+
+## Standalone Redis
+
+Use Redis 7+ (not Cluster), a dedicated namespace and a no-eviction policy.
+Inject credentials through the environment, not source code or logs. The URL
+accepts `redis://` or `rediss://` with an optional database path. TLS verifies
+the server certificate and hostname. URL query overrides are rejected.
+
+```python
+import asyncio
+import os
+
+from jobloom import JobLoom
+from jobloom.redis import RedisBackend
+
+
+async def main():
+    url = os.environ["JOBLOOM_REDIS_URL"]
+    async with await RedisBackend.open(url, key_prefix="catalog") as store:
+        app = JobLoom(store)
+        await app.enqueue("catalog.refresh", {"item": 42}, submission_id="change:42:v1")
+        print(await store.queue_stats())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- `open` verifies the v1 layout with the packaged Lua dispatcher. The first
+  write initializes an empty namespace. A viewer can pass `read_only=True`
+  to use only `EVAL_RO`, without a background monitor. Writers periodically
+  probe Redis; drain `app` before closing its store. The default pool cap
+  is eight connections per instance. Each atomic batch or Run is limited
+  to 1,024 inputs and the encoded request to 8 MiB.
+- Fail closed by default. A lost write reply raises `outcome_unknown`:
+  reconcile with the original Redis authority using the same submission
+  receipt, not an automatic retry. Caller cancellation is not proof of rollback.
+- For lossy work only, pass `fallback=FallbackPolicy.FALLBACK_MEMORY`
+  (import from `jobloom`) **and** enqueue a new standalone job using
+  `disposable=True` without a receipt. Only a known outage before submission
+  can use Memory. Local jobs never touch shared caches or migrate to Redis.
+  Process exit can lose them. Other processes have independent deduplication
+  and fencing. Prefer a durable outbox for work that must survive an outage.
+- Reconnection restores new Redis submissions and distributed scheduling
+  while local attempts, delayed jobs and retries drain in place. Check
+  `store.local_backlog` and `app.health()`; terminal local history stays
+  visible to this instance. See [Redis recovery](../spec/v1/redis-model.md).
+
+Run Redis tests with the `dev` and `redis` extras, `JOBLOOM_TEST_EPHEMERAL=1`
+and `JOBLOOM_TEST_REDIS_URL` pointing to an isolated, disposable plain RESP2
+service. Each test owns a random key prefix. Fault injection affects only
+the test's own loopback proxy, not the server or peer connections.
+
+## Host lifecycle
+
+Register before `await app.start(stop)` where `stop` is an `asyncio.Event`.
+The defaults are queue `default`, one worker and a 30-second renewed lease.
+Set the event or cancel the start task to drain. Honor cancellation on
+ownership loss. Keep CPU-heavy work outside the event loop; cancellation
+cannot forcibly interrupt a synchronous handler running in a thread.
+`JobLoom(observer=ProgressReporter())` opts into sanitized status lines;
+non-TTY streams use plain `key=value`. The bounded `app.observe()` queue
+is best effort, not an audit log.
+
+Use `@app.schedule("scan", interval_seconds=60)` on a zero-argument handler
+or `await app.register_schedule(ScheduleDef.every("scan", 60), handler)`.
+Decorators only declare work. Call `await app.prepare()` to publish pending
+definitions without starting workers; `start()` does this automatically.
+`ScheduleDef.cron` accepts five or six numeric fields and an IANA time zone.
+Store instants are UTC Unix milliseconds. The enqueue option `run_at` also
+accepts an aware datetime. `trigger_schedule_now` waits for completion;
+`accept_schedule_now` only waits for admission.
+
+## ASGI
+
+Mount `app.asgi()` relative to the host's prefix. This is **read-only but
+unauthenticated** by default. A separate `ASGIApp(reader, health=snapshot)`
+needs only read capabilities and a health callback. Use host authentication
+or `bearer_auth(token, scopes)` to protect reads. Enabling mutations requires
+`app.asgi(writes=True, authorize=...)` and the appropriate independent
+`ops:control` or `ops:replay` grant. Cookie-based hosts must enforce CSRF.
+Accepted manual runs outlive the request; keep the loop alive and
+`await app.shutdown()` before closing the store.
+
+See the [v1 Ops contract](../spec/v1/ops.md) for the 18 routes, cursor
+semantics, public DTOs and error codes.
+
+## Fair queues, streaming and retention
+
+The default Worker consumes one queue. For a local round-robin starting
+position shared by free slots, use `JobLoom(store, queues=["interactive",
+"bulk"], concurrency=4)`. Supply 1–64 distinct queue names. The Worker skips
+empty, unsupported, paused or saturated work, but stops the sweep on storage
+failure. Priority still applies **within** each queue. This is not a cluster
+quota. An explicit `run_once(queue="bulk")` bypasses rotation. Producers still
+choose the destination at enqueue time.
+
+```python
+from jobloom import EnqueueRequest, RetentionPolicy
+
+
+async def ingest(app, records):
+    inputs = (
+        EnqueueRequest("catalog.refresh", value, queue="bulk", submission_id=receipt)
+        for receipt, value in records
+    )
+    confirmed = 0
+    async for chunk in app.enqueue_chunks(inputs, chunk_size=128):
+        confirmed += len(chunk)
+    return confirmed
+
+
+async def maintain(store):
+    day = 86_400_000
+    return await store.cleanup(RetentionPolicy(
+        jobs_ms=7 * day,
+        dead_ms=30 * day,
+        receipts_ms=30 * day,
+        schedule_runs_ms=14 * day,
+        limit=16,
+    ))
+```
+
+- `enqueue_chunks` accepts a synchronous or asynchronous iterable and yields
+  one confirmed, atomic batch before reading the next (1–1024 inputs per
+  chunk, default 256). Persist progress at the yield if needed. Earlier
+  chunks stay committed on failure. Reconcile unknown outcomes at the
+  original authority; the stream is not a transaction across chunks.
+- All four stores implement the optional `CleanupStore` protocol. No
+  maintenance runs automatically. Explicitly invoke one bounded pass on
+  a writable store. An omitted or zero window means **retain indefinitely**.
+  Use whole milliseconds up to 315360000000. Receipts require **both** the
+  applicable Job and receipt windows to expire; removal ends idempotency.
+  Never choose a window shorter than the reconciliation horizon.
+- `CleanupResult` reports confirmed `jobs` (including members), `runs` and
+  `schedule_runs`. The limit (1–64) applies separately to standalone Jobs,
+  terminal Run groups and finished schedule executions. Keep the whole
+  Run if any member is protected. At most 1024 members can be removed per
+  pass; larger groups require offline maintenance. Active work and schedule
+  cursors are not removed. An empty pass need not mean there is no more
+  work. Use a host-controlled interval; never loop until empty. Redis
+  maintenance is remote only. See [retention](../spec/v1/retention.md).
+
+## Optional monitoring
+
+Call `app.monitor()` before starting workers. Repeated handles share this
+app's registry, never a process-global registry. No external exporter or
+web framework is required. A monitor mount is separate from `app.asgi()`:
+
+```python
+from jobloom import bearer_auth
+
+
+def monitoring_mount(app, read_token):
+    monitor = app.monitor()
+    return monitor.asgi(authorize=bearer_auth(read_token))
+```
+
+Both GETs require explicit `ops:read` authorization. Omitting the authorizer
+denies access. Do not put tokens in query parameters.
+
+- `/api/v1/metrics` serves the seven-family Prometheus text profile without
+  application labels. An unavailable required gauge returns 503. Wait and
+  duration are per Attempt; a lost confirmation has no duration sample.
+  Do not sum shared queue depth or schedule lag across replicas. A trusted
+  local collector can call `await monitor.metrics()` directly.
+- `/api/v1/events` streams best-effort SSE invalidations, not payloads or
+  durable events. At most 32 simultaneous readers share one registry, each
+  with a separate buffer of 64 frames. Refresh snapshots periodically and
+  after reconnect. Browser Bearer clients need a header-capable stream.
+- For explicit **private local** diagnostics only, use
+  `monitor.with_payload_redactor(filter_fn).private_payload(job)`. The
+  synchronous filter receives detached JSON. Missing, invalid or failed
+  filters return no data. No wire format uses this output. For tracing,
+  validate the optional `job.trace_parent` inside the private handler.
+
+For outbound alerts only, install the `webhook` extra. The host owns the
+sender task and its stop event; mounting the monitor never enables delivery.
+
+```python
+from jobloom import WebhookConfig
+
+
+async def send_alerts(app, approved_target, stop):
+    monitor = app.monitor()
+    config = WebhookConfig(approved_target, schedule_failures=3, rescue_spike=10)
+    await monitor.run_webhook(config, stop)
+    return monitor.webhook_status()
+```
+
+Use a fixed operator-approved HTTPS target and enforce egress policy. HTTP
+is only for a literal loopback IP. The sender uses one in-flight POST, a
+bounded queue (default 64), a 5-second timeout and 30-second sampling by
+default. No redirect, retry, environment proxy or browser credential is
+used. It reports dead jobs, rescue spikes, consecutive schedule failures
+and degraded health. Delivery is best effort: overload can drop alerts,
+and cancellation or stopping abandons pending delivery. See the
+[optional extension contract](../spec/v1/observability.md).
+
+For the full suite install `.[dev,postgres,redis]` (the development extra
+includes HTTPX) and supply the isolated services described above. Point
+`JOBLOOM_MONITOR_EVIDENCE` at a **new empty directory** before running
+`python -m pytest` to capture only authenticated metrics, a finite SSE
+prefix and a received loopback alert. With PyYAML and jsonschema available,
+validate from `python/` using
+`python ../scripts/check-extensions.py --samples "$JOBLOOM_MONITOR_EVIDENCE"`.

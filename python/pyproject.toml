@@ -1,13 +1,13 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "jobloom"
 version = "0.1.0"
 description = "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI (Python SDK, Spec v1)"
-readme = "../README.md"
-license = { text = "MIT" }
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = []
 
@@ -16,7 +16,19 @@ sqlite = ["aiosqlite>=0.20"]
 postgres = ["psycopg[binary]>=3.2"]
 redis = ["redis>=5.2"]
 cli = ["typer>=0.15", "rich>=13.9"]
-dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9"]
+progress = ["rich>=13.9"]
+webhook = ["httpx>=0.27,<1"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9", "rich>=13.9", "tzdata>=2025.1", "aiosqlite>=0.20", "httpx>=0.27,<1"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/jobloom"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py310"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "BLE"]

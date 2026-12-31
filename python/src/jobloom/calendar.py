@@ -1,0 +1,118 @@
+"""Millisecond arithmetic and the portable, numeric v1 cron grammar."""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from zoneinfo import ZoneInfo
+
+from .errors import fail, require
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MAX_MS = 99_999_999_999_999
+_FIELDS = ((0, 59), (0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
+_TERM = re.compile(r"(\*|[0-9]+)(?:-([0-9]+))?(?:/([0-9]+))?")
+
+
+def wall_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def instant(value: int | datetime) -> int:
+    """Normalize an aware instant to UTC milliseconds without floating point."""
+    if isinstance(value, datetime):
+        require(value.utcoffset() is not None)
+        value = (value - EPOCH) // timedelta(milliseconds=1)
+    require(type(value) is int and 0 <= value <= MAX_MS)
+    return value
+
+
+def stamp(ms: int) -> str:
+    value = EPOCH + timedelta(milliseconds=instant(ms))
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _field(field: str, lo: int, hi: int) -> tuple[int, ...]:
+    values: set[int] = set()
+    for term in field.split(","):
+        match = _TERM.fullmatch(term)
+        if not match:
+            raise ValueError("invalid_argument: invalid cron term")
+        start, end, stride = match.groups()
+        if start == "*" and end:
+            raise ValueError("invalid_argument: invalid cron range")
+        left = lo if start == "*" else int(start)
+        right = int(end) if end else hi if start == "*" or stride else left
+        step = int(stride or 1)
+        if not lo <= left <= right <= hi or step < 1:
+            raise ValueError("invalid_argument: cron field out of range")
+        values.update(range(left, right + 1, step))
+    return tuple(sorted(values))
+
+
+@lru_cache(maxsize=256)
+def cron_plan(expression: str) -> tuple[tuple[int, ...], ...]:
+    if not re.fullmatch(r"[0-9 *,/-]+", expression):
+        raise ValueError("invalid_argument: invalid cron")
+    fields = expression.split()
+    if len(fields) == 5:
+        fields.insert(0, "0")
+    if len(fields) != 6:
+        raise ValueError("invalid_argument: expected 5 or 6 cron fields")
+    return tuple(
+        _field(value, *bounds) for value, bounds in zip(fields, _FIELDS, strict=True)
+    )
+
+
+def next_cron(expression: str, zone: str, now: int) -> int:
+    """Find a strictly later UTC occurrence, skipping gaps and the second fold."""
+    seconds, minutes, hours, days, months, weekdays = cron_plan(expression)
+
+    def wildcard(field: str) -> bool:
+        return any(
+            term == "*" or term.startswith("*/") and int(term[2:]) == 1
+            for term in field.split(",")
+        )
+
+    parts = expression.split()
+    restricted = not wildcard(parts[-3]) and not wildcard(parts[-1])
+    tz = timezone.utc if zone == "UTC" else ZoneInfo(zone)
+    local = (EPOCH + timedelta(milliseconds=instant(now))).astimezone(tz)
+    day = local.date()
+    # This also covers the eight-year leap-day gap around a non-leap century.
+    for offset in range(9 * 366):
+        date = day + timedelta(days=offset)
+        if date.month not in months:
+            continue
+        dom, dow = date.day in days, date.isoweekday() % 7 in weekdays
+        if restricted:
+            matches = dom or dow
+        else:
+            matches = dom and dow
+        if not matches:
+            continue
+        for h in hours:
+            if not offset and h < local.hour:
+                continue
+            for m in minutes:
+                if not offset and (h, m) < (local.hour, local.minute):
+                    continue
+                for s in seconds:
+                    if not offset and (h, m, s) <= (
+                        local.hour,
+                        local.minute,
+                        local.second,
+                    ):
+                        continue
+                    # PEP 495: fold=0 selects the earlier instant. Missing local
+                    # times cannot survive a round trip through real UTC.
+                    wall = datetime(date.year, date.month, date.day, h, m, s)
+                    candidate = wall.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
+                    if candidate.astimezone(tz).replace(tzinfo=None) != wall:
+                        continue
+                    ms = instant(candidate)
+                    if ms > now:
+                        return ms
+    fail("invalid_argument")

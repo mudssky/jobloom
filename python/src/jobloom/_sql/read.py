@@ -1,0 +1,91 @@
+"""Bounded list projections and explicit-key result caching."""
+
+from __future__ import annotations
+
+from typing import Any, TypeVar
+
+from ..errors import require
+from ..models import (
+    JOB_STATES,
+    Attempt,
+    CacheEntry,
+    Cursor,
+    Job,
+    QueueStats,
+    Run,
+    ScheduleRun,
+    check_page,
+    valid_text,
+)
+from .session import Session
+
+T = TypeVar("T", Job, Attempt, Run, ScheduleRun)
+
+
+async def page(
+    q: Session, model: type[T], limit: int, before: Cursor | None, **filters: str | None
+) -> list[T]:
+    check_page(limit, before)
+    clock = "started_at" if model in (Attempt, ScheduleRun) else "created_at"
+    predicates = []
+    args = []
+    # Even an internal caller cannot interpolate a new filter identifier.
+    allowed = {
+        Job: {"queue", "status", "job_type", "run_id"},
+        Run: {"status"},
+        Attempt: {"job_id"},
+        ScheduleRun: {"schedule_id"},
+    }
+    require(set(filters) <= allowed[model])
+    for column, value in filters.items():
+        if value is not None:
+            require(valid_text(value))
+            predicates.append(column + "=?")
+            args.append(value)
+    if before is not None:
+        predicates.append(f"({clock},id{q.collation}) < (?,?)")
+        args.extend((q.stamp(before[0]), before[1]))
+    where = "WHERE " + " AND ".join(predicates) if predicates else ""
+    suffix = where + f" ORDER BY {clock} DESC, id{q.collation} DESC LIMIT ?"
+    return await q.records(model, suffix, *args, limit)
+
+
+async def stats(q: Session) -> list[QueueStats]:
+    counts = ",".join(
+        f"count(*) FILTER (WHERE status='{status}')" for status in JOB_STATES
+    )
+    rows = await q.rows(
+        f"SELECT queue,{counts} FROM {q.jobs} GROUP BY queue ORDER BY queue{q.collation}"
+    )
+    return [
+        QueueStats(name, **dict(zip(JOB_STATES, totals, strict=True)))
+        for name, *totals in rows
+    ]
+
+
+async def cache_get(q: Session, key: str) -> CacheEntry | None:
+    require(valid_text(key))
+    rows = await q.rows(
+        f"""SELECT value_json FROM {q.cache} WHERE cache_key=?
+        AND (expires_at IS NULL OR expires_at>{q.live})""",
+        key,
+    )
+    return CacheEntry(q.decode("value_json", rows[0][0])) if rows else None
+
+
+async def cache_set(q: Session, key: str, value: Any, expires_at: int | None) -> None:
+    require(valid_text(key))
+    expiry = q.stamp(expires_at)
+    now = await q.now()
+    if expires_at is not None and expires_at <= now:
+        await q.execute(f"DELETE FROM {q.cache} WHERE cache_key=?", key)
+        return
+    await q.change(
+        f"""INSERT INTO {q.cache}(cache_key,value_json,expires_at,created_at) VALUES(?,?,?,?)
+        ON CONFLICT(cache_key) DO UPDATE SET value_json=excluded.value_json,
+        expires_at=excluded.expires_at,created_at=excluded.created_at""",
+        key,
+        q.encode("value_json", value),
+        expiry,
+        q.stamp(now),
+    )
