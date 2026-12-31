@@ -1,0 +1,46 @@
+---
+import { guide, type Locale } from '../site'
+import { projectText } from '../files'
+import Snippet from './Snippet.astro'
+import StartDownload from './StartDownload.astro'
+
+interface Props { locale: Locale }
+const { locale } = Astro.props
+const zh = locale === 'zh'
+const server = projectText('ts/examples/publish_server.mjs').trimEnd()
+const hook = server.match(/import \{ writeFile \}[\s\S]+?\n\}/)?.[0]
+if (!hook) throw new Error('Missing publish hook in HTTP sample')
+const worker = projectText('ts/examples/index_worker.mjs').trimEnd()
+---
+<p class="lead">{zh?'在本地开一个发文表单。提交时只保存文章并入队，浏览器不用等搜索索引生成。你可以在启动 Worker 之前和之后，查看同一条任务。':
+  'Start a local publishing form. The request saves the article and enqueues a job, without waiting for indexing. Inspect the same job before and after the worker runs.'}</p>
+<p>{zh?'需要 Node.js 22.16+ 和两个终端。示例包已包含 TypeScript SDK，示例用原生 node:http 和 SQLite，不需要 Web 框架或独立数据库。':
+  'Use Node.js 22.16+ and two terminals. The ZIP includes the TypeScript SDK. Built-in node:http and SQLite are enough.'}</p>
+<StartDownload host="typescript" locale={locale}/>
+<h2>{zh?'1. 在浏览器发布一篇文章':'1. Publish an article in the browser'}</h2>
+<Snippet locale={locale} title={zh?'终端 1 · 保持运行':'Terminal 1 · keep running'} text="node examples/publish_server.mjs"/>
+<p>{zh?'打开终端打印的本机地址，修改标题和正文，点“发布并提交索引任务”。打开“查看状态”，此时应看到 pending 和 attempts: 0。':
+  'Open the printed loopback URL, edit the article and click Publish and queue. Open Check status. Expect pending with attempts: 0.'}</p>
+<p>{zh?'POST /publish 在输入校验后调用下面的函数。保存到 article.json 后，入队成功才返回 HTTP 202。响应中的 Location 指向本机的任务查询地址。这是示例宿主的业务路由，不是 JobLoom 的运维 API。':
+  'POST /publish validates the input, then calls this function. It saves article.json and returns HTTP 202 only after admission. Location points to a local status route defined by this host, not the JobLoom Ops API.'}</p>
+<Snippet locale={locale} title={zh?'数据库连接与发布函数':'Connection and publishing hook'} syntax="typescript" text={hook}/>
+<h2>{zh?'2. 在另一个进程生成索引':'2. Build the index in another process'}</h2>
+<p>{zh?'另开终端，进入刚才相同的目录。两个进程都使用这里的 articles.db。':
+  'Open another terminal in the same directory. Both processes use the same articles.db file.'}</p>
+<Snippet locale={locale} title={zh?'终端 2 · 保持运行':'Terminal 2 · keep running'} text="node examples/index_worker.mjs"/>
+<p>{zh?'刷新刚才的状态链接，同一 ID 应变成 completed，attempts 为 1。打开 search-index.json 核对标题与摘要。保持两个终端运行，再发一篇，Worker 会自动处理，不用为每次发布重启。结束时分别按 Ctrl+C。':
+  'Refresh the status link. The same ID should now be completed with one attempt. Open search-index.json to check the title and excerpt. Publish again without restarting the worker. It automatically picks up the new job. Stop both processes with Ctrl+C.'}</p>
+<details class="explain">
+  <summary>{zh?'HTTP 服务完整代码':'Full HTTP server'}</summary>
+  <Snippet locale={locale} title="examples/publish_server.mjs" text={server} syntax="typescript"/>
+</details>
+<details class="explain">
+  <summary>{zh?'Worker 完整代码':'Full worker'}</summary>
+  <Snippet locale={locale} title="examples/index_worker.mjs" text={worker} syntax="typescript"/>
+</details>
+<h2>{zh?'3. 接到自己的接口':'3. Use your existing routes'}</h2>
+<p>{zh?'保留宿主的登录、授权、表单和数据校验，在业务保存处接入队列，不要把本机示例暴露到公网。示例每次只保留一篇文章，会覆盖同目录的 article.json 和 search-index.json。生产环境按文章 ID 和版本进行幂等更新。':
+  'Keep authentication, authorization and validation in the host. Add admission where you persist the article. Do not expose this loopback server publicly. Each demo overwrites article.json and search-index.json in this folder. Use versioned, idempotent updates per article in production.'}</p>
+<p>{zh?'文件写入和入队不是原子操作。收到 503 时，文件可能已经写入，先核对原队列，不要盲目重投。需要两者同时成功时使用同库 SQL 事务或 Outbox。':
+  'File writes and queue admission are not atomic. On HTTP 503 the article may already exist. Reconcile the original queue before resubmitting. Use same-database SQL transactions or an outbox for atomic admission.'}
+  <a href={guide(locale,'storage')}>{zh?'事务与故障边界':'Storage and failure boundaries'} →</a></p>

@@ -1,0 +1,84 @@
+---
+import { download, guide, home, hosts, sdk, topicName, type Locale, type Topic } from '../site'
+import Shell from './Shell.astro'
+import Snippet from './Snippet.astro'
+import StorageGuide from './StorageGuide.astro'
+import ConsoleGuide from './ConsoleGuide.astro'
+import HttpGuide from './HttpGuide.astro'
+import PublishingGuide from './PublishingGuide.astro'
+import '../styles/guide.css'
+
+interface Props { locale: Locale; topic?: Topic }
+const { locale, topic } = Astro.props
+const zh = locale === 'zh'
+const host = topic === 'storage' || topic === 'console' || topic === 'http' ? undefined : topic
+const overview = zh ? '接入指南' : 'Integration guides'
+const publishing = zh ? '文章发布后更新搜索索引' : 'Index an article after publication'
+const consoleLabel = zh ? '查看积压与失败的任务' : 'Inspect pending and failed jobs'
+const storage = zh ? '从单机迁到多实例' : 'Move beyond one host'
+const title = host ? publishing : topic ? topicName(locale,topic) : overview
+const descriptions = {
+  overview: zh ? '从已有业务出发，接入后台任务、监控队列和选择存储。' :
+    'Add background work to an application, inspect a queue or change stores.',
+  storage: zh ? '比较四种存储、事务入队与故障恢复边界。' :
+    'Compare storage, admission and recovery boundaries.',
+  http: zh ? '用 Node.js 表单发布文章，交给独立 Worker 生成索引，按任务 ID 查询状态。' :
+    'Publish through a Node.js form. Follow the job by ID while a separate worker builds the search record.',
+  console: zh ? '使用 JobLoom CLI，嵌入控制台，按权限查看 Ops API。' :
+    'Run the JobLoom CLI, embed the console and check Ops permissions.',
+}
+const description = host ? sdk[host].integration[locale]
+  : descriptions[topic === 'http' || topic === 'storage' || topic === 'console' ? topic : 'overview']
+const links = [
+  { name: overview, to: guide(locale) },
+  { name: zh?'发布后建索引':'Index on publish', to: guide(locale,host ?? 'typescript') },
+  { name: zh?'接入 HTTP 请求':'HTTP requests', to: guide(locale,'http') },
+  { name: zh?'排查任务':'Inspect jobs', to: guide(locale,'console') },
+  { name: zh?'选择与迁移存储':'Storage and migration', to: guide(locale,'storage') },
+]
+---
+<Shell locale={locale} suffix={topic?`guide/${topic}/`:'guide/'} title={title + (host?' · '+sdk[host].name:'') + ' · JobLoom'} description={description}>
+  <div class="wrap guide-layout">
+    <nav class="guide-nav" aria-label={overview}>
+      {links.map(({name,to}) => <a href={to} aria-current={guide(locale,topic)===to?'page':undefined}>{name}</a>)}
+    </nav>
+    <article class="reading">
+      <h1>{title}</h1>
+      {host ? <PublishingGuide locale={locale} host={host}/> : topic === 'storage' ? <StorageGuide locale={locale}/> :
+        topic === 'http' ? <HttpGuide locale={locale}/> : topic === 'console' ? <ConsoleGuide locale={locale}/> : <>
+        <p class="lead">{zh?'从你要解决的问题开始。这里只需要宿主应用和一个队列，不要求更换 Web 框架。':
+          'Start with a specific task in your application. Keep your web framework and choose one queue.'}</p>
+        <h2><a href={guide(locale,'typescript')}>{publishing} →</a></h2>
+        <p>{zh?'发布接口不等索引生成。它把文章交给队列并返回任务 ID，另一个进程读取任务、生成索引文件。通过 SQLite 验证发布进程退出后任务还在。':
+          'Return a job ID without waiting for search indexing. A separate worker writes an index file, even after the publisher exits. SQLite keeps the job between processes.'}</p>
+        <nav class="options" aria-label={zh?'选择接入语言':'Choose a language'}>
+          {hosts.map(id=><a href={guide(locale,id)}>{sdk[id].name} →</a>)}
+        </nav>
+        <details class="explain" id="polyglot">
+          <summary>{zh?'可以让 Go 入队、TypeScript 消费吗？':'Can Go enqueue for a TypeScript worker?'}</summary>
+          <p>{zh?'可以。把两个 ZIP 解压到同一个父目录，确保 jobloom-go 与 jobloom-typescript 并列。需要 Go 1.24+ 和 Node.js 22.16+。':
+            'Yes. Extract both ZIPs so jobloom-go and jobloom-typescript sit side by side. Use Go 1.24+ and Node.js 22.16+.'}</p>
+          <a href={download('go')} download>Go · ZIP ↓</a>　<a href={download('typescript')} download>TypeScript · ZIP ↓</a>
+          <p>{zh?'在 jobloom-go 目录运行以下命令。两个进程共用当前目录的 articles.db。检查 queued 和 indexed 后的 ID 是否一致，再查看生成的索引。':
+            'Run from jobloom-go. Both processes open articles.db in the current working directory. Compare the queued and indexed IDs, then inspect the generated record.'}</p>
+          <Snippet locale={locale} title="Go → SQLite → TypeScript" text={'go run ./examples/publish &&\nnode ../jobloom-typescript/examples/index_article.mjs &&\ncat search-index.json'}/>
+        </details>
+        <h2><a href={guide(locale,'http')}>{topicName(locale,'http')} →</a></h2>
+        <p>{zh?'用 Node.js 打开一个本地发文表单。点击发布，接口返回 202 和状态链接。在独立终端启动 Worker，再看同一个链接里的状态如何变化。':
+          'Start a local Node.js publication form. Submit an article, get HTTP 202 and a status URL, then watch that URL change after you run a worker in another terminal.'}</p>
+        <h2><a href={guide(locale,'console')}>{consoleLabel} →</a></h2>
+        <p>{zh?'让控制台只读连接已有队列，观察同一任务从待执行变为已完成。继续了解已有后台如何复用侧栏、限制重试权限。':
+          'Connect the read-only console and follow one job from pending to completed. Embed the view in your admin UI and limit replay permissions.'}</p>
+        <h2><a href={guide(locale,'storage')}>{storage} →</a></h2>
+        <p>{zh?'什么时候一个 SQLite 文件就够了？请求写入和任务入队需要一起成功怎么办？迁移时，哪些任务不能再投一次？':
+          'When is one SQLite file enough? How do you commit business data and a job together? Which jobs must not be resubmitted during migration?'}</p>
+      </>}
+      <div class="guide-next">
+        <a href={home(locale)}>{zh?'← 返回首页':'← Home'}</a>
+        <a href={topic ? guide(locale,host?'console':undefined) : home(locale)+'#download'}>
+          {host ? consoleLabel : topic ? overview : (zh?'本地示例':'Local examples')} →
+        </a>
+      </div>
+    </article>
+  </div>
+</Shell>

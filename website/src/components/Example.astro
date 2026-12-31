@@ -1,0 +1,73 @@
+---
+import { example, expected, guide, hosts, sdk, stores, storeNames, type Host, type Locale, type Store } from '../site'
+import { quickstart } from '../examples'
+import { projectText } from '../files'
+import Shell from './Shell.astro'
+import Snippet from './Snippet.astro'
+import StartDownload from './StartDownload.astro'
+import '../styles/guide.css'
+
+interface Props { locale: Locale; host: Host; store: Store }
+const { locale, host, store } = Astro.props
+const zh = locale === 'zh'
+const language = sdk[host]
+const title = language.name + ' + ' + storeNames[store]
+const sample = quickstart(host,store)
+const connection = {
+  sqlite: zh ? '第一次运行会在当前目录新建 reading.db 并初始化表。任务结束后，记录仍在文件里。不用安装数据库服务。'
+    : 'The first run creates reading.db and its tables here. The record survives exit. No database server required.',
+  memory: zh ? '使用进程内的队列，退出后任务和结果都会消失。适合测试处理器，不适合跨进程消费。'
+    : 'Jobs and results disappear when the program exits. Test the handler in one process, not across workers.',
+  postgres: zh ? '需要一个可建表的独立 PostgreSQL 测试库。将连接 URL 放入 JOBLOOM_DEMO_PG_DSN。首次运行创建 reading_ 前缀的表。不要使用生产库。'
+    : 'Use a dedicated PostgreSQL test database with table creation privileges. Set JOBLOOM_DEMO_PG_DSN to its URL. The first run creates tables prefixed with reading_. Never use production.',
+  redis: zh ? '需要独立的 Redis 7+ 单机测试实例。将连接 URL 放入 JOBLOOM_DEMO_REDIS_URL。示例使用 reading 键前缀，不启用内存降级。'
+    : 'Use a dedicated standalone Redis 7+ test instance. Set JOBLOOM_DEMO_REDIS_URL to its URL. This example uses the reading key prefix without local fallback.',
+}[store]
+const variable = store === 'postgres' ? 'JOBLOOM_DEMO_PG_DSN' : store === 'redis' ? 'JOBLOOM_DEMO_REDIS_URL' : ''
+const driver = {
+  python: {memory: 'Python', sqlite:'aiosqlite', postgres:'psycopg[binary]', redis:'redis-py'},
+  typescript: {memory: 'Node.js', sqlite:'node:sqlite', postgres:'npm · pg', redis:'npm · @redis/client'},
+  go: {memory: 'Go', sqlite:'modernc.org/sqlite', postgres:'pgx/v5', redis:'go-redis/v9'},
+  rust: {memory: 'memory', sqlite:'sqlx · sqlite', postgres:'sqlx · postgres', redis:'redis'},
+}[host][store]
+---
+<Shell locale={locale} suffix={`examples/${host}/${store}/`} title={title + ' · JobLoom'} description={connection}>
+  <div class="wrap guide-layout">
+    <nav class="guide-nav" aria-label={zh?'示例语言':'Example language'}>
+      <b>{zh?'本地示例':'Local examples'}</b>
+      {hosts.map(id=><a href={example(locale,id,store)} aria-current={id===host?'page':undefined}>{sdk[id].name}</a>)}
+    </nav>
+    <article class="reading">
+      <h1>{title}</h1>
+      <nav class="options" aria-label={zh?'选择一个后端':'Choose one store'}>
+        {stores.map(id=><a aria-current={id===store?'page':undefined} href={example(locale,host,id)}>{storeNames[id]}</a>)}
+      </nav>
+      <p>{connection}</p>
+      <p>{language.requires[locale]} · {driver}{zh?'。示例包已包含 JobLoom SDK。':'. The ZIP includes the JobLoom SDK.'}
+        {host==='typescript' && !variable && (zh?' 解压后直接用 Node 运行，无需安装依赖。':' Run it directly in Node, with no install step.')}
+        {host==='rust' && store==='sqlite' && (zh?' 编译 SQLite 需要 C 工具链。':' Building SQLite requires a C toolchain.')}
+      </p>
+      <StartDownload locale={locale} host={host}/>
+      {variable && <details class="explain">
+        <summary>{zh?'如何在终端设置连接？':'How do I supply the connection?'}</summary>
+        <p>{zh?'使用 Bash，在下面的提示出现后粘贴测试库的连接 URL，按回车。输入不会回显。不要把连接串粘到网页或源码里。':
+          'In Bash, paste your test connection URL at the prompt, then press Enter. The value is not echoed. Keep it out of this page and source files.'}</p>
+        <Snippet locale={locale} title="Bash" text={`read -rsp "${variable}: " ${variable} && export ${variable}; echo`}/>
+      </details>}
+      <Snippet locale={locale} title={zh?'解压后执行 · macOS / Linux':'After extracting · macOS / Linux'} text={sample.command}/>
+      <p>{zh?'预期输出：':'Expected: '}<code>{expected}</code></p>
+      <p>{zh?'这篇文章的正文共 24 个字符，按每秒读 5 个字符向上取整，得到 5 秒。改动正文再执行一次，结果会随之变化。':
+        'The sample text has 24 characters. At five characters per second, that rounds up to 5 seconds. Edit the text and run it again to see the result change.'}</p>
+      <h2>{zh?'一个文件就够了':'One complete file'}</h2>
+      <p>{zh?'处理器接收文章，返回标题和秒数。入队只表示受理；执行一次后，程序按任务 ID 读回状态，确认 completed 才打印结果。':
+        'The handler returns the title and reading time. Enqueue only confirms admission. After one pass the program looks up this job by ID and prints the result only if it completed.'}</p>
+      <Snippet locale={locale} title={sample.file} text={projectText(sample.path).trimEnd()} syntax={language.syntax}/>
+      <p>{zh?'这个示例假设没有其他消费者或积压任务。一次领取不保证拿到刚提交的任务。在业务系统中，通常由另一个进程持续消费。':
+        'Use an empty demo queue without competing consumers. A single claim need not pick the newest job. Applications usually run a separate worker.'}</p>
+      <div class="guide-next">
+        <a href={guide(locale,'storage')}>{zh?'后端怎么选？':'Choosing a store'}</a>
+        <a href={guide(locale,host)}>{zh?'接入文章发布流程':'Integrate with publishing'} →</a>
+      </div>
+    </article>
+  </div>
+</Shell>

@@ -1,0 +1,25 @@
+---
+import { hosts, locales, stores, topics, type Host, type Locale, type Store, type Topic } from '../site'
+import Landing from '../components/Landing.astro'
+import Guide from '../components/Guide.astro'
+import Example from '../components/Example.astro'
+
+interface Props { locale: Locale; topic?: Topic; isGuide?: boolean; host?: Host; store?: Store }
+
+export function getStaticPaths() {
+  return locales.flatMap(locale => {
+    const prefix = locale === 'en' ? 'en/' : ''
+    return [
+      { params: { path: prefix ? 'en' : undefined }, props: { locale } },
+      { params: { path: prefix + 'guide' }, props: { locale, isGuide: true } },
+      ...topics.map(topic => ({ params: { path: prefix + 'guide/' + topic }, props: { locale, topic, isGuide: true } })),
+      ...hosts.flatMap(host => stores.map(store => ({
+        params: { path: prefix + 'examples/' + host + '/' + store }, props: { locale, host, store },
+      }))),
+    ]
+  })
+}
+const { locale, topic, isGuide, host, store } = Astro.props
+---
+{host && store ? <Example locale={locale} host={host} store={store} /> :
+  isGuide ? <Guide locale={locale} topic={topic}/> : <Landing locale={locale} />}

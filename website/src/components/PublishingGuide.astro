@@ -1,0 +1,96 @@
+---
+import { example, guide, hosts, sdk, type Locale, type Host } from '../site'
+import { program, setup } from '../examples'
+import { projectText } from '../files'
+import Snippet from './Snippet.astro'
+import StartDownload from './StartDownload.astro'
+
+interface Props { locale: Locale; host: Host }
+const { locale, host } = Astro.props
+const zh = locale === 'zh'
+const language = sdk[host]
+const install = setup(host, 'sqlite')
+const publisher = program(host,'publish')
+const start = {
+  go: 'loom.Start(ctx)',
+  python: 'await app.start(stop)',
+  typescript: 'await app.start(signal)',
+  rust: 'loom.start(stop).await',
+}[host]
+const worker = program(host,'index_article')
+const dependency = {
+  python: "python -m pip install './jobloom-python[sqlite]'",
+  typescript: "npm install --ignore-scripts ./jobloom-typescript",
+  go: "go mod edit -replace github.com/mudssky/jobloom/go=./jobloom-go &&\ngo mod tidy",
+  rust: "cargo add --path ./jobloom-rust --features sqlite &&\ncargo add tokio --features macros,rt-multi-thread &&\ncargo add serde_json",
+}[host]
+const prerequisite = {
+  python: zh?'先激活宿主的 Python 虚拟环境。':'Activate the host Python virtual environment first.',
+  typescript: zh?'使用含 package.json 的 Node 项目。':'Use a Node project with a package.json.',
+  go: zh?'宿主应当已有 go.mod，并先引入发布端示例中的两个 JobLoom 包，避免 tidy 移除未使用的依赖。':'Start with an existing go.mod and add both JobLoom imports from the publisher before running tidy.',
+  rust: zh?'在已有 Cargo.toml 的 Rust 应用目录中执行。':'Run inside an existing Rust application with a Cargo.toml.',
+}[host]
+---
+<nav class="options" aria-label={zh?'接入语言':'Language'}>
+  {hosts.map(id=><a aria-current={id===host?'page':undefined} href={guide(locale,id)}>{sdk[id].name}</a>)}
+</nav>
+<p class="lead">{zh?
+  '你的站点已经能发布文章。现在要让读者搜到新文章，但不想让发布请求等索引写完。把索引工作交给独立的 Worker，发布端拿到任务 ID 就可以返回。':
+  'Your site already publishes articles. Make them searchable without holding the request open. Return a job ID and let a separate worker build the index.'}</p>
+<ol class="flow">
+  <li>{zh?'发布端':'Publisher'}<span>search.index</span></li>
+  <li>SQLite<span>articles.db</span></li>
+  <li>Worker<span>search-index.json</span></li>
+</ol>
+<p>{zh?
+  '下面用两个可独立运行的程序代替请求入口和后台进程。只需一个 SQLite 文件，不用启动 Web 服务。':
+  'Two runnable programs stand in for your request handler and background process. They share one SQLite file. No HTTP server required.'}</p>
+<p>{language.requires[locale]} · {language.tip[locale]}</p>
+<StartDownload locale={locale} host={host}/>
+{install && <Snippet locale={locale} title={zh?'首次安装 · macOS / Linux':'First run · macOS / Linux'} text={install}/>}
+<h2>{zh?'1. 文章发布后，提交索引任务':'1. Enqueue after publication'}</h2>
+<p>{zh?
+  '把示例中的文章换成宿主刚发布的内容。这个进程只负责提交，既不注册处理器，也不执行任务。首次运行会初始化 articles.db。':
+  'Replace the sample article with the one your host just published. This process only submits work. It does not register or run handlers. The first run initializes articles.db.'}</p>
+<Snippet locale={locale} title={zh?'发布端':'Publisher'} text={publisher.command}/>
+<p>{zh?'终端会打印 queued: 和任务 ID。此时进程已经退出，先别删数据库。新目录里还没有 search-index.json。':
+  'The process prints queued: and a job ID and exits. Keep the database. In a fresh folder no search-index.json exists yet.'}</p>
+<details class="explain" open>
+  <summary>{zh?'发布端完整代码':'Publisher source'}</summary>
+  <Snippet locale={locale} title={publisher.file} text={projectText(publisher.path).trimEnd()} syntax={language.syntax}/>
+</details>
+<h2>{zh?'2. 独立 Worker 生成搜索记录':'2. Build the search record in a worker'}</h2>
+<p>{zh?
+  '在同一目录执行下一条命令。Worker 打开同一个文件，按 search.index 领取任务，截取前 9 个字符作为摘要。写入成功后会打印 indexed: 和相同的任务 ID。':
+  'Run this in the same folder. The worker uses the same database, handles search.index and takes the first nine characters as an excerpt. After the write, it prints indexed: with the same job ID.'}</p>
+<Snippet locale={locale} title="Worker" text={worker.command}/>
+<Snippet locale={locale} title={zh?'查看生成的记录':'Read the index entry'} text="cat search-index.json"/>
+<p>{zh?'应看到以下三个字段。不同语言输出的空格和键顺序可能不同。再次启动 Worker 不会重新处理已完成的任务。':
+  'Expect these three fields. Key order and whitespace may differ. Running the worker again will not pick up a completed job.'}</p>
+<pre class="result"><code>{'{"slug":"seaside","title":"海边散步","excerpt":"清晨的海风吹过松林"}'}</code></pre>
+<details class="explain">
+  <summary>{zh?'Worker 完整代码':'Worker source'}</summary>
+  <Snippet locale={locale} title={worker.file} text={projectText(worker.path).trimEnd()} syntax={language.syntax}/>
+</details>
+<h2>{zh?'3. 放回已有服务':'3. Wire it into your application'}</h2>
+<p>{language.integration[locale]}</p>
+<details class="explain">
+  <summary>{zh?'怎样在自己的项目里引入 SDK？':'How do I install this SDK in my host?'}</summary>
+  <p>{zh?`把解压出的 jobloom-${host} 目录放到宿主项目根目录下，再到宿主根目录执行以下命令。这是本地路径依赖，不需要已发布版本。`:
+    `Place the extracted jobloom-${host} folder inside the host project root. Run these commands from that root. This is a local path dependency, not a registry release.`} {prerequisite}</p>
+  <Snippet locale={locale} title={zh?'宿主项目根目录':'Host project root'} text={dependency}/>
+</details>
+{host === 'typescript' && <p><a href={guide(locale,'http')}>{zh?'用真实的 HTTP 表单跑一遍':'Try a real HTTP form'} →</a></p>}
+<p>{zh?'这里为了观察处理结果只领取一次。常驻 Worker 用 ':'For this demonstration the worker claims once. For continuous work use '}
+  <code>{start}</code>{zh?' 持续消费，退出时等在途任务收尾。部署时让两个程序指向同一个数据库文件。':
+  ', drain on shutdown and point both processes at the same database file.'}</p>
+<p>{zh?
+  '这里仅演示一篇文章。生产环境用文章 ID 和版本号更新索引，不能让多个任务覆盖同一个文件。若写入后还没确认就崩溃，任务可能再次执行；同一版本重复写入应当安全，迟到的旧版本不能覆盖新版本。':
+  'This demo indexes one article. In production upsert by article ID and version, not to a shared file. A crash after the write but before acknowledgement can repeat the job. Make same-version writes safe and reject older versions.'}</p>
+<p>{zh?
+  '发布成功但入队失败会漏更新。业务和队列在同一 SQL 数据库时，把两次写入放进同一事务；否则使用事务 Outbox。正文很大或敏感时只投递 ID 和版本号。':
+  'Publication can succeed while enqueue fails. Commit both in one transaction on a shared SQL database or use a transactional outbox. Enqueue only IDs and versions for large or sensitive content.'}
+  <a href={guide(locale,'storage')}>{zh?'查看事务与重试边界':'Transactions and retries'} →</a></p>
+<p>{zh?'没有看到文件？先检查当前目录是否可写，并核对两个进程是否用了同一个 articles.db。写入失败时先查原任务的状态和尝试记录，不要直接重新发布。':
+  'No file? Check write permissions and confirm that both processes used the same articles.db. Inspect the original status and attempts before submitting a new publication.'}</p>
+<a href={example(locale,host)}>{zh?'只想在单个进程中试跑？':'Looking for the single-process example?'} →</a>

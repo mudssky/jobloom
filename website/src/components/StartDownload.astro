@@ -1,0 +1,23 @@
+---
+import { download, sdk, type Locale, type Host } from '../site'
+interface Props { locale: Locale; host: Host }
+const {locale, host} = Astro.props
+const zh = locale === 'zh'
+const name = sdk[host].name
+---
+<div class="download">
+  <a href={download(host)} download>
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+    </svg>
+    {zh ? `下载 ${name} 示例包` : `Download ${name} examples`} · ZIP
+  </a>
+  <span>{zh?'解压后，在含 ':'Unzip and open a terminal in the folder containing '}<code>START-HERE.md</code>{zh?' 的目录打开终端。':'.'}</span>
+</div>
+<style>
+  .download { display: flex; flex-direction: column; gap: 12px; align-items:flex-start; }
+  .download a { display: inline-flex; gap: 10px; align-items: center; border-radius: 20px 4px; padding: 11px 18px; color: var(--brand); background: var(--bright); font-weight:600; }
+  .download a:hover { background:var(--light-ink); text-decoration:none; }
+  .download span { font-size:16px; }
+  .download svg { flex-shrink: 0; }
+</style>

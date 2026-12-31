@@ -1,0 +1,41 @@
+---
+import type { Locale } from '../site'
+interface Props { locale: Locale }
+const zh = Astro.props.locale === 'zh'
+---
+<button type="button" class="copy" hidden
+  data-copy
+  data-done={zh ? '已复制' : 'Copied'}
+  data-manual={zh ? '请手动复制选中内容' : 'Copy the selection manually'}>
+  <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+    <rect x="8" y="8" width="13" height="13" rx="2" />
+    <path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" />
+  </svg>
+  <span aria-live="polite">{zh ? '复制' : 'Copy'}</span>
+</button>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
+    const code = button.closest('[data-snippet]')?.querySelector('pre')
+    const label = button.querySelector('span')
+    if (!code || !label) continue
+    button.hidden = false
+    const original = label.textContent
+    let reset: number
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? '')
+        label.textContent = button.dataset.done!
+      } catch {
+        const range = document.createRange()
+        range.selectNodeContents(code)
+        const selection = getSelection()
+        selection?.removeAllRanges()
+        selection?.addRange(range)
+        label.textContent = button.dataset.manual!
+      }
+      clearTimeout(reset)
+      reset = window.setTimeout(() => { label.textContent = original }, 2400)
+    })
+  }
+</script>

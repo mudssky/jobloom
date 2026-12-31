@@ -1,0 +1,33 @@
+{
+  "name": "@jobloom/website",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.0",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "npm --prefix ../ts run build && astro dev",
+    "build": "npm --prefix ../ts run build && astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "test": "node --test test/*.test.mjs",
+    "verify": "pnpm run check && pnpm run build && pnpm run test",
+    "test:examples": "node test/run-examples.mjs",
+    "test:services": "../scripts/test-services.sh node test/run-examples.mjs --services",
+    "test:browser": "playwright test"
+  },
+  "dependencies": {
+    "astro": "7.5.5"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "fflate": "0.8.2",
+    "parse5": "^8.1.1",
+    "typescript": "5.9.3",
+    "yaml": "2.9.1"
+  }
+}

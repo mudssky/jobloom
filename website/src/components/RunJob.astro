@@ -1,0 +1,120 @@
+---
+import type { Locale } from '../site'
+import { sampleArticle, task } from '../article'
+interface Props { locale: Locale }
+const zh = Astro.props.locale === 'zh'
+const article = sampleArticle[Astro.props.locale]
+---
+<section class="trial section wrap" id="start">
+  <div class="section-intro">
+    <h2 data-rise>{zh?'这篇文章要读多久？':'How long is this read?'}</h2>
+    <p data-rise>{zh?
+      '把文章标题和正文交给队列。Worker 按每秒 5 个字符估算阅读时长，向上取整。可以改写正文，再跑一次。':
+      'Queue a title and some text. A worker estimates reading time at five characters per second, rounded up. Edit the text and run it again.'}</p>
+  </div>
+  <div class="bench" data-rise>
+    <form id="reading" autocomplete="off">
+      <label>{zh?'文章标题':'Title'}
+        <input required id="article-title" maxlength="100" value={article.title}/>
+      </label>
+      <label>{zh?'正文':'Text'}
+        <textarea required id="article-body" rows="3" maxlength="4000">{article.body}</textarea>
+      </label>
+      <div class="run-bar">
+        <button class="action" type="submit" disabled>{zh?'执行任务':'Run job'}</button>
+        <span>{zh?'仅在本页内存中运行':'Runs in this tab only'}</span>
+      </div>
+      <noscript><a href="#download">{zh?'启用脚本或下载本地示例':'Enable scripts or download the local project'}</a></noscript>
+    </form>
+    <div class="receipt" data-ui>
+      <strong>{task}</strong>
+      <output id="message" form="reading" aria-live="polite">{zh?'等待执行':'Ready to run'}</output>
+      <dl>
+        <div><dt>{zh?'任务状态':'Job status'}</dt><dd id="status">—</dd></div>
+        <div><dt>{zh?'执行次数':'Attempts'}</dt><dd id="attempts">—</dd></div>
+        <div><dt>{zh?'任务 ID':'Job ID'}</dt><dd id="identity">—</dd></div>
+      </dl>
+      <p>{zh?'这里使用 JobLoom 的 TypeScript SDK 和 Memory 后端，不上传文章，也不连接数据库。':'This example uses the JobLoom TypeScript SDK with its Memory backend. It never uploads your article or connects to a database.'}</p>
+    </div>
+  </div>
+  <a class="text-link" href="#download">{zh?'下载示例，配置自己的数据库':'Download the example and choose a database'} ↓</a>
+</section>
+
+<script>
+  const form = document.querySelector<HTMLFormElement>('#reading')!
+  const title = form.querySelector<HTMLInputElement>('#article-title')!
+  const body = form.querySelector<HTMLTextAreaElement>('#article-body')!
+  const submit = form.querySelector('button')!
+  const launch = document.querySelector<HTMLAnchorElement>('[data-launch]')!
+  const message = document.getElementById('message')!
+  const status = document.getElementById('status')!
+  const attempts = document.getElementById('attempts')!
+  const id = document.getElementById('identity')!
+  const zh = document.documentElement.lang === 'zh-CN'
+  const idle = message.textContent
+  const buttonText = submit.textContent
+  const clear = () => {
+    message.textContent = idle
+    status.textContent = attempts.textContent = id.textContent = '—'
+  }
+  submit.disabled = false
+  const launchLabel = launch.querySelector<HTMLElement>('[data-ready]')!
+  launchLabel.textContent = launchLabel.dataset.ready!
+  launch.href = '#start'
+  launch.addEventListener('click', event => {
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !submit.disabled) form.requestSubmit()
+  })
+  form.addEventListener('input', clear)
+  form.addEventListener('submit', async e => {
+    e.preventDefault()
+    if (submit.disabled) return
+    clear()
+    if (!title.value.trim() || !body.value.trim()) {
+      message.textContent = zh ? '请填写标题和正文' : 'Enter a title and text'
+      return
+    }
+    if (!globalThis.crypto?.randomUUID || !globalThis.structuredClone) {
+      message.textContent = zh ? '请用新版浏览器通过 HTTPS 或 localhost 打开，或下载本地示例。' : 'Use HTTPS or localhost in a modern browser, or download the example.'
+      return
+    }
+    title.readOnly = body.readOnly = submit.disabled = true
+    message.textContent = zh ? '执行中…' : 'Running…'
+    try {
+      // Only load the actual worker when the visitor runs the sample. No
+      // source is evaluated and no HTTP handler or external store is mounted.
+      const { runArticle } = await import('../run-article')
+      const job = await runArticle({title:title.value, body:body.value})
+      status.textContent = job.status
+      attempts.textContent = String(job.attempts)
+      id.textContent = job.id
+      message.textContent = zh ? `《${job.result.title}》约 ${job.result.seconds} 秒` : `${job.result.title} · about ${job.result.seconds} s`
+      submit.textContent = zh ? '再运行一次' : 'Run again'
+    } catch {
+      message.textContent = zh ? '任务未完成，请重试或下载本地示例。' : 'The job did not complete. Retry or download the example.'
+      submit.textContent = buttonText
+    } finally {
+      title.readOnly = body.readOnly = submit.disabled = false
+    }
+  })
+</script>
+<style>
+  .bench { display:grid; grid-template-columns: 1fr 1fr; margin: 50px 0 25px; border-radius: var(--curve); overflow: clip; }
+  form,.receipt { min-width:0; padding:clamp(20px,3vw,54px); }
+  form { display:grid; gap:20px; background:var(--surface); }
+  label { display:grid; gap:9px; font-size:16px; font-weight:600; }
+  input,textarea { border:0; color:var(--ink); background:var(--paper); font:400 17px/1.6 var(--sans); padding:14px; width:100%; border-radius:6px; }
+  textarea { resize: vertical; }
+  input:focus-visible,textarea:focus-visible { outline:3px solid var(--focus); }
+  .run-bar { display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  .run-bar span { font-size:var(--small); color:var(--muted); }
+  button:disabled { opacity:.65; }
+  .receipt { display:flex; flex-direction:column; gap:24px; background:var(--brand); color:var(--light-ink); }
+  .receipt strong { font-weight:400; }
+  .receipt output { font-size:clamp(24px,2.5vw,42px); line-height:1.3; font-weight:600; overflow-wrap:anywhere; color:var(--bright); }
+  dl { display:grid; gap:14px; }
+  dl div { display:flex; gap:18px; justify-content:space-between; align-items:baseline; font-size:16px; }
+  dd { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; text-align:right; }
+  dt { white-space:nowrap; color:#b9d5dd; }
+  .receipt p { margin-top:auto; font-size:16px; }
+  @media(max-width:820px){.bench{grid-template-columns:1fr; margin-top:26px}}
+</style>

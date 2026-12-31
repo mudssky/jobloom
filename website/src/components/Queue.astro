@@ -1,0 +1,64 @@
+---
+import { base, type Locale } from '../site'
+
+interface Props { locale: Locale }
+const { locale } = Astro.props
+const zh = locale === 'zh'
+// Captured from the same four Memory services as the chart. These counts
+// are the retained totals; selecting a period only changes the sample below.
+const labels = zh ? ['待执行','运行中','等待重试','死信','已完成'] : ['Pending','Running','Retrying','Dead','Completed']
+const counts = [226,10,3,5,391]
+const windows = [15, 60, 120] as const
+const src = (mode: 'narrow' | 'wide', period: number) => `${base}screens/${locale}-lanes-${mode}-${period}.webp`
+---
+<div class="weft-stage">
+  <!-- The two warp threads and the interrupted weft are the paths in loom.svg. -->
+  <svg class="weave" aria-hidden="true" viewBox="0 0 880 620" fill="none" preserveAspectRatio="none">
+    <path class="warp" d="M228 48v373q0 150-150 150H46M676 48v373q0 150 150 150h85" />
+    <path class="weft" d="M46 136h364m389 0h128M46 374h65m326 0h488" />
+  </svg>
+  <div class="queue-shutter">
+    <div class="queue-window" data-ui>
+      <div class="queue-heading">
+        <strong>{zh ? '运行概览' : 'Overview'}</strong>
+        <span>{zh ? '4 个服务 · 示例数据' : '4 services · Sample data'}</span>
+      </div>
+      <dl class="queue-stats">
+        {labels.map((label,i) => <div><dt>{label}</dt><dd>{counts[i]}</dd></div>)}
+      </dl>
+      <div class="lanes">
+        <div class="lanes-heading">
+          <strong>{zh ? '队列活动' : 'Queue activity'}</strong>
+          <select aria-label={zh ? '活动时间范围' : 'Activity window'} hidden data-window>
+            {windows.map((n,i) => <option value={n} selected={n === 60}>
+              {(zh ? ['近 15 分钟','近 1 小时','近 2 小时'] : ['Last 15 min','Last hour','Last 2 hours'])[i]}
+            </option>)}
+          </select>
+          <noscript>{zh ? '近 1 小时' : 'Last hour'}</noscript>
+        </div>
+        {windows.map(n => <picture hidden={n!==60} data-period={n}>
+          <source media="(max-width: 620px)" srcset={src('narrow',n)} width="700" height="878"/>
+          <img src={src('wide',n)} width="1456" height="478" fetchpriority={n===60?'high':'low'}
+            alt={zh ? `目录、封面、索引与导入队列近 ${n} 分钟内的任务完成和死信样本` :
+              `Completion and dead-letter samples from the catalog, covers, index and imports queues over ${n} minutes`}/>
+        </picture>)}
+        <div class="legend">
+          <span>{zh?'已完成':'Completed'}</span>
+          <span>{zh?'死信':'Dead'}</span>
+          <span>{zh?'按结束时间抽样':'Sample by finish time'}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+  const picker = document.querySelector<HTMLSelectElement>('[data-window]')!
+  function setPeriod() {
+    for (const pane of document.querySelectorAll<HTMLPictureElement>('[data-period]')) {
+      pane.hidden = pane.dataset.period !== picker.value
+    }
+  }
+  picker.hidden = false
+  picker.addEventListener('change', setPeriod)
+  setPeriod()
+</script>

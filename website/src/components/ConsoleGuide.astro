@@ -1,0 +1,68 @@
+---
+import {parse} from 'yaml'
+import { base, download, previewCommand, type Locale } from '../site'
+import { projectText, downloads } from '../files'
+import Snippet from './Snippet.astro'
+
+interface Props { locale: Locale }
+const {locale} = Astro.props
+const zh = locale==='zh'
+type Operation = { operationId: string; 'x-permission': string; summary: string }
+const document = parse(projectText(downloads['openapi.yaml'])) as {
+  paths: Record<string, Record<string, Operation>>
+}
+const descriptions: Record<string,string> = {
+  health: '查看健康状态与后端模式', listSchedules: '列出定时任务', triggerScheduleNow: '受理手动触发请求',
+  pauseSchedule: '暂停自动调度', resumeSchedule: '恢复自动调度', listScheduleRuns: '查询调度执行历史',
+  listRuns: '按生命周期查询批次', pauseRun: '暂停批次的新领取', resumeRun: '恢复批次领取',
+  cancelRun: '取消批次并撤销在途尝试', rerunFailed: '仅复制失败项到新批次', cloneRun: '复制全部条目到新批次',
+  listJobs: '按多个条件筛选任务', listAttempts: '查看任务尝试历史', retryJob: '重试单个死信任务',
+  retryJobs: '按输入顺序逐项重试死信', cancelJob: '取消单个任务', queueStats: '汇总各队列当前留存计数',
+}
+const operations = Object.entries(document.paths).flatMap(([path,item]) => Object.entries(item).map(([method,op]) => {
+  const label = zh ? descriptions[op.operationId] : op.summary
+  if (!label || !op['x-permission']) throw new Error('Missing public Ops metadata: '+path)
+  return {route: method.toUpperCase()+' '+path, label, grant:op['x-permission']}
+}))
+const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme=auto&amp;lang=${zh?'zh-CN':'en'}"\n  style="width:100%;height:80vh;border:0;color-scheme:inherit">\n</iframe>`
+---
+<p class="lead">{zh?'只想查看任务，不需要安装前端依赖，也不用注册业务处理器。可以单独启动控制台，或挂进已有管理后台。':
+  'Inspect jobs without installing frontend dependencies or registering business handlers. Serve the console on its own or mount it in an admin application.'}</p>
+<h2>{zh?'先看本地示例数据':'Explore sample jobs'}</h2>
+<p>{zh?'任选一种示例包。解压后在含 START-HERE.md 的目录运行对应命令，打开终端打印的本机地址。默认只读，按回车退出。':
+  'Download one ZIP, then run its command next to START-HERE.md. Open the printed loopback address. Both examples are read-only by default. Press Enter to stop.'}</p>
+<a href={download('go')} download>{zh?'下载 Go 示例包':'Download Go examples'} · Go 1.24+ ↓</a>
+<Snippet locale={locale} title="Go · net/http" text={previewCommand}/>
+<a href={download('rust')} download>{zh?'下载 Rust 示例包':'Download Rust examples'} · Rust stable ↓</a>
+<Snippet locale={locale} title="Rust · Axum" text="cargo run --locked --features webui,axum --example webui"/>
+<h2>{zh?'查看刚才提交的任务':'Inspect your own jobs'}</h2>
+<p>{zh?'在 Go 示例包中依次执行下面两条命令。第一条提交文章并创建 articles.db，第二条启动内置控制台。打开“任务队列”，找到待处理的 search.index。':
+  'In the Go ZIP, submit the article to articles.db and then start the embedded console. Look for the pending search.index job under Jobs.'}</p>
+<Snippet locale={locale} title="Go CLI · SQLite" text={'go run ./examples/publish &&\nJOBLOOM_DSN=sqlite:articles.db go run ./cmd/jobloom ui --addr 127.0.0.1:0'}/>
+<p>{zh?'在同一目录另开终端，执行下一条命令后刷新控制台。相同的任务 ID 应变为已完成。按 Ctrl+C 停止控制台。连接已有队列时，请在环境中设置 JOBLOOM_DSN，不要把敏感连接串写入命令历史。':
+  'Open another terminal in the same folder, run the worker below, then refresh. The same job ID should be completed. Stop the console with Ctrl+C. For an existing store, supply JOBLOOM_DSN through the environment, not shell history.'}</p>
+<Snippet locale={locale} title="Worker" text="go run ./examples/index_article"/>
+<p>{zh?'多服务联邦模式通过 --endpoints 指定允许访问的服务，每个上游用独立凭据。网关不会把上游凭据发给浏览器。':
+  'For federation, configure a fixed list of service mounts with --endpoints and separate credentials for each upstream. The gateway never sends upstream credentials to the browser.'}</p>
+<h2>{zh?'嵌入已有后台':'Use an existing sidebar'}</h2>
+<p>{zh?'先在宿主的 /_jobloom/ 下挂载静态资源与同源 Ops 接口。保留末尾的斜杠。嵌入布局改用顶部页签，不会再显示第二个侧栏。':
+  'Mount the static assets and same-origin Ops adapter under /_jobloom/ first. Keep the trailing slash. Embedded mode replaces the second sidebar with horizontal tabs.'}</p>
+<Snippet locale={locale} title="HTML" syntax="html" text={embed}/>
+<p>{zh?'只读不等于已鉴权。宿主必须验证访问者，并为 Cookie 鉴权的写请求做 CSRF 防护。角色、语言或主题参数都不能授予权限。':
+  'Read-only does not mean authenticated. Verify the caller and protect cookie-authenticated writes against CSRF. A layout, language or theme cannot grant access.'}</p>
+<h2 id="api">{zh?'接口与授权':'Operations and access'}</h2>
+<p>{zh?`以下 ${operations.length} 个接口相对于宿主挂载点解析。读取、控制和重放分别授权。收到 202 只表示受理，请继续查询执行历史。`:
+  `These ${operations.length} paths resolve beneath your mount. Grant read, control and replay separately. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
+<a href={base+'files/openapi.yaml'} download="openapi.yaml">{zh?'下载 OpenAPI 契约':'Download OpenAPI'} ↓</a>
+<dl class="route-list">
+  {operations.map(op=>
+    <div>
+      <dt><code>{op.route}</code></dt>
+      <dd><span>{op.label}</span><code>{op.grant}</code></dd>
+    </div>
+  )}
+</dl>
+<p>{zh?'指标与 SSE 事件是独立的可选扩展，必须另行授权，默认不经过联邦代理。':
+  'Metrics and SSE are optional. Authorize them separately. The gateway does not proxy them automatically.'}
+  <a href={base+'files/ops-extensions.yaml'}>{zh?'监控扩展契约':'Extension contract'} →</a>
+</p>

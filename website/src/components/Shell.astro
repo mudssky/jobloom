@@ -1,0 +1,142 @@
+---
+import { base, example, guide, home, hosts, language, repository, sdk, type Locale } from '../site'
+import Mark from './Mark.astro'
+import '../styles/global.css'
+
+interface Props { locale: Locale; title: string; description: string; suffix?: string }
+const { locale, title, description, suffix = '' } = Astro.props
+const zh = locale === 'zh'
+const other = zh ? 'en' : 'zh'
+const root = home(locale)
+const navigation = [
+  [zh ? '本地示例' : 'Examples', root + '#download'],
+  [zh ? '控制台' : 'Console', root + '#console'],
+  [zh ? '后端选型' : 'Backends', root + '#storage'],
+  [zh ? '接入指南' : 'Guides', guide(locale)],
+]
+---
+<!doctype html>
+<html lang={language[locale]}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="JobLoom" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <link rel="icon" type="image/svg+xml" href={base + 'files/loom.svg'} />
+    <link rel="alternate" hreflang="zh-CN" href={home('zh') + suffix} />
+    <link rel="alternate" hreflang="en" href={home('en') + suffix} />
+    <title>{title}</title>
+    <script is:inline>
+      try {
+        const saved = localStorage.getItem('jobloom.site.theme')
+        if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved
+      } catch {}
+    </script>
+  </head>
+  <body id="top">
+    <a class="skip" href="#main">{zh ? '跳至正文' : 'Skip to content'}</a>
+    <header class="mast wrap">
+      <a class="wordmark" href={root}><Mark />JobLoom</a>
+      <nav class="primary-nav" aria-label={zh ? '主导航' : 'Main'}>
+        {navigation.map(([name, href]) => <a href={href}>{name}</a>)}
+      </nav>
+      <div class="tools">
+        <a data-locale href={home(other) + suffix} lang={language[other]} hreflang={language[other]}>{zh ? 'English' : '中文'}</a>
+        <button class="theme-action" type="button" hidden aria-label={zh ? '暗色主题' : 'Dark theme'} aria-pressed="false">
+          <svg class="moon" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20.5 14.5A9 9 0 0 1 9.5 3.6a9 9 0 1 0 11 10.9Z"/></svg>
+          <svg class="sun" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+        </button>
+        <a class="repo" href={repository}>GitHub <span aria-hidden="true">↗</span></a>
+        <details class="mobile-nav">
+          <summary aria-label={zh ? '导航菜单' : 'Menu'}>
+            <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8h18M3 16h18"/></svg>
+          </summary>
+          <nav aria-label={zh ? '移动导航' : 'Mobile'}>
+            {navigation.map(([name, href]) => <a href={href}>{name}</a>)}
+            <a href={repository}>GitHub ↗</a>
+          </nav>
+        </details>
+      </div>
+    </header>
+    <main id="main"><slot /></main>
+    <footer class:list={['site-end', {compact: !!suffix}]}>
+      <div class="wrap">
+        {!suffix && <div class="signature" aria-hidden="true"><Mark /><span>JobLoom</span></div>}
+        <div class="index-links">
+          <div>
+            <b>{zh ? '本地示例' : 'Local examples'}</b>
+            {hosts.map(id => <a href={example(locale,id)}>{sdk[id].name}</a>)}
+          </div>
+          <div>
+            <b>{zh ? '使用与运维' : 'Operations'}</b>
+            <a href={guide(locale)}>{zh ? '接入指南' : 'Integration guides'}</a>
+            <a href={guide(locale, 'storage')}>{zh ? '后端与迁移' : 'Storage'}</a>
+            <a href={guide(locale, 'console')}>{zh ? '嵌入控制台' : 'Embed the console'}</a>
+            <a href={guide(locale, 'console') + '#api'}>{zh ? '接口与授权' : 'API & access'}</a>
+          </div>
+          <div>
+            <b>{zh ? '参考资料' : 'Reference'}</b>
+            <a href={base + 'files/openapi.yaml'}>OpenAPI v1</a>
+            <a href={base + 'files/ops-extensions.yaml'}>{zh ? '监控扩展' : 'Monitoring'}</a>
+            <a href={repository + '/tree/main/spec/v1'}>{zh ? '规范源码' : 'Spec source'} ↗</a>
+          </div>
+          <div>
+            <b>{zh ? '开源项目' : 'Project'}</b>
+            <a href={repository}>GitHub ↗</a>
+            <a href={base + 'files/LICENSE.txt'}>{zh ? 'MIT 许可' : 'MIT license'}</a>
+            <a href={base + 'files/OFL.txt'}>IBM Plex · OFL</a>
+          </div>
+        </div>
+        <div class="endline">
+          <span>© 2026 mudssky</span>
+          <a href="#top">{zh ? '回到顶部' : 'Back to top'} ↑</a>
+        </div>
+      </div>
+    </footer>
+    <script>
+      const theme = document.querySelector<HTMLButtonElement>('.theme-action')!
+      const media = matchMedia('(prefers-color-scheme: dark)')
+      const isDark = () => (document.documentElement.dataset.theme ?? (media.matches ? 'dark' : 'light')) === 'dark'
+      const refreshTheme = () => theme.setAttribute('aria-pressed', String(isDark()))
+      theme.hidden = false
+      refreshTheme()
+      media.addEventListener('change', refreshTheme)
+      theme.addEventListener('click', () => {
+        const value = isDark() ? 'light' : 'dark'
+        document.documentElement.dataset.theme = value
+        try { localStorage.setItem('jobloom.site.theme', value) } catch {}
+        refreshTheme()
+      })
+
+      const menu = document.querySelector<HTMLDetailsElement>('.mobile-nav')!
+      document.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || !menu.open) return
+        menu.open = false
+        menu.querySelector('summary')?.focus()
+      })
+      document.addEventListener('click', event => {
+        if (event.target instanceof Element && !event.target.closest('.mobile-nav summary')) menu.open = false
+      })
+      const language = document.querySelector<HTMLAnchorElement>('[data-locale]')!
+      const syncAnchor = () => { language.hash = location.hash }
+      addEventListener('hashchange', syncAnchor)
+      syncAnchor()
+
+      // Progressive entrance: the content stays visible when scripting or
+      // observation is unavailable. A direct fragment jump never waits for it.
+      if ('IntersectionObserver' in window && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const observer = new IntersectionObserver(entries => {
+          for (const { target, isIntersecting } of entries) {
+            if (!isIntersecting) continue
+            target.classList.add('entered')
+            observer.unobserve(target)
+          }
+        })
+        for (const part of document.querySelectorAll('[data-rise]')) observer.observe(part)
+      }
+    </script>
+  </body>
+</html>

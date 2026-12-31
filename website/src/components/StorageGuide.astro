@@ -1,0 +1,39 @@
+---
+import { example, hosts, repository, sdk, storeNames, type Locale } from '../site'
+interface Props { locale: Locale }
+const {locale} = Astro.props
+const zh = locale === 'zh'
+const keys = ['memory', 'sqlite', 'postgres', 'redis'] as const
+const choices = zh ? [
+  '写脚本、跑单测或验证处理器时，直接使用 SDK 默认配置。生产者、Worker 和管理接口应复用同一存储实例。不同进程拥有各自独立的内存，重启不能恢复。',
+  '给单机应用一个本地数据库文件。自管文件优先 WAL，写事务要短。遇到 SQLITE_BUSY_SNAPSHOT，回滚并重启整个宿主事务。不要在事务里等网络下载，也不要通过共享文件系统跨主机调度。',
+  '多个 Worker 可竞争领取同一队列中的任务。SKIP LOCKED 跳过被锁的行，所以并发下没有全局严格顺序。使用独立 schema 或表前缀，所有语言的配置保持一致。',
+  '使用独立 Redis 实例和专用键前缀，禁用键淘汰，按恢复窗口配置持久化。默认连接失败就拒绝操作。只有明确可丢弃、没有提交回执、还未发出的新独立任务才可显式降级到本机内存。恢复时就地排空，不复制回 Redis。',
+] : [
+  'Use the default for scripts, tests and handler development. Reuse the same store for producers, workers and Ops. Processes have independent memory; a restart discards all work.',
+  'Use a local file on one machine. Prefer WAL for managed files and keep write transactions short. On SQLITE_BUSY_SNAPSHOT, roll back and restart the entire host transaction. Never hold it across a download or schedule across a network filesystem.',
+  'Let multiple workers claim from one queue. SKIP LOCKED skips rows held by other writers, so strict global ordering is not guaranteed. Match schemas and table prefixes across all clients.',
+  'Use standalone Redis with a dedicated key prefix. Avoid eviction and configure durability for the loss window you can tolerate. The default is fail-closed. An opt-in local fallback accepts only new, unsent, disposable standalone jobs without a receipt. Drain locally on recovery; never copy them back to Redis.',
+]
+---
+<p class="lead">{zh?'每条逻辑队列只使用一个权威后端。先确定任务能否丢失、谁需要领取，再决定用什么存储。':
+  'One logical queue has one authoritative store. Start with what can be lost and who needs to claim work.'}</p>
+{keys.map((store,index)=><>
+  <h2 id={store}>{storeNames[store]}</h2>
+  <p>{choices[index]}</p>
+  <nav class="options" aria-label={zh?`${storeNames[store]} 接入示例`:`${storeNames[store]} examples`}>
+    {hosts.map(id=><a href={example(locale,id,store)}>{sdk[id].name} →</a>)}
+  </nav>
+</>)}
+<h2>{zh?'业务写入与入队':'Atomic admission'}</h2>
+<p>{zh?'必须一起成功时，在同一 SQL 数据库的同一事务中更新业务数据并入队，由宿主决定提交或回滚。跨数据库时先写入业务 Outbox，再由转发器携带稳定的 submission_id 投递。':
+  'For all-or-nothing changes, enqueue within the business transaction on the same SQL database. The host decides whether to commit. Across databases, use a transactional outbox and forward with a stable submission_id.'}</p>
+<h2>{zh?'超时与重复执行':'Timeouts and retries'}</h2>
+<p>{zh?'租约失效后，旧 Worker 不能覆盖新尝试，但已发送的邮件或写入的文件不会撤销。在重试预算内按至少一次投递设计，用业务幂等键保护外部操作。':
+  'An expired worker cannot overwrite a new attempt, but a sent email or a saved file cannot be undone. Design for at-least-once delivery within the retry budget. Protect external effects with a business idempotency key.'}</p>
+<p>{zh?'收到 outcome_unknown 时先核对原后端的提交回执，不要切换后端补投。删除回执后，相同的 submission_id 不再保证复用原任务。':
+  'If you receive outcome_unknown, reconcile the submission on its original store before retrying. Never switch stores to resubmit it. A deleted receipt can no longer prevent a duplicate admission.'}</p>
+<h2>{zh?'迁移前的检查':'Before migrating'}</h2>
+<p>{zh?'先停止旧库的生产者和自动调度，排空或显式迁移待处理任务，核对延迟重试、死信、回执和调度游标，再启用新库。改连接字符串不会自动搬迁数据。':
+  'Stop admission and automatic scheduling on the old store. Drain or explicitly migrate work, reconcile delayed retries, dead letters, receipts and schedule cursors, then start the new store. Changing a connection string moves no data.'}</p>
+<a href={repository + '/tree/main/spec/v1'}>{zh?'查看存储契约':'Storage contracts'} ↗</a>

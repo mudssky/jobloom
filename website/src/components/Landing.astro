@@ -1,0 +1,71 @@
+---
+import { guide, type Locale } from '../site'
+import Shell from './Shell.astro'
+import Queue from './Queue.astro'
+import RunJob from './RunJob.astro'
+import Starter from './Starter.astro'
+import Console from './Console.astro'
+import '../styles/landing.css'
+
+interface Props { locale: Locale }
+const { locale } = Astro.props
+const zh = locale === 'zh'
+const title = zh?'JobLoom · 嵌入式多语言任务队列':'JobLoom · An embedded job queue for four languages'
+const description = zh?
+  '用 Rust、Go、Python 或 TypeScript 跑后台任务、批处理和定时调度。先在内存里试用，无需单独部署队列服务。':
+  'Run jobs, batches and schedules in Rust, Go, Python or TypeScript. Start in memory without a separate queue service.'
+const choices = zh ? [
+  ['试用与测试','Memory','进程退出即清空'],
+  ['单机持久化','SQLite','使用本地文件'],
+  ['随业务事务入队','SQLite / PostgreSQL','同库、同事务'],
+  ['多实例协作','PostgreSQL','共享领取与租约'],
+  ['低延迟队列','Redis','单机版，显式配置持久化'],
+] : [
+  ['Testing','Memory','Volatile'],
+  ['One host','SQLite','Local file'],
+  ['Transactional enqueue','SQLite / PostgreSQL','Same transaction'],
+  ['Multiple replicas','PostgreSQL','Shared claims'],
+  ['Low latency','Redis','Standalone, configure durability'],
+]
+---
+<Shell locale={locale} title={title} description={description}>
+  <section class="hero" aria-labelledby="headline">
+    <div class="wrap">
+      <div class="hero-copy">
+        <h1 id="headline" data-rise>{zh?'四种语言，':'Four languages.'}<br/>{zh?'一套任务队列':'One job queue.'}</h1>
+        <p data-rise>{description}</p>
+        <div class="hero-actions" data-rise>
+          <a class="action" href="#download" data-launch>
+            <span data-ready={zh?'在浏览器运行第一个任务':'Run a job in your browser'}>{zh?'下载本地示例':'Download an example'}</span>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" width="21" height="21" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M4 6h7a6 6 0 0 1 6 6v7m-5-5 5 5 5-5"/></svg>
+          </a>
+          <a class="text-link" href={guide(locale)}>{zh?'接入已有项目':'Integration guides'} →</a>
+        </div>
+      </div>
+    </div>
+    <Queue locale={locale}/>
+  </section>
+  <RunJob locale={locale}/>
+  <Starter locale={locale}/>
+  <Console locale={locale}/>
+  <section id="storage" class="section wrap storage">
+    <h2 data-rise>{zh?'任务存到哪里？':'Where should jobs live?'}</h2>
+    <div class="storage-content">
+      <div class="storage-note" data-rise>
+        <p>{zh?
+          '不同语言的 Worker 可以共享持久队列。让它们连接同一后端，使用相同的命名空间和任务类型。只改连接配置不会迁移已有任务。':
+          'Workers in different languages can share a durable queue. Match the backend, namespace and job type. Changing a connection alone does not migrate existing jobs.'}</p>
+        <a class="text-link" href={guide(locale,'storage')}>{zh?'查看迁移与故障边界':'Migration and recovery'} →</a>
+      </div>
+      <table aria-label={zh?'按使用场景选后端':'Storage choices by use case'}>
+        <thead><tr>
+          <th>{zh?'场景':'Use case'}</th><th>{zh?'后端':'Backend'}</th><th>{zh?'关键条件':'Constraint'}</th>
+        </tr></thead>
+        <tbody>
+          {choices.map(([need,backend,detail])=>
+            <tr data-rise><th scope="row">{need}</th><td>{backend}</td><td>{detail}</td></tr>)}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</Shell>
