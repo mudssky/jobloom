@@ -95,7 +95,7 @@ JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 
 已有管理后台可以挂载 `/_jobloom/?layout=embed&theme=auto&lang=zh-CN`，保留宿主侧栏。详见[控制台接入](webui/README.md)和[联邦授权](docs/go.md#本地查看与联邦)。
 
-前端是独立的 pnpm、React、Vite、TypeScript 工程，使用 Tailwind、shadcn/ui、TanStack Router 与 Query、i18next，支持中英文和自动、浅色、暗色主题。Go CLI 用 Cobra，内置同一份静态资源。控制台复用 18 项 Ops，不另建业务 WebAPI，接入 SDK 不需要引入 CLI 或前端框架。
+前端是独立的 pnpm、React、Vite、TypeScript 工程，使用 Tailwind、shadcn/ui、TanStack Router 与 Query、i18next，支持中英文和自动、浅色、暗色主题。Go CLI 用 Cobra，内置同一份静态资源。控制台复用 19 项 Ops，不另建业务 WebAPI，接入 SDK 不需要引入 CLI 或前端框架。
 
 ## 接入场景：发布文章后更新索引
 
@@ -124,7 +124,8 @@ npm ci --ignore-scripts && npm run build && node examples/publish_server.mjs
 - **Lease 续租 + Fencing Token**：Worker 持有带单调递增 `fencing_token` 的执行租约；崩溃超时由 Reconciler 回收重派；迟到的旧 Worker 回写状态时因 token 过期被安全拒绝。
 - **批任务（Run）控制面**：汇总各状态计数，供控制台计算进度、吞吐和预计完成时间，支持 `pause`、`resume`、`cancel`、`rerun-failed`（一键只重跑失败项，爬虫/批量刮削利器）与 `clone`。
 - **定时任务一等公民**：Cron / 固定间隔、**手动立即执行（Run Now）**、启停控制、防并发重入、运行历史；可按服务时钟与下次执行时间计算延迟。
-- **精细化策略**：`RetryPolicy`（固定/指数退避 + jitter，且支持 handler 返回显式 `Retry-After` 覆盖）、`RateLimitPolicy`（并发上限 + 错峰 pacing）、`CachePolicy`（同 key 结果缓存）、`DatabaseNamingConfig`（`schema` / `table_prefix` 宿主库隔离）。
+- **精细化策略**：`RetryPolicy`（固定/指数退避 + jitter，且支持 handler 返回显式 `Retry-After` 覆盖）、`RateLimitPolicy`（进程内并发与 pacing）、**跨进程 `concurrency_key` 共享并发与间隔配额**、`CachePolicy`（同 key 结果缓存）、`DatabaseNamingConfig`（`schema` / `table_prefix` 宿主库隔离）。
+- **[跨语言 Worker 发现与 Handler 易用性](docs/polyglot-workers.md)**：独立多语言 Worker 自动上报在线心跳、消费队列、支持任务类型与非敏感能力元数据，支持只读 `GET /api/v1/workers`、`jobloom worker list` 与 WebUI「工作节点」视图；四语言统一提供受租约保护的 `set_phase` 进度更新与自定义低基数永久错误码。
 - **跨语言动词一致 & 零 Web 框架绑定**：Rust / Go / Python / TS 共用统一动词表（`register_job` / `enqueue` / `submit_run` / `trigger_schedule_now` / `rerun_failed` 等）；宿主自行挂载 Go `net/http`、Rust `OpsService` + `http`/`tower`（可选 `axum`）、Python ASGI 3.0 或 TS Fetch 适配器。
 - **按需启用[吞吐与留存策略](spec/v1/retention.md)**：多队列轮询、按块原子入队、进程内合并缓存填充、终态整组清理。默认不按 TTL 清理；删除回执后，原提交不再具备幂等保护。
 - **独立的[监控扩展](spec/v1/observability.md)**：七组指标和 SSE 要求宿主单独授予 `ops:read`，不会由联邦代理自动转发；异常 Webhook 需显式开启，不保证送达。默认不导出业务载荷和链路标头。

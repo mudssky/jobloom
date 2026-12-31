@@ -142,6 +142,7 @@ dialog .history-time { align-items:center }
   .batch-row { grid-template-columns:minmax(156px,1.45fr) minmax(116px,1.12fr) 46px 80px 76px 100px 152px }
   .job-row { --columns:minmax(140px,1.4fr) minmax(110px,1fr) minmax(84px,.88fr) 60px 90px 85px 120px }
   .sched-row { grid-template-columns:minmax(156px,1.4fr) minmax(108px,1fr) minmax(88px,.8fr) minmax(88px,.8fr) 64px 84px 133px }
+  .worker-row { grid-template-columns:minmax(150px,1.4fr) minmax(96px,1fr) minmax(120px,1.3fr) 56px 96px 84px }
   .lane-label span { overflow-wrap:anywhere }
   .data-row .time-col,.data-row .tick-time { max-width:82px }
 }

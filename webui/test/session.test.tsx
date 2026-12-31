@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
-import { gateway, health, job, json, queue, run, schedule, services, single } from './fixtures'
+import { gateway, health, job, json, queue, run, schedule, services, single, worker } from './fixtures'
 
 beforeEach(() => {
   vi.stubGlobal('scrollTo', vi.fn())
@@ -39,6 +39,7 @@ function serve(
     if (path.includes('/jobs?'))
       return json({ jobs: path.includes('status=completed') ? [] : [job, { ...job, id: 'id-2' }] })
     if (path.includes('/runs?')) return json({ runs: [] })
+    if (path.endsWith('/workers') || path.includes('/workers?')) return json({ workers: [worker] })
     return json({ code: 'not_found', message: 'private input' }, 404)
   })
   vi.stubGlobal('fetch', send)
@@ -165,4 +166,16 @@ it('clears old selections and caches when the caller changes and never persists 
   expect(new Headers(calls.at(-1)?.[1]?.headers).get('Authorization')).toBe('Bearer session-only')
   expect(send.mock.calls.every(([url]) => !String(url).includes('session-only'))).toBe(true)
   expect(JSON.stringify([localStorage, sessionStorage, location.href])).not.toContain('session-only')
+})
+
+it('renders read-only workers inventory and applies exact status/queue/job_type filters', async () => {
+  const send = serve('single', async () => json({}))
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Workers' }))
+  expect(await screen.findByText('worker-py-1')).toBeTruthy()
+  expect(screen.getByText('fetch')).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('All statuses'), { target: { value: 'online' } })
+  await waitFor(() =>
+    expect(send.mock.calls.some(([url]) => String(url).includes('/workers?status=online'))).toBe(true),
+  )
 })

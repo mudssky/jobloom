@@ -6,6 +6,7 @@ import type {
   RunView,
   ScheduleRunView,
   ScheduleView,
+  WorkerView,
 } from 'jobloom'
 
 export const stamp = '2026-03-04T05:06:07.000Z'
@@ -83,6 +84,17 @@ export const queue: QueueStatsView = {
   dead: 2,
   cancelled: 0,
   completed: 8,
+}
+export const worker: WorkerView = {
+  worker_id: 'worker-py-1',
+  service_name: 'Reader',
+  queues: ['normal'],
+  job_types: ['fetch'],
+  concurrency: 2,
+  status: 'online',
+  started_at: stamp,
+  last_heartbeat_at: stamp,
+  expires_at: stamp,
 }
 
 export function json(value: unknown, status = 200) {

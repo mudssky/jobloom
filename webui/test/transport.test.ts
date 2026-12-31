@@ -15,6 +15,7 @@ import {
   schedule,
   services,
   single,
+  worker,
 } from './fixtures'
 
 const page = new URL('https://example.test/tools/ops/?theme=dark&layout=embed&url=ignored&token=ignored')
@@ -103,7 +104,7 @@ describe('mounts and caller authority', () => {
 })
 
 describe('OpenAPI projections and receipts', () => {
-  it('projects all seven reads including exact cursors, IDs and large ordinals', async () => {
+  it('projects all eight reads including workers, exact cursors, IDs and large ordinals', async () => {
     const values = [
       health,
       { queues: [queue] },
@@ -112,6 +113,7 @@ describe('OpenAPI projections and receipts', () => {
       { jobs: [job] },
       { runs: [run] },
       { attempts: [attempt] },
+      { workers: [worker] },
     ]
     const send = vi.fn<typeof fetch>(async () => json(values.shift()))
     const s = await one(send)
@@ -129,12 +131,18 @@ describe('OpenAPI projections and receipts', () => {
     })
     await s.call(signal, 'listRuns')
     const result = await s.call(signal, 'listAttempts', job.id)
+    const workers = await s.call(signal, 'listWorkers', {
+      status: 'online',
+      queue: 'normal',
+      job_type: 'fetch',
+    })
     expect(send.mock.calls[4]?.[0]).toBe(
       '/tools/ops/api/v1/jobs?queue=normal&status=dead&job_type=fetch&limit=20&cursor=opaque',
     )
     expect(result.attempts[0]?.attempt_no).toBe('9007199254740993')
-    expect(send).toHaveBeenCalledTimes(7)
-    expect(Object.keys(operations)).toHaveLength(18)
+    expect(workers.workers[0]?.worker_id).toBe('worker-py-1')
+    expect(send).toHaveBeenCalledTimes(8)
+    expect(Object.keys(operations)).toHaveLength(19)
   })
   it('rejects health, schedule, list and history violations before exposing data', async () => {
     const send = vi.fn<typeof fetch>()

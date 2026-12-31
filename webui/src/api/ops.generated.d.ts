@@ -319,6 +319,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List registered workers by worker_id, ascending
+         * @description Complete inventory, not paged. Expired online/draining workers project as offline.
+         */
+        get: operations["listWorkers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -345,6 +365,8 @@ export interface components {
         JobStatus: "pending" | "running" | "retry_wait" | "completed" | "dead" | "cancelled";
         /** @enum {string} */
         RunStatus: "pending" | "running" | "completed" | "failed" | "partial_failed" | "cancelled";
+        /** @enum {string} */
+        WorkerStatus: "online" | "draining" | "offline";
         HealthResponse: {
             service_name: string;
             instance_id: string;
@@ -507,6 +529,20 @@ export interface components {
         QueueStatsResponse: {
             queues: components["schemas"]["QueueStatsView"][];
         };
+        WorkerView: {
+            worker_id: string;
+            service_name: string;
+            queues: string[];
+            job_types: string[];
+            concurrency: number;
+            status: components["schemas"]["WorkerStatus"];
+            started_at: components["schemas"]["Instant"];
+            last_heartbeat_at: components["schemas"]["Instant"];
+            expires_at: components["schemas"]["Instant"];
+        };
+        WorkerList: {
+            workers: components["schemas"]["WorkerView"][];
+        };
         ErrorResponse: {
             /** @enum {string} */
             code: "not_found" | "already_exists" | "fencing_mismatch" | "schedule_already_running" | "invalid_state_transition" | "rate_limited" | "backend_unavailable" | "registry_not_configured" | "invalid_argument" | "outcome_unknown" | "unauthorized" | "forbidden" | "internal_error";
@@ -598,6 +634,7 @@ export interface components {
         Cursor: components["schemas"]["Cursor"];
         JobStatus: components["schemas"]["JobStatus"];
         RunStatus: components["schemas"]["RunStatus"];
+        WorkerStatus: components["schemas"]["WorkerStatus"];
         JobType: string;
         Queue: string;
         RunId: string;
@@ -1157,6 +1194,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QueueStatsResponse"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listWorkers: {
+        parameters: {
+            query?: {
+                status?: components["parameters"]["WorkerStatus"];
+                queue?: components["parameters"]["Queue"];
+                job_type?: components["parameters"]["JobType"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerList"];
                 };
             };
             400: components["responses"]["InvalidArgument"];

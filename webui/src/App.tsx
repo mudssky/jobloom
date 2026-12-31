@@ -29,7 +29,14 @@ interface Identity {
   hasToken: boolean
   changeIdentity: (value: string) => void
 }
-const paths = { overview: '/', jobs: '/jobs', dlq: '/dlq', runs: '/runs', schedules: '/schedules' } as const
+const paths = {
+  overview: '/',
+  jobs: '/jobs',
+  dlq: '/dlq',
+  runs: '/runs',
+  schedules: '/schedules',
+  workers: '/workers',
+} as const
 const initial: Route = { page: 'overview', filters: {}, scope: null }
 
 declare module '@tanstack/react-router' {
@@ -199,6 +206,7 @@ const routeTree = rootRoute.addChildren([
   listing('runs'),
   listing('jobs'),
   listing('dlq'),
+  listing('workers'),
 ])
 function RenderError() {
   const { t } = useLocale()

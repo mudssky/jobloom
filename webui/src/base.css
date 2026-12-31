@@ -240,6 +240,7 @@ kbd { margin-left:auto; font:12px var(--font); border:1px solid var(--border); p
 .job-row.with-box { grid-template-columns:22px var(--columns) }
 .sched-row { grid-template-columns:minmax(197px,1.55fr) minmax(122px,1fr) minmax(83px,.8fr) minmax(83px,.8fr) 64px 78px 135px }
 .batch-row { grid-template-columns:minmax(190px,1.6fr) minmax(130px,1.25fr) 45px 95px 85px 85px 137px }
+.worker-row { grid-template-columns:minmax(180px,1.5fr) minmax(110px,1fr) minmax(140px,1.4fr) 64px 110px 88px }
 .table-actions { justify-content:end; gap:5px; flex-wrap:nowrap }
 .table-actions .icon-btn { width:28px }
 .data-row .time-col,.data-row .tries,.data-row .eta,.data-row .failures,.data-row .tick-time,.data-row .rate,.head-row span { white-space:nowrap }

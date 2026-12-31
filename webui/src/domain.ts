@@ -6,6 +6,7 @@ import type {
   RunStatus,
   RunView,
   ScheduleView,
+  WorkerStatus,
 } from 'jobloom'
 import type { Service } from './data'
 import type { Key } from './i18n'
@@ -17,6 +18,7 @@ export const pages = {
   runs: 'layers',
   jobs: 'list',
   dlq: 'inbox',
+  workers: 'server',
 } as const satisfies Record<string, IconName>
 
 export type Page = keyof typeof pages
@@ -27,6 +29,7 @@ export interface Filters {
   status?: JobQuery['status']
   lifecycle?: RunStatus
   schedule?: 'active' | 'paused' | 'running' | 'disabled'
+  worker?: WorkerStatus
   search?: string
 }
 export interface Route {
@@ -69,11 +72,13 @@ export function tone(status: Status) {
     case 'active':
     case 'completed':
     case 'normal':
+    case 'online':
       return 'good'
     case 'retry':
     case 'retry_wait':
     case 'partial_failed':
     case 'degraded':
+    case 'draining':
       return 'warn'
     case 'dead':
     case 'failed':

@@ -100,7 +100,7 @@ the host or gateway, not by browser state.
 
 The console uses React, Vite, TypeScript, pnpm, Tailwind, shadcn/ui,
 TanStack Router and Query, and i18next (English and Simplified Chinese).
-It consumes the same 18 Ops operations as the native SDK clients. Cobra
+It consumes the same 19 Ops operations as the native SDK clients. Cobra
 and the embedded SPA belong to the Go tool, not to your application's
 handler registry. Neither a second business API nor a JS server is required.
 
@@ -121,6 +121,7 @@ This demo overwrites `article.json` and `search-index.json`. File writes and que
 - Submit a single job or group related jobs into a Run. Pause, resume or cancel a batch, then rerun only failed items.
 - Schedule recurring work by cron or interval. Manual triggers do not move the automatic schedule.
 - Workers renew leases and fence stale attempts. Switching stores does not migrate existing jobs.
+- [Polyglot workers and shared limits](docs/polyglot-workers.md): register worker presence/capabilities (`GET /api/v1/workers`), throttle cross-process work by `concurrency_key` (`max_concurrency` + `min_interval_ms`), report fenced `phase` updates and fail permanently with custom low-cardinality error codes.
 - Use one embedded console or federate several services under separate access policies.
 
 ## Optional production controls

@@ -18,6 +18,7 @@ const descriptions: Record<string,string> = {
   cancelRun: '取消批次并撤销在途尝试', rerunFailed: '仅复制失败项到新批次', cloneRun: '复制全部条目到新批次',
   listJobs: '按多个条件筛选任务', listAttempts: '查看任务尝试历史', retryJob: '重试单个死信任务',
   retryJobs: '按输入顺序逐项重试死信', cancelJob: '取消单个任务', queueStats: '汇总各队列当前留存计数',
+  listWorkers: '列出已注册的工作节点及能力状态',
 }
 const operations = Object.entries(document.paths).flatMap(([path,item]) => Object.entries(item).map(([method,op]) => {
   const label = zh ? descriptions[op.operationId] : op.summary

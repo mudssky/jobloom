@@ -60,16 +60,30 @@ function matchesRequest(operation: Operation, args: readonly unknown[], value: u
   const page = operation === 'listAttempts' || operation === 'listScheduleRuns' ? args[1] : first
   const filters = object(page) ? page : {}
   const ids = new Set<string>()
-  for (const name of ['jobs', 'runs', 'attempts', 'schedules', 'queues']) {
+  for (const name of ['jobs', 'runs', 'attempts', 'schedules', 'queues', 'workers']) {
     const rows = value[name]
     if (!Array.isArray(rows)) continue
     if (typeof filters.limit === 'number' && rows.length > filters.limit) return false
     for (const row of rows) {
-      const id = name === 'queues' ? row.queue : row.id
+      const id = name === 'queues' ? row.queue : name === 'workers' ? row.worker_id : row.id
       if (!id || ids.has(id)) return false
       ids.add(id)
       if (operation === 'listAttempts' && row.job_id !== first) return false
       if (operation === 'listScheduleRuns' && row.schedule_id !== first) return false
+      if (name === 'workers') {
+        if (filters.status !== undefined && row.status !== filters.status) return false
+        if (
+          filters.queue !== undefined &&
+          (!Array.isArray(row.queues) || !row.queues.includes(filters.queue))
+        )
+          return false
+        if (
+          filters.job_type !== undefined &&
+          (!Array.isArray(row.job_types) || !row.job_types.includes(filters.job_type))
+        )
+          return false
+        continue
+      }
       for (const key of ['status', 'job_type', 'queue', 'run_id']) {
         if (filters[key] !== undefined && row[key] !== filters[key]) return false
       }

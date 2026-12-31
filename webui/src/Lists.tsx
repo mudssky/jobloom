@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import type { JobView, RunView, ScheduleView } from 'jobloom'
+import type { JobView, RunView, ScheduleView, WorkerView } from 'jobloom'
 import { type ReactNode, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { Input } from '@/components/ui/input'
@@ -38,6 +38,7 @@ const states = {
   schedules: ['active', 'paused', 'running', 'disabled'],
   runs: ['pending', 'running', 'completed', 'failed', 'partial_failed', 'cancelled'],
   jobs: ['pending', 'running', 'retry_wait', 'completed', 'dead', 'cancelled'],
+  workers: ['online', 'draining', 'offline'],
 } as const satisfies Record<string, readonly Status[]>
 
 type Inventory = Exclude<Page, 'overview'>
@@ -50,7 +51,13 @@ function FilterBar({ page }: { page: Inventory }) {
   } = useConsole()
   const { t } = useLocale()
   const jobs = page === 'jobs' || page === 'dlq'
-  const status = jobs ? 'status' : page === 'runs' ? 'lifecycle' : 'schedule'
+  const status = jobs
+    ? 'status'
+    : page === 'runs'
+      ? 'lifecycle'
+      : page === 'workers'
+        ? 'worker'
+        : 'schedule'
   const queues = new Set(visible.flatMap((s) => s.queues?.map((q) => q.queue) ?? []))
   const { register, handleSubmit, getValues } = useForm<Filters>({ defaultValues: filters })
   const apply = (draft: Filters) => {
@@ -87,7 +94,7 @@ function FilterBar({ page }: { page: Inventory }) {
           onChange={(value) => apply({ ...getValues(), [status]: value })}
         />
       )}
-      {jobs && (
+      {(jobs || page === 'workers') && (
         <>
           {field('queue', 'filter.queue')}
           <datalist id="queueNames">
@@ -96,7 +103,7 @@ function FilterBar({ page }: { page: Inventory }) {
             ))}
           </datalist>
           {field('job_type', 'filter.types')}
-          {field('run_id', 'filter.run')}
+          {jobs && field('run_id', 'filter.run')}
         </>
       )}
       {page !== 'runs' && (
@@ -481,6 +488,66 @@ function Jobs({ s, selected, select }: { s: Snapshot } & PickState) {
   )
 }
 
+function WorkerRow({ s, item }: { s: Snapshot; item: WorkerView }) {
+  const { t, fmt } = useLocale()
+  return (
+    <div className="data-row worker-row">
+      <div className="identity">
+        <span className="mono">{item.worker_id}</span>
+        <small>
+          {s.title} · {item.service_name}
+        </small>
+      </div>
+      <div className="queue-cell">
+        <code>{item.queues.length ? item.queues.join(', ') : '—'}</code>
+      </div>
+      <div className="queue-cell">
+        <code>{item.job_types.length ? item.job_types.join(', ') : '—'}</code>
+      </div>
+      <span className="tries">
+        {fmt.number(item.concurrency)} <small className="mobile-label">{t('table.concurrency')}</small>
+      </span>
+      <div className="time-col">{fmt.stamp(item.last_heartbeat_at)}</div>
+      <Pill status={item.status} />
+    </div>
+  )
+}
+
+function Workers({ s }: { s: Snapshot }) {
+  const {
+    route: { filters },
+  } = useConsole()
+  const params = {
+    status: filters.worker,
+    queue: filters.queue,
+    job_type: filters.job_type,
+  }
+  const q = useQuery({
+    queryKey: [s.service.id, 'workers', params],
+    queryFn: ({ signal }) => s.service.call(signal, 'listWorkers', params),
+  })
+  if (q.isError) return <Issue error={q.error} name={s.service.id} retry={() => void q.refetch()} />
+  if (!q.isSuccess) return <Loading />
+  return (
+    <Group snapshot={s} count={q.data.workers.length}>
+      <Head
+        kind="worker-row"
+        columns={[
+          'table.worker',
+          'table.queues',
+          'table.jobTypes',
+          'table.concurrency',
+          'table.heartbeat',
+          'table.state',
+        ]}
+      />
+      {q.data.workers.map((item) => (
+        <WorkerRow key={item.worker_id} s={s} item={item} />
+      ))}
+    </Group>
+  )
+}
+
 export function Lists({ page }: { page: Inventory }) {
   const { t, fmt } = useLocale()
   const { visible, open } = useConsole()
@@ -518,6 +585,8 @@ export function Lists({ page }: { page: Inventory }) {
           <Runs s={s} key={s.service.id} />
         ) : page === 'schedules' ? (
           <Schedules s={s} key={s.service.id} />
+        ) : page === 'workers' ? (
+          <Workers s={s} key={s.service.id} />
         ) : (
           <Jobs key={s.service.id} s={s} selected={selected} select={select} />
         ),
