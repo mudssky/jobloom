@@ -65,7 +65,14 @@ def check_archive(component, version, data):
     require(component != "go", "Go is distributed through the module proxy")
     prefix = "package" if component == "ts" else f"{NAME}-{version}"
     content = files(data, prefix)
-    for name in ("LICENSE", "contracts/dispatch.lua", "contracts/sqlite.sql", "contracts/postgres.sql"):
+    for name in (
+        "LICENSE",
+        "contracts/dispatch.lua",
+        "contracts/sqlite.sql",
+        "contracts/postgres.sql",
+        "contracts/sqlite_0002.sql",
+        "contracts/postgres_0002.sql",
+    ):
         require(content.get(name) == (ROOT / component / name).read_bytes(), f"Missing or stale {name}")
     if component == "ts":
         require(json.loads(content["package.json"]) == json.loads((ROOT / "ts/package.json").read_text()),

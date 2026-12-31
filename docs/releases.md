@@ -1,6 +1,6 @@
 # JobLoom 组件发布
 
-Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL 迁移 0001、Redis 布局 0001，支持 Memory、SQLite、PostgreSQL 和独立 Redis。组件独立打标签，根标签不能代替 Go 子模块标签。Python 暂不发 PyPI。
+Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL 迁移 0001、Redis 布局 0001；0.2.0 新增向后兼容的 SQL 加性迁移 0002（Worker 在线发现与跨进程 `concurrency_key` 共享限流）及对应 Redis 布局扩展，继续支持 Memory、SQLite、PostgreSQL 和独立 Redis。组件独立打标签，根标签不能代替 Go 子模块标签。Python 暂不发 PyPI。
 
 | 组件 | 首发标签 | 公开产物 |
 | --- | --- | --- |

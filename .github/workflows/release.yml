@@ -70,7 +70,7 @@ jobs:
           cd "$RUNNER_TEMP/cli"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "JobLoom Go SDK and CLI ${TAG#go/}" \
-            --notes "Go module: github.com/mudssky/jobloom/go@${TAG#go/}. Spec v1, SQL and Redis revision 0001. CLI: Linux, macOS and Windows (amd64 and arm64), CGO disabled. Verify downloads with SHA256SUMS." \
+            --notes "Go module: github.com/mudssky/jobloom/go@${TAG#go/}. Spec v1, SQL revision 0002 and Redis layout 0001. CLI: Linux, macOS and Windows (amd64 and arm64), CGO disabled. Verify downloads with SHA256SUMS." \
             ./*.tar.gz ./*.zip SHA256SUMS
 
   npm:
