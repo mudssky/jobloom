@@ -26,6 +26,31 @@ support::conformance!(fixture, "requires a disposable JOBLOOM_TEST_PG_DSN");
 
 #[tokio::test]
 #[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn migration_rejects_incomplete_tables_only_in_the_affected_schema() {
+    let cfg = config();
+    let db = PostgresBackend::connect(cfg.clone()).await.unwrap();
+    let mut peer = config();
+    PostgresBackend::connect(peer.clone()).await.unwrap();
+
+    // Neither a different table with the same prefix nor a matching table
+    // in the other schema can stand in for the missing cache.
+    let cache = cfg.naming.postgres().unwrap().table("cache").unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {cache} RENAME TO q_old_cache"
+    )))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        PostgresBackend::connect(cfg).await,
+        Err(JobLoomError::InvalidStateTransition(_))
+    ));
+    peer.auto_migrate = false;
+    PostgresBackend::connect(peer).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
 async fn c24_leader_expiry_fences_previous_session_after_reconnect() {
     let cfg = config();
     let old = PostgresBackend::connect(cfg.clone()).await.unwrap();

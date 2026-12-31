@@ -1,5 +1,6 @@
 //! Revision 0001 is the unrendered file, not a language-specific migration.
 use super::*;
+use crate::backend::names::TABLES;
 use sha2::{Digest, Sha256};
 
 pub(super) fn checksum(bytes: &[u8]) -> String {
@@ -10,17 +11,6 @@ pub(super) fn checksum(bytes: &[u8]) -> String {
     }
     digest
 }
-
-const TABLES: &[&str] = &[
-    "schema_migrations",
-    "jobs",
-    "attempts",
-    "runs",
-    "schedules",
-    "schedule_runs",
-    "cache",
-    "leader_leases",
-];
 
 impl Layout {
     fn ddl(&self) -> &'static str {

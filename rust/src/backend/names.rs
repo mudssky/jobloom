@@ -2,7 +2,8 @@
 //! need bind parameters; quoting a qualified name as one string is invalid.
 use crate::{DatabaseNamingConfig, JobLoomError, Result};
 
-const TABLES: &[&str] = &[
+// Keep the identifier allowlist and migration catalog check in DDL order.
+pub(super) const TABLES: &[&str] = &[
     "schema_migrations",
     "runs",
     "jobs",
