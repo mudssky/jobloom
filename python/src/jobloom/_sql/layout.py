@@ -7,22 +7,12 @@ import re
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
-from ..contracts import DatabaseNamingConfig
+from ..contracts import _LOGICAL_TABLES, DatabaseNamingConfig
 from ..errors import fail, require
 
 if TYPE_CHECKING:
     from .session import Session
 
-TABLES = (
-    "schema_migrations",
-    "jobs",
-    "attempts",
-    "runs",
-    "schedules",
-    "schedule_runs",
-    "leader_leases",
-    "cache",
-)
 _TOKEN = re.compile(r"\b(idx_|uq_)?jobloom_([a-z0-9_]+)\b")
 SQLITE_CLOCK = "(CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER))"
 
@@ -35,7 +25,7 @@ class Layout:
         self.pg = pg
         dialect = "postgres" if pg else "sqlite"
         try:
-            self.tables = {k: naming.table(k, dialect=dialect) for k in TABLES}
+            self.tables = {k: naming.table(k, dialect=dialect) for k in _LOGICAL_TABLES}
         except ValueError:
             fail("invalid_argument")
         self.schema = naming.schema if pg else None
@@ -93,7 +83,7 @@ class Layout:
             )
             if self.schema:
                 await q.execute(self.schema_sql)
-        names = [self.prefix + t for t in TABLES]
+        names = [self.prefix + t for t in _LOGICAL_TABLES]
         marks = ",".join("?" for _ in names)
         if self.pg:
             query = f"""SELECT count(*) FROM pg_catalog.pg_tables WHERE tablename IN ({marks})
@@ -104,7 +94,7 @@ class Layout:
         count = await q.scalar(query, *names)
         table = self.tables["schema_migrations"]
         if count:
-            require(count == len(TABLES), "invalid_state_transition")
+            require(count == len(_LOGICAL_TABLES), "invalid_state_transition")
             rows = await q.rows(f"SELECT version,checksum FROM {table} LIMIT 2")
             require(rows == [("0001", self.checksum)], "invalid_state_transition")
             return

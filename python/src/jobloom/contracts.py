@@ -30,6 +30,19 @@ class FallbackPolicy(str, Enum):
     FALLBACK_MEMORY = "fallback_memory"
 
 
+# Shared allowlist in migration namespace query order, not DDL creation order.
+_LOGICAL_TABLES = (
+    "schema_migrations",
+    "jobs",
+    "attempts",
+    "runs",
+    "schedules",
+    "schedule_runs",
+    "leader_leases",
+    "cache",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class DatabaseNamingConfig:
     schema: str | None = None
@@ -43,17 +56,7 @@ class DatabaseNamingConfig:
             dialect not in ("sqlite", "postgres")
             or not isinstance(self.table_prefix, str)
             or not isinstance(logical, str)
-            or logical
-            not in {
-                "jobs",
-                "attempts",
-                "runs",
-                "schedules",
-                "schedule_runs",
-                "leader_leases",
-                "cache",
-                "schema_migrations",
-            }
+            or logical not in _LOGICAL_TABLES
         ):
             raise ValueError("invalid_argument: unknown dialect or logical table")
         prefix = self.table_prefix or "jobloom_"

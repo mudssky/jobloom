@@ -21,8 +21,9 @@ class ContractTests(unittest.TestCase):
         for prefix in ["a.b", "A", "a" * 41, "1jobs", "tasks ", "x;"]:
             with self.assertRaises(ValueError):
                 DatabaseNamingConfig(table_prefix=prefix).table("jobs")
-        with self.assertRaises(ValueError):
-            names.table("host_table")
+        for logical in ("host_table", None, []):
+            with self.assertRaisesRegex(ValueError, "unknown dialect or logical table"):
+                names.table(logical)
 
     def test_schedules(self):
         self.assertEqual(ScheduleDef.every("sync", 30).name, "sync")
