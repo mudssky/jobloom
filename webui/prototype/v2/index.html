@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="JobLoom 第二版离线原型：在业务后台中查看队列、批次、调度和死信，或切换至独立控制台。">
+  <title>任务中心 · JobLoom</title>
+  <link rel="icon" href="../loom.svg" type="image/svg+xml">
+  <script src="appearance.js"></script>
+  <link rel="stylesheet" href="../app.css">
+  <link rel="stylesheet" href="surface.css">
+  <script defer src="../model.js"></script>
+  <script defer src="../ui.js"></script>
+  <script defer src="../screens.js"></script>
+  <script defer src="../detail.js"></script>
+  <script defer src="shell.js"></script>
+  <script defer src="../app.js"></script>
+</head>
+<body>
+  <div class="workbench">
+    <aside class="host" aria-label="拾页业务系统" id="workspace"></aside>
+    <div class="frame">
+      <a class="brand" href="#overview" data-act="nav" data-value="overview" aria-label="JobLoom 运行概览">
+        <svg class="weave" viewBox="0 0 32 32" fill="none" stroke-width="4.4" stroke-linecap="round" aria-hidden="true">
+          <path stroke="currentColor" d="M11 4v17a6 6 0 0 1-6 6H4m17-23v17a6 6 0 0 0 6 6h1"/>
+          <path stroke="var(--accent)" d="M4 10h12m10 0h2M4 18h2m10 0h12"/>
+        </svg>JobLoom
+      </a>
+      <div class="breadcrumb" id="breadcrumb"></div>
+      <div class="display-tools" id="displayTools" role="group" aria-label="预览外观"></div>
+      <aside class="rail" id="rail" aria-label="任务中心导航"></aside>
+      <header class="top" id="top"></header>
+      <div class="quick-tools" id="quickTools"></div>
+      <main class="sheet" id="main" tabindex="-1">
+        <noscript>请开启 JavaScript 后使用离线交互原型。</noscript>
+      </main>
+    </div>
+  </div>
+  <dialog id="overlay" aria-labelledby="overlayTitle"></dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <div id="tip" role="tooltip" hidden></div>
+</body>
+</html>

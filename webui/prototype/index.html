@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="JobLoom 任务队列、批次和定时调度控制台交互原型。数据仅在本页内模拟。">
+  <title>运行概览 · JobLoom</title>
+  <link rel="icon" href="loom.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script defer src="model.js"></script>
+  <script defer src="ui.js"></script>
+  <script defer src="screens.js"></script>
+  <script defer src="detail.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="frame">
+    <a class="brand" href="#overview" data-act="nav" data-value="overview" aria-label="JobLoom 运行概览">
+      <img src="loom.svg" alt="" width="30" height="30">JobLoom
+    </a>
+    <header class="top" id="top"></header>
+    <aside class="rail" id="rail" aria-label="工作台导航"></aside>
+    <main class="sheet" id="main" tabindex="-1">
+      <noscript>请开启 JavaScript 后使用离线交互原型。</noscript>
+    </main>
+  </div>
+  <dialog id="overlay" aria-labelledby="overlayTitle"></dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <div id="tip" role="tooltip" hidden></div>
+</body>
+</html>
