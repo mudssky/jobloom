@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
-import { gateway, health, job, json, queue, schedule, services, single } from './fixtures'
+import { gateway, health, job, json, queue, run, schedule, services, single } from './fixtures'
 
 beforeEach(() => {
   vi.stubGlobal('scrollTo', vi.fn())
@@ -20,12 +20,18 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function serve(mode: 'single' | 'gateway', write: (path: string, init: RequestInit) => Promise<Response>) {
+function serve(
+  mode: 'single' | 'gateway',
+  write: (path: string, init: RequestInit) => Promise<Response>,
+  read?: (path: string) => Response | undefined,
+) {
   const send = vi.fn<typeof fetch>(async (url, init = {}) => {
     const path = String(url)
     if (path === '/workspace/ops/jobloom-config.json') return json(mode === 'single' ? single : gateway)
     if (path === '/workspace/ops/services?permissions=1') return json({ services })
     if (init.method === 'POST') return write(path, init)
+    const reply = read?.(path)
+    if (reply) return reply
     if (path.endsWith('/health'))
       return json({ ...health, service_name: path.includes('/west/') ? 'West' : 'East' })
     if (path.endsWith('/queues/stats')) return json({ queues: [queue] })
@@ -38,6 +44,48 @@ function serve(mode: 'single' | 'gateway', write: (path: string, init: RequestIn
   vi.stubGlobal('fetch', send)
   return send
 }
+
+it.each([
+  {
+    service: 'west',
+    reads: ['jobs?status=completed&limit=100', 'jobs?status=dead&limit=100'],
+    visible: 'Unavailable',
+  },
+  {
+    service: 'west',
+    reads: ['runs?status=running&limit=3', 'runs?status=pending&limit=3'],
+    visible: 'East · batch',
+  },
+  { service: 'east', reads: ['schedules'], visible: 'West · UTC' },
+])('keeps other overview data and retries only $service $reads', async ({ service, reads, visible }) => {
+  const base = `/workspace/ops/services/${service}/api/v1/`
+  let failing = true
+  const send = serve(
+    'gateway',
+    async () => json({}),
+    (path) => {
+      // Only west has samples, but both services still supply runs and schedules.
+      if (path.endsWith('/east/api/v1/queues/stats')) return json({ queues: [] })
+      if (failing && path === base + reads[0])
+        return json({ code: 'backend_unavailable', message: 'private input' }, 503)
+      if (path.includes('/runs?status=running')) return json({ runs: [run] })
+    },
+  )
+  render(<App />)
+  const issue = await screen.findByRole('alert')
+  expect(issue.textContent).toContain(`${service} ·`)
+  await screen.findByText(visible)
+  await screen.findByRole('button', { name: 'normal · Dead: 2' })
+
+  failing = false
+  send.mockClear()
+  fireEvent.click(within(issue).getByRole('button', { name: 'Reload' }))
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(send.mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${url}`).sort()).toEqual(
+    reads.map((read) => `GET ${base}${read}`).sort(),
+  )
+  expect(screen.queryByText('Unavailable')).toBeNull()
+})
 
 it('keeps the selected authority on language changes and returns a mixed receipt once', async () => {
   let release = () => {}

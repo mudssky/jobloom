@@ -210,6 +210,16 @@ function LaneRow({ lane, peak, period }: { lane: Lane; peak: number; period: num
   )
 }
 
+// Each panel pairs its reads with the exact snapshots used to start them.
+// In particular, queue sampling skips services without queues.
+function readIssues(sources: readonly Snapshot[], reads: ReturnType<typeof useReads>) {
+  return reads.map((query, i) => {
+    if (!query.error) return null
+    const name = sources[i]?.service.id
+    return <Issue key={name} name={name} error={query.error} retry={() => void query.refetch()} />
+  })
+}
+
 // List views are bounded by creation order. A missing sample never turns an
 // unavailable service into a zero or changes the exact queue counters.
 function QueueActivity() {
@@ -268,17 +278,7 @@ function QueueActivity() {
           />
         </div>
       </PanelTitle>
-      {reads.map(
-        (q, i) =>
-          q.error && (
-            <Issue
-              key={ready[i]?.service.id}
-              name={ready[i]?.service.id}
-              error={q.error}
-              retry={() => void q.refetch()}
-            />
-          ),
-      )}
+      {readIssues(ready, reads)}
       {lanes.length > 0 ? (
         <>
           <div className="lane lane-label">
@@ -335,17 +335,7 @@ function ActiveRuns() {
       <PanelTitle label={t('overview.runs')}>
         <Link onClick={() => go('runs')}>{t('app.all')}</Link>
       </PanelTitle>
-      {runs.map(
-        (q, i) =>
-          q.error && (
-            <Issue
-              key={visible[i]?.service.id}
-              name={visible[i]?.service.id}
-              error={q.error}
-              retry={() => void q.refetch()}
-            />
-          ),
-      )}
+      {readIssues(visible, runs)}
       {entries.length ? (
         <>
           <div className="spot-label">
@@ -405,17 +395,7 @@ function Upcoming() {
       <PanelTitle label={t('overview.schedules')}>
         <Link onClick={() => go('schedules')}>{t('app.all')}</Link>
       </PanelTitle>
-      {rows.map(
-        (q, i) =>
-          q.error && (
-            <Issue
-              key={visible[i]?.service.id}
-              name={visible[i]?.service.id}
-              error={q.error}
-              retry={() => void q.refetch()}
-            />
-          ),
-      )}
+      {readIssues(visible, rows)}
       {entries.length ? (
         entries.map(({ item, source, due }) => {
           const delay = lag(item, source.at)
