@@ -38,4 +38,4 @@ When adding or changing any public behavior, **update `spec/v1/` first**, then a
 
 ## Milestone Implementation Guide
 
-See [docs/codex-handoff.md](./docs/codex-handoff.md) for the structured phase-by-phase implementation plan and acceptance criteria for all backends, HTTP adapters, CLI, and WebUI.
+See the [roadmap](./.fernflow/roadmaps/v0-polyglot-release/roadmap.md) for milestone scope and the [verification guide](./docs/verification.md) for local checks and release criteria.
