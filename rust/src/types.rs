@@ -421,34 +421,27 @@ impl ScheduleDef {
         self.validate_calendar()
     }
 
-    /// UTC fixed-rate interval from the scheduled instant.
-    pub fn every(id: impl Into<String>, interval_seconds: u64) -> Self {
-        let id = id.into();
+    fn new(id: String, interval_seconds: Option<u64>, cron_expr: Option<String>) -> Self {
         Self {
             name: id.clone(),
             id,
             description: None,
-            cron_expr: None,
-            interval_seconds: Some(interval_seconds),
+            cron_expr,
+            interval_seconds,
             timezone: "UTC".to_string(),
             mode: ScheduleMode::Cas,
             allow_concurrent: false,
         }
     }
 
+    /// UTC fixed-rate interval from the scheduled instant.
+    pub fn every(id: impl Into<String>, interval_seconds: u64) -> Self {
+        Self::new(id.into(), Some(interval_seconds), None)
+    }
+
     /// Common five- or six-field cron expression in UTC by default.
     pub fn cron(id: impl Into<String>, cron_expr: impl Into<String>) -> Self {
-        let id = id.into();
-        Self {
-            name: id.clone(),
-            id,
-            description: None,
-            cron_expr: Some(cron_expr.into()),
-            interval_seconds: None,
-            timezone: "UTC".to_string(),
-            mode: ScheduleMode::Cas,
-            allow_concurrent: false,
-        }
+        Self::new(id.into(), None, Some(cron_expr.into()))
     }
 }
 

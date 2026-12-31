@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -95,6 +95,10 @@ impl Registry {
     }
 }
 
+fn render_scalar(out: &mut String, name: &str, kind: &str, value: impl Display) {
+    writeln!(out, "# TYPE {name} {kind}\n{name} {value}").unwrap();
+}
+
 impl Monitor {
     /// Collect the seven portable Prometheus families. Live depth and lag
     /// reflect the underlying store, not a sum of local event counts. If a
@@ -128,34 +132,26 @@ impl Monitor {
         let mut out = String::with_capacity(1400);
         c.wait.render(&mut out, "jobloom_queue_wait_seconds");
         c.duration.render(&mut out, "jobloom_job_duration_seconds");
-        writeln!(
-            out,
-            "# TYPE jobloom_queue_depth gauge\njobloom_queue_depth {depth}"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "# TYPE jobloom_schedule_lag_seconds gauge\njobloom_schedule_lag_seconds {}",
-            lag_ms as f64 / 1_000.0
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "# TYPE jobloom_lease_rescued_total counter\njobloom_lease_rescued_total {}",
-            c.rescued
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "# TYPE jobloom_fencing_mismatch_total counter\njobloom_fencing_mismatch_total {}",
-            c.fencing
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "# TYPE jobloom_backend_degraded gauge\njobloom_backend_degraded {degraded}"
-        )
-        .unwrap();
+        render_scalar(&mut out, "jobloom_queue_depth", "gauge", depth);
+        render_scalar(
+            &mut out,
+            "jobloom_schedule_lag_seconds",
+            "gauge",
+            lag_ms as f64 / 1_000.0,
+        );
+        render_scalar(
+            &mut out,
+            "jobloom_lease_rescued_total",
+            "counter",
+            c.rescued,
+        );
+        render_scalar(
+            &mut out,
+            "jobloom_fencing_mismatch_total",
+            "counter",
+            c.fencing,
+        );
+        render_scalar(&mut out, "jobloom_backend_degraded", "gauge", degraded);
         Ok(out)
     }
 }
