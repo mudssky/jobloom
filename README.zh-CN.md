@@ -1,6 +1,6 @@
 # JobLoom
 
-[English README](./README.md)
+[English README](./README.md) · [官方推荐拓扑与最佳实践](./docs/best-practices.md) · [Spec v1 规范](./spec/v1/README.md)
 
 **JobLoom** 是一套基于统一开放规范（`spec/v1`）的**轻量级多语言任务队列、批任务引擎、定时调度控制面与联邦监控 UI**。
 
@@ -44,8 +44,9 @@ jobloom/
 ├── cmd/jobloom/          # 轻量配套 CLI（ui / schedule / run / job / db）
 ├── python/               # Python 3.10+ SDK 骨架（融合 @app.task 极简入口）
 ├── ts/                   # TypeScript SDK 与强类型 Ops API Client 骨架
-├── webui/                # 共享可嵌入 / 多服务联邦监控 React UI 骨架
-└── docs/codex-handoff.md # 分阶段实现与验收交付手册
+├── webui/                  # 共享可嵌入 / 多服务联邦监控 React UI 骨架
+├── docs/best-practices.md  # 官方推荐部署拓扑、后端选型与常见反模式指南
+└── docs/codex-handoff.md   # 分阶段实现与验收交付手册
 ```
 
 ## 开源协议

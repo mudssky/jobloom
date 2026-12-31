@@ -1,6 +1,6 @@
 # JobLoom
 
-[中文文档](./README.zh-CN.md)
+[中文文档](./README.zh-CN.md) · [Official Topologies & Best Practices](./docs/best-practices.md) · [Spec v1](./spec/v1/README.md)
 
 **JobLoom** is a lightweight, polyglot **job queue, batch run engine, cron scheduler, and federated ops UI** built on a single open specification (`spec/v1`).
 
@@ -104,8 +104,9 @@ jobloom/
 ├── cmd/jobloom/          # Lightweight single-binary companion CLI
 ├── python/               # Python 3.10+ SDK skeleton (`import jobloom as jl`)
 ├── ts/                   # TypeScript SDK & typed Ops API client skeleton
-├── webui/                # Shared embeddable & federated React Ops UI skeleton
-└── docs/codex-handoff.md # Detailed milestone implementation guide
+├── webui/                  # Shared embeddable & federated React Ops UI skeleton
+├── docs/best-practices.md  # Official deployment topologies, backend selection & anti-patterns
+└── docs/codex-handoff.md   # Detailed milestone implementation guide
 ```
 
 ## License
