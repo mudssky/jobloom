@@ -1,0 +1,42 @@
+package redis
+
+import (
+	"os"
+	"testing"
+
+	"github.com/mudssky/jobloom/go/internal/conformance"
+)
+
+func config(t *testing.T) Config {
+	t.Helper()
+	url := os.Getenv("JOBLOOM_TEST_REDIS_URL")
+	if url == "" {
+		t.Skip("set JOBLOOM_TEST_REDIS_URL to run the Redis 7+ integration suite")
+	}
+	return Config{URL: url, KeyPrefix: newID("jobloom_test")}
+}
+
+func open(t *testing.T, cfg Config) *Backend {
+	t.Helper()
+	b, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open Redis: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := b.Close(); err != nil {
+			t.Errorf("close Redis: %v", err)
+		}
+	})
+	return b
+}
+
+func factory(t *testing.T) conformance.Fixture {
+	t.Helper()
+	cfg := config(t)
+	return conformance.Fixture{Store: open(t, cfg), Peer: open(t, cfg)}
+}
+
+func TestBackend(t *testing.T) { conformance.RunBackendConformance(t, factory) }
+func TestRuntime(t *testing.T) { conformance.RunRuntimeConformance(t, factory) }
+func TestStorage(t *testing.T) { conformance.RunStorageChecks(t, factory) }
+func TestHTTP(t *testing.T)    { conformance.RunHTTPConformance(t, factory) }

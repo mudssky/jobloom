@@ -1,13 +1,25 @@
-// Package redis provides the standalone Redis (go-redis/v9) JobLoom Backend with optional Memory fallback.
-// Implementation target: Milestone M2 in docs/codex-handoff.md.
-// Authoritative model: spec/v1/redis-model.md.
+// Package redis provides JobLoom's standalone Redis 7+ backend. All remote
+// state transitions use the shared v1 Lua dispatcher. FallbackMemory is a
+// process-local availability tradeoff, not a second durable authority.
 package redis
 
-import jobloom "github.com/mudssky/jobloom/go"
+import jl "github.com/mudssky/jobloom/go"
 
+// Config selects an isolated namespace and a failure policy. A zero
+// KeyPrefix means "jobloom"; HistoryLimit defaults to 100 finished schedule
+// executions. A read-only viewer uses EVAL_RO and has no background worker.
+// URL accepts go-redis endpoints, but TLS certificate checks cannot be
+// disabled and connection pool size options must be in [0, 65536].
 type Config struct {
-	URL          string
+	URL          string `json:"-"`
 	KeyPrefix    string
 	HistoryLimit int
-	Fallback     jobloom.FallbackPolicy
+	Fallback     jl.FallbackPolicy
+	ReadOnly     bool
 }
+
+// String intentionally excludes credentials and endpoint details.
+func (Config) String() string { return "redis.Config{URL:<redacted>}" }
+
+// GoString also keeps credentials out of diagnostic Go-syntax formatting.
+func (c Config) GoString() string { return c.String() }
