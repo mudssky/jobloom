@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "id": "host-adoption",
+  "title": "宿主接入所需的调度与授权能力",
+  "description": "",
+  "status": "active",
+  "scope": null,
+  "naming": "custom",
+  "checkpoint_policy": "manual",
+  "createdAt": "2026-12-31",
+  "external_ref": null,
+  "milestones": [
+    {
+      "id": "sdk",
+      "title": "调度生命周期与长任务",
+      "target_version": null,
+      "acceptance": "增加并发和故障回归；公共契约变动通过四语言一致性验证。",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-jl-schedule-lifecycle",
+        "12-31-jl-worker-control"
+      ]
+    },
+    {
+      "id": "auth",
+      "title": "联邦权限与脱敏",
+      "target_version": null,
+      "acceptance": "验证权限拒绝、断连和多服务部分失败，不引入默认写授权。",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-jl-ops-scope"
+      ]
+    }
+  ]
+}
