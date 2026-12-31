@@ -3,24 +3,171 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import random
+import threading
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import MISSING, dataclass, replace
 from typing import Any, TypeVar
 
 from .calendar import instant
 from .contracts import CachePolicy, ExecutionResult, RateLimitPolicy, RetryPolicy
-from .errors import JobLoomError, fail, require
-from .models import ClaimedJob, Job, snapshot_json, valid_text
+from .errors import (
+    JobLoomError,
+    PermanentError,
+    RetryAfterError,
+    fail,
+    require,
+    validate_phase,
+)
+from .models import (
+    Attempt,
+    ClaimedJob,
+    EnqueueOutcome,
+    EnqueueRequest,
+    Job,
+    snapshot_json,
+    valid_text,
+)
 from .progress import Observation
 from .store import Backend, CacheStore
 
 JobHandler = Callable[[Job], Any]
 ScheduleHandler = Callable[[], Any]
 T = TypeVar("T")
+
+_CURRENT_CONTEXT: contextvars.ContextVar[HandlerContext | None] = (
+    contextvars.ContextVar("jobloom_handler_context", default=None)
+)
+
+
+class HandlerContext:
+    """Execution context bound to the active claimed Job attempt."""
+
+    __slots__ = (
+        "job",
+        "attempt",
+        "cancelled",
+        "cancel_event",
+        "_backend",
+        "_owner",
+        "_lease_ms",
+        "_loop",
+        "_thread_id",
+        "_enqueue_fn",
+        "_phase_lock",
+        "_last_phase",
+    )
+
+    def __init__(
+        self,
+        *,
+        job: Job,
+        attempt: Attempt,
+        backend: Backend,
+        owner: tuple[str, str, int],
+        lease_ms: int,
+        loop: asyncio.AbstractEventLoop,
+        thread_id: int,
+        enqueue_fn: Callable[..., Awaitable[EnqueueOutcome]] | None = None,
+    ):
+        self.job = job
+        self.attempt = attempt
+        self.cancelled = asyncio.Event()
+        self.cancel_event = threading.Event()
+        self._backend = backend
+        self._owner = owner
+        self._lease_ms = lease_ms
+        self._loop = loop
+        self._thread_id = thread_id
+        self._enqueue_fn = enqueue_fn
+        self._phase_lock = asyncio.Lock()
+        self._last_phase: str | None = None
+
+    @property
+    def is_cancelled(self) -> bool:
+        """True once lease renewal fails or the attempt is cancelled."""
+        return self.cancel_event.is_set()
+
+    def _mark_cancelled(self) -> None:
+        self.cancel_event.set()
+        self.cancelled.set()
+
+    async def set_phase(self, phase: str) -> None:
+        """Persist a safe attempt phase label via a fenced heartbeat."""
+        label = validate_phase(phase)
+        if self.cancel_event.is_set():
+            fail("fencing_mismatch")
+        async with self._phase_lock:
+            if self._last_phase == label:
+                return
+            try:
+                await self._backend.heartbeat(
+                    *self._owner, lease_ms=self._lease_ms, phase=label
+                )
+            except JobLoomError as exc:
+                if exc.code == "fencing_mismatch":
+                    self._mark_cancelled()
+                raise
+            self._last_phase = label
+            self.job.phase = label
+            self.attempt.phase = label
+
+    def set_phase_sync(self, phase: str) -> None:
+        """Thread-safe synchronous phase update for def handlers running off-loop."""
+        validate_phase(phase)
+        require(threading.get_ident() != self._thread_id, "invalid_state_transition")
+        fut = asyncio.run_coroutine_threadsafe(self.set_phase(phase), self._loop)
+        fut.result(timeout=max(self._lease_ms / 1000, 1.0))
+
+    async def enqueue(
+        self, job_type: str, payload: Any = MISSING, **options: Any
+    ) -> EnqueueOutcome:
+        """Enqueue a follow-up job on the same runtime/backend."""
+        if self._enqueue_fn is not None:
+            return await self._enqueue_fn(job_type, payload, **options)
+        if payload is not MISSING:
+            require("payload_json" not in options)
+            options["payload_json"] = payload
+        try:
+            request = EnqueueRequest(job_type, **options)
+        except TypeError:
+            fail("invalid_argument")
+        return await self._backend.enqueue(request)
+
+    def enqueue_sync(
+        self, job_type: str, payload: Any = MISSING, **options: Any
+    ) -> EnqueueOutcome:
+        """Thread-safe synchronous enqueue for def handlers running off-loop."""
+        require(threading.get_ident() != self._thread_id, "invalid_state_transition")
+        fut = asyncio.run_coroutine_threadsafe(
+            self.enqueue(job_type, payload, **options), self._loop
+        )
+        return fut.result(timeout=max(self._lease_ms / 1000, 1.0))
+
+
+def current_context() -> HandlerContext:
+    """Return the active HandlerContext inside a running Job handler."""
+    ctx = _CURRENT_CONTEXT.get()
+    require(ctx is not None, "invalid_state_transition")
+    return ctx
+
+
+def set_phase(phase: str) -> Any:
+    """Update the active attempt phase via fenced heartbeat.
+
+    Await in async handlers (`await set_phase("step_1")`) or call directly
+    in synchronous handlers (`set_phase("step_1")`).
+    """
+    validate_phase(phase)
+    ctx = current_context()
+    if threading.get_ident() == ctx._thread_id:
+        return ctx.set_phase(phase)
+    ctx.set_phase_sync(phase)
+    return None
 
 
 async def invoke(fn: Callable[..., Any], *args: Any) -> Any:
@@ -87,11 +234,16 @@ class _Fill:
 
 class Executor:
     def __init__(
-        self, backend: Backend, lease_ms: int, observe: Callable[[Observation], None]
+        self,
+        backend: Backend,
+        lease_ms: int,
+        observe: Callable[[Observation], None],
+        enqueue_fn: Callable[..., Awaitable[EnqueueOutcome]] | None = None,
     ):
         self.backend = backend
         self.lease_ms = lease_ms
         self.observe = observe
+        self._enqueue_fn = enqueue_fn
         self.jobs: dict[str, _Registration] = {}
         self._gates: dict[str, _Gate] = {}
         self._fills: dict[tuple[int, str], _Fill] = {}
@@ -142,7 +294,11 @@ class Executor:
             task.exception()
 
     async def leased(
-        self, renew: Callable[[], Awaitable[None]], action: Callable[[], Awaitable[T]]
+        self,
+        renew: Callable[[], Awaitable[None]],
+        action: Callable[[], Awaitable[T]],
+        *,
+        on_cancel: Callable[[], None] | None = None,
     ) -> T:
         """Cancel on lease loss and join the final heartbeat before acknowledging.
 
@@ -167,10 +323,14 @@ class Executor:
         try:
             await asyncio.wait((work, beat), return_when=asyncio.FIRST_COMPLETED)
             done.set()
+            if beat.done() and not work.done() and on_cancel is not None:
+                on_cancel()
             await beat
             return work.result()
         finally:
             done.set()
+            if not work.done() and on_cancel is not None:
+                on_cancel()
             for task in (work, beat):
                 if not task.done():
                     task.cancel()
@@ -227,6 +387,17 @@ class Executor:
         join: Callable[[], Awaitable[None]] | None = None,
     ) -> Job:
         job, owner = claim.job, claim.owner
+        loop = asyncio.get_running_loop()
+        ctx = HandlerContext(
+            job=deepcopy(job),
+            attempt=deepcopy(claim.attempt),
+            backend=self.backend,
+            owner=owner,
+            lease_ms=self.lease_ms,
+            loop=loop,
+            thread_id=threading.get_ident(),
+            enqueue_fn=self._enqueue_fn,
+        )
 
         async def renew() -> None:
             await self.backend.heartbeat(*owner, lease_ms=self.lease_ms)
@@ -245,13 +416,32 @@ class Executor:
                 # instant; serialization cost must not eat the pacing gap.
                 snapshot = deepcopy(job)
                 await registration.gate.pace()
+                token = _CURRENT_CONTEXT.set(ctx)
                 try:
                     value = await invoke(registration.handler, snapshot)
+                except PermanentError as exc:
+                    return ExecutionResult.failed(
+                        exc.message, error_code=exc.code
+                    ), False
+                except RetryAfterError as exc:
+                    return ExecutionResult.retry(
+                        exc.message,
+                        retry_after_ms=exc.delay_ms,
+                        error_code=exc.code,
+                    ), False
+                except JobLoomError as exc:
+                    if exc.code == "fencing_mismatch":
+                        raise
+                    return ExecutionResult.retry(
+                        "handler failed", error_code="handler_error"
+                    ), False
                 except Exception:  # noqa: BLE001 - never expose handler diagnostics
                     # An unexpected exception can carry request secrets.
                     return ExecutionResult.retry(
                         "handler failed", error_code="handler_error"
                     ), False
+                finally:
+                    _CURRENT_CONTEXT.reset(token)
                 try:
                     result = (
                         replace(value)
@@ -266,7 +456,7 @@ class Executor:
                         "invalid handler result", error_code="invalid_argument"
                     ), False
 
-        result, hit = await self.leased(renew, execute)
+        result, hit = await self.leased(renew, execute, on_cancel=ctx._mark_cancelled)
         if result.status == "completed":
             settled = await self.backend.complete(*owner, result.result_json)
         else:

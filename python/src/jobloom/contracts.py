@@ -40,6 +40,8 @@ _LOGICAL_TABLES = (
     "schedule_runs",
     "leader_leases",
     "cache",
+    "workers",
+    "resource_limits",
 )
 
 

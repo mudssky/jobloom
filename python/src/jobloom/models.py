@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
+from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from .calendar import instant
+from .calendar import MAX_MS, instant
 from .contracts import Priority, ScheduleDef
 from .errors import fail, require
 
@@ -25,8 +27,17 @@ RUN_STATES = (
     "partial_failed",
     "cancelled",
 )
+WORKER_STATUSES = ("online", "draining", "offline")
 ACTIVE = ("pending", "retry_wait", "running")
 Cursor = tuple[int, str]
+
+
+class WorkerStatus(str, Enum):
+    """Lifecycle presence status of a registered worker instance."""
+
+    ONLINE = "online"
+    DRAINING = "draining"
+    OFFLINE = "offline"
 
 
 def new_id(prefix: str) -> str:
@@ -121,6 +132,7 @@ class EnqueueRequest:
     queue: str = "default"
     item_key: str | None = None
     dedup_key: str | None = None
+    concurrency_key: str | None = None
     submission_id: str | None = None
     cache_key: str | None = None
     trace_parent: str | None = None
@@ -149,6 +161,7 @@ class EnqueueRequest:
             run_at=instant(self.run_at) if self.run_at is not None else None,
             item_key=optional(self.item_key),
             dedup_key=optional(self.dedup_key),
+            concurrency_key=optional(self.concurrency_key),
             submission_id=optional(self.submission_id),
             cache_key=optional(self.cache_key),
             trace_parent=optional(self.trace_parent),
@@ -163,6 +176,7 @@ class RunItem:
     payload_json: Any = field(default_factory=dict, repr=False)
     item_key: str | None = None
     dedup_key: str | None = None
+    concurrency_key: str | None = None
     priority: int = 0
     trace_parent: str | None = None
     cache_key: str | None = None
@@ -197,6 +211,7 @@ class SubmitRunRequest:
                     max_attempts=self.max_attempts,
                     item_key=item.item_key,
                     dedup_key=item.dedup_key,
+                    concurrency_key=item.concurrency_key,
                     cache_key=item.cache_key,
                     trace_parent=item.trace_parent,
                     priority=item.priority,
@@ -232,6 +247,7 @@ class Job:
     run_id: str | None = None
     item_key: str | None = None
     dedup_key: str | None = None
+    concurrency_key: str | None = None
     submission_id: str | None = None
     cache_key: str | None = None
     trace_parent: str | None = None
@@ -398,3 +414,88 @@ class CacheEntry:
     """A hit, including JSON null. A missing entry is represented by None."""
 
     value_json: Any = field(repr=False)
+
+
+def normalize_worker_status(status: str | WorkerStatus) -> str:
+    value = status.value if isinstance(status, WorkerStatus) else status
+    require(isinstance(value, str) and value in WORKER_STATUSES)
+    return value
+
+
+def check_worker_list(items: Sequence[str], *, maximum: int) -> list[str]:
+    require(
+        isinstance(items, (list, tuple))
+        and len(items) <= maximum
+        and all(valid_text(v) for v in items)
+    )
+    return list(items)
+
+
+@dataclass(slots=True, kw_only=True)
+class Worker:
+    """A registered worker instance and its advertised capabilities."""
+
+    worker_id: str
+    service_name: str = "default"
+    queues: list[str] = field(default_factory=list)
+    job_types: list[str] = field(default_factory=list)
+    concurrency: int = 1
+    metadata_json: Any = field(default=None, repr=False)
+    status: str = "online"
+    started_at: int
+    last_heartbeat_at: int
+    expires_at: int
+    updated_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerFilter:
+    """Exact conjunctive filters for listing registered workers."""
+
+    status: str | WorkerStatus | None = None
+    queue: str | None = None
+    job_type: str | None = None
+
+
+def normalize_worker_filter(
+    flt: WorkerFilter | None = None,
+    *,
+    status: str | WorkerStatus | None = None,
+    queue: str | None = None,
+    job_type: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    if flt is not None:
+        require(isinstance(flt, WorkerFilter))
+        require(status is None and queue is None and job_type is None)
+        status, queue, job_type = flt.status, flt.queue, flt.job_type
+    norm_status = normalize_worker_status(status) if status is not None else None
+    if queue is not None:
+        require(valid_text(queue))
+    if job_type is not None:
+        require(valid_text(job_type))
+    return norm_status, queue, job_type
+
+
+@dataclass(slots=True, kw_only=True)
+class ResourceLimit:
+    """Cross-process shared concurrency and pacing quota for a concurrency_key."""
+
+    resource_key: str
+    max_concurrency: int | None = None
+    min_interval_ms: int | None = None
+    next_allowed_at: int | None = None
+    updated_at: int
+
+
+def check_resource_limit(
+    resource_key: str,
+    max_concurrency: int | None,
+    min_interval_ms: int | None,
+) -> tuple[str, int | None, int | None]:
+    require(valid_text(resource_key))
+    require(max_concurrency is not None or min_interval_ms is not None)
+    if max_concurrency is not None:
+        check_int(max_concurrency, 1, MAX_INT)
+    if min_interval_ms is not None:
+        check_int(min_interval_ms, 0, MAX_MS)
+    return resource_key, max_concurrency, min_interval_ms

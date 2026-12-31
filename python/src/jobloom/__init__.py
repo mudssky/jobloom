@@ -11,7 +11,8 @@ from .contracts import (
     RetryPolicy,
     ScheduleDef,
 )
-from .errors import JobLoomError
+from .errors import JobLoomError, PermanentError, RetryAfterError
+from .execution import HandlerContext, current_context, set_phase
 from .memory import MemoryBackend
 from .models import (
     Attempt,
@@ -22,12 +23,16 @@ from .models import (
     Job,
     LeaderGuard,
     QueueStats,
+    ResourceLimit,
     Run,
     RunItem,
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
 )
 from .monitor import Monitor
 from .ops import ASGIApp, bearer_auth
@@ -40,8 +45,10 @@ from .store import (
     LeaderLock,
     OpsReader,
     QueueStore,
+    ResourceLimitStore,
     RunStore,
     ScheduleStore,
+    WorkerStore,
 )
 from .webhook import WebhookConfig, WebhookStatus
 
@@ -61,6 +68,7 @@ __all__ = [
     "EnqueueRequest",
     "ExecutionResult",
     "FallbackPolicy",
+    "HandlerContext",
     "Job",
     "JobLoom",
     "JobLoomError",
@@ -70,12 +78,16 @@ __all__ = [
     "Monitor",
     "Observation",
     "OpsReader",
+    "PermanentError",
     "Priority",
     "ProgressReporter",
     "QueueStats",
     "QueueStore",
     "RateLimitPolicy",
+    "ResourceLimit",
+    "ResourceLimitStore",
     "RetentionPolicy",
+    "RetryAfterError",
     "RetryPolicy",
     "Run",
     "RunItem",
@@ -88,5 +100,11 @@ __all__ = [
     "SubmitRunRequest",
     "WebhookConfig",
     "WebhookStatus",
+    "Worker",
+    "WorkerFilter",
+    "WorkerStatus",
+    "WorkerStore",
     "bearer_auth",
+    "current_context",
+    "set_phase",
 ]

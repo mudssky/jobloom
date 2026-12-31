@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import MISSING
 from typing import Any, Protocol
 
 from .contracts import BackendMode, ScheduleDef
@@ -15,11 +17,15 @@ from .models import (
     Job,
     LeaderGuard,
     QueueStats,
+    ResourceLimit,
     Run,
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
 )
 
 
@@ -51,6 +57,14 @@ class OpsReader(Protocol):
     async def list_schedule_runs(
         self, schedule_id: str, *, limit: int = 50, before: Cursor | None = None
     ) -> list[ScheduleRun]: ...
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]: ...
 
 
 class QueueStore(Protocol):
@@ -161,7 +175,66 @@ class CacheStore(Protocol):
     ) -> None: ...
 
 
-class Backend(OpsReader, QueueStore, RunStore, ScheduleStore, Protocol):
+class WorkerStore(Protocol):
+    """Worker registry presence and capability discovery."""
+
+    async def upsert_worker(
+        self,
+        worker_id: str,
+        *,
+        service_name: str = "default",
+        queues: Sequence[str] = (),
+        job_types: Sequence[str] = (),
+        concurrency: int = 1,
+        metadata_json: Any = None,
+        status: str | WorkerStatus = WorkerStatus.ONLINE,
+        ttl_ms: int = 30000,
+    ) -> Worker: ...
+    async def heartbeat_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str | WorkerStatus | None = None,
+        ttl_ms: int = 30000,
+        queues: Sequence[str] | None = None,
+        job_types: Sequence[str] | None = None,
+        concurrency: int | None = None,
+        metadata_json: Any = MISSING,
+    ) -> Worker: ...
+    async def deregister_worker(self, worker_id: str) -> bool: ...
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]: ...
+
+
+class ResourceLimitStore(Protocol):
+    """Cross-process shared concurrency_key quotas and pacing intervals."""
+
+    async def set_resource_limit(
+        self,
+        resource_key: str,
+        max_concurrency: int | None = None,
+        min_interval_ms: int | None = None,
+    ) -> ResourceLimit: ...
+    async def delete_resource_limit(self, resource_key: str) -> bool: ...
+    async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None: ...
+    async def list_resource_limits(self) -> list[ResourceLimit]: ...
+
+
+class Backend(
+    OpsReader,
+    QueueStore,
+    RunStore,
+    ScheduleStore,
+    WorkerStore,
+    ResourceLimitStore,
+    Protocol,
+):
     """Core storage. Leader and cache capabilities are required only when selected."""
 
     @property

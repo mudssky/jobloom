@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import MISSING
 from typing import Any, TypeVar
 
 from .. import transitions as tx
@@ -21,16 +22,20 @@ from ..models import (
     Job,
     LeaderGuard,
     QueueStats,
+    ResourceLimit,
     Run,
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
     check_claim,
     prepare_batch,
 )
 from ..retention import _DISABLED, CleanupResult, RetentionPolicy
-from . import cleanup, jobs, read, schedules
+from . import cleanup, jobs, read, schedules, workers
 from .layout import Layout
 from .session import Session, retry_busy
 
@@ -415,3 +420,94 @@ class SQLStore:
         current = await self._write(schedules.change_term, guard, None)
         guard.lost.set()
         return current is not None
+
+    async def upsert_worker(
+        self,
+        worker_id: str,
+        *,
+        service_name: str = "default",
+        queues: Sequence[str] = (),
+        job_types: Sequence[str] = (),
+        concurrency: int = 1,
+        metadata_json: Any = None,
+        status: str | WorkerStatus = WorkerStatus.ONLINE,
+        ttl_ms: int = 30000,
+    ) -> Worker:
+        """Register or refresh a worker presence row, preserving started_at."""
+        return await self._write(
+            workers.upsert_worker,
+            worker_id,
+            service_name,
+            queues,
+            job_types,
+            concurrency,
+            metadata_json,
+            status,
+            ttl_ms,
+        )
+
+    async def heartbeat_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str | WorkerStatus | None = None,
+        ttl_ms: int = 30000,
+        queues: Sequence[str] | None = None,
+        job_types: Sequence[str] | None = None,
+        concurrency: int | None = None,
+        metadata_json: Any = MISSING,
+    ) -> Worker:
+        """Renew an existing worker heartbeat and expiry TTL."""
+        return await self._write(
+            workers.heartbeat_worker,
+            worker_id,
+            status,
+            ttl_ms,
+            queues,
+            job_types,
+            concurrency,
+            metadata_json,
+        )
+
+    async def deregister_worker(self, worker_id: str) -> bool:
+        """Mark an existing worker offline immediately."""
+        return await self._write(workers.deregister_worker, worker_id)
+
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]:
+        """List workers by worker_id ASC, projecting expired rows as offline."""
+        async with self._session() as q:
+            return await workers.list_workers(
+                q, filter, status=status, queue=queue, job_type=job_type
+            )
+
+    async def set_resource_limit(
+        self,
+        resource_key: str,
+        max_concurrency: int | None = None,
+        min_interval_ms: int | None = None,
+    ) -> ResourceLimit:
+        """Upsert a shared concurrency_key limit while preserving next_allowed_at."""
+        return await self._write(
+            workers.set_resource_limit, resource_key, max_concurrency, min_interval_ms
+        )
+
+    async def delete_resource_limit(self, resource_key: str) -> bool:
+        """Remove a shared resource limit if configured."""
+        return await self._write(workers.delete_resource_limit, resource_key)
+
+    async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None:
+        """Fetch one shared resource limit or None if unconfigured."""
+        async with self._session() as q:
+            return await workers.get_resource_limit(q, resource_key)
+
+    async def list_resource_limits(self) -> list[ResourceLimit]:
+        """List all configured shared resource limits ordered by resource_key ASC."""
+        async with self._session() as q:
+            return await workers.list_resource_limits(q)

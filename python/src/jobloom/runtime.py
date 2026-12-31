@@ -25,7 +25,7 @@ from .contracts import (
     RetryPolicy,
     ScheduleDef,
 )
-from .errors import fail, require
+from .errors import JobLoomError, fail, require
 from .execution import Executor, JobHandler, ScheduleHandler, error_code
 from .memory import MemoryBackend
 from .models import (
@@ -33,13 +33,18 @@ from .models import (
     EnqueueOutcome,
     EnqueueRequest,
     Job,
+    ResourceLimit,
     Run,
     RunItem,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
     check_int,
     new_id,
+    snapshot_json,
     valid_text,
 )
 from .monitor import Monitor, _Registry
@@ -71,6 +76,7 @@ class JobLoom:
         shutdown_timeout_ms: int = 30000,
         scheduler_only: bool = False,
         observer: Callable[[Observation], None] | None = None,
+        worker_metadata: Any = None,
     ):
         require(
             valid_text(service_name)
@@ -114,9 +120,13 @@ class JobLoom:
         self._grace = shutdown_timeout_ms / 1000
         self._scheduler_only = scheduler_only
         self._observer = observer
+        self._worker_metadata = (
+            snapshot_json(worker_metadata) if worker_metadata is not None else None
+        )
+        self._worker_registered = False
         self._registry: _Registry | None = None
         self._events: asyncio.Queue[Observation] = asyncio.Queue(maxsize=256)
-        self._executor = Executor(self.backend, lease_ms, self._emit)
+        self._executor = Executor(self.backend, lease_ms, self._emit, self.enqueue)
         self._scheduler = Scheduler(self, leader_ttl_ms)
         self._background: set[asyncio.Task] = set()
         self._stop: asyncio.Event | None = None
@@ -287,6 +297,42 @@ class JobLoom:
         """Submit a child Run with every original input."""
         return await self.backend.clone_run(run_id, reason)
 
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]:
+        """List registered workers ordered by worker_id ASC."""
+        return await self.backend.list_workers(
+            filter, status=status, queue=queue, job_type=job_type
+        )
+
+    async def set_resource_limit(
+        self,
+        resource_key: str,
+        max_concurrency: int | None = None,
+        min_interval_ms: int | None = None,
+    ) -> ResourceLimit:
+        """Upsert a shared concurrency_key limit across workers."""
+        return await self.backend.set_resource_limit(
+            resource_key, max_concurrency, min_interval_ms
+        )
+
+    async def delete_resource_limit(self, resource_key: str) -> bool:
+        """Remove a shared concurrency_key limit if present."""
+        return await self.backend.delete_resource_limit(resource_key)
+
+    async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None:
+        """Read one shared concurrency_key limit or None."""
+        return await self.backend.get_resource_limit(resource_key)
+
+    async def list_resource_limits(self) -> list[ResourceLimit]:
+        """List all configured shared concurrency_key limits."""
+        return await self.backend.list_resource_limits()
+
     async def _claim(self, queue: str | None, types: list[str]) -> ClaimedJob | None:
         queues = (queue,) if queue is not None else self._queues or (self.queue,)
         # Reserve a turn synchronously, before any I/O. Other free slots can
@@ -452,6 +498,64 @@ class JobLoom:
             except asyncio.TimeoutError:
                 pass
 
+    def _worker_queues(self) -> list[str]:
+        return list(self._queues) if self._queues else [self.queue]
+
+    def _worker_job_types(self) -> list[str]:
+        return sorted(self._executor.jobs)
+
+    def _supports_workers(self) -> bool:
+        return (
+            hasattr(self.backend, "upsert_worker")
+            and hasattr(self.backend, "heartbeat_worker")
+            and hasattr(self.backend, "deregister_worker")
+        )
+
+    async def _register_worker(self) -> None:
+        await self.backend.upsert_worker(
+            self.instance_id,
+            service_name=self.service_name,
+            queues=self._worker_queues(),
+            job_types=self._worker_job_types(),
+            concurrency=self.concurrency,
+            metadata_json=self._worker_metadata,
+            status=WorkerStatus.ONLINE,
+            ttl_ms=self.lease_ms,
+        )
+        self._worker_registered = True
+
+    async def _heartbeat_worker(self) -> None:
+        if not self._worker_registered:
+            await self._register_worker()
+            return
+        try:
+            await self.backend.heartbeat_worker(
+                self.instance_id,
+                status=WorkerStatus.ONLINE,
+                ttl_ms=self.lease_ms,
+                queues=self._worker_queues(),
+                job_types=self._worker_job_types(),
+                concurrency=self.concurrency,
+            )
+        except JobLoomError as exc:
+            if exc.code == "not_found":
+                await self._register_worker()
+            else:
+                raise
+
+    async def _worker_heartbeat_loop(self, stop: asyncio.Event) -> None:
+        pause = self.lease_ms / 3000
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), pause)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._heartbeat_worker()
+            except Exception as exc:  # noqa: BLE001 - isolate backend failures
+                self._emit(Observation("error", code=error_code(exc)))
+
     async def start(self, stop: asyncio.Event | None = None) -> None:
         """Run workers, scheduling and lease recovery until stop or cancellation."""
         require(self._stop is None and not self._stopping, "already_exists")
@@ -462,6 +566,12 @@ class JobLoom:
         try:
             if self._scheduler.available():
                 await self.prepare()
+            if not self._scheduler_only and self._supports_workers():
+                try:
+                    await self._register_worker()
+                except Exception as exc:  # noqa: BLE001 - retry on heartbeat loop if backend is offline
+                    self._emit(Observation("error", code=error_code(exc)))
+                self._spawn(self._worker_heartbeat_loop(stop))
             if self._executor.jobs and not self._scheduler_only:
                 for _ in range(self.concurrency):
                     self._spawn(
@@ -481,6 +591,13 @@ class JobLoom:
     async def _drain(self) -> None:
         self._stopping = True
         deadline = asyncio.get_running_loop().time() + self._grace
+        if self._worker_registered and self._supports_workers():
+            with suppress(Exception):
+                await self.backend.heartbeat_worker(
+                    self.instance_id,
+                    status=WorkerStatus.DRAINING,
+                    ttl_ms=self.lease_ms,
+                )
 
         async def wait_until_idle() -> None:
             # A pending admission can create a callback before it completes.
@@ -499,6 +616,10 @@ class JobLoom:
             self._spawn(self._scheduler.release())
             await wait_until_idle()
         finally:
+            if self._worker_registered and self._supports_workers():
+                self._worker_registered = False
+                with suppress(Exception):
+                    await self.backend.deregister_worker(self.instance_id)
             self._stopping = False
 
     async def shutdown(self) -> None:

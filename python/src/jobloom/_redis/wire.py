@@ -8,12 +8,14 @@ from collections.abc import Callable
 from functools import cache as memoize
 from typing import Any, TypeVar, get_type_hints
 
-from ..calendar import instant
+from ..calendar import MAX_MS, instant
 from ..errors import JobLoomError, fail, require
 from ..models import (
     JOB_STATES,
+    MAX_INT,
     MAX_TOKEN,
     RUN_STATES,
+    WORKER_STATUSES,
     Attempt,
     CacheEntry,
     ClaimedJob,
@@ -23,9 +25,11 @@ from ..models import (
     Job,
     LeaderGuard,
     QueueStats,
+    ResourceLimit,
     Run,
     ScheduleRun,
     ScheduleState,
+    Worker,
     check_int,
     check_page,
     encode_json,
@@ -50,6 +54,9 @@ READS = frozenset(
         "list_schedules",
         "list_schedule_runs",
         "cache_get",
+        "list_workers",
+        "get_resource_limit",
+        "list_resource_limits",
     }
 )
 _DOMAIN_ERRORS = {
@@ -80,6 +87,7 @@ def job_input(r: EnqueueRequest, *, member: bool = False) -> dict:
         "trace_parent": r.trace_parent,
         "item_key": r.item_key,
         "dedup_key": r.dedup_key,
+        "concurrency_key": r.concurrency_key,
         "cache_key": r.cache_key,
     }
     if not member:
@@ -199,6 +207,84 @@ def stats(raw: dict) -> QueueStats:
 
 def guard(raw: dict | None) -> LeaderGuard | None:
     return None if raw is None else row(LeaderGuard, raw)
+
+
+_WORKER_KEYS = frozenset(
+    {
+        "worker_id",
+        "service_name",
+        "queues_json",
+        "job_types_json",
+        "concurrency",
+        "metadata_json",
+        "status",
+        "started_at",
+        "last_heartbeat_at",
+        "expires_at",
+        "updated_at",
+    }
+)
+_LIMIT_KEYS = frozenset(
+    {
+        "resource_key",
+        "max_concurrency",
+        "min_interval_ms",
+        "next_allowed_at",
+        "updated_at",
+    }
+)
+
+
+def worker(raw: dict) -> Worker:
+    require(type(raw) is dict and raw.keys() <= _WORKER_KEYS)
+    queues = _business(raw["queues_json"])
+    job_types = _business(raw["job_types_json"])
+    require(isinstance(queues, list) and all(isinstance(v, str) for v in queues))
+    require(isinstance(job_types, list) and all(isinstance(v, str) for v in job_types))
+    meta_raw = raw.get("metadata_json")
+    metadata = _business(meta_raw) if meta_raw is not None else None
+    status = raw["status"]
+    require(isinstance(status, str) and status in WORKER_STATUSES)
+    wid, svc = raw["worker_id"], raw["service_name"]
+    require(valid_id(wid) and valid_text(svc))
+    return Worker(
+        worker_id=wid,
+        service_name=svc,
+        queues=queues,
+        job_types=job_types,
+        concurrency=check_int(raw["concurrency"], 1, 4096),
+        metadata_json=metadata,
+        status=status,
+        started_at=instant(raw["started_at"]),
+        last_heartbeat_at=instant(raw["last_heartbeat_at"]),
+        expires_at=instant(raw["expires_at"]),
+        updated_at=instant(raw["updated_at"]),
+    )
+
+
+def resource_limit_required(raw: dict) -> ResourceLimit:
+    require(type(raw) is dict and raw.keys() <= _LIMIT_KEYS)
+    rk = raw["resource_key"]
+    require(valid_text(rk))
+    mc = raw.get("max_concurrency")
+    mi = raw.get("min_interval_ms")
+    na = raw.get("next_allowed_at")
+    if mc is not None:
+        check_int(mc, 1, MAX_INT)
+    if mi is not None:
+        check_int(mi, 0, MAX_MS)
+    require(mc is not None or mi is not None)
+    return ResourceLimit(
+        resource_key=rk,
+        max_concurrency=mc,
+        min_interval_ms=mi,
+        next_allowed_at=instant(na) if na is not None else None,
+        updated_at=instant(raw["updated_at"]),
+    )
+
+
+def resource_limit(raw: dict | None) -> ResourceLimit | None:
+    return None if raw is None else resource_limit_required(raw)
 
 
 def outcome(raw: dict) -> EnqueueOutcome:

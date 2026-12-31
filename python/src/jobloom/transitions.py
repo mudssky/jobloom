@@ -42,6 +42,7 @@ def pending(request: EnqueueRequest, now: int, parent: str | None = None) -> Job
         run_id=parent,
         item_key=r.item_key,
         dedup_key=r.dedup_key,
+        concurrency_key=r.concurrency_key,
         cache_key=r.cache_key,
         submission_id=r.submission_id,
         trace_parent=r.trace_parent,

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import MISSING, replace
 from heapq import nlargest
 from typing import Any, TypeVar
 
 from . import transitions as tx
-from .calendar import instant, wall_ms
+from .calendar import MAX_MS, instant, wall_ms
 from .contracts import BackendMode, ScheduleDef
 from .errors import require
 from .models import (
@@ -28,17 +28,26 @@ from .models import (
     Job,
     LeaderGuard,
     QueueStats,
+    ResourceLimit,
     Run,
     RunItem,
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
     check_claim,
     check_int,
     check_page,
+    check_resource_limit,
+    check_worker_list,
+    normalize_worker_filter,
+    normalize_worker_status,
     prepare_batch,
     snapshot_json,
+    valid_id,
     valid_text,
 )
 from .ready import ReadyIndex
@@ -73,6 +82,7 @@ class MemoryBackend:
         self._active: dict[tuple[str, str], Job] = {}
         self._receipts: dict[tuple[str, str], Job] = {}
         self._running: set[str] = set()
+        self._running_by_key: Counter[str] = Counter()
         self._waiting = ReadyIndex()
         self._stats: dict[str, QueueStats] = {}
         self._schedules: dict[str, ScheduleState] = {}
@@ -83,6 +93,8 @@ class MemoryBackend:
         self._terminal = _TerminalIndex()
         self._leaders: dict[str, LeaderGuard] = {}
         self._cache: dict[str, tuple[CacheEntry, int | None]] = {}
+        self._workers: dict[str, Worker] = {}
+        self._resource_limits: dict[str, ResourceLimit] = {}
 
     async def now(self) -> int:
         """Return the authoritative millisecond timestamp."""
@@ -109,6 +121,10 @@ class MemoryBackend:
             setattr(stats, before, getattr(stats, before) - 1)
             if before == "running":
                 self._running.remove(job.id)
+                if job.concurrency_key:
+                    self._running_by_key[job.concurrency_key] -= 1
+                    if self._running_by_key[job.concurrency_key] <= 0:
+                        del self._running_by_key[job.concurrency_key]
             if job.run_id:
                 tx.update_run(
                     self._runs[job.run_id], before, job.status, job.updated_at
@@ -116,6 +132,8 @@ class MemoryBackend:
         setattr(stats, job.status, getattr(stats, job.status) + 1)
         if job.status == "running":
             self._running.add(job.id)
+            if job.concurrency_key:
+                self._running_by_key[job.concurrency_key] += 1
         elif job.status in ("pending", "retry_wait"):
             self._waiting.push(job)
         self._terminal.record(job, self._runs.get(job.run_id))
@@ -186,14 +204,26 @@ class MemoryBackend:
             now = self._clock()
             until = tx.deadline(now, lease_ms)
             out = []
-            for job in self._waiting.take(
-                self._jobs, self._runs, queue, accepted_job_types, now, limit
-            ):
+            selected, key_next = self._waiting.take(
+                self._jobs,
+                self._runs,
+                queue,
+                accepted_job_types,
+                now,
+                limit,
+                limits=self._resource_limits,
+                running_by_key=self._running_by_key,
+            )
+            for job in selected:
                 before = job.status
                 attempt = tx.assign(job, worker_id, until, now)
                 self._attempts[job.id].append(attempt)
                 self._index(job, before)
                 out.append(ClaimedJob(job, attempt))
+            for ck, next_at in key_next.items():
+                if rl := self._resource_limits.get(ck):
+                    rl.next_allowed_at = next_at
+                    rl.updated_at = now
             return deepcopy(out)
 
     def _owned(
@@ -711,3 +741,173 @@ class MemoryBackend:
                 self._cache.pop(key, None)
             else:
                 self._cache[key] = (entry, expires_at)
+
+    async def upsert_worker(
+        self,
+        worker_id: str,
+        *,
+        service_name: str = "default",
+        queues: Sequence[str] = (),
+        job_types: Sequence[str] = (),
+        concurrency: int = 1,
+        metadata_json: Any = None,
+        status: str | WorkerStatus = WorkerStatus.ONLINE,
+        ttl_ms: int = 30000,
+    ) -> Worker:
+        """Register or refresh a worker presence row, preserving started_at on update."""
+        require(valid_id(worker_id) and valid_text(service_name))
+        q_list = check_worker_list(queues, maximum=64)
+        t_list = check_worker_list(job_types, maximum=1024)
+        check_int(concurrency, 1, 4096)
+        st = normalize_worker_status(status)
+        check_int(ttl_ms, 1, MAX_MS)
+        meta = snapshot_json(metadata_json) if metadata_json is not None else None
+        async with self._lock:
+            now = self._clock()
+            prev = self._workers.get(worker_id)
+            worker = Worker(
+                worker_id=worker_id,
+                service_name=service_name,
+                queues=q_list,
+                job_types=t_list,
+                concurrency=concurrency,
+                metadata_json=meta,
+                status=st,
+                started_at=prev.started_at if prev is not None else now,
+                last_heartbeat_at=now,
+                expires_at=now if st == "offline" else tx.deadline(now, ttl_ms),
+                updated_at=now,
+            )
+            self._workers[worker_id] = worker
+            return deepcopy(worker)
+
+    async def heartbeat_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str | WorkerStatus | None = None,
+        ttl_ms: int = 30000,
+        queues: Sequence[str] | None = None,
+        job_types: Sequence[str] | None = None,
+        concurrency: int | None = None,
+        metadata_json: Any = MISSING,
+    ) -> Worker:
+        """Renew an existing worker's heartbeat and expiry TTL."""
+        require(valid_id(worker_id))
+        st = normalize_worker_status(status) if status is not None else None
+        check_int(ttl_ms, 1, MAX_MS)
+        q_list = check_worker_list(queues, maximum=64) if queues is not None else None
+        t_list = (
+            check_worker_list(job_types, maximum=1024)
+            if job_types is not None
+            else None
+        )
+        if concurrency is not None:
+            check_int(concurrency, 1, 4096)
+        meta = (
+            MISSING
+            if metadata_json is MISSING
+            else (snapshot_json(metadata_json) if metadata_json is not None else None)
+        )
+        async with self._lock:
+            require(worker_id in self._workers, "not_found")
+            worker = self._workers[worker_id]
+            now = self._clock()
+            if st is not None:
+                worker.status = st
+            if q_list is not None:
+                worker.queues = q_list
+            if t_list is not None:
+                worker.job_types = t_list
+            if concurrency is not None:
+                worker.concurrency = concurrency
+            if meta is not MISSING:
+                worker.metadata_json = meta
+            worker.last_heartbeat_at = now
+            worker.expires_at = (
+                now if worker.status == "offline" else tx.deadline(now, ttl_ms)
+            )
+            worker.updated_at = now
+            return deepcopy(worker)
+
+    async def deregister_worker(self, worker_id: str) -> bool:
+        """Mark an existing worker offline immediately."""
+        require(valid_id(worker_id))
+        async with self._lock:
+            worker = self._workers.get(worker_id)
+            if worker is None:
+                return False
+            now = self._clock()
+            worker.status = "offline"
+            worker.expires_at = now
+            worker.updated_at = now
+            return True
+
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]:
+        """List workers by worker_id ASC, projecting expired online/draining as offline."""
+        st, qf, tf = normalize_worker_filter(
+            filter, status=status, queue=queue, job_type=job_type
+        )
+        async with self._lock:
+            now = self._clock()
+            out: list[Worker] = []
+            for wid in sorted(self._workers):
+                w = deepcopy(self._workers[wid])
+                if w.status != "offline" and w.expires_at <= now:
+                    w.status = "offline"
+                if (
+                    (st is None or w.status == st)
+                    and (qf is None or qf in w.queues)
+                    and (tf is None or tf in w.job_types)
+                ):
+                    out.append(w)
+            return out
+
+    async def set_resource_limit(
+        self,
+        resource_key: str,
+        max_concurrency: int | None = None,
+        min_interval_ms: int | None = None,
+    ) -> ResourceLimit:
+        """Upsert a shared concurrency_key limit while preserving next_allowed_at."""
+        rk, mc, mi = check_resource_limit(resource_key, max_concurrency, min_interval_ms)
+        async with self._lock:
+            now = self._clock()
+            prev = self._resource_limits.get(rk)
+            limit = ResourceLimit(
+                resource_key=rk,
+                max_concurrency=mc,
+                min_interval_ms=mi,
+                next_allowed_at=prev.next_allowed_at if prev is not None else None,
+                updated_at=now,
+            )
+            self._resource_limits[rk] = limit
+            return deepcopy(limit)
+
+    async def delete_resource_limit(self, resource_key: str) -> bool:
+        """Remove a shared resource limit if configured."""
+        require(valid_text(resource_key))
+        async with self._lock:
+            return self._resource_limits.pop(resource_key, None) is not None
+
+    async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None:
+        """Fetch one shared resource limit or None if unconfigured."""
+        require(valid_text(resource_key))
+        async with self._lock:
+            rl = self._resource_limits.get(resource_key)
+            return deepcopy(rl) if rl is not None else None
+
+    async def list_resource_limits(self) -> list[ResourceLimit]:
+        """List all configured shared resource limits ordered by resource_key ASC."""
+        async with self._lock:
+            return [
+                deepcopy(self._resource_limits[k])
+                for k in sorted(self._resource_limits)
+            ]

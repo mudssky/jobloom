@@ -15,6 +15,16 @@ if TYPE_CHECKING:
 
 _TOKEN = re.compile(r"\b(idx_|uq_)?jobloom_([a-z0-9_]+)\b")
 SQLITE_CLOCK = "(CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER))"
+_TABLES_0001 = (
+    "schema_migrations",
+    "jobs",
+    "attempts",
+    "runs",
+    "schedules",
+    "schedule_runs",
+    "leader_leases",
+    "cache",
+)
 
 
 class Layout:
@@ -32,13 +42,21 @@ class Layout:
         self.prefix = naming.table_prefix or "jobloom_"
         self.namespace = f"{self.schema or ''}:{self.prefix}"
         self.migration_key = "jobloom:migrate:" + self.namespace
-        raw = (
-            files("jobloom").joinpath("assets").joinpath(dialect + ".sql").read_bytes()
-        )
-        self.checksum = hashlib.sha256(raw).hexdigest()
-        self.ddl = _TOKEN.sub(self._replace, raw.decode()).replace(
-            " IF NOT EXISTS ", " "
-        )
+        assets = files("jobloom").joinpath("assets")
+        revisions: list[tuple[str, str, str]] = []
+        for version, filename in (
+            ("0001", dialect + ".sql"),
+            ("0002", dialect + "_0002.sql"),
+        ):
+            raw = assets.joinpath(filename).read_bytes()
+            checksum = hashlib.sha256(raw).hexdigest()
+            ddl = _TOKEN.sub(self._replace, raw.decode()).replace(
+                " IF NOT EXISTS ", " "
+            )
+            revisions.append((version, checksum, ddl))
+        self.revisions = tuple(revisions)
+        self.checksum = self.revisions[0][1]
+        self.ddl = self.revisions[0][2]
 
     def _replace(self, match: re.Match) -> str:
         index, logical = match.groups()
@@ -65,14 +83,29 @@ class Layout:
                 statements.append(self.schema_sql + ";")
             clock = "clock_timestamp()"
         table = self.tables["schema_migrations"]
-        statements.extend(
-            (
-                self.ddl,
-                f"INSERT INTO {table} (version,checksum,applied_at) VALUES ('0001','{self.checksum}',{clock});",
-                "COMMIT;",
+        for version, checksum, ddl in self.revisions:
+            statements.append(ddl)
+            statements.append(
+                f"INSERT INTO {table} (version,checksum,applied_at) VALUES ('{version}','{checksum}',{clock});"
             )
-        )
+        statements.append("COMMIT;")
         return "\n".join(statements) + "\n"
+
+    async def _apply_revision(
+        self, q: Session, version: str, checksum: str, ddl: str
+    ) -> None:
+        table = self.tables["schema_migrations"]
+        # The fixed SQL files have no procedural SQL or literal semicolons.
+        # sqlite3.executescript would commit the caller's migration lock early.
+        for stmt in ddl.split(";"):
+            if stmt.strip():
+                await q.execute(stmt)
+        await q.change(
+            f"INSERT INTO {table} (version,checksum,applied_at) VALUES (?,?,?)",
+            version,
+            checksum,
+            q.stamp(await q.now()),
+        )
 
     async def prepare(self, q: Session, migrate: bool) -> None:
         """Check the ledger and full namespace before allowing any operations."""
@@ -86,26 +119,31 @@ class Layout:
         names = [self.prefix + t for t in _LOGICAL_TABLES]
         marks = ",".join("?" for _ in names)
         if self.pg:
-            query = f"""SELECT count(*) FROM pg_catalog.pg_tables WHERE tablename IN ({marks})
+            query = f"""SELECT tablename FROM pg_catalog.pg_tables WHERE tablename IN ({marks})
                 AND schemaname=COALESCE(?::text,current_schema()::text)"""
             names.append(self.schema)
         else:
-            query = f"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ({marks})"
-        count = await q.scalar(query, *names)
+            query = f"SELECT name FROM sqlite_schema WHERE type='table' AND name IN ({marks})"
+        found_rows = await q.rows(query, *names)
+        present = {row[0][len(self.prefix) :] for row in found_rows}
         table = self.tables["schema_migrations"]
-        if count:
-            require(count == len(_LOGICAL_TABLES), "invalid_state_transition")
-            rows = await q.rows(f"SELECT version,checksum FROM {table} LIMIT 2")
-            require(rows == [("0001", self.checksum)], "invalid_state_transition")
+        expected = [(v, c) for v, c, _ in self.revisions]
+        if not present:
+            require(migrate, "invalid_state_transition")
+            for version, checksum, ddl in self.revisions:
+                await self._apply_revision(q, version, checksum, ddl)
             return
-        require(migrate, "invalid_state_transition")
-        # The fixed 0001 files have no procedural SQL or literal semicolons.
-        # sqlite3.executescript would commit the caller's migration lock early.
-        for stmt in self.ddl.split(";"):
-            if stmt.strip():
-                await q.execute(stmt)
-        await q.change(
-            f"INSERT INTO {table} (version,checksum,applied_at) VALUES ('0001',?,?)",
-            self.checksum,
-            q.stamp(await q.now()),
+        require("schema_migrations" in present, "invalid_state_transition")
+        rows = await q.rows(
+            f"SELECT version,checksum FROM {table} ORDER BY version{q.collation}"
         )
+        if rows == expected:
+            require(present == set(_LOGICAL_TABLES), "invalid_state_transition")
+            return
+        if rows == expected[:1]:
+            require(present == set(_TABLES_0001), "invalid_state_transition")
+            require(migrate, "invalid_state_transition")
+            version, checksum, ddl = self.revisions[1]
+            await self._apply_revision(q, version, checksum, ddl)
+            return
+        fail("invalid_state_transition")

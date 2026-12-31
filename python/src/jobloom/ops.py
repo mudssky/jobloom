@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, unquote_to_bytes
 
 from . import views
 from .errors import JobLoomError, fail, require
-from .models import JOB_STATES, RUN_STATES, valid_id, valid_text
+from .models import JOB_STATES, RUN_STATES, WORKER_STATUSES, valid_id, valid_text
 from .store import OpsReader
 
 if TYPE_CHECKING:
@@ -30,7 +30,7 @@ _LISTS = {
     "jobs/{id}/attempts": ("list_attempts", "attempt", "attempts", ()),
     "schedules/{id}/runs": ("list_schedule_runs", "execution", "runs", ()),
 }
-_READS = {"health", "queues/stats", "schedules", *_LISTS}
+_READS = {"health", "queues/stats", "schedules", "workers", *_LISTS}
 _WRITES = {
     "jobs/{id}/cancel": (CONTROL, "cancel_job", "job", 200),
     "jobs/{id}/retry": (REPLAY, "retry_dead_job", "job", 200),
@@ -187,6 +187,30 @@ def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
     return {**params, "limit": int(value) + 1, "before": before}
 
 
+def _worker_query(raw: bytes) -> dict[str, str]:
+    if not raw:
+        return {}
+    require(not _ESCAPE.search(raw))
+    try:
+        pairs = parse_qsl(
+            raw.decode("ascii"),
+            keep_blank_values=True,
+            strict_parsing=True,
+            errors="strict",
+            max_num_fields=4,
+        )
+    except ValueError:
+        fail("invalid_argument")
+    params = dict(pairs)
+    require(
+        len(params) == len(pairs) and params.keys() <= {"status", "queue", "job_type"}
+    )
+    require(all(valid_text(v) for v in params.values()))
+    if "status" in params:
+        require(params["status"] in WORKER_STATUSES)
+    return params
+
+
 async def _body(scope: Scope, receive: Receive, batch: bool) -> list[str]:
     limit = 65536 if batch else 0
     lengths = _headers(scope, b"content-length")
@@ -281,6 +305,14 @@ class ASGIApp:
                 at = last.created_at if view in ("job", "run") else last.started_at
                 result["next_cursor"] = views.cursor(at, last.id)
             return result
+        if path == "workers":
+            params = _worker_query(query)
+            return {
+                "workers": [
+                    views.worker_view(w)
+                    for w in await self.reader.list_workers(**params)
+                ]
+            }
         require(not query)
         if path == "health":
             if self.health is not None:

@@ -112,6 +112,8 @@ class Session:
         self.executions = layout.tables["schedule_runs"]
         self.leaders = layout.tables["leader_leases"]
         self.cache = layout.tables["cache"]
+        self.workers = layout.tables["workers"]
+        self.resource_limits = layout.tables["resource_limits"]
 
     def lock(self, skip: bool = False) -> str:
         if not self.pg:

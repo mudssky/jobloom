@@ -10,7 +10,7 @@ from typing import Any
 from .calendar import instant, stamp, wall_ms
 from .contracts import BackendMode
 from .errors import PROBLEMS, JobLoomError, fail, require
-from .models import MAX_TOKEN, Cursor, valid_id, valid_text
+from .models import MAX_TOKEN, WORKER_STATUSES, Cursor, valid_id, valid_text
 
 _FIELDS = {
     view: tuple(names.split())
@@ -58,6 +58,43 @@ def row(view: str, record: Any, labels: frozenset[str]) -> dict[str, Any]:
         if isinstance(value, str) and value in labels:
             output[field] = value
     return output
+
+
+def worker_view(record: Any) -> dict[str, Any]:
+    """Allowlisted public WorkerView projection; never exposes metadata_json."""
+    wid = record.worker_id
+    svc = record.service_name
+    queues = record.queues
+    job_types = record.job_types
+    concurrency = record.concurrency
+    status = record.status
+    started_at = record.started_at
+    last_heartbeat_at = record.last_heartbeat_at
+    expires_at = record.expires_at
+    require(
+        valid_id(wid)
+        and valid_text(svc)
+        and isinstance(queues, list)
+        and all(type(v) is str for v in queues)
+        and isinstance(job_types, list)
+        and all(type(v) is str for v in job_types)
+        and type(concurrency) is int
+        and concurrency >= 1
+        and type(status) is str
+        and status in WORKER_STATUSES,
+        "internal_error",
+    )
+    return {
+        "worker_id": wid,
+        "service_name": svc,
+        "queues": list(queues),
+        "job_types": list(job_types),
+        "concurrency": concurrency,
+        "status": status,
+        "started_at": stamp(started_at),
+        "last_heartbeat_at": stamp(last_heartbeat_at),
+        "expires_at": stamp(expires_at),
+    }
 
 
 def health_view(snapshot: dict[str, Any]) -> dict[str, Any]:

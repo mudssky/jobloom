@@ -84,6 +84,15 @@ async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
         return data
 
     assert (await call("health"))["spec_version"] == "v1"
+    await app.backend.upsert_worker(
+        "worker_1",
+        service_name="svc",
+        queues=["default"],
+        job_types=["fetch"],
+        metadata_json={"secret": "PRIVATE"},
+    )
+    workers_resp = await call("workers")
+    assert [w["worker_id"] for w in workers_resp["workers"]] == ["worker_1"]
     stats = await call("queues/stats")
     assert [q["queue"] for q in stats["queues"]] == ["dead", "default"]
     schedules = await call("schedules")
@@ -129,7 +138,7 @@ async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
     assert [r["ok"] for r in results] == [True, False, False]
     assert results[1]["error"]["code"] == "not_found"
     assert results[2]["error"]["code"] == "invalid_state_transition"
-    assert seen == _READS.union(_WRITES) and len(seen) == 18
+    assert seen == _READS.union(_WRITES) and len(seen) == 19
 
 
 async def test_independent_grants_before_resource_access():

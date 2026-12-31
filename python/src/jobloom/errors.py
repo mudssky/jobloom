@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import NoReturn
+
+_MAX_DELAY_MS = 99_999_999_999_999
+_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
 PROBLEMS = {
     "invalid_argument": (400, "invalid argument"),
@@ -36,3 +41,58 @@ def fail(code: str) -> NoReturn:
 def require(condition: bool, code: str = "invalid_argument") -> None:
     if not condition:
         fail(code)
+
+
+def validate_error_code(code: str) -> str:
+    """Validate a custom low-cardinality ASCII machine error code."""
+    require(isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code) is not None)
+    return code
+
+
+def validate_phase(phase: str) -> str:
+    """Validate a safe attempt phase label (nonempty, <= 64 chars, no control chars)."""
+    require(
+        isinstance(phase, str)
+        and bool(phase)
+        and len(phase) <= 64
+        and phase == phase.strip()
+        and not any(unicodedata.category(c) in ("Cc", "Cs") for c in phase)
+    )
+    return phase
+
+
+class PermanentError(Exception):
+    """Signal a non-retryable handler failure with an optional custom error_code."""
+
+    def __init__(
+        self,
+        message: str = "permanent failure",
+        *,
+        code: str | None = None,
+    ):
+        require(isinstance(message, str) and bool(message.strip()))
+        if code is not None:
+            validate_error_code(code)
+        self.message = message
+        self.code = code
+        super().__init__(message)
+
+
+class RetryAfterError(Exception):
+    """Signal a retryable handler failure with an explicit delay in milliseconds."""
+
+    def __init__(
+        self,
+        delay_ms: int,
+        message: str = "retry requested",
+        *,
+        code: str | None = None,
+    ):
+        require(type(delay_ms) is int and 0 <= delay_ms <= _MAX_DELAY_MS)
+        require(isinstance(message, str) and bool(message.strip()))
+        if code is not None:
+            validate_error_code(code)
+        self.delay_ms = delay_ms
+        self.message = message
+        self.code = code
+        super().__init__(message)

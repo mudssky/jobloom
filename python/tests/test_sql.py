@@ -72,8 +72,8 @@ async def test_reject_incompatible_namespaces(database: Database, case_id):
     cache = database.table("cache")
     statement = {
         "unversioned": f"CREATE TABLE {jobs} (id TEXT)",
-        "unknown": f"UPDATE {revisions} SET version='9999'",
-        "checksum": f"UPDATE {revisions} SET checksum='corrupt'",
+        "unknown": f"UPDATE {revisions} SET version='9999' WHERE version='0002'",
+        "checksum": f"UPDATE {revisions} SET checksum='corrupt' WHERE version='0001'",
         "partial": f"DROP TABLE {cache}",
     }[case_id]
     async with database.native() as conn:
@@ -206,7 +206,7 @@ async def test_simultaneous_first_startup(database: Database):
             await scalar(
                 conn, f"SELECT count(*) FROM {database.table('schema_migrations')}"
             )
-            == 1
+            == 2
         )
 
 

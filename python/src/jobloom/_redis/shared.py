@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, replace
+from collections.abc import Sequence
+from dataclasses import MISSING, asdict, replace
 from typing import Any
 
 from .. import transitions as tx
@@ -15,14 +16,23 @@ from ..models import (
     CacheEntry,
     Cursor,
     LeaderGuard,
+    ResourceLimit,
     Run,
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
+    Worker,
+    WorkerFilter,
+    WorkerStatus,
     check_int,
+    check_resource_limit,
+    check_worker_list,
     encode_json,
     new_id,
+    normalize_worker_filter,
+    normalize_worker_status,
+    valid_id,
     valid_text,
 )
 from . import wire
@@ -367,4 +377,128 @@ class SharedStore:
                 "generation": str(guard.generation),
             },
             wire.boolean,
+        )
+
+    async def upsert_worker(
+        self,
+        worker_id: str,
+        *,
+        service_name: str = "default",
+        queues: Sequence[str] = (),
+        job_types: Sequence[str] = (),
+        concurrency: int = 1,
+        metadata_json: Any = None,
+        status: str | WorkerStatus = WorkerStatus.ONLINE,
+        ttl_ms: int = 30000,
+    ) -> Worker:
+        """Register or refresh a worker presence row on Redis."""
+        require(valid_id(worker_id) and valid_text(service_name))
+        q_list = check_worker_list(queues, maximum=64)
+        t_list = check_worker_list(job_types, maximum=1024)
+        check_int(concurrency, 1, 4096)
+        st = normalize_worker_status(status)
+        check_int(ttl_ms, 1, MAX_MS)
+        params: dict[str, Any] = {
+            "worker_id": worker_id,
+            "service_name": service_name,
+            "queues": q_list,
+            "job_types": t_list,
+            "concurrency": concurrency,
+            "status": st,
+            "ttl_ms": ttl_ms,
+        }
+        if metadata_json is not None:
+            params["metadata_json"] = encode_json(metadata_json)
+        return await self._link.call("upsert_worker", params, wire.worker)
+
+    async def heartbeat_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str | WorkerStatus | None = None,
+        ttl_ms: int = 30000,
+        queues: Sequence[str] | None = None,
+        job_types: Sequence[str] | None = None,
+        concurrency: int | None = None,
+        metadata_json: Any = MISSING,
+    ) -> Worker:
+        """Renew an existing worker heartbeat and TTL on Redis."""
+        require(valid_id(worker_id))
+        check_int(ttl_ms, 1, MAX_MS)
+        params: dict[str, Any] = {"worker_id": worker_id, "ttl_ms": ttl_ms}
+        if status is not None:
+            params["status"] = normalize_worker_status(status)
+        if queues is not None:
+            params["queues"] = check_worker_list(queues, maximum=64)
+        if job_types is not None:
+            params["job_types"] = check_worker_list(job_types, maximum=1024)
+        if concurrency is not None:
+            params["concurrency"] = check_int(concurrency, 1, 4096)
+        if metadata_json is not MISSING:
+            params["metadata_json"] = (
+                "" if metadata_json is None else encode_json(metadata_json)
+            )
+        return await self._link.call("heartbeat_worker", params, wire.worker)
+
+    async def deregister_worker(self, worker_id: str) -> bool:
+        """Mark an existing worker offline on Redis."""
+        require(valid_id(worker_id))
+        return await self._link.call(
+            "deregister_worker", {"worker_id": worker_id}, wire.boolean
+        )
+
+    async def list_workers(
+        self,
+        filter: WorkerFilter | None = None,
+        *,
+        status: str | WorkerStatus | None = None,
+        queue: str | None = None,
+        job_type: str | None = None,
+    ) -> list[Worker]:
+        """List registered workers on Redis, projecting expired rows as offline."""
+        st, qf, tf = normalize_worker_filter(
+            filter, status=status, queue=queue, job_type=job_type
+        )
+        return await self._link.call(
+            "list_workers",
+            {"status": st, "queue": qf, "job_type": tf},
+            wire.many(wire.worker),
+        )
+
+    async def set_resource_limit(
+        self,
+        resource_key: str,
+        max_concurrency: int | None = None,
+        min_interval_ms: int | None = None,
+    ) -> ResourceLimit:
+        """Upsert a shared concurrency_key limit on Redis."""
+        rk, mc, mi = check_resource_limit(resource_key, max_concurrency, min_interval_ms)
+        return await self._link.call(
+            "upsert_resource_limit",
+            {
+                "resource_key": rk,
+                "max_concurrency": mc,
+                "min_interval_ms": mi,
+            },
+            wire.resource_limit_required,
+        )
+
+    async def delete_resource_limit(self, resource_key: str) -> bool:
+        """Remove a shared resource limit on Redis."""
+        require(valid_text(resource_key))
+        return await self._link.call(
+            "delete_resource_limit", {"resource_key": resource_key}, wire.boolean
+        )
+
+    async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None:
+        """Read one shared resource limit on Redis."""
+        require(valid_text(resource_key))
+        return await self._link.call(
+            "get_resource_limit", {"resource_key": resource_key}, wire.resource_limit
+        )
+
+    async def list_resource_limits(self) -> list[ResourceLimit]:
+        """List all shared resource limits ordered by resource_key ASC."""
+        return await self._link.call(
+            "list_resource_limits", {}, wire.many(wire.resource_limit_required)
         )

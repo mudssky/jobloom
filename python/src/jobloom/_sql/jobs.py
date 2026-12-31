@@ -14,11 +14,13 @@ from ..models import (
     EnqueueOutcome,
     EnqueueRequest,
     Job,
+    ResourceLimit,
     Run,
     RunItem,
     SubmitRunRequest,
     snapshot_json,
 )
+from . import workers
 from .session import Session
 
 _ACTIVE_SQL = "status IN ('pending','retry_wait','running')"
@@ -169,16 +171,23 @@ async def _candidates(
     q: Session, queue: str, types: list[str] | None, cutoff: int, after: tuple | None
 ) -> list[tuple]:
     """Page by the complete priority key; locked heads must not hide later work."""
-    stmt = f"""SELECT j.id,j.run_id,j.priority,j.run_at FROM {q.jobs} j
+    stmt = f"""SELECT j.id,j.run_id,j.concurrency_key,j.priority,j.run_at FROM {q.jobs} j
+        LEFT JOIN {q.resource_limits} rl ON rl.resource_key=j.concurrency_key
         WHERE j.queue=? AND j.status IN ('pending','retry_wait') AND j.run_at<=?
         AND (j.run_id IS NULL OR EXISTS (SELECT 1 FROM {q.runs} r
-            WHERE r.id=j.run_id AND r.control_status='active' AND r.running_items<r.run_concurrency))"""
-    args = [queue, q.stamp(cutoff)]
+            WHERE r.id=j.run_id AND r.control_status='active' AND r.running_items<r.run_concurrency))
+        AND (j.concurrency_key IS NULL OR rl.resource_key IS NULL OR (
+            (rl.next_allowed_at IS NULL OR rl.next_allowed_at<=?)
+            AND (rl.max_concurrency IS NULL OR (SELECT count(*) FROM {q.jobs} rj
+                WHERE rj.concurrency_key=j.concurrency_key AND rj.status='running')<rl.max_concurrency)
+        ))"""
+    stamp_cutoff = q.stamp(cutoff)
+    args: list[Any] = [queue, stamp_cutoff, stamp_cutoff]
     if types:
         stmt += " AND j.job_type IN (" + ",".join("?" for _ in types) + ")"
         args.extend(types)
     if after is not None:
-        identifier, _, priority, due = after
+        identifier, _, _, priority, due = after
         stmt += f""" AND (j.priority<? OR (j.priority=? AND
                   (j.run_at>? OR (j.run_at=? AND j.id{q.collation}>?))))"""
         args.extend((priority, priority, due, due, identifier))
@@ -187,6 +196,35 @@ async def _candidates(
         *args,
         _WINDOW,
     )
+
+
+async def _lock_limit(
+    q: Session,
+    concurrency_key: str,
+    locked_limits: dict[str, ResourceLimit | None],
+    has_locks: bool,
+) -> tuple[bool, ResourceLimit | None]:
+    """Acquire ResourceLimit lock before Run/Job; return (acquired_or_absent, limit)."""
+    if concurrency_key in locked_limits:
+        return True, locked_limits[concurrency_key]
+    if has_locks and q.pg:
+        exists = await q.scalar(
+            f"SELECT EXISTS(SELECT 1 FROM {q.resource_limits} WHERE resource_key=?)",
+            concurrency_key,
+        )
+        if not exists:
+            locked_limits[concurrency_key] = None
+            return True, None
+        rl = await workers.find_resource_limit(
+            q, concurrency_key, lock=True, skip=True
+        )
+        if rl is None:
+            return False, None
+        locked_limits[concurrency_key] = rl
+        return True, rl
+    rl = await workers.find_resource_limit(q, concurrency_key, lock=True, skip=False)
+    locked_limits[concurrency_key] = rl
+    return True, rl
 
 
 async def claim(
@@ -201,20 +239,52 @@ async def claim(
         return []
     cutoff = await q.now()
     after = None
-    out = []
+    out: list[ClaimedJob] = []
+    locked_limits: dict[str, ResourceLimit | None] = {}
     while len(out) < limit:
         rows = await _candidates(q, queue, types, cutoff, after)
-        for identifier, parent, _, _ in rows:
+        for identifier, parent, concurrency_key, _, _ in rows:
+            rl: ResourceLimit | None = None
+            if concurrency_key is not None:
+                has_locks = bool(
+                    out or any(v is not None for v in locked_limits.values())
+                )
+                ok, rl = await _lock_limit(q, concurrency_key, locked_limits, has_locks)
+                if not ok:
+                    continue
+                if rl is not None:
+                    if rl.max_concurrency is not None:
+                        running = await q.scalar(
+                            f"SELECT count(*) FROM {q.jobs} WHERE concurrency_key=? AND status='running'",
+                            concurrency_key,
+                        )
+                        if running >= rl.max_concurrency:
+                            continue
+                    if (
+                        rl.min_interval_ms is not None
+                        and rl.next_allowed_at is not None
+                        and rl.next_allowed_at > await q.now()
+                    ):
+                        continue
             pair = await _pair(q, identifier, parent, skip=True)
             if pair is None:
                 continue
             job, run = pair
+            if job.concurrency_key != concurrency_key:
+                continue
             if run and (
                 run.control_status != "active"
                 or run.running_items >= run.run_concurrency
             ):
                 continue
             now = await q.now()
+            if (
+                rl is not None
+                and rl.min_interval_ms is not None
+                and rl.next_allowed_at is not None
+                and rl.next_allowed_at > now
+            ):
+                continue
             previous = job.status
             if previous not in ("pending", "retry_wait") or job.run_at > min(
                 now, cutoff
@@ -229,6 +299,15 @@ async def claim(
             )
             await q.insert([attempt])
             await _parent(q, run, previous, job)
+            if rl is not None and rl.min_interval_ms is not None:
+                rl.next_allowed_at = now + rl.min_interval_ms
+                rl.updated_at = now
+                await q.change(
+                    f"UPDATE {q.resource_limits} SET next_allowed_at=?, updated_at=? WHERE resource_key=?",
+                    q.stamp(rl.next_allowed_at),
+                    q.stamp(now),
+                    rl.resource_key,
+                )
             out.append(ClaimedJob(job, attempt))
             if len(out) == limit:
                 return out
