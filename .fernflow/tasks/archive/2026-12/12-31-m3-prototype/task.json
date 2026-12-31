@@ -1,0 +1,46 @@
+{
+  "id": "m3-prototype",
+  "name": "m3-prototype",
+  "title": "M3 设计检查点：共享与联邦控制台交互原型",
+  "description": "使用合成数据演示服务切换、调度历史、批次、DLQ、降级与权限，发送 Askify 评审。不提前实现正式 UI。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/prototype/**",
+        "webui/README.md"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-go-backends-cli",
+        "12-31-m05-client-contracts"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-3-federated-webui"
+    }
+  }
+}

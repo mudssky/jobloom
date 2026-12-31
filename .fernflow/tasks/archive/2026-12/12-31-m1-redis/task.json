@@ -1,0 +1,49 @@
+{
+  "id": "m1-redis",
+  "name": "m1-redis",
+  "title": "M1-C：Rust Redis 与可恢复降级",
+  "description": "复用 Lua 协议，实施断网保护与显式本地排空。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "rust/src/backend/redis/**",
+        "rust/tests/redis*.rs",
+        "rust/tests/redis/**",
+        "spec/v1/redis-model.md",
+        "rust/src/backend/mod.rs",
+        "rust/src/runtime/execute.rs"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m1-runtime",
+        "12-31-m05-redis-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

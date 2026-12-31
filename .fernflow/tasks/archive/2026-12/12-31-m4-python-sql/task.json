@@ -1,0 +1,43 @@
+{
+  "id": "m4-python-sql",
+  "name": "m4-python-sql",
+  "title": "M4-D：Python SQLite / PostgreSQL 持久化",
+  "description": "可选 aiosqlite、psycopg，事务内入队、迁移、命名隔离与并发领取。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "python/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m4-python-runtime"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-4-python-ts-interop"
+    }
+  }
+}

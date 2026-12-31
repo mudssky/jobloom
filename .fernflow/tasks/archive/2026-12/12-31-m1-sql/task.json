@@ -1,0 +1,47 @@
+{
+  "id": "m1-sql",
+  "name": "m1-sql",
+  "title": "M1-B：Rust SQLite 和 PostgreSQL",
+  "description": "按权威 DDL 交付 sqlx 后端、事务入队、迁移与领导权。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "rust/src/backend/sql/**",
+        "rust/src/error.rs",
+        "rust/src/runtime/policy.rs",
+        "rust/tests/sql*.rs",
+        "rust/tests/sql/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m1-runtime"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

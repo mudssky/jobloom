@@ -1,0 +1,44 @@
+{
+  "id": "m2-redis",
+  "name": "m2-redis",
+  "title": "M2-C：Go Redis 与降级恢复",
+  "description": "共享 Redis Lua 协议与 Rust 故障边界。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/backend/redis/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-runtime",
+        "12-31-m05-redis-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}

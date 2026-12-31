@@ -1,0 +1,46 @@
+{
+  "id": "m1-http",
+  "name": "m1-http",
+  "title": "M1-D：Rust OpsService 与可选 HTTP 适配器",
+  "description": "对齐 OpenAPI，核心库不依赖 Web 框架。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "rust/src/ops/**",
+        "rust/tests/ops*.rs",
+        "rust/tests/ops/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m1-runtime",
+        "12-31-m05-ops-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

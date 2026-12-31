@@ -1,0 +1,46 @@
+{
+  "id": "m3-react-console",
+  "name": "m3-react-console",
+  "title": "M3-A：第二版设计落为 React 控制台",
+  "description": "按用户确认的第二版开发正式应用。先补齐挂载、权限提示及真实指标边界，再以单一浏览器 Ops 客户端实现。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "frontend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/**",
+        "spec/v1/webui.md",
+        "spec/v1/ops.md",
+        "spec/v1/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m3-prototype"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-3-federated-webui"
+    }
+  }
+}

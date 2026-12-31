@@ -1,0 +1,42 @@
+{
+  "id": "m05-domain",
+  "name": "m05-domain",
+  "title": "M0.5-A：领域契约、DDL、租约与迁移基线",
+  "description": "先冻结跨语言状态机和存储协议，避免将参考实现缺陷复制到持久化后端。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/README.md",
+        "spec/v1/schema/**",
+        "scripts/check-schema.py"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

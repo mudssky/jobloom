@@ -1,0 +1,46 @@
+{
+  "id": "m05-local-gates",
+  "name": "m05-local-gates",
+  "title": "M0.5-I：独立包门禁与可复现存储测试环境",
+  "description": "P1-07 和 P0-14 前置基础门禁。避免 M4 才发现发布包缺资源、零 CGO 与 race 冲突或依赖开发者数据库。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        ".github/workflows/*.yml",
+        "scripts/test-services.sh",
+        "docs/verification.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m05-storage-assets",
+        "12-31-m05-client-contracts"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

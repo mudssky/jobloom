@@ -1,0 +1,48 @@
+{
+  "id": "m2-cli",
+  "name": "m2-cli",
+  "title": "M2-D：CLI、只读数据源与联邦代理",
+  "description": "运维命令、离线迁移、只读数据源和受控联邦；正式 UI 资源在原型确认后接入。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/cmd/**",
+        "go/internal/cli/**",
+        "spec/v1/ops.md",
+        "go/httpviews.go",
+        "go/internal/opsdto/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-sql",
+        "12-31-m2-redis"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}

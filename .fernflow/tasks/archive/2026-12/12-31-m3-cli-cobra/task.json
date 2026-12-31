@@ -1,0 +1,48 @@
+{
+  "id": "m3-cli-cobra",
+  "name": "m3-cli-cobra",
+  "title": "M3 CLI：使用 Cobra 承载现有命令树",
+  "description": "按用户确认的 project-standards CLI 选型迁移命令分发，保留已有 JSON、参数、权限、退出码和零 CGO。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "cli",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/go.mod",
+        "go/go.sum",
+        "go/cmd/jobloom/**",
+        "go/internal/cli/command*.go",
+        "go/internal/cli/cobra*.go",
+        "go/internal/cli/sources_test.go"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-go-backends-cli"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-3-federated-webui"
+    }
+  }
+}

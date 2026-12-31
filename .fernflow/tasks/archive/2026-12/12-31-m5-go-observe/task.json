@@ -1,0 +1,45 @@
+{
+  "id": "m5-go-observe",
+  "name": "m5-go-observe",
+  "title": "M5-B：Go 运维扩展与宿主集成",
+  "description": "Go 低基数指标、SSE、Webhook、脱敏及最小观察事件。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/*.go",
+        "go/internal/observability/**",
+        "go/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m5-extensions-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-5-observability-hardening"
+    }
+  }
+}

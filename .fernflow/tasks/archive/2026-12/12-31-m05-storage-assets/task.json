@@ -1,0 +1,45 @@
+{
+  "id": "m05-storage-assets",
+  "name": "m05-storage-assets",
+  "title": "M0.5-H：存储资源单一真源与打包校验",
+  "description": "P1-07。同一 SQL/Lua 通过可复现的同步工具分发到各包，校验漂移。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "scripts/sync-contracts.py",
+        "rust/contracts/**",
+        "go/internal/contracts/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m05-redis-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

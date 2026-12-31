@@ -1,0 +1,46 @@
+{
+  "id": "m05-client-contracts",
+  "name": "m05-client-contracts",
+  "title": "M0.5-G：前置 TS Ops Client 与 Python 契约",
+  "description": "P1-04/10，先交付 M3 需要的浏览器安全客户端，不提前开发 M4 Worker。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "ts/**",
+        "python/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m05-domain",
+        "12-31-m05-ops-contract",
+        "12-31-m05-conformance"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

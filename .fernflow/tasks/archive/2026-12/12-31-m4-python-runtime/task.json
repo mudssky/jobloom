@@ -1,0 +1,43 @@
+{
+  "id": "m4-python-runtime",
+  "name": "m4-python-runtime",
+  "title": "M4-B：Python Memory、Worker、装饰器与 ASGI",
+  "description": "提供异步门面、声明及注册、重试租约/调度/速率和缓存、独立 ASGI 3.0 及可复用原生测试。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "python/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m4-sdk-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-4-python-ts-interop"
+    }
+  }
+}

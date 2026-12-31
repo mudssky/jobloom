@@ -1,0 +1,48 @@
+{
+  "id": "m5-extensions-contract",
+  "name": "m5-extensions-contract",
+  "title": "M5-A：运维扩展与清理边界",
+  "description": "明确 opt-in 指标、事件、Webhook 数据边界、分批清理与调度扩展；不改变现有 18 项 Ops 或实现 UI。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/observability.md",
+        "spec/v1/ops-extensions.yaml",
+        "spec/v1/retention.md",
+        "spec/v1/ops.md",
+        "spec/v1/README.md",
+        "scripts/check-extensions.py"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m4-sdk-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-5-observability-hardening"
+    }
+  }
+}

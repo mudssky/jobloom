@@ -1,0 +1,47 @@
+{
+  "id": "m2-cache-deadline",
+  "name": "m2-cache-deadline",
+  "title": "M2-E：统一 Redis 缓存精确到期语义",
+  "description": "最终独立回归暴露 Redis 在 PTTL=0 的一毫秒仍可能返回值。作为既有 M2 的回归修复，统一四后端有效期判断，不推进正式 M3。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/redis-model.md",
+        "spec/v1/redis/dispatch.lua",
+        "scripts/check-redis.py",
+        "go/internal/contracts/dispatch.lua",
+        "rust/contracts/dispatch.lua"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-go-backends-cli"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}

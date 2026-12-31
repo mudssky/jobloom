@@ -1,0 +1,45 @@
+{
+  "id": "m2-sql",
+  "name": "m2-sql",
+  "title": "M2-B：Go SQLite 与 PostgreSQL",
+  "description": "基于 modernc SQLite、pgx 同构 SQL 后端及 Leader。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/backend/sqlite/**",
+        "go/backend/postgres/**",
+        "go/internal/sqlstore/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-runtime"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}

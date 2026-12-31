@@ -1,0 +1,55 @@
+{
+  "id": "m3-ui-embed",
+  "name": "m3-ui-embed",
+  "title": "M3-B：Go CLI、Go 宿主和 Rust 嵌入同一静态产物",
+  "description": "提供 Go 独立静态资源包、CLI 直接打开和 Rust feature 挂载，仅构建时需要前端工具。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "frontend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/scripts/**",
+        "go/webui/**",
+        "go/internal/cli/**",
+        "go/cmd/**",
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/src/lib.rs",
+        "rust/src/webui.rs",
+        "rust/webui/**",
+        "rust/tests/webui.rs",
+        "rust/examples/webui.rs",
+        "scripts/sync-webui.py"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m3-react-console",
+        "12-31-m3-cli-cobra"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-3-federated-webui"
+    }
+  }
+}

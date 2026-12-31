@@ -1,0 +1,49 @@
+{
+  "id": "m2-runtime",
+  "name": "m2-runtime",
+  "title": "M2-A：Go 运行时与调度",
+  "description": "补齐 Go Worker、重试策略、限流、缓存、调度及关停。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/**",
+        "spec/v1/redis-model.md",
+        "rust/src/backend/mod.rs",
+        "rust/src/backend/redis/mod.rs",
+        "rust/src/runtime/**",
+        "rust/tests/redis_faults.rs"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m1-rust-backends-runtime",
+        "12-31-m05-go-reference"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-2-go-core-cli"
+    }
+  }
+}

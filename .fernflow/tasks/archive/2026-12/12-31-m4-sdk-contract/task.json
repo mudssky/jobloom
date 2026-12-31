@@ -1,0 +1,48 @@
+{
+  "id": "m4-sdk-contract",
+  "name": "m4-sdk-contract",
+  "title": "M4-A：后端 SDK 接入约定与资源分发",
+  "description": "冻结 Python / TS 无宿主框架绑定的异步调用、SDK 包内资源和跨语言一致性测试入口。保留现有客户端。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "scripts/sync-contracts.py",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**",
+        "ts/package.json"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m2-cache-deadline"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-4-python-ts-interop"
+    }
+  }
+}

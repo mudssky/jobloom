@@ -1,0 +1,50 @@
+{
+  "id": "m05-go-reference",
+  "name": "m05-go-reference",
+  "title": "M0.5-F：Go 参考实现与安全 Ops",
+  "description": "校准 Go Memory、门面、HTTP 安全边界，消除共享切片和错误断言。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/*.go",
+        "go/go.mod",
+        "go/go.sum",
+        "go/internal/conformance/**",
+        "go/backend/**",
+        "go/testdata/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m05-domain",
+        "12-31-m05-ops-contract",
+        "12-31-m05-conformance"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "id": "m5-store-protocol",
+  "name": "m5-store-protocol",
+  "title": "M5-D：留存协议、滚动清理与并发压力夹具",
+  "description": "为后端提供统一有界回收协议，补齐共享 Redis 实现和真实回归。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/redis-model.md",
+        "spec/v1/redis/dispatch.lua",
+        "scripts/check-redis.py",
+        "scripts/check-retention.py",
+        "rust/contracts/**",
+        "go/internal/contracts/**",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**",
+        "spec/v1/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m5-go-observe",
+        "12-31-m5-rust-observe",
+        "12-31-m4-python-redis",
+        "12-31-m4-ts-redis"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-5-observability-hardening"
+    }
+  }
+}

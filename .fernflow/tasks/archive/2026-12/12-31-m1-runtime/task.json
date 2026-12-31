@@ -1,0 +1,46 @@
+{
+  "id": "m1-runtime",
+  "name": "m1-runtime",
+  "title": "M1-A：Rust Worker、Scheduler 与 Reconciler",
+  "description": "落实心跳、取消、策略和调度循环；覆盖失去所有权及混合类型。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "rust/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-m05-rust-reference",
+        "12-31-m05-go-reference",
+        "12-31-m05-client-contracts",
+        "12-31-m05-storage-assets"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-1-rust-core"
+    }
+  }
+}
