@@ -32,6 +32,7 @@ scripts/release-cli.sh 0.1.0 "$out/cli"
 (cd ts && npm ci --ignore-scripts && npm pack --pack-destination "$out")
 python3 scripts/release.py ts/v0.1.0 --archive "$out/jobloom-0.1.0.tgz"
 npm publish "$out/jobloom-0.1.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
+cargo package --locked --manifest-path rust/Cargo.toml
 cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
 python3 scripts/release.py rust/v0.1.0 --archive rust/target/package/jobloom-0.1.0.crate
 ```

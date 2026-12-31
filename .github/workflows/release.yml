@@ -117,7 +117,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
+      # A publish dry run may retain only a temporary archive on recent Cargo.
+      - run: cargo package --locked --manifest-path rust/Cargo.toml
+      - if: github.event_name == 'workflow_dispatch'
+        run: cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
       - run: python3 scripts/release.py "$TAG" --archive "$PACKAGE"
       - id: probe
         if: github.event_name == 'push'
