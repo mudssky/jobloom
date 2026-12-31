@@ -1,8 +1,9 @@
+import { isOrdinal } from '../ordinal.js'
 import type {
   AttemptView, HealthSnapshot, JobView, QueueStatsView, RunView, ScheduleRunView, ScheduleView,
 } from '../types.js'
 import type { Attempt, Job, QueueStats, Run, ScheduleRun, ScheduleState } from './domain.js'
-import { check, instant, TOKEN_MAX } from './validation.js'
+import { check, instant } from './validation.js'
 
 function stamp(ms: number): string {
   return new Date(instant(ms)).toISOString()
@@ -11,7 +12,7 @@ function stamp(ms: number): string {
 function optional(ms?: number) { return ms === undefined ? undefined : stamp(ms) }
 
 function ordinal(value: string) {
-  check(typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= TOKEN_MAX, 'internal_error')
+  check(isOrdinal(value), 'internal_error')
   return value
 }
 

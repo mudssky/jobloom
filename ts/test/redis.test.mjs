@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createFetchHandler, JobLoom, PermanentFailure, RetryAfter, scheduleOwner } from 'jobloom/worker'
 import { RedisBackend } from 'jobloom/redis'
+import * as wire from '../dist/redis/wire.js'
 import { eventually, runConformance } from './conformance.mjs'
 import { config, inspect, open, redisEnabled, redisFixture } from './redis-fixture.mjs'
 import { proxy } from './redis-proxy.mjs'
@@ -28,6 +29,14 @@ test('Redis rejects unsafe config before any connection and never echoes an endp
     await assert.rejects(RedisBackend.open(invalid), error =>
       error.code === 'invalid_argument' && !String(error).includes(invalid.url))
   }
+})
+
+test('Redis requires positive attempt ordinals and leader generations', () => {
+  const invalid = { code: 'invalid_argument' }
+  const row = { id: 'a', job_id: 'j', worker_id: 'w', status: 'running', started_at: 0, attempt_no: '1', fencing_token: '1' }
+  assert.throws(() => wire.attempt({ ...row, attempt_no: '0' }), invalid)
+  assert.throws(() => wire.attempt({ ...row, fencing_token: '0' }), invalid)
+  assert.throws(() => wire.guard({ lock_name: 'lock', holder_id: 'w', generation: '0', expires_at: 100 }), invalid)
 })
 
 if (redisEnabled) {
@@ -357,6 +366,8 @@ if (redisEnabled) {
     const first = await a.enqueue({ jobType: 'fetch', payload, traceParent: 'trace' })
     const id = first.job.id
     const fixture = JSON.parse(await raw('HGET', 'jobs', id))
+    await raw('HSET', 'jobs', id, JSON.stringify({ ...fixture, fencing_token: '01' }))
+    await assert.rejects(a.getJob(id), { code: 'internal_error' })
     fixture.fencing_token = '9007199254740992'
     await raw('HSET', 'jobs', id, JSON.stringify(fixture))
     const c = await claim(b)
@@ -364,6 +375,7 @@ if (redisEnabled) {
     assert.equal(c.job.traceParent, 'trace')
     assert.equal(c.job.fencingToken, '9007199254740993')
     assert.equal(c.attempt.attemptNo, '9007199254740993')
+    await assert.rejects(a.complete({ ...c.owner, fencingToken: '01' }), { code: 'invalid_argument' })
     await assert.rejects(a.complete({ ...c.owner, fencingToken: '9007199254740992' }), { code: 'fencing_mismatch' })
     await b.complete(c.owner, payload)
     assert.deepEqual((await a.getJob(id)).result, payload)

@@ -166,4 +166,9 @@ export async function exactOrdinals(store, peer, seedJob, seedGeneration) {
   assert.equal(renewed.generation, leader.generation)
   assert.equal(renewed.lost, leader.lost)
   assert.ok(await peer.release(renewed))
+  await seedGeneration('9223372036854775806')
+  const last = await store.tryAcquire('scheduler', 'a', 5000)
+  assert.equal(last.generation, '9223372036854775807')
+  assert.ok(await store.release(last))
+  await assert.rejects(peer.tryAcquire('scheduler', 'b', 5000), { code: 'invalid_state_transition' })
 }

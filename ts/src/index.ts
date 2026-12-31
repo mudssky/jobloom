@@ -1,3 +1,4 @@
+import { isOrdinal } from './ordinal.js'
 import { errorCodes } from './types.js'
 import type {
   AttemptView, BatchRetryItem, ErrorCode, HealthSnapshot, JobQuery, JobView,
@@ -106,9 +107,7 @@ export class JobLoomOpsClient {
         if (['payload_json', 'result_json', 'metadata_json', 'dedup_key', 'item_key',
           'active_attempt_id', 'last_error_message', 'error_message', 'last_error',
           'trace_parent', 'cache_key', 'submission_id', 'locked_by', 'locked_until'].includes(key)) throw invalid()
-        if ((key === 'fencing_token' || key === 'attempt_no') &&
-            (typeof val !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(val) ||
-             BigInt(val) > 9223372036854775807n)) throw invalid()
+        if ((key === 'fencing_token' || key === 'attempt_no') && !isOrdinal(val)) throw invalid()
       }
     }
     return value as T

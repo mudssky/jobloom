@@ -4,8 +4,8 @@ import type {
   ClaimRequest, EnqueueRequest, JobFilter, JsonValue, RunFilter, StorePage, SubmitRunRequest,
 } from './domain.js'
 
+export { TOKEN_MAX } from '../ordinal.js'
 export const INT_MAX = 2147483647
-export const TOKEN_MAX = 9223372036854775807n
 export const DEFAULT_LEASE = 30000
 
 export function check(value: unknown, code: ErrorCode = 'invalid_argument'): asserts value {

@@ -69,6 +69,18 @@ test('invalid selections, cursor and paths never reach a service', () => {
   assert.throws(() => c.listAttempts('j',{cursor:'xx?'}), TypeError)
 })
 
+test('exact decimal ordinals reject malformed reads and leave writes unconfirmed', async () => {
+  const jobs = ['0', '9007199254740993', '9223372036854775807'].map(fencing_token => ({ fencing_token }))
+  assert.deepEqual((await client(async () => Response.json({ jobs })).listJobs()).jobs, jobs)
+  for (const value of [0, 1, null, '', '-1', '01', '+1', '1e3', ' 1', '9223372036854775808']) {
+    const c = client(async (_, { method }) => Response.json(
+      method === 'GET' ? { attempts: [{ attempt_no: value }] } : { fencing_token: value },
+    ))
+    await assert.rejects(c.listAttempts('j'), { code: 'invalid_response' })
+    await assert.rejects(c.retryJob('j'), { code: 'outcome_unknown' })
+  }
+})
+
 test('typed failures do not include response bodies, and writes are never retried', async () => {
   const c = client(async () => Response.json({code:'schedule_already_running', message:'SECRET'}, {status:409}))
   await assert.rejects(c.triggerScheduleNow('s'), error =>

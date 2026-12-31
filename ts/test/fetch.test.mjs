@@ -222,6 +222,18 @@ test('Fetch: preserve the mount, decode each ID once and reject malformed filter
   assert.deepEqual(ids, [...ids].sort().reverse())
 })
 
+test('Fetch: a malformed stored ordinal is an internal error, not a bad request', async () => {
+  const app = new JobLoom()
+  const { job } = await app.backend.enqueue({ jobType: 'fetch' })
+  for (const fencingToken of [1, '-1', '01', '9223372036854775808']) {
+    const reader = { listJobs: async () => [{ ...job, fencingToken }] }
+    const serve = createReadOnlyHandler(reader, () => app.health(), { mount })
+    const response = await serve(new Request(api + 'jobs'))
+    assert.equal(response.status, 500)
+    assert.equal((await response.json()).code, 'internal_error')
+  }
+})
+
 test('Fetch: explicit public labels, wide tokens and safe errors even for an inspection-only reader', async () => {
   const b = new MemoryBackend(), app = new JobLoom({ backend: b })
   const id = await dead(b, 'reader')

@@ -1,6 +1,7 @@
+import { isOrdinal } from '../ordinal.js'
 import { JobLoomError } from '../worker/domain.js'
 import type { Attempt, Job, JsonValue, Run, ScheduleRun, ScheduleState } from '../worker/domain.js'
-import { check, instant, TOKEN_MAX } from '../worker/validation.js'
+import { check, instant } from '../worker/validation.js'
 import type { Row } from './driver.js'
 
 const fields = {
@@ -57,7 +58,7 @@ function decode<T>(row: Row, list: string): T {
     if (raw === null) continue
     check(raw !== undefined, 'internal_error')
     if (ordinals.has(k)) {
-      check(typeof raw === 'string' && /^(0|[1-9]\d{0,18})$/.test(raw) && BigInt(raw) <= TOKEN_MAX, 'internal_error')
+      check(isOrdinal(raw), 'internal_error')
       out[field] = raw
     } else if (k.endsWith('_json')) out[field] = readJson(raw)
     else if (k.endsWith('_at') || k === 'locked_until' || k === 'scheduled_for') out[field] = time(raw)

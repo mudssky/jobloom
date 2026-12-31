@@ -1,9 +1,10 @@
+import { isOrdinal } from '../ordinal.js'
 import type {
   Attempt, ClaimedJob, EnqueueOutcome, Job, JobOwner, JsonValue, LeaderGuard, QueueStats,
   Run, ScheduleOwner, ScheduleRun, ScheduleState, StorePage,
 } from '../worker/domain.js'
 import type { CleanupReport } from '../worker/retention.js'
-import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, TOKEN_MAX } from '../worker/validation.js'
+import { check, instant, integer, jobStatuses, newId, page, runStatuses, text } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 
 const ordinals = new Set(['fencing_token', 'attempt_no', 'generation'])
@@ -20,7 +21,7 @@ function object(value: unknown) {
 }
 
 function ordinal(value: unknown) {
-  check(typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= TOKEN_MAX)
+  check(isOrdinal(value))
   return value
 }
 
