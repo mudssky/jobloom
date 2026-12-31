@@ -1,0 +1,45 @@
+{
+  "id": "m6-spec-contracts",
+  "name": "m6-spec-contracts",
+  "title": "M6-A：Worker 注册发现、共享并发配额与 Handler 契约（spec/v1 rev 0002）",
+  "description": "修订 spec/v1：新增 revision 0002 加性 SQL 迁移（workers 与共享资源配额）、只读 GET /api/v1/workers OpenAPI 契约、Redis 模型、跨语言 Handler phase/结构化错误码规范与一致性测试场景",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/**",
+        "scripts/**",
+        "rust/contracts/**",
+        "go/internal/contracts/**",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**"
+      ],
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-6-worker-ecosystem"
+    }
+  }
+}

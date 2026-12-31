@@ -1,0 +1,48 @@
+{
+  "id": "m6-interop-webui",
+  "name": "m6-interop-webui",
+  "title": "M6-E：跨语言 Worker 互操作验收与 WebUI Workers 视图",
+  "description": "WebUI 增量接入只读 Workers 列表与能力展示；补齐 Go 调度端与 Python/TS Worker 共享 PostgreSQL/SQLite 的端到端互操作测试并更新使用文档",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/**",
+        "docs/**",
+        "README.md",
+        "README.zh-CN.md"
+      ],
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "depends_on": [
+        "12-31-m6-go-worker-limits",
+        "12-31-m6-python-worker-limits",
+        "12-31-m6-ts-rust-worker-limits"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-6-worker-ecosystem"
+    }
+  }
+}

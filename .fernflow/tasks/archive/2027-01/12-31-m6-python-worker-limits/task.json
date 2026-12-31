@@ -1,0 +1,43 @@
+{
+  "id": "m6-python-worker-limits",
+  "name": "m6-python-worker-limits",
+  "title": "M6-C：Python SDK Worker 注册、共享并发配额、Handler 上下文与打包验证",
+  "description": "在 Python SDK 实现 Worker 注册/心跳/摘除与 /api/v1/workers、共享 concurrency_key 并发与间隔控制、Handler set_phase/结构化错误码与重试辅助 API，并验证 wheel 构建与跨项目安装",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "python/**"
+      ],
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "depends_on": [
+        "12-31-m6-spec-contracts"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-6-worker-ecosystem"
+    }
+  }
+}
