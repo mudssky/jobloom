@@ -1,4 +1,4 @@
-import { type BatchRetryItem, JobLoomApiError } from 'jobloom'
+import { type BatchRetryItem, JobLoomApiError, type RunView } from 'jobloom'
 import { permitted, type Service } from './data'
 import type { Entity } from './domain'
 import type { IconName } from './icons'
@@ -26,6 +26,12 @@ export type Outcome =
 export const authority = (change: Change) =>
   change.action === 'retryJobs' ? change.service : change.target.service
 export const destructive = (act: Action) => act === 'cancelJob' || act === 'cancelRun'
+
+const expectedControl = {
+  cancelRun: 'cancelled',
+  pauseRun: 'paused',
+  resumeRun: 'active',
+} as const satisfies Record<string, RunView['control_status']>
 
 function checkAck(ok: boolean): asserts ok {
   if (!ok) throw new JobLoomApiError('outcome_unknown', 0)
@@ -88,14 +94,11 @@ export async function commit(change: Change): Promise<Outcome> {
     case 'cloneRun': {
       if (target.kind !== 'run') return invalid()
       const item = await service.call(undefined, action, id)
-      const child = action === 'cloneRun' || action === 'rerunFailed'
-      checkAck(
-        child
-          ? !!item.id && item.parent_run_id === id && item.id !== id
-          : item.id === id &&
-              item.control_status ===
-                (action === 'cancelRun' ? 'cancelled' : action === 'pauseRun' ? 'paused' : 'active'),
-      )
+      if (action === 'cloneRun' || action === 'rerunFailed') {
+        checkAck(!!item.id && item.parent_run_id === id && item.id !== id)
+      } else {
+        checkAck(item.id === id && item.control_status === expectedControl[action])
+      }
       return { type: 'detail', target: { kind: 'run', service, item } }
     }
   }
