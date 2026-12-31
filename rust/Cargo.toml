@@ -1,0 +1,28 @@
+[package]
+name = "jobloom"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI (Spec v1)"
+repository = "https://github.com/mudssky/jobloom"
+keywords = ["queue", "scheduler", "cron", "sqlite", "postgres"]
+categories = ["asynchronous", "concurrency", "database"]
+
+[features]
+default = ["memory"]
+memory = []
+# Feature flags prepared for Codex milestone implementations (see docs/codex-handoff.md)
+sqlite = []
+postgres = []
+redis = []
+axum = []
+webui = []
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }

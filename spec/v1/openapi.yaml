@@ -1,0 +1,344 @@
+openapi: 3.1.0
+info:
+  title: JobLoom Management & Federated Ops API
+  version: 1.0.0
+  description: >
+    Standard HTTP JSON contract exposed by every JobLoom-enabled service (Rust, Go, Python, TS)
+    for embedded WebUI, companion CLI, and multi-service federated dashboards.
+paths:
+  /api/v1/health:
+    get:
+      summary: Service, backend, leadership, and degradation health snapshot
+      responses:
+        "200":
+          description: Health snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/schedules:
+    get:
+      summary: List all registered schedules with last/next execution status and lag
+      responses:
+        "200":
+          description: Schedule list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schedules:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ScheduleView"
+
+  /api/v1/schedules/{id}/run:
+    post:
+      summary: Trigger a schedule immediately (manual Run Now)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Manual schedule run accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScheduleRunView"
+        "409":
+          description: Schedule is already running (re-entrancy guard)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/schedules/{id}/pause:
+    post:
+      summary: Pause a schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Paused }
+
+  /api/v1/schedules/{id}/resume:
+    post:
+      summary: Resume a paused schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Resumed }
+
+  /api/v1/schedules/{id}/runs:
+    get:
+      summary: List execution history for a schedule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 200 }
+      responses:
+        "200":
+          description: Schedule run history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ScheduleRunView"
+
+  /api/v1/runs:
+    get:
+      summary: List batch runs with progress snapshots
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50 }
+      responses:
+        "200":
+          description: Run list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RunView"
+
+  /api/v1/runs/{id}/pause:
+    post:
+      summary: Pause scheduling new jobs in a batch run
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Run paused }
+
+  /api/v1/runs/{id}/resume:
+    post:
+      summary: Resume scheduling jobs in a paused batch run
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Run resumed }
+
+  /api/v1/runs/{id}/cancel:
+    post:
+      summary: Cancel a non-terminal batch run and invalidate active attempts
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Run cancelled }
+
+  /api/v1/runs/{id}/rerun-failed:
+    post:
+      summary: Create a new run cloning only failed/dead jobs from the source run
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Rerun created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+
+  /api/v1/runs/{id}/clone:
+    post:
+      summary: Clone all original job inputs from the source run into a new run
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Cloned run created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunView"
+
+  /api/v1/jobs:
+    get:
+      summary: Query jobs by queue, status, job_type, or run_id
+      parameters:
+        - name: queue
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: run_id
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50 }
+      responses:
+        "200":
+          description: Job list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/JobView"
+
+  /api/v1/jobs/{id}/retry:
+    post:
+      summary: Re-queue a dead or failed job immediately
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Job re-queued }
+
+  /api/v1/jobs/{id}/cancel:
+    post:
+      summary: Cancel a pending, retry_wait, or running job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Job cancelled }
+
+  /api/v1/queues/stats:
+    get:
+      summary: Per-queue depth, running count, retry count, and DLQ counts
+      responses:
+        "200":
+          description: Queue stats
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      required: [service_name, instance_id, backend_mode, degraded, leadership, spec_version]
+      properties:
+        service_name: { type: string }
+        instance_id: { type: string }
+        backend_mode:
+          type: string
+          enum: [memory, sqlite, postgres, redis, redis_memory_fallback]
+        degraded: { type: boolean }
+        degraded_reason: { type: ["string", "null"] }
+        leadership:
+          type: string
+          enum: [single, leader, standby, unavailable]
+        spec_version: { type: string, example: "v1" }
+        timestamp: { type: string, format: date-time }
+
+    ScheduleView:
+      type: object
+      required: [id, name, enabled, paused, mode]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        cron_expr: { type: ["string", "null"] }
+        interval_seconds: { type: ["integer", "null"] }
+        timezone: { type: string }
+        mode: { type: string, enum: [cas, leader] }
+        enabled: { type: boolean }
+        paused: { type: boolean }
+        running_run_id: { type: ["string", "null"] }
+        next_run_at: { type: ["string", "null"], format: date-time }
+        last_run_at: { type: ["string", "null"], format: date-time }
+        last_status: { type: ["string", "null"] }
+        last_duration_ms: { type: ["integer", "null"] }
+        last_summary: { type: ["string", "null"] }
+        last_error: { type: ["string", "null"] }
+        consecutive_failures: { type: integer }
+
+    ScheduleRunView:
+      type: object
+      required: [id, schedule_id, trigger_source, instance_id, status, started_at]
+      properties:
+        id: { type: string }
+        schedule_id: { type: string }
+        trigger_source: { type: string, enum: [schedule, manual, event] }
+        instance_id: { type: string }
+        status: { type: string, enum: [running, completed, failed, skipped] }
+        summary: { type: ["string", "null"] }
+        error_message: { type: ["string", "null"] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: ["string", "null"], format: date-time }
+        duration_ms: { type: ["integer", "null"] }
+
+    RunView:
+      type: object
+      required: [id, task_type, queue, status, control_status, total_items, completed_items, failed_items]
+      properties:
+        id: { type: string }
+        task_type: { type: string }
+        queue: { type: string }
+        status: { type: string }
+        control_status: { type: string }
+        total_items: { type: integer }
+        completed_items: { type: integer }
+        failed_items: { type: integer }
+        cancelled_items: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    JobView:
+      type: object
+      required: [id, queue, job_type, priority, status, attempts, max_attempts, fencing_token]
+      properties:
+        id: { type: string }
+        run_id: { type: ["string", "null"] }
+        queue: { type: string }
+        job_type: { type: string }
+        item_key: { type: ["string", "null"] }
+        dedup_key: { type: ["string", "null"] }
+        priority: { type: integer }
+        status: { type: string }
+        phase: { type: ["string", "null"] }
+        attempts: { type: integer }
+        max_attempts: { type: integer }
+        fencing_token: { type: integer }
+        last_error_code: { type: ["string", "null"] }
+        last_error_message: { type: ["string", "null"] }
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }

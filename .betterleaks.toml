@@ -1,0 +1,10 @@
+title = "jobloom betterleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore example placeholders in docs and specs"
+paths = [
+  '''^spec/v1/openapi\.yaml$''',
+]

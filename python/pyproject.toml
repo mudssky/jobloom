@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jobloom"
+version = "0.1.0"
+description = "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI (Python SDK, Spec v1)"
+readme = "../README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+sqlite = ["aiosqlite>=0.20"]
+postgres = ["psycopg[binary]>=3.2"]
+redis = ["redis>=5.2"]
+cli = ["typer>=0.15", "rich>=13.9"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.9"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jobloom"]

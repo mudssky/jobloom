@@ -1,0 +1,41 @@
+# OS & editors
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Rust
+/rust/target/
+**/target/
+
+# Go
+/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Node / WebUI / TS
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local runtime & secrets
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3

@@ -1,0 +1,69 @@
+spec_version: v1
+description: >
+  Cross-language behavioral conformance scenarios. Every JobLoom backend implementation
+  (Memory, SQLite, PostgreSQL, Redis) across Rust, Go, Python, and TypeScript MUST pass these tests.
+
+scenarios:
+  - id: C01_basic_enqueue_claim_complete
+    category: queue
+    summary: Enqueue a job, claim it with a worker lease, complete with matching fencing token, verify terminal status and attempt history.
+
+  - id: C02_priority_ordering
+    category: queue
+    summary: Enqueue Low, Normal, High, Urgent jobs; claims MUST pop in strictly descending priority order, breaking ties by earliest run_at.
+
+  - id: C03_dedup_key_no_duplicate
+    category: dedup
+    summary: Enqueuing twice with the same (queue, dedup_key) while pending returns the original job ID and creates no second row.
+
+  - id: C04_dedup_in_place_priority_bump
+    category: dedup
+    summary: Re-enqueuing an existing pending/retry_wait job with the same dedup_key and higher priority MUST bump its priority in place and surface it ahead of lower-priority jobs.
+
+  - id: C05_delayed_run_at
+    category: queue
+    summary: A job with run_at in the future MUST NOT be claimed before run_at, and MUST be claimable once clock advances past run_at.
+
+  - id: C06_retry_and_explicit_retry_after
+    category: retry
+    summary: Failing a job below max_attempts transitions to retry_wait; explicit RetryAfter duration overrides policy backoff without adding jitter; exceeding max_attempts transitions to dead (DLQ).
+
+  - id: C07_dlq_manual_retry
+    category: dlq
+    summary: Calling retry on a dead job resets it to pending with fresh attempt budget so a worker can process it again.
+
+  - id: C08_lease_expiry_and_rescue
+    category: distributed
+    summary: A running job whose locked_until expires without heartbeat MUST be rescued by reconciler, marking the old attempt lost and re-queuing (or dead-lettering) the job.
+
+  - id: C09_fencing_token_rejects_stale_worker
+    category: distributed
+    summary: After lease rescue and re-claim by worker B (higher fencing_token), worker A attempting complete/fail/heartbeat with the old fencing_token MUST fail with fencing_mismatch and MUST NOT overwrite worker B's state.
+
+  - id: C10_batch_run_lifecycle_and_pause
+    category: batch_run
+    summary: Submitting a Run with N jobs tracks progress; pausing the Run prevents new claims for its jobs while letting already-running jobs complete; resuming re-enables claims.
+
+  - id: C11_batch_run_rerun_failed_and_clone
+    category: batch_run
+    summary: rerun_failed creates a child Run containing ONLY failed/dead items from the source Run; clone creates a child Run containing all original items.
+
+  - id: C12_batch_run_cancel_invalidates_attempts
+    category: batch_run
+    summary: Cancelling a Run marks pending/retry jobs cancelled and invalidates running attempts so late worker completions fail with fencing_mismatch.
+
+  - id: C13_schedule_cas_single_fire
+    category: schedule
+    summary: Multiple concurrent scheduler instances evaluating the same due schedule MUST fire it exactly once and record one ScheduleRun.
+
+  - id: C14_schedule_manual_run_now_and_reentrancy
+    category: schedule
+    summary: Manual Run Now creates a ScheduleRun with trigger_source=manual; invoking Run Now again while already running returns schedule_already_running unless allow_concurrent=true.
+
+  - id: C15_rate_limit_and_cache
+    category: policy
+    summary: RateLimit enforces max_concurrency and min_start_interval_ms per resource; Cache hit short-circuits handler execution within TTL.
+
+  - id: C16_redis_fallback_to_memory
+    category: fallback
+    summary: With FallbackPolicy::FallbackMemory, an unreachable Redis backend degrades to in-memory execution and /api/v1/health reports backend_mode=redis_memory_fallback and degraded=true; default FailClosed returns backend_unavailable.
