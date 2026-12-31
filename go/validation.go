@@ -4,10 +4,10 @@ import (
 	"cmp"
 	"encoding/json"
 	"math"
-	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
+
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 // DefaultLease applies to claims and renewals when a duration is omitted.
@@ -20,7 +20,7 @@ func instant(t time.Time) time.Time {
 // ValidInstant reports whether an absolute time survives the v1 wire range.
 // Compare before UnixMilli conversion so an extreme year cannot wrap.
 func ValidInstant(t time.Time) bool {
-	return !t.Before(time.UnixMilli(0)) && t.Before(time.UnixMilli(100_000_000_000_000))
+	return opswire.ValidInstant(t)
 }
 
 func validJSON(raw json.RawMessage) bool {
@@ -28,11 +28,11 @@ func validJSON(raw json.RawMessage) bool {
 }
 
 func validName(v string) bool {
-	return strings.TrimSpace(v) != "" && utf8.ValidString(v) && strings.IndexFunc(v, unicode.IsControl) < 0
+	return opswire.ValidText(v)
 }
 
 func validID(v string) bool {
-	return validName(v) && !strings.ContainsAny(v, `/\`) && v != "." && v != ".."
+	return opswire.ValidID(v)
 }
 
 // NormalizeLease applies the default and rejects negative or submillisecond
@@ -137,10 +137,8 @@ func (d ScheduleDef) Normalize() (ScheduleDef, error) {
 
 // Normalize applies the default page size. The extra row is for next_cursor.
 func (p Page) Normalize() (Page, error) {
-	if p.Limit == 0 {
-		p.Limit = 50
-	}
-	if p.Limit < 1 || p.Limit > 201 || (p.Before != nil && (!validID(p.Before.ID) || !ValidInstant(p.Before.Time))) {
+	p.Limit = cmp.Or(p.Limit, opswire.DefaultLimit)
+	if p.Limit < 1 || p.Limit > opswire.MaxLimit+1 || (p.Before != nil && (!validID(p.Before.ID) || !ValidInstant(p.Before.Time))) {
 		return Page{}, ErrInvalidArgument
 	}
 	return p, nil

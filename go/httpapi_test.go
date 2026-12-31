@@ -141,6 +141,19 @@ func TestOpsUnpagedReads(t *testing.T) {
 	}
 }
 
+func TestOpsPageLookaheadAndBoundary(t *testing.T) {
+	page, _, err := queryPage(httptest.NewRequest("GET", "/api/v1/jobs", nil))
+	if err != nil || page.Limit != 51 || page.Before != nil {
+		t.Fatal("expected 50 rows and one lookahead by default")
+	}
+	cursor := base64.RawURLEncoding.EncodeToString([]byte("99999999999999:job:末"))
+	page, _, err = queryPage(httptest.NewRequest("GET", "/api/v1/jobs?limit=200&cursor="+cursor, nil))
+	if err != nil || page.Limit != 201 || page.Before == nil || page.Before.ID != "job:末" ||
+		page.Before.Time != time.UnixMilli(99_999_999_999_999).UTC() {
+		t.Fatal("lost the final millisecond, ID suffix or maximum page lookahead")
+	}
+}
+
 func TestOpsPaginationAndPrecision(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

@@ -1,17 +1,13 @@
 package relay
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
-	"unicode"
-	"unicode/utf8"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 const (
@@ -58,19 +54,15 @@ type operation struct {
 	ids           []string
 }
 
-func validText(s string) bool {
-	return utf8.ValidString(s) && strings.TrimSpace(s) != "" && strings.IndexFunc(s, unicode.IsControl) < 0
-}
-
 func validID(s string) bool {
-	return validText(s) && s != "." && s != ".." && !strings.ContainsAny(s, "/\\")
+	return opswire.ValidID(s)
 }
 
 // Match the escaped path, not URL.Path. Decode an identifier exactly once,
 // reject separators and rebuild a single segment independently of the origin.
 func lookup(method, path string) (operation, *jl.CodedError) {
 	var op operation
-	if len(path) > maxURI || !validText(path) || strings.ContainsAny(path, "?#\\") {
+	if len(path) > maxURI || !opswire.ValidText(path) || strings.ContainsAny(path, "?#\\") {
 		return op, jl.ErrInvalidArgument
 	}
 	key, ok := strings.CutPrefix(path, apiPrefix)
@@ -96,21 +88,8 @@ func lookup(method, path string) (operation, *jl.CodedError) {
 	return op, nil
 }
 
-func validCursor(cur string) bool {
-	if len(cur) == 0 || len(cur) > 1024 {
-		return false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(cur)
-	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != cur {
-		return false
-	}
-	ms, id, ok := strings.Cut(string(raw), ":")
-	v, err := strconv.ParseInt(ms, 10, 64)
-	return ok && validID(id) && err == nil && strconv.FormatInt(v, 10) == ms && jl.ValidInstant(time.UnixMilli(v))
-}
-
 func (op *operation) query(values url.Values) bool {
-	op.limit = 50
+	op.limit = opswire.DefaultLimit
 	if len(values) == 0 {
 		return true
 	}
@@ -118,18 +97,18 @@ func (op *operation) query(values url.Values) bool {
 		return false
 	}
 	for k, items := range values {
-		if len(items) != 1 || !validText(items[0]) {
+		if len(items) != 1 || !opswire.ValidText(items[0]) {
 			return false
 		}
 		v := items[0]
 		switch k {
 		case "cursor":
-			if !validCursor(v) {
+			if _, _, ok := opswire.DecodeCursor(v); !ok {
 				return false
 			}
 		case "limit":
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 1 || n > 200 || strconv.Itoa(n) != v {
+			n, ok := opswire.ParseLimit(v)
+			if !ok {
 				return false
 			}
 			op.limit = n

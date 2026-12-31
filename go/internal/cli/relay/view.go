@@ -2,7 +2,6 @@ package relay
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"math"
 	"slices"
@@ -12,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 type object map[string]any
@@ -80,7 +80,7 @@ type schema struct {
 
 func text(v any) bool {
 	s, ok := v.(string)
-	return ok && validText(s) && !strings.Contains(s, "://") && !strings.Contains(strings.ToLower(s), "bearer ")
+	return ok && opswire.ValidText(s) && !strings.Contains(s, "://") && !strings.Contains(strings.ToLower(s), "bearer ")
 }
 func id(v any) bool   { s, ok := v.(string); return ok && validID(s) }
 func flag(v any) bool { _, ok := v.(bool); return ok }
@@ -307,9 +307,8 @@ func (op operation) project(data object, token string) (object, bool) {
 		}
 		last := rows[len(rows)-1]
 		t, _ := time.Parse(time.RFC3339Nano, last[field].(string))
-		raw := strconv.FormatInt(t.UnixMilli(), 10) + ":" + last["id"].(string)
-		cursor := base64.RawURLEncoding.EncodeToString([]byte(raw))
-		if len(cursor) > 1024 || cur != cursor {
+		cursor := opswire.EncodeCursor(t, last["id"].(string))
+		if len(cursor) > opswire.MaxCursorLen || cur != cursor {
 			return nil, false
 		}
 		out["next_cursor"] = cursor

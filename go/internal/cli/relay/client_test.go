@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -153,6 +154,41 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	}
 	if len(seen) != 18 || len(routes) != 18 {
 		t.Fatal("missing v1 route")
+	}
+}
+
+func TestPageQueriesMatchMountedSDK(t *testing.T) {
+	h := jl.New().HTTPHandler()
+	check := func(query url.Values, limit int) {
+		t.Helper()
+		op, _ := lookup("GET", apiPrefix+"jobs")
+		valid := op.query(query)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", apiPrefix+"jobs?"+query.Encode(), nil))
+		if limit == 0 {
+			if valid || w.Code != 400 {
+				t.Errorf("accepted invalid page: %v", query)
+			}
+		} else if !valid || op.limit != limit || w.Code != 200 {
+			t.Errorf("wrong page limit or cursor rejected: %v", query)
+		}
+	}
+	encode := func(raw string) string { return base64.RawURLEncoding.EncodeToString([]byte(raw)) }
+	check(nil, 50)
+	check(url.Values{"limit": {"200"}, "cursor": {encode("99999999999999:job:末")}}, 200)
+	check(url.Values{"limit": {"1"}, "cursor": {encode("0:" + strings.Repeat("a", 766))}}, 1)
+	check(url.Values{"limit": {"1", "1"}}, 0)
+	check(url.Values{"cursor": {encode("0:x"), encode("0:y")}}, 0)
+	for _, limit := range []string{"", "+1", "01", "0", "201"} {
+		check(url.Values{"limit": {limit}}, 0)
+	}
+	for _, cursor := range []string{
+		"", "MDphYQ==", "MDphYR", // padding and nonzero unused base64 bits
+		encode("01:x"), encode("-0:x"), encode("+1:x"), encode("-1:x"), encode("100000000000000:x"),
+		encode("1"), encode("1:"), encode("1:.."), encode("1:x/y"), encode("1:x\x00"), encode("1:\xff"),
+		encode("0:" + strings.Repeat("a", 767)),
+	} {
+		check(url.Values{"cursor": {cursor}}, 0)
 	}
 }
 

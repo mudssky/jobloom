@@ -1,10 +1,10 @@
 package jobloom
 
 import (
-	"encoding/base64"
 	"encoding/json"
-	"strconv"
 	"time"
+
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 // Public DTOs are explicit allowlists, not aliases or embeddings of storage
@@ -169,8 +169,7 @@ func pageDTO[T, V any](name string, fetch Page, rows []T, view func(T) V, key fu
 	if len(rows) >= fetch.Limit {
 		rows = rows[:fetch.Limit-1]
 		t, id := key(rows[len(rows)-1])
-		boundary := strconv.FormatInt(t.UnixMilli(), 10) + ":" + id
-		out["next_cursor"] = base64.RawURLEncoding.EncodeToString([]byte(boundary))
+		out["next_cursor"] = opswire.EncodeCursor(t, id)
 	}
 	out[name] = project(rows, view)
 	return out

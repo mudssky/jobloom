@@ -2,17 +2,17 @@ package jobloom
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 // Permission identifies an independent host-authorized capability.
@@ -267,26 +267,18 @@ func queryPage(r *http.Request, filters ...string) (Page, url.Values, error) {
 			return Page{}, nil, ErrInvalidArgument
 		}
 	}
-	limit := 50
+	limit := opswire.DefaultLimit
 	if s := v.Get("limit"); s != "" {
-		limit, err = strconv.Atoi(s)
-		if err != nil || limit < 1 || limit > 200 || strconv.Itoa(limit) != s {
+		var ok bool
+		limit, ok = opswire.ParseLimit(s)
+		if !ok {
 			return Page{}, nil, ErrInvalidArgument
 		}
 	}
 	p := Page{Limit: limit + 1}
 	if cursor := v.Get("cursor"); cursor != "" {
-		if len(cursor) > 1024 {
-			return Page{}, nil, ErrInvalidArgument
-		}
-		raw, err := base64.RawURLEncoding.DecodeString(cursor)
-		if err != nil || base64.RawURLEncoding.EncodeToString(raw) != cursor {
-			return Page{}, nil, ErrInvalidArgument
-		}
-		num, id, ok := strings.Cut(string(raw), ":")
-		ms, err := strconv.ParseInt(num, 10, 64)
-		t := time.UnixMilli(ms).UTC()
-		if !ok || !validID(id) || err != nil || strconv.FormatInt(ms, 10) != num || !ValidInstant(t) {
+		t, id, ok := opswire.DecodeCursor(cursor)
+		if !ok {
 			return Page{}, nil, ErrInvalidArgument
 		}
 		p.Before = &PageCursor{Time: t, ID: id}
