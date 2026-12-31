@@ -1,6 +1,6 @@
 {
   "name": "jobloom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "JobLoom browser Ops client and asynchronous Worker SDK with a Fetch API",
   "license": "MIT",
   "repository": {
