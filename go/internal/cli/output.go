@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -54,12 +55,7 @@ func (a application) printJSON(raw []byte) error {
 			return table.Flush()
 		}
 	}
-	fields := make([]string, 0, len(view))
-	for k := range view {
-		fields = append(fields, k)
-	}
-	slices.Sort(fields)
-	for _, k := range fields {
+	for _, k := range slices.Sorted(maps.Keys(view)) {
 		fmt.Fprintf(table, "%s\t%s\n", field(k), field(view[k]))
 	}
 	return table.Flush()

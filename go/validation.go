@@ -1,6 +1,7 @@
 package jobloom
 
 import (
+	"cmp"
 	"encoding/json"
 	"math"
 	"strings"
@@ -48,16 +49,13 @@ func NormalizeLease(lease time.Duration) (time.Duration, error) {
 
 // Normalize applies v1 defaults, without changing the caller's request or payload.
 func (r EnqueueRequest) Normalize() (EnqueueRequest, error) {
-	if r.Queue == "" {
-		r.Queue = "default"
-	}
-	if r.MaxAttempts == 0 {
-		r.MaxAttempts = 3
-	}
+	r.Queue = cmp.Or(r.Queue, "default")
+	r.MaxAttempts = cmp.Or(r.MaxAttempts, 3)
 	if len(r.Payload) == 0 {
 		r.Payload = json.RawMessage("{}")
 	}
-	if !validName(r.JobType) || !validName(r.Queue) || r.MaxAttempts < 1 || r.MaxAttempts > math.MaxInt32 || !validJSON(r.Payload) || !r.RunAt.IsZero() && !ValidInstant(r.RunAt) {
+	if !validName(r.JobType) || !validName(r.Queue) || r.MaxAttempts < 1 || r.MaxAttempts > math.MaxInt32 ||
+		!validJSON(r.Payload) || !r.RunAt.IsZero() && !ValidInstant(r.RunAt) {
 		return EnqueueRequest{}, ErrInvalidArgument
 	}
 	r.RunAt = instant(r.RunAt)
@@ -66,12 +64,8 @@ func (r EnqueueRequest) Normalize() (EnqueueRequest, error) {
 
 // Normalize sets an omitted limit to one, leaving accepted-type semantics intact.
 func (r ClaimRequest) Normalize() (ClaimRequest, error) {
-	if r.Queue == "" {
-		r.Queue = "default"
-	}
-	if r.Limit == 0 {
-		r.Limit = 1
-	}
+	r.Queue = cmp.Or(r.Queue, "default")
+	r.Limit = cmp.Or(r.Limit, 1)
 	if r.Limit < 1 || !validName(r.WorkerID) || !validName(r.Queue) {
 		return ClaimRequest{}, ErrInvalidArgument
 	}
@@ -87,16 +81,11 @@ func (r ClaimRequest) Normalize() (ClaimRequest, error) {
 
 // Normalize validates all items before admission and copies the item slice.
 func (r SubmitRunRequest) Normalize() (SubmitRunRequest, error) {
-	if r.Queue == "" {
-		r.Queue = "default"
-	}
-	if r.MaxAttempts == 0 {
-		r.MaxAttempts = 3
-	}
-	if r.RunConcurrency == 0 {
-		r.RunConcurrency = 1
-	}
-	if len(r.Items) == 0 || len(r.Items) > math.MaxInt32 || r.RunConcurrency < 1 || r.RunConcurrency > math.MaxInt32 || len(r.Metadata) > 0 && !validJSON(r.Metadata) {
+	r.Queue = cmp.Or(r.Queue, "default")
+	r.MaxAttempts = cmp.Or(r.MaxAttempts, 3)
+	r.RunConcurrency = cmp.Or(r.RunConcurrency, 1)
+	if len(r.Items) == 0 || len(r.Items) > math.MaxInt32 || r.RunConcurrency < 1 || r.RunConcurrency > math.MaxInt32 ||
+		len(r.Metadata) > 0 && !validJSON(r.Metadata) {
 		return SubmitRunRequest{}, ErrInvalidArgument
 	}
 	items := make([]SubmitRunItem, len(r.Items))
@@ -129,26 +118,19 @@ func (d ScheduleDef) Normalize() (ScheduleDef, error) {
 	if !validID(d.ID) {
 		return ScheduleDef{}, ErrInvalidArgument
 	}
-	if d.Name == "" {
-		d.Name = d.ID
-	}
-	if d.Mode == "" {
-		d.Mode = ScheduleModeCAS
-	}
-	if d.Timezone == "" {
-		d.Timezone = "UTC"
-	}
-	if _, err := time.LoadLocation(d.Timezone); err != nil || d.Timezone == "Local" || !validName(d.Name) || (d.Mode != ScheduleModeCAS && d.Mode != ScheduleModeLeader) {
+	d.Name = cmp.Or(d.Name, d.ID)
+	d.Mode = cmp.Or(d.Mode, ScheduleModeCAS)
+	d.Timezone = cmp.Or(d.Timezone, "UTC")
+	if _, err := time.LoadLocation(d.Timezone); err != nil || d.Timezone == "Local" ||
+		!validName(d.Name) || (d.Mode != ScheduleModeCAS && d.Mode != ScheduleModeLeader) {
 		return ScheduleDef{}, ErrInvalidArgument
 	}
 	if d.CronExpr == "" {
 		if d.IntervalSeconds <= 0 || d.IntervalSeconds > math.MaxInt32 {
 			return ScheduleDef{}, ErrInvalidArgument
 		}
-	} else {
-		if _, err := parseCron(d.CronExpr); d.IntervalSeconds != 0 || err != nil {
-			return ScheduleDef{}, ErrInvalidArgument
-		}
+	} else if _, err := parseCron(d.CronExpr); d.IntervalSeconds != 0 || err != nil {
+		return ScheduleDef{}, ErrInvalidArgument
 	}
 	return d, nil
 }
