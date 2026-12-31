@@ -1,78 +1,90 @@
-# JobLoom Official Topologies & Best Practices
+# JobLoom 部署拓扑与最佳实践
 
-This guide defines the **recommended deployment topologies**, **explicit anti-patterns**, and **production engineering guidelines** for JobLoom (`spec/v1`).
+**一条逻辑队列只认一个权威后端。** 生产者、Worker 和调度器必须对同一份任务状态做决定。联邦控制台可以同时查看多套服务，但不会把它们合并成一条队列。
 
-## Core Principle: Single Authoritative Backend
+本指南按 [Spec v1](../spec/v1/README.md) 说明选型与故障边界。具体 SDK、CLI 和 WebUI 的交付状态以[项目说明](../README.zh-CN.md)及所用版本为准。
 
-Every JobLoom instance operates against **one authoritative backend** (`Memory`, `SQLite`, `PostgreSQL`, or `Redis`). Scale smoothly by switching one configuration line without rewriting business handlers or Ops UI:
+## 1. 先选后端
 
-```text
-Prototype / Tests: Memory  ──►  Single-Host Durable: SQLite  ──►  Multi-Instance HA: PostgreSQL
-                                                                      └─ (Stateless / High-Throughput: Redis)
-```
+| 需求 | 建议 | 首先确认 |
+| --- | --- | --- |
+| 单元测试、一次性脚本、试用 | Memory | 进程退出后，任务和历史能否丢弃？ |
+| 单机自托管、桌面应用、单机爬虫 | SQLite | 是否需要与业务写入使用同一笔事务？ |
+| 多机共享队列、多副本服务、分布式下载 | PostgreSQL | 是否需要跨节点领取、调度与故障接管？ |
+| 没有业务 SQL 库，侧重低延迟或突发任务 | 独立 Redis | 能否接受当前持久化、淘汰和故障恢复策略的损失窗口？ |
 
----
+切换后端可以复用业务处理器，**更换连接配置不会迁移数据**。例如从 SQLite 切到 PostgreSQL 时，应先停止向旧库提交新任务和派发定时任务，排空或显式迁移未完成工作，核对延迟任务、重试、死信、提交回执和调度游标，再启用新库。保留旧库供核对；新库已接收写入后，不能只改回连接地址就当作回滚完成。
 
-## 1. Recommended Deployment Topologies
+## 2. 推荐部署方式
 
-### Topology A — Single SQLite (Recommended Default for Single-Host Apps)
-- **Best for**: Personal self-hosted services, desktop apps, single-container deployments, small-to-medium crawlers and media pipelines.
-- **Why**: Zero external infrastructure, tiny resident memory (RSS), durable across restarts, full support for `Run`, `Schedule`, `DLQ`, and long-term run history.
-- **Shared DB vs. Dedicated `jobloom.db`**:
-  - **Shared host DB (`table_prefix = "jobloom_"`)**: Choose this when write volume is moderate and you need **transactional enqueue (`enqueue_in_tx`)** atomically committed with business table updates.
-  - **Dedicated `jobloom.db`**: Choose this for write-heavy workloads (e.g., high-frequency crawlers with frequent lease heartbeats/phase updates) so queue writes never contend with application reads/writes under SQLite `BEGIN IMMEDIATE` locking.
-- **Required SQLite settings**: `WAL` mode, `foreign_keys = ON`, bounded `busy_timeout` (e.g., `5000ms`).
+### A. 单机持久化：优先考虑 SQLite
 
-### Topology B — Single PostgreSQL (Gold Standard for Distributed / Multi-Instance Production)
-- **Best for**: Multi-replica web services, high-availability workers, medium-to-large distributed crawlers and ETL pipelines.
-- **Why**: **No extra Redis cluster required.** PostgreSQL natively provides:
-  - Concurrent multi-worker claiming via `FOR UPDATE SKIP LOCKED`;
-  - Sub-10ms worker wake-ups via `LISTEN/NOTIFY` (with polling fallback);
-  - Distributed schedule safety via occurrence CAS and `LeaderLock` (advisory locks / lease table);
-  - Full `enqueue_in_tx` transactional atomicity with application tables.
-- **Isolation**: Configure a dedicated `DatabaseNamingConfig { schema: Some("jobloom"), table_prefix: "jobloom_" }` when sharing a host PostgreSQL database.
+单机服务通常不需要额外运行 Redis。先根据事务需求选择数据库文件：
 
-### Topology C — Standalone Redis (Stateless Microservices & Low-Latency High-Throughput Queues)
-- **Best for**: Services without an SQL database, latency-sensitive fan-out, ephemeral notifications, cache warming, or bursty scraping.
-- **Why**: Pure Redis (`ZSET + Hash + Lua` atomic transitions) runs independently with low latency and high throughput.
-- **Fallback Policy (`FailClosed` vs. `FallbackMemory`)**:
-  - Default is **`FailClosed`** (returns `backend_unavailable` when Redis is unreachable). Keep `FailClosed` for any business-critical durable workload.
-  - Enable **`FallbackMemory`** *only* for **independent, disposable jobs** where losing queued items on process restart is acceptable. Per `spec/v1` §3, uncertain writes, active leases, batch `Run`s, and `Schedule` ownership MUST NEVER silently fail over to local memory; while degraded, `/api/v1/health` reports `backend_mode = "redis_memory_fallback"` and `degraded = true`.
-- **Known Trade-Offs**: No SQL transactional enqueue with application tables; attempt and schedule history is bounded (rolling last `N` records); durability depends on Redis RDB/AOF configuration.
+- **共用业务库**：例如保存媒体条目时必须同时创建刮削任务。让业务写入和 `enqueue_in_tx` 使用同一连接上的同一事务；任一失败都由宿主回滚。通过 `table_prefix` 隔离表名。
+- **独立的 `jobloom.db`**：适合心跳、阶段更新等写入频繁的场景。拆库可隔离两个文件的写锁，但不能消除磁盘争用，也不能依靠一笔普通事务同时提交两个库。既要拆库又不能漏投时，在业务事务中写入待投递记录（Outbox），由转发器使用稳定的 `submission_id` 投递并核对回执。
 
-### Topology D — Pure Memory (Development, Tests, One-Off Scripts)
-- **Best for**: 5-minute onboarding, deterministic unit/conformance tests, short-lived CLI scripts.
-- **Trade-Off**: Volatile across process restarts; single-process only. Do not use for durable production workloads.
+对自管文件启用 WAL；共用业务库时先与宿主确认日志模式。每个连接开启 `foreign_keys`，设置有界 `busy_timeout`（如 5 秒）。WAL 仍是单写者模型：独立写事务应短小，遇到 `SQLITE_BUSY_SNAPSHOT` 需要重启整个事务，不能只重试最后一条语句。不要在数据库事务里等待网络下载。
 
-### Topology E — Federated Multi-Service Ops Monitoring (Recommended Operations Pattern)
-- **Best for**: Operating multiple heterogeneous services (e.g., Rust + Go + Python apps) from a single dashboard.
-- **How**: Each service chooses its own optimal single-authority backend (SQLite, PostgreSQL, or Redis) and exposes `/_jobloom/api/v1/*`. Point `jobloom ui --endpoints ...` (or a host control plane) at all services to monitor health, `degraded` fallback alerts, schedules, batch runs, and DLQs in one unified view.
+Go 适配器在同一进程内按文件排队执行自管写入，避免热循环反复抢锁。不同表前缀仍共享同一文件的写锁。排队可以取消，但不替宿主事务或其他进程排队；跨语言同时写一个文件时仍要处理忙锁。提交结果未知时先查回执，不要直接重投。
 
----
+不要通过 NFS 或 SMB 让多台机器共享 SQLite 文件。跨主机协作请用 PostgreSQL。
 
-## 2. Explicit Anti-Patterns (Avoid These)
+### B. 多实例共享：优先考虑 PostgreSQL
 
-1. **Do NOT combine `SQLite + Redis` or `PostgreSQL + Redis` as a dual-authority backend for the same queue.**
-   - Single-host apps already get durability and speed from **Single SQLite** (split into `jobloom.db` if write-heavy) without adding Redis RSS or split-brain complexity.
-   - Multi-host apps already get concurrency and low latency from **Single PostgreSQL** (`SKIP LOCKED` + `LISTEN/NOTIFY`) without running a second stateful system.
-   - *Acceptable multi-instance separation*: If one large application genuinely has both durable business jobs and disposable high-frequency async tasks, instantiate **two separate JobLoom instances** — one backed by SQLite/PostgreSQL, one backed by Redis — each owning its own disjoint queues and authority.
-2. **Do NOT place SQLite on network filesystems (NFS / SMB) for multi-host sharing.**
-   - Whenever multiple machines or containers must share a queue, switch directly to **Single PostgreSQL**.
-3. **Do NOT expose write-enabled Ops endpoints without authorization.**
-   - Always separate read-only observability access from control mutations (`run`, `pause`, `cancel`, `retry`, `rerun-failed`, `clone`).
+应用和多个 Worker 可以直接共用一个 PostgreSQL 数据库，不必为了唤醒 Worker 再引入第二套任务状态。
 
----
+- 使用 `FOR UPDATE SKIP LOCKED` 避开其他 Worker 正在领取的行，同时检查批次是否暂停、取消或已用满并发额度。跳过已锁定的任务意味着并发下不存在全局严格出队顺序。
+- 把 `LISTEN/NOTIFY` 当作唤醒提示，保留轮询兜底。通知可能在断连期间错过，实际延迟取决于部署环境和负载，没有固定的毫秒级保证。
+- 定时调度用计划触发时间和版本做条件更新（CAS）。即使启用 Leader，也必须校验当前持有者和代次，避免旧实例在失去领导权后继续派发。
+- 共用业务库时可配置独立的 `schema` 和 `table_prefix`。事务入队仍要求业务更新与入队使用同一笔数据库事务。
 
-## 3. Production Handler & Operations Checklist
+多副本 Worker 能接管过期租约，不代表数据库本身已经高可用。数据库复制、故障切换、备份及恢复演练仍由部署方负责。
 
-1. **Write Idempotent Handlers (At-Least-Once Delivery)**:
-   - Durable backends guarantee *at-least-once* delivery within the retry budget, not *exactly-once* external side effects. Always guard writes with a business idempotency key, conditional update, or outbox.
-2. **Use `dedup_key` for Priority Jump-Queues, `submission_id` for Request Retries**:
-   - Use `dedup_key` when logical work should coalesce (and bump priority in place when re-requested urgently).
-   - Use `submission_id` when a client retries an HTTP request after a network timeout so the exact enqueue intent is never duplicated.
-3. **Use `RetryAfter` for Rate-Limited Upstreams**:
-   - In crawlers and third-party API scrapers, return explicit `RetryAfter` from the handler on HTTP `429` so JobLoom honors the upstream cooldown directly without adding random policy jitter.
-4. **Never Log Sensitive Payloads**:
-   - Treat `payload_json` and `result_json` as opaque business data. Emit only bounded metadata (`job_id`, `run_id`, `job_type`, `phase`, `duration_ms`, `error_code`) to logs and low-cardinality metrics (`service`, `queue`, `job_type`, `status`, `backend_mode`).
-5. **Plan Retention Early**:
-   - Schedule periodic pruning of terminal `jobs`, `attempts`, and `schedule_runs` (keeping DLQ retention independent) so database size stays bounded over months of operation.
+### C. 独立 Redis：先定故障策略
+
+适合缓存预热、可重复采集等任务。Redis 是这条队列的权威存储，不是 SQL 队列的第二份可写副本。为队列预留内存并避免键被淘汰；根据实际可接受的数据损失窗口选择 AOF、RDB 和备份策略。滚动保留执行历史不等于自动清理终态 Job。
+
+| 故障 | 正确处理 |
+| --- | --- |
+| 连接不可用，尚未发送请求 | 默认 `FailClosed`，返回 `backend_unavailable`。只有显式启用 `FallbackMemory`，并将新独立任务标为可丢弃、且不携带提交回执时，才允许进入本机内存。 |
+| Redis 可能已执行，但响应丢失 | 返回 `outcome_unknown`。回到原 Redis 核对同一提交，不能改投 Memory。 |
+| 断连时已有运行中任务、批次或定时任务 | 续租、完成、批次控制和调度权仍属于原后端。禁止本地接管。 |
+| Redis 恢复 | 新任务回到 Redis；本地等待、延迟、重试和执行中的任务留在原进程排空，不批量复制回去。排空期间健康状态仍显示降级，但远端调度和租约回收可先恢复。 |
+
+本地回退期间，健康接口应明确报告 `backend_mode=redis_memory_fallback` 和 `degraded=true`。本机内存与 Redis 不共享去重记录；进程崩溃可能丢失本地任务。不能接受丢失的业务不要开启回退。详见 [Redis 协议](../spec/v1/redis-model.md)。
+
+### D. 纯 Memory：仅限进程内
+
+适合快速接入、可控时钟测试和一次性脚本。多个进程各有自己的队列，重启后没有可恢复的历史。不要用它验证跨实例互斥或承载要求持久化的工作。
+
+### E. 联邦监控：汇总视图，不合并控制权
+
+每个服务独立选择后端，通过自己的挂载路径（如 `/_jobloom/api/v1/`）暴露管理接口。[Go CLI](go.md) 的 `jobloom ui --endpoints` 在本机提供[共享控制台](../webui/README.md)、服务清单和联邦代理，按服务查看健康状态、批次、调度和死信。代理不是中心 Broker，不接管队列或跨服务重试。已有后台可在同源路径使用 `layout=embed`，不要把回环 CLI 地址直接嵌到远程页面。
+
+- 默认只读，按服务分别授权 `ops:read`、`ops:control`、`ops:replay`。注册业务处理器不是读取监控数据的前提。
+- 使用受控上游清单和独立凭据。不要把多个服务的长期写令牌下发到浏览器，也不要把凭据转发到重定向目标。
+- 重放或取消前显示目标服务和任务。相同的 Job ID 在不同服务中不一定指同一份工作。详见 [Ops 权限与响应约定](../spec/v1/ops.md)。
+
+## 3. 大批采集与长耗时任务
+
+- **隔开交互和批处理。** 例如将用户手动刷新放入 `interactive`，定期全量扫描放入 `bulk`。两者共享 Worker 时可启用公平轮询，让不同队列轮流获得下一空闲槽；单队列内仍按优先级领取。它不会抢占已经开始的下载。需要确保交互请求随时有执行位时，为它单独分配 Worker。
+- **按确认进度导入。** 几万条爬取目标可以每 128 条组成一块，收到当前块的入队确认才保存输入游标。每块原子提交，不是整条流一起回滚。响应丢失时用稳定的 `submission_id` 在原后端逐项核对。需要统一暂停或取消时使用 Run，不要把分块入队当作可追加的 Run。
+- **明确缓存共享范围。** 将租户、资源、转换参数和业务版本编码进显式 `cache_key`，不要只用文件名。启用填充合并后，同一运行时、同一缓存后端的等待者仍各自持有租约；跨实例仍可能重复计算。耗时下载应响应取消，按业务键安全落盘，不用缓存替代幂等。
+- **清理前先定恢复窗口。** 例如普通任务留 7 天、死信留 30 天、回执留 60 天，则带回执的成功任务也至少留 60 天。窗口为零或省略表示对应类别不按 TTL 删除。一个成员未过期就保留整个 Run；单个 Run 超过 1024 项需要离线维护。每轮清理有上限，返回零不一定说明所有记录都已检查。详见[留存与吞吐契约](../spec/v1/retention.md)。
+
+## 4. 监控接入
+
+在启动 Worker 前获取 SDK 的 Monitor；采集端与宿主约定单独的只读授权，再挂载 `/api/v1/metrics` 和 `/api/v1/events`。即使同机访问，两个扩展也不能省略授权。核心 18 个 Ops 不变，联邦代理不自动转发这两个端点。
+
+部署采集器时，用抓取目标区分服务与实例。七组指标在协议内只使用固定直方图桶标签 `le`。同一权威后端上的多个观察者可能看到相同队列深度和调度延迟，不能直接相加。链路恢复在处理器里读取并校验 `trace_parent`，不要将其放进指标或运维页面。
+
+SSE 只通知变化，不传任务正文；慢消费者可能漏通知，重连后重取快照并保留定期刷新。Webhook 由宿主单独启动，固定投递目标、限制出站访问和等待时间，不跟随重定向。它是尽力通知，不代替审计日志或可靠 Outbox。完整字段、告警条件和失败行为见[监控扩展](../spec/v1/observability.md)。
+
+## 5. 生产接入检查清单
+
+1. **处理器可安全重试。** Worker 可能在写完业务结果、尚未确认任务时崩溃。使用业务幂等键、条件写入或 Outbox；租约和 Fencing Token 只能阻止失效 Worker 改写受保护的状态，不能撤销已经发生的外部操作。
+2. **区分三种键。** `dedup_key` 合并同一队列中的活跃工作，必要时原地提权；`submission_id` 识别同一次入队意图，只在**同一权威后端、同一队列、回执仍保留**时有效；业务幂等键保护最终副作用。管理 API 不是通用入队入口。
+3. **尊重上游限流。** 收到 HTTP 429 时可由处理器返回明确的 `RetryAfter`。显式等待不再叠加随机抖动，重复入队提权也不能绕过该等待。进程内限流不是多实例共享配额。
+4. **限制日志与指标。** 默认不暴露原始输入、结果、凭据、签名 URL 或异常正文。排障用的任务 ID 仅进入受控日志，不能当指标标签。服务、队列和任务类型也要限制取值范围，不要拼接用户 ID 或 URL。
+5. **按恢复需求设置留存。** 将终态 Run、Job 和 Attempt 作为一组分批清理，避免留下失去父批次约束的活跃任务。死信、调度历史和提交回执分别设定保留期限；清理前确认不再需要重放、复制或核对该次提交。
