@@ -1,5 +1,5 @@
 import { errorCodes } from '../types.js'
-import type { BatchRetryItem, ErrorCode, HealthSnapshot, JobStatus, RunStatus } from '../types.js'
+import type { BatchRetryItem, ErrorCode, HealthSnapshot } from '../types.js'
 import { JobLoomError } from './domain.js'
 import type { OpsReader, StorePage } from './domain.js'
 import type { Awaitable } from './policy.js'
@@ -115,6 +115,14 @@ function query(url: URL, filters: string[] = []) {
   return { page, limit, args }
 }
 
+function statusFilter<T extends string>(args: URLSearchParams, allowed: readonly T[]): T | undefined {
+  const raw = args.get('status')
+  if (raw === null) return undefined
+  const state = allowed.find(value => value === raw)
+  check(state !== undefined)
+  return state
+}
+
 function projectPage<T extends {id: string}>(
   key: string, rows: T[], limit: number, view: (row: T) => unknown, time: (row: T) => number,
 ) {
@@ -191,11 +199,9 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
         switch (path) {
           case 'jobs': {
             const { page, args, limit } = query(url, ['queue', 'job_type', 'status', 'run_id'])
-            const state = args.get('status') as JobStatus | null
-            check(!state || jobStatuses.includes(state))
             const rows = await reader.listJobs({
               ...page, queue: args.get('queue') ?? undefined, jobType: args.get('job_type') ?? undefined,
-              runId: args.get('run_id') ?? undefined, status: state ?? undefined,
+              runId: args.get('run_id') ?? undefined, status: statusFilter(args, jobStatuses),
             })
             return respond(projectPage('jobs', rows, limit, j => jobView(j, labels), j => j.createdAt))
           }
@@ -206,9 +212,7 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
           }
           case 'runs': {
             const { page, args, limit } = query(url, ['status'])
-            const state = args.get('status') as RunStatus | null
-            check(!state || runStatuses.includes(state))
-            const rows = await reader.listRuns({ ...page, status: state ?? undefined })
+            const rows = await reader.listRuns({ ...page, status: statusFilter(args, runStatuses) })
             return respond(projectPage('runs', rows, limit, runView, r => r.createdAt))
           }
           case 'schedules/:id/runs': {
