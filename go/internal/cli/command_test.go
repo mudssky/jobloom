@@ -240,3 +240,14 @@ func TestHealthWireHasFixedPrecision(t *testing.T) {
 		t.Fatal("health changed its wire form at a whole second")
 	}
 }
+
+func TestReleaseVersion(t *testing.T) {
+	original := buildVersion
+	t.Cleanup(func() { buildVersion = original })
+	buildVersion = "0.1.0"
+	var got map[string]string
+	check(t, json.Unmarshal([]byte(invoke(t, nil, "--version", "--json")), &got))
+	if got["version"] != buildVersion || got["spec_version"] != "v1" {
+		t.Fatalf("version metadata = %v", got)
+	}
+}

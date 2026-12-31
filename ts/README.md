@@ -3,6 +3,35 @@
 Independent ESM entry points. Importing the client or Worker does not open a listener,
 start a worker, install signal handlers, or load a database driver.
 
+## Install in an application
+
+For a published version, install `jobloom` from the public npm registry.
+The SDK ships compiled ESM and type declarations. Node.js 22.16+ includes
+SQLite; PostgreSQL and Redis are separate, optional peers. Use the worker
+subpath on the server, not the browser client:
+
+```js
+import { JobLoom } from 'jobloom/worker'
+import { SQLiteBackend } from 'jobloom/sqlite'
+
+const backend = await SQLiteBackend.open({ path: 'jobs.db', autoMigrate: true })
+try {
+  const app = new JobLoom({ backend })
+  app.registerJob('article.length', ({ payload }) => Array.from(payload.text).length)
+  const { job } = await app.enqueue('article.length', { text: 'A walk by the sea' })
+  await app.runOnce()
+  const saved = await backend.getJob(job.id)
+  console.log(saved.status, saved.result)
+} finally {
+  await backend.close()
+}
+```
+
+Expect `completed 17` in an empty demo database. Your application should
+open its store once and close it after its worker has drained.
+[Downloadable examples](https://github.com/mudssky/jobloom/tree/main/ts/examples)
+are in the repository, not installed by npm.
+
 ## Run a local job
 
 In a **source checkout** start in `ts/` with Node.js 22.16+ and npm:
@@ -14,18 +43,18 @@ node examples/reading_sqlite.mjs
 ```
 
 If using the website ZIP, the SDK is already compiled: just run the last
-line next to `START-HERE.md`. The [SQLite example](examples/reading_sqlite.mjs)
+line next to `START-HERE.md`. The [SQLite example](https://github.com/mudssky/jobloom/blob/main/ts/examples/reading_sqlite.mjs)
 creates `reading.db`, estimates reading time and retrieves the stored result.
 Expect `completed | 海边散步 | 5 s`. For no file at all, run the
-[Memory example](examples/basic.mjs) with `node examples/basic.mjs`.
+[Memory example](https://github.com/mudssky/jobloom/blob/main/ts/examples/basic.mjs) with `node examples/basic.mjs`.
 
 ## Publish an article, index it later
 
 Start `node examples/publish_server.mjs`, open the loopback address and
-submit the form. This [local HTTP host](examples/publish_server.mjs) saves
+submit the form. This [local HTTP host](https://github.com/mudssky/jobloom/blob/main/ts/examples/publish_server.mjs) saves
 one article and returns a status link after admitting a job to `articles.db`.
 Run `node examples/index_worker.mjs` in another terminal **in the same
-directory**. Check the [worker](examples/index_worker.mjs) output,
+directory**. Check the [worker](https://github.com/mudssky/jobloom/blob/main/ts/examples/index_worker.mjs) output,
 refresh the status and inspect `search-index.json`. The worker stays up for subsequent posts. Stop both processes with
 Ctrl+C. Keep this demo local; its file write and admission are not atomic.
 

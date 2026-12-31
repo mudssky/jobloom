@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "JobLoom browser Ops client and asynchronous Worker SDK with a Fetch API",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mudssky/jobloom.git",
+    "directory": "ts"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

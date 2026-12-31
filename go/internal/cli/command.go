@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"unicode"
@@ -18,7 +19,19 @@ import (
 	"github.com/mudssky/jobloom/go/internal/cli/relay"
 )
 
-const version = "0.1.0-dev"
+// Release archives inject buildVersion; go install records the module version
+// itself. Do not report an embedding application's version as JobLoom's.
+var buildVersion string
+
+func cliVersion() string {
+	if buildVersion != "" {
+		return buildVersion
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Path == "github.com/mudssky/jobloom/go" && strings.HasPrefix(info.Main.Version, "v") {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return "dev"
+}
 
 // An operation has a fixed path and an explicit set of allowed query keys.
 // No URL, action name or HTTP method comes from an arbitrary request string.
@@ -106,7 +119,7 @@ func safeError(err error) *jl.CodedError {
 func (a application) execute(ctx context.Context, c command) error {
 	switch c.name {
 	case "version":
-		return a.result(map[string]string{"name": "jobloom", "version": version, "spec_version": "v1"})
+		return a.result(map[string]string{"name": "jobloom", "version": cliVersion(), "spec_version": "v1"})
 	case "db upgrade", "db upgrade-sql":
 		return a.upgrade(ctx, c)
 	}

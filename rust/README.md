@@ -3,7 +3,15 @@
 A queue, batch runner and cron scheduler with fenced attempts. In-memory by
 default. No external broker or web framework required.
 
-## Run one job
+## Install in an application
+
+For a published 0.1.x version, use `cargo add jobloom@0.1` for Memory or
+`cargo add jobloom@0.1 --features sqlite` for a local database. The
+[SQLite example](https://github.com/mudssky/jobloom/blob/main/rust/examples/reading_sqlite.rs)
+also uses Tokio and serde_json. Default features do not link SQL, Redis,
+HTTP adapters or the console.
+
+## Run one job from source
 
 In the directory containing `Cargo.toml`, use stable Rust and choose **one**:
 
