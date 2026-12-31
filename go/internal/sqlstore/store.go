@@ -1,0 +1,324 @@
+package sqlstore
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	jl "github.com/mudssky/jobloom/go"
+)
+
+// Store contains immutable layout and connection settings, never job state.
+// It uses the same SQL protocol on native pgx and database/sql SQLite.
+type Store struct {
+	db                                                                      DB
+	cfg                                                                     Config
+	pg                                                                      bool
+	jobs, runs, attempts, schedules, executions, leaders, cache, migrations string
+	collation, channel                                                      string
+}
+
+var (
+	_ jl.Backend       = (*Store)(nil)
+	_ jl.BatchEnqueuer = (*Store)(nil)
+	_ jl.CacheStore    = (*Store)(nil)
+	_ jl.LeaderLock    = (*Store)(nil)
+
+	// ErrBusySnapshot requires rollback of the complete caller-owned transaction.
+	ErrBusySnapshot = fmt.Errorf("%w: stale SQLite snapshot; restart the transaction", jl.ErrBackendUnavailable)
+	// ErrBusy also covers contention at the SQLite adapter's write entrance.
+	ErrBusy = fmt.Errorf("%w: database busy", jl.ErrBackendUnavailable)
+)
+
+func layout(cfg Config) (*Store, error) {
+	names, err := cfg.Naming.Normalize(cfg.Mode)
+	if err != nil || cfg.ReadOnly && (cfg.AutoMigrate || cfg.Notify) {
+		return nil, jl.ErrInvalidArgument
+	}
+	cfg.Naming = names
+	s := &Store{cfg: cfg, pg: cfg.Mode == jl.BackendModePostgres}
+	for logical, dest := range map[string]*string{
+		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
+		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
+	} {
+		*dest, err = names.Table(cfg.Mode, logical)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if s.pg {
+		s.collation = ` COLLATE "C"`
+		s.channel = "jlq_" + checksum(s.Namespace())[:32]
+	}
+	return s, nil
+}
+
+// Open verifies storage compatibility before allowing any traffic. Only
+// explicit auto-migration is allowed to initialize an empty namespace.
+func Open(ctx context.Context, db DB, cfg Config) (*Store, error) {
+	s, err := layout(cfg)
+	if err != nil || db == nil {
+		return nil, jl.ErrInvalidArgument
+	}
+	s.db = db
+	if cfg.AutoMigrate {
+		_, err = atomic(ctx, s, func(q session) (struct{}, error) { return struct{}{}, q.prepare(true) })
+	} else {
+		err = s.read(ctx).prepare(false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Channel returns the cross-language, namespace-specific PG wake-up channel.
+func (s *Store) Channel() string { return s.channel }
+
+// Namespace is the normalized schema/prefix pair used for locks and hints.
+func (s *Store) Namespace() string { return s.cfg.Naming.Schema + ":" + s.cfg.Naming.TablePrefix }
+
+// Mode identifies the fixed SQL authority used by this handle.
+func (s *Store) Mode() jl.BackendMode { return s.cfg.Mode }
+
+// DegradedReason returns no local fallback reason for a SQL store.
+func (s *Store) DegradedReason() string { return "" }
+
+// Now samples the authority clock in UTC millisecond precision.
+func (s *Store) Now(ctx context.Context) (time.Time, error) { return s.read(ctx).now() }
+
+type session struct {
+	*Store
+	ctx  context.Context
+	conn Conn
+}
+
+func (s *Store) read(ctx context.Context) session { return session{s, ctx, s.db} }
+
+func (q session) now() (time.Time, error) {
+	if err := q.ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if !q.pg {
+		return instant(time.Now()), nil
+	}
+	var ms int64
+	err := q.row("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint").Scan(&ms)
+	return time.UnixMilli(ms).UTC(), dbError(err)
+}
+
+// Only independently acquired transactions may be replayed. No application
+// callbacks run here, and each attempt starts on a new snapshot. An ambiguous
+// COMMIT is never retried as an admission.
+func atomic[T any](ctx context.Context, s *Store, fn func(session) (T, error)) (T, error) {
+	var zero T
+	if s.cfg.ReadOnly {
+		return zero, jl.ErrForbidden
+	}
+	start := time.Now()
+	for retry := 0; ; retry++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		result, err := attempt(ctx, s, fn)
+		if err == nil {
+			return result, nil
+		}
+		if s.pg || retry >= 3 || time.Since(start) >= 5*time.Second || !(errors.Is(err, ErrBusy) || errors.Is(err, ErrBusySnapshot)) {
+			return zero, err
+		}
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-time.After((5 << retry) * time.Millisecond):
+		}
+	}
+}
+
+func attempt[T any](ctx context.Context, s *Store, fn func(session) (T, error)) (T, error) {
+	var zero T
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return zero, dbError(err)
+	}
+	done := false
+	rollback := func() error {
+		done = true
+		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		return tx.Rollback(cleanup)
+	}
+	defer func() {
+		if !done {
+			_ = rollback()
+		}
+	}()
+	v, err := fn(session{s, ctx, tx})
+	if err != nil {
+		return zero, dbError(err)
+	}
+	if err = ctx.Err(); err != nil {
+		return zero, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		// Only a confirmed rollback of a busy SQLite commit is replayable.
+		if !s.pg && errors.Is(dbError(err), ErrBusy) && rollback() == nil {
+			return zero, ErrBusy
+		}
+		return zero, jl.ErrOutcomeUnknown
+	}
+	done = true
+	return v, nil
+}
+
+// Do not surface driver strings: they may include SQL values or credentials.
+func dbError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var public *jl.CodedError
+	if errors.As(err, &public) {
+		return err
+	}
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return jl.ErrNotFound
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	}
+	var pg interface{ SQLState() string }
+	if errors.As(err, &pg) {
+		switch pg.SQLState() {
+		case "23505":
+			return jl.ErrAlreadyExists
+		case "22003", "23514", "23502", "23503", "22021", "22P02":
+			return jl.ErrInvalidArgument
+		case "25006", "42501":
+			return jl.ErrForbidden
+		}
+	}
+	var sqlite interface{ Code() int }
+	if errors.As(err, &sqlite) {
+		switch code := sqlite.Code(); {
+		case code == 517:
+			return ErrBusySnapshot // SQLITE_BUSY_SNAPSHOT
+		case code&255 == 5 || code&255 == 6:
+			return ErrBusy
+		case code == 1555 || code == 2067:
+			return jl.ErrAlreadyExists
+		case code&255 == 19:
+			return jl.ErrInvalidArgument
+		case code&255 == 8:
+			return jl.ErrForbidden
+		}
+	}
+	return jl.ErrBackendUnavailable
+}
+
+// IsBusy reports SQLite contention for initialization before the first
+// migration transaction. A caller-owned snapshot must never be retried here.
+func IsBusy(err error) bool { return errors.Is(dbError(err), ErrBusy) }
+
+func (q session) row(stmt string, args ...any) Row { return q.conn.QueryRow(q.ctx, stmt, args...) }
+func (q session) exec(stmt string, args ...any) (int64, error) {
+	n, err := q.conn.Exec(q.ctx, stmt, args...)
+	return n, dbError(err)
+}
+func (q session) change(mismatch error, stmt string, args ...any) error {
+	n, err := q.exec(stmt, args...)
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return mismatch
+	}
+	return nil
+}
+func (q session) wake() error {
+	if !q.pg || !q.cfg.Notify {
+		return nil
+	}
+	_, err := q.exec("SELECT pg_notify($1,'')", q.channel)
+	return err
+}
+func (q session) lock(skip bool) string {
+	if !q.pg {
+		return ""
+	}
+	if skip {
+		return " FOR UPDATE SKIP LOCKED"
+	}
+	return " FOR UPDATE"
+}
+
+// PG samples the clock in the guarded UPDATE as well as after row locking.
+// SQLite already holds the database's write lock when it samples host UTC.
+func (q session) live(clockArg string) string {
+	if q.pg {
+		return "clock_timestamp()"
+	}
+	return clockArg
+}
+func (q session) stamp(t time.Time) any {
+	if q.pg {
+		return instant(t)
+	}
+	return t.UnixMilli()
+}
+func (q session) optionalStamp(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return q.stamp(*t)
+}
+func instant(t time.Time) time.Time { return t.UTC().Truncate(time.Millisecond) }
+func optional(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+func document(v json.RawMessage) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return string(v)
+}
+func validDocument(v json.RawMessage) bool { return utf8.Valid(v) && json.Valid(v) }
+func validLabel(s string) bool {
+	return strings.TrimSpace(s) != "" && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+func checksum(s string) string {
+	digest := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(digest[:])
+}
+func newID(kind string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return kind + "_" + hex.EncodeToString(b[:])
+}
+
+type params []any
+
+func (p *params) bind(v any) string {
+	*p = append(*p, v)
+	return "$" + strconv.Itoa(len(*p))
+}
+func (p *params) group(values ...any) string {
+	vars := make([]string, len(values))
+	for i, v := range values {
+		vars[i] = p.bind(v)
+	}
+	return "(" + strings.Join(vars, ",") + ")"
+}

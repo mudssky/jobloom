@@ -1,12 +1,30 @@
-// Package sqlite provides the pure-Go (zero-CGO, modernc.org/sqlite) JobLoom Backend.
-// Implementation target: Milestone M2 in docs/codex-handoff.md.
-// Authoritative DDL: spec/v1/schema/sqlite.sql.
+// Package sqlite provides the pure-Go single-host JobLoom backend. Managed
+// files use WAL, foreign keys, a bounded busy timeout and immediate write
+// transactions. Use the same database and *sql.Tx for atomic business writes.
 package sqlite
 
-import jobloom "github.com/mudssky/jobloom/go"
+import (
+	"time"
 
+	jl "github.com/mudssky/jobloom/go"
+)
+
+// Config opens one database namespace. DSN is a file path, a file: URI
+// (mode and cache options only), or :memory:. ReadOnly never creates a file,
+// upgrades its schema or changes its journal mode.
 type Config struct {
-	DSN         string
-	Naming      jobloom.DatabaseNamingConfig
+	DSN         string `json:"-"`
+	Naming      jl.DatabaseNamingConfig
 	AutoMigrate bool
+	ReadOnly    bool
+	// PreserveJournalMode opts out of changing a host-owned database to WAL.
+	PreserveJournalMode bool
+	// BusyTimeout defaults to five seconds per connection.
+	BusyTimeout time.Duration
 }
+
+// String omits the database path from ordinary diagnostic output.
+func (Config) String() string { return "sqlite.Config{DSN:<redacted>}" }
+
+// GoString also redacts the path in Go-syntax diagnostics.
+func (c Config) GoString() string { return c.String() }
