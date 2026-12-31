@@ -16,6 +16,7 @@ jobs:
       go: ${{ steps.scope.outputs.go }}
       python: ${{ steps.scope.outputs.python }}
       ts: ${{ steps.scope.outputs.ts }}
+      website: ${{ steps.scope.outputs.website }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +37,10 @@ jobs:
             if $all || grep -q "^$sdk/" "$RUNNER_TEMP/files"; then enabled=true; fi
             echo "$sdk=$enabled" >> "$GITHUB_OUTPUT"
           done
+          # The static site distributes runnable snippets and their matching SDKs.
+          website=false
+          if $all || grep -qE '^(website/|rust/|go/|python/|ts/|LICENSE$)' "$RUNNER_TEMP/files"; then website=true; fi
+          echo "website=$website" >> "$GITHUB_OUTPUT"
       - name: Scan the incoming commit range for credentials
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -230,3 +235,37 @@ jobs:
       - run: pnpm run test:browser
         working-directory: webui
       - run: python scripts/check-webui.py
+
+  website:
+    needs: [changes, contract]
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ts/package-lock.json
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: website/package.json
+      - run: npm --prefix ../ts ci --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run verify
+      - run: pnpm exec playwright install --with-deps --only-shell chromium
+      - run: pnpm run test:browser
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: pnpm run test:services
