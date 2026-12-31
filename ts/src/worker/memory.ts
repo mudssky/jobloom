@@ -7,6 +7,7 @@ import { MemorySchedules } from './memory-schedules.js'
 import { ReadyQueues } from './ready.js'
 import { memberBudget, removable, removableGroup, retention, TerminalIndex } from './retention.js'
 import type { CleanupReport, RetentionPolicy, RetentionStore } from './retention.js'
+import { applyRunTransition } from './run-state.js'
 import {
   check, compare, deadline, instant, integer, jobsFilter, json, newId, normalizeClaim, normalizeEnqueue,
   normalizeRun, optional, paginate, runsFilter, text, TOKEN_MAX,
@@ -127,25 +128,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     }
     if (!job.runId) return
     const run = this.#run(job.runId)
-    if (previous === 'running') run.runningItems--
-    if (previous === 'dead') run.failedItems--
-    switch (state) {
-      case 'running': run.runningItems++; run.startedAt ??= now; break
-      case 'completed': run.completedItems++; break
-      case 'dead': run.failedItems++; break
-      case 'cancelled': run.cancelledItems++; break
-    }
+    applyRunTransition(run, previous, state, now)
     run.updatedAt = now
-    if (run.completedItems + run.failedItems + run.cancelledItems === run.totalItems) {
-      run.finishedAt = now
-      this.#finishedRuns.add(run)
-      run.status = run.controlStatus === 'cancelled' ? 'cancelled' :
-        run.completedItems === run.totalItems ? 'completed' : run.completedItems ? 'partial_failed' : 'failed'
-    } else {
-      this.#finishedRuns.delete(run)
-      run.finishedAt = undefined
-      run.status = run.startedAt === undefined ? 'pending' : 'running'
-    }
+    if (run.finishedAt === undefined) this.#finishedRuns.delete(run)
+    else this.#finishedRuns.add(run)
   }
 
   async claim(request: ClaimRequest): Promise<ClaimedJob[]> {

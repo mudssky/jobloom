@@ -1,5 +1,6 @@
 import type { JobStatus } from '../types.js'
 import type { Run, RunStore, SubmitRunRequest } from '../worker/domain.js'
+import { applyRunTransition } from '../worker/run-state.js'
 import { check, newId, normalizeRun, optional } from '../worker/validation.js'
 import { insertJobs, pending } from './admission.js'
 import type { Session } from './driver.js'
@@ -17,22 +18,7 @@ async function save(q: Session, r: Run, now: number) {
 /** Called with the parent row locked, in the same transaction as its member. */
 export async function transition(q: Session, r: Run | undefined, from: JobStatus, to: JobStatus, now: number) {
   if (!r) return
-  if (from === 'running') r.runningItems--
-  if (from === 'dead') r.failedItems--
-  switch (to) {
-    case 'running': r.runningItems++; r.startedAt ??= now; break
-    case 'completed': r.completedItems++; break
-    case 'dead': r.failedItems++; break
-    case 'cancelled': r.cancelledItems++; break
-  }
-  if (r.completedItems + r.failedItems + r.cancelledItems === r.totalItems) {
-    r.finishedAt = now
-    r.status = r.controlStatus === 'cancelled' ? 'cancelled' :
-      r.completedItems === r.totalItems ? 'completed' : r.completedItems ? 'partial_failed' : 'failed'
-  } else {
-    r.finishedAt = undefined
-    r.status = r.startedAt === undefined ? 'pending' : 'running'
-  }
+  applyRunTransition(r, from, to, now)
   await save(q, r, now)
 }
 

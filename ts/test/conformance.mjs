@@ -516,4 +516,47 @@ export function runConformance(name, factory) {
       else await custom[code](scenario)
     })
   }
+
+  test(name + ' manual retry reopens a partially failed Run and records a new finish', async t => {
+    const { store, peer = store, advanceTo } = await factory(t, 0)
+    const { id } = await store.submitRun({ taskType: 'batch', items: [{}, {}] })
+    const claim = () => store.claim({ workerId: 'worker' })
+    const [first] = await claim()
+    const startedAt = first.attempt.startedAt
+    const nextTick = async ms => {
+      if (advanceTo) return advanceTo(ms + 1)
+      await eventually(async () => await store.now() > ms, 'backend clock did not advance')
+    }
+    const checkRun = async (job, expected) => {
+      const run = await peer.getRun(id)
+      assert.equal(run.startedAt, startedAt)
+      assert.equal(run.updatedAt, job.updatedAt)
+      assert.equal(run.finishedAt, job.finishedAt)
+      assert.equal(run.totalItems, 2)
+      assert.equal(run.cancelledItems, 0)
+      assert.deepEqual({
+        status: run.status, runningItems: run.runningItems, completedItems: run.completedItems, failedItems: run.failedItems,
+      }, expected)
+    }
+
+    await store.complete(first.owner)
+    await nextTick(startedAt)
+    const [second] = await claim()
+    const dead = await store.failOrRetry(second.owner, { message: 'permanent' })
+    assert.ok(dead.finishedAt > startedAt)
+    await checkRun(dead, { status: 'partial_failed', runningItems: 0, completedItems: 1, failedItems: 1 })
+
+    await nextTick(dead.finishedAt)
+    const pending = await store.retryDeadJob(dead.id)
+    assert.equal(pending.finishedAt, undefined)
+    await assert.rejects(store.retryDeadJob(dead.id), { code: 'invalid_state_transition' })
+    await checkRun(pending, { status: 'running', runningItems: 0, completedItems: 1, failedItems: 0 })
+    const [retry] = await claim()
+    assert.equal(retry.job.id, dead.id)
+    await assert.rejects(store.complete(second.owner), { code: 'fencing_mismatch' })
+    await checkRun(retry.job, { status: 'running', runningItems: 1, completedItems: 1, failedItems: 0 })
+    const done = await store.complete(retry.owner)
+    assert.ok(done.finishedAt > dead.finishedAt)
+    await checkRun(done, { status: 'completed', runningItems: 0, completedItems: 2, failedItems: 0 })
+  })
 }
