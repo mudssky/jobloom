@@ -2,50 +2,112 @@
 
 [English README](./README.md) · [部署拓扑与最佳实践](./docs/best-practices.md) · [Spec v1 规范](./spec/v1/README.md)
 
-**JobLoom** 是一套基于统一开放规范（`spec/v1`）的**轻量级多语言任务队列、批任务引擎、定时调度控制面与联邦监控 UI**。
+[npm](https://www.npmjs.com/package/jobloom) · [crates.io](https://crates.io/crates/jobloom) · [Go](https://pkg.go.dev/github.com/mudssky/jobloom/go) · [CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0)
 
-Rust、Go、Python、TypeScript 均提供四种后端、Worker、调度器和框架无关的运维接口。独立 Go CLI 支持迁移、运维命令和本机联邦代理。开发分支的能力不等于已发布版本，阶段安排见[路线图](.fernflow/roadmaps/v0-polyglot-release/roadmap.md)。
+JobLoom 把耗时操作移到后台。比如，发布接口先把文章交给队列并返回任务 ID，Worker 再生成搜索索引。你可以把它嵌入现有应用，也可以分开部署生产者和 Worker，不必更换 Web 框架。
 
-同一条逻辑队列只使用一个权威后端。切换配置不会自动迁移任务；重试预算内按至少一次投递设计，外部副作用须由业务保证幂等。
+同机运行可以只用一个 SQLite 文件。多实例可以共享 PostgreSQL 或独立 Redis。只想测试处理器时，用进程内的 Memory 即可。
 
-- **单作业 + 批任务 + 定时调度一体化**：统一 `Run（批次）→ Job（条目）→ Attempt（尝试）` 与 `Schedule（定时任务）→ ScheduleRun（运行历史）` 模型，天然适用于音乐刮削、媒体下载、爬虫采集、定时运维巡检等全场景。
-- **跨语言接入与联邦监控**：原生 Rust crate、零 CGO Go module、Python / TypeScript SDK、独立 CLI 与共享 React 监控面板。控制台按服务切换和授权，不混用不同服务的同名资源。
+## 在自己的项目里安装
 
-## 跑通一个任务
+下面四种方式**任选一种**，不需要克隆 JobLoom。每个示例只用 SQLite。前三种使用正式包；Python 暂未发布到 PyPI，使用固定提交的 GitHub 源码。命令假设已进入对应的项目目录。
 
-在完整源码中选择**一种语言**，进入对应目录，执行该行命令（macOS / Linux）。首次运行会下载依赖，使用当前目录下的 `reading.db`，不用另起数据库服务，也不假设已发布 SDK。请勿使用已有的业务数据库文件。
-
-| 目录 | 环境 | SQLite 运行命令 | 完整示例 |
-| --- | --- | --- | --- |
-| [ts/](ts/README.md) | Node.js 22.16+ 和 npm | `npm ci --ignore-scripts && npm run build && node examples/reading_sqlite.mjs` | [Node ESM](ts/examples/reading_sqlite.mjs) |
-| [python/](python/README.md) | Python 3.10+、venv 和 pip | `python3 -m venv .venv && .venv/bin/python -m pip install '.[sqlite]' && .venv/bin/python examples/reading_sqlite.py` | [Python](python/examples/reading_sqlite.py) |
-| [go/](go/README.md) | Go 1.24+，零 CGO | `go run ./examples/reading_sqlite` | [Go](go/examples/reading_sqlite/main.go) |
-| [rust/](rust/README.md) | 稳定版 Rust，编译 SQLite 需 C 工具链 | `cargo run --locked --features sqlite --example reading_sqlite` | [Rust](rust/examples/reading_sqlite.rs) |
-
-任务内容是估算《海边散步》的阅读时长。正文有 24 个字符，按每秒 5 个字符向上取整，得到 5 秒。示例按任务 ID 回查状态，确认完成后输出 **`completed | 海边散步 | 5 s`**。改写正文后可以再执行一次。
-
-## 把索引生成移出发布请求
-
-完成上面的 TypeScript 构建后，在 `ts/` 执行 `node examples/publish_server.mjs`。用浏览器打开打印的本机地址，发布文章，进入状态链接。此时文章已写入 `article.json`，任务保存在 `articles.db`，状态为 `pending`。
-
-另开终端，在同一目录执行 `node examples/index_worker.mjs`。刷新状态链接，核对同一 ID 变为 `completed`，再打开 `search-index.json` 检查标题和摘要。再次发布时 Worker 会自动处理。两个终端分别按 Ctrl+C 退出。示例只演示一篇文章；文件写入与入队不在同一事务中，实际接入见[最佳实践](docs/best-practices.md)。
-
-## 打开控制台
-
-在 `go/` 运行 `go run ./webui/example`，或在 `rust/` 执行 `cargo run --features webui,axum --example webui`。打开终端打印的本机地址即可查看真实内存任务，按回车退出。两种示例默认只读，不需要 Node 或外部数据库。
-
-要查看真实入队的任务，在 `go/` 执行：
+**TypeScript**
 
 ```sh
-go run ./examples/publish &&
-JOBLOOM_DSN=sqlite:articles.db go run ./cmd/jobloom ui --addr 127.0.0.1:0
+npm install jobloom
 ```
 
-打开终端打印的控制台地址。另开终端，在 `go/` 执行 `go run ./examples/index_article` 后刷新任务列表。CLI 只读观察队列，不会代替 Worker 执行任务。按 Ctrl+C 退出。
+**Rust**
+
+```sh
+cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+```
+
+**Go**
+
+```sh
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+```
+
+**Python** · GitHub
+
+```sh
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+```
+
+## 跑通一个 SQLite 任务
+
+安装后，把下表对应的示例保存到**新的测试项目**中，再运行最后一列的命令。别覆盖已有的入口文件。
+
+| SDK | 环境 | 示例文件 → 放到项目中 | 运行 |
+| --- | --- | --- | --- |
+| [TypeScript](ts/README.md) | Node.js 22.16+ | [`reading.mjs`](ts/examples/reading_sqlite.mjs) | `node reading.mjs` |
+| [Rust](rust/README.md) | Cargo 项目、稳定版 Rust、C 工具链 | [`src/main.rs`](rust/examples/reading_sqlite.rs) | `cargo run` |
+| [Go](go/README.md) | Go 1.24+，已有 go.mod，零 CGO | [`main.go`](go/examples/reading_sqlite/main.go) | `go run main.go` |
+| [Python](python/README.md) | Python 3.10+、已激活虚拟环境、Git | [`reading.py`](python/examples/reading_sqlite.py) | `python reading.py` |
+
+以 Node.js 为例，以下是完整的 `reading.mjs`。正文有 24 个字符，每秒读 5 个字符，向上取整得到 5 秒。
+
+```js
+import { JobLoom } from 'jobloom/worker'
+import { SQLiteBackend } from 'jobloom/sqlite'
+
+const backend = await SQLiteBackend.open({ path: 'reading.db', autoMigrate: true })
+try {
+  const app = new JobLoom({ backend })
+  app.registerJob('article.reading_time', ({ payload }) => {
+    const characters = Array.from(payload.body).length
+    return { title: payload.title, seconds: Math.ceil(characters / 5) }
+  })
+
+  const { job } = await app.enqueue('article.reading_time', {
+    title: '海边散步',
+    body: '清晨的海风吹过松林，小路的尽头是一片蓝色的大海。',
+  })
+  await app.runOnce()
+
+  const saved = await app.backend.getJob(job.id)
+  if (saved.status !== 'completed') throw new Error('Job did not complete')
+  console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
+} finally {
+  await backend.close()
+}
+```
+
+四种语言都应输出 **`completed | 海边散步 | 5 s`**。程序会在当前目录初始化 `reading.db`，入队、执行一次，再按 ID 回查结果。入队成功不等于任务完成。示例假设队列为空，且没有其他消费者。
+
+## 在控制台查看刚才的任务
+
+[下载 CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0) 并将 `jobloom` 加入 PATH，或者使用 Go 安装：
+
+```sh
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0
+```
+
+在生成 `reading.db` 的目录执行（macOS / Linux）。打开终端打印的本机地址，在「任务队列」查看 `article.reading_time`。CLI 只读连接数据库，不会启动 Worker。按 Ctrl+C 退出。
+
+```sh
+JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
+```
+
+## 嵌入已有后台
 
 已有管理后台可以挂载 `/_jobloom/?layout=embed&theme=auto&lang=zh-CN`，保留宿主侧栏。详见[控制台接入](webui/README.md)和[联邦授权](docs/go.md#本地查看与联邦)。
 
 前端是独立的 pnpm、React、Vite、TypeScript 工程，使用 Tailwind、shadcn/ui、TanStack Router 与 Query、i18next，支持中英文和自动、浅色、暗色主题。Go CLI 用 Cobra，内置同一份静态资源。控制台复用 18 项 Ops，不另建业务 WebAPI，接入 SDK 不需要引入 CLI 或前端框架。
+
+## 接入场景：发布文章后更新索引
+
+下面是**仓库内**的完整 HTTP 示例，不是 npm 安装后自动生成的文件。打开 [ts/](ts/) 目录，执行：
+
+```sh
+npm ci --ignore-scripts && npm run build && node examples/publish_server.mjs
+```
+
+打开终端打印的地址提交文章，进入状态链接，确认任务为 `pending`。另开终端，在同一 `ts/` 目录执行 `node examples/index_worker.mjs`。刷新链接，核对同一 ID 变为 `completed`，再打开 `search-index.json` 查看摘要。后续提交由常驻 Worker 自动处理。两个终端分别按 Ctrl+C 退出。
+
+示例会覆盖 `article.json` 和 `search-index.json`。生产环境中，文件写入与入队并非原子操作；重试可能重复执行。请使用事务入队或 Outbox，并按文章 ID 和版本幂等更新索引。详见[最佳实践](docs/best-practices.md)。
 
 ## 四种可选后端
 

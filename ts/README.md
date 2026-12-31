@@ -5,32 +5,45 @@ start a worker, install signal handlers, or load a database driver.
 
 ## Install in an application
 
-For a published version, install `jobloom` from the public npm registry.
-The SDK ships compiled ESM and type declarations. Node.js 22.16+ includes
-SQLite; PostgreSQL and Redis are separate, optional peers. Use the worker
-subpath on the server, not the browser client:
+In your application, install the [npm package](https://www.npmjs.com/package/jobloom):
+
+```sh
+npm install jobloom
+```
+
+Node.js 22.16+ includes SQLite. Save the following as `reading.mjs` and
+run `node reading.mjs` from an empty demo directory. The Worker and
+database drivers belong on the server, not in a browser bundle.
 
 ```js
 import { JobLoom } from 'jobloom/worker'
 import { SQLiteBackend } from 'jobloom/sqlite'
 
-const backend = await SQLiteBackend.open({ path: 'jobs.db', autoMigrate: true })
+const backend = await SQLiteBackend.open({ path: 'reading.db', autoMigrate: true })
 try {
   const app = new JobLoom({ backend })
-  app.registerJob('article.length', ({ payload }) => Array.from(payload.text).length)
-  const { job } = await app.enqueue('article.length', { text: 'A walk by the sea' })
+  app.registerJob('article.reading_time', ({ payload }) => {
+    const characters = Array.from(payload.body).length
+    return { title: payload.title, seconds: Math.ceil(characters / 5) }
+  })
+
+  const { job } = await app.enqueue('article.reading_time', {
+    title: '海边散步',
+    body: '清晨的海风吹过松林，小路的尽头是一片蓝色的大海。',
+  })
   await app.runOnce()
-  const saved = await backend.getJob(job.id)
-  console.log(saved.status, saved.result)
+
+  const saved = await app.backend.getJob(job.id)
+  if (saved.status !== 'completed') throw new Error('Job did not complete')
+  console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
 } finally {
   await backend.close()
 }
 ```
 
-Expect `completed 17` in an empty demo database. Your application should
-open its store once and close it after its worker has drained.
-[Downloadable examples](https://github.com/mudssky/jobloom/tree/main/ts/examples)
-are in the repository, not installed by npm.
+Expect `completed | 海边散步 | 5 s`. The queue stays in `reading.db`.
+In a long-running application open the store once and close it after
+workers have drained. PostgreSQL and Redis drivers are optional peers.
 
 ## Run a local job
 

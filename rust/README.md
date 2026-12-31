@@ -5,10 +5,17 @@ default. No external broker or web framework required.
 
 ## Install in an application
 
-For a published 0.1.x version, use `cargo add jobloom@0.1` for Memory or
-`cargo add jobloom@0.1 --features sqlite` for a local database. The
-[SQLite example](https://github.com/mudssky/jobloom/blob/main/rust/examples/reading_sqlite.rs)
-also uses Tokio and serde_json. Default features do not link SQL, Redis,
+Use [crates.io](https://crates.io/crates/jobloom) and [API docs](https://docs.rs/jobloom/).
+In a Cargo application choose `cargo add jobloom` for Memory, **or** use
+the following for the standalone SQLite example (stable Rust and a C toolchain):
+
+```sh
+cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+```
+
+In a new demo project, save [reading_sqlite.rs](https://github.com/mudssky/jobloom/blob/main/rust/examples/reading_sqlite.rs)
+as `src/main.rs` and run `cargo run`. This creates `reading.db` and prints
+`completed | 海边散步 | 5 s`. Default features do not link SQL, Redis,
 HTTP adapters or the console.
 
 ## Run one job from source

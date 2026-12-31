@@ -2,95 +2,96 @@
 
 [中文文档](./README.zh-CN.md) · [Deployment guide (中文)](./docs/best-practices.md) · [Spec v1](./spec/v1/README.md)
 
-**JobLoom** is a lightweight, polyglot **job queue, batch run engine, cron scheduler, and federated ops UI** built on a single open specification (`spec/v1`).
+[npm](https://www.npmjs.com/package/jobloom) · [crates.io](https://crates.io/crates/jobloom) · [Go](https://pkg.go.dev/github.com/mudssky/jobloom/go) · [CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0)
 
-On the development branch Rust, Go, Python and TypeScript support Memory,
-SQLite, PostgreSQL and standalone Redis, with workers, scheduling and a
-framework-independent Ops API. The separate Go CLI supports migrations,
-operations and a loopback federation gateway with a built-in console. See the
-[roadmap](.fernflow/roadmaps/v0-polyglot-release/roadmap.md) for milestones.
-This is not a release announcement.
+JobLoom runs work outside the request that creates it. A publishing endpoint can return a job ID while a worker builds a search index. Embed the queue in your existing application or run producers and workers separately, without changing web frameworks.
 
-Use one authoritative backend per logical queue. A configuration change can
-reuse handlers; it does not migrate pending work. Delivery is at least once
-within the retry budget. External effects must be idempotent.
+Use a SQLite file on one machine, PostgreSQL or standalone Redis across hosts, or in-process Memory for tests. Workers in different languages can share the same durable queue.
 
-## Design goals
+## Install in your project
 
-| Capability | JobLoom | Typical Queue Libs |
-| --- | --- | --- |
-| Alternative backends | `Memory`, `SQLite`, `PostgreSQL` or `Redis` (optional disposable-job fallback) | Usually locked to 1 DB or mandatory Redis |
-| Single Jobs **and** Batch Runs | Unified `Run → Job → Attempt` with `pause`, `cancel`, `rerun-failed`, `clone` | Single jobs only (batching often paid) |
-| First-Class Cron Schedules | Cron / Interval, manual **Run Now**, pause/resume, run history, CAS or Leader lock | Minimal cron enqueuer without ops control plane |
-| Priority Jump-Queue | `dedup_key` deduplication + **in-place priority bump** on re-enqueue | Duplicate drop only |
-| Reliability Primitives | Lease heartbeat + monotonic **Fencing Token**, crash rescue, DLQ replay, `Retry-After` | Varies |
-| Polyglot + Shared Ops UI | Native Rust, pure Go (zero CGO), Python, TypeScript + shared embeddable/federated WebUI + CLI | Single language |
+Choose **one** SDK. No JobLoom checkout is needed. The examples use SQLite only. TypeScript, Rust and Go have public packages. Python installs from a pinned GitHub commit, not PyPI. Run the commands in your own project.
 
-## Architecture Overview
-
-```text
-  Rust SDK (sqlx/tokio)   Go SDK (zero-CGO)   Python SDK   TypeScript SDK
-           \                     |                |             /
-            +--------------------+----------------+------------+
-                                 |
-                        spec/v1 Contract
-         (Schemas · State Machine · OpenAPI · Conformance Suite)
-                                 |
-       +-------------------------+-------------------------+
-       |                         |                         |
-   Backends                Control Plane              Companion CLI
- • Memory (in process)        • Embedded HTTP API        • jobloom ui
- • SQLite (1-file)       • Shared React WebUI       • jobloom schedule
- • PostgreSQL (dist.)    • Federated Multi-Node     • jobloom run / job
- • Redis (+ fallback)    • Webhook Notifications    • jobloom db upgrade
-```
-
-## Run one job
-
-Choose **one** row and open a terminal in that SDK's directory in this
-checkout. These commands are for macOS/Linux. They use the local SDK, not
-an assumed registry release. Use a checkout without an existing demo file;
-the commands create `reading.db` in the current working directory.
-
-| SDK directory | Prerequisite | Run with SQLite | Complete example |
-| --- | --- | --- | --- |
-| [ts/](ts/README.md) | Node.js 22.16+ and npm | `npm ci --ignore-scripts && npm run build && node examples/reading_sqlite.mjs` | [Node ESM](ts/examples/reading_sqlite.mjs) |
-| [python/](python/README.md) | Python 3.10+, venv and pip | `python3 -m venv .venv && .venv/bin/python -m pip install '.[sqlite]' && .venv/bin/python examples/reading_sqlite.py` | [Python](python/examples/reading_sqlite.py) |
-| [go/](go/README.md) | Go 1.24+, zero CGO | `go run ./examples/reading_sqlite` | [Go](go/examples/reading_sqlite/main.go) |
-| [rust/](rust/README.md) | Current stable Rust and a C toolchain for SQLite | `cargo run --locked --features sqlite --example reading_sqlite` | [Rust](rust/examples/reading_sqlite.rs) |
-
-The worker estimates the reading time for the 24-character article
-*海边散步* at five characters per second, rounded up. The program reads
-the stored job back by ID before printing **`completed | 海边散步 | 5 s`**.
-Edit the article to change the result. Acknowledging an attempt is not
-the same as completing a job.
-
-## Connect a publishing endpoint
-
-After the Node build above, run `node examples/publish_server.mjs` in
-`ts/`, open the loopback URL and submit an article. The host saves
-`article.json` and enqueues `search.index` in `articles.db`. Follow the
-status link: the job is pending. In another terminal in the same folder,
-run `node examples/index_worker.mjs`, then refresh the status and inspect
-`search-index.json`. Publish again without restarting the worker. Stop both processes with Ctrl+C. These are single-article
-demo files, not a production index or an atomic file-and-database transaction.
-
-## Browser console
-
-Run `go run ./webui/example` in `go/` or
-`cargo run --features webui,axum --example webui` in `rust/`. Each example
-prints a temporary loopback URL; press Enter to stop. No Node installation
-is required. To inspect a real job, run these commands from `go/`:
+**TypeScript**
 
 ```sh
-go run ./examples/publish &&
-JOBLOOM_DSN=sqlite:articles.db go run ./cmd/jobloom ui --addr 127.0.0.1:0
+npm install jobloom
 ```
 
-Open the printed console URL. In a second terminal in `go/`, run
-`go run ./examples/index_article` and refresh the Jobs view. The CLI is a
-read-only observer, not the worker. Stop it with Ctrl+C. See the
-[Go guide](docs/go.md) for connecting existing stores or federating services.
+**Rust**
+
+```sh
+cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+```
+
+**Go**
+
+```sh
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+```
+
+**Python** · GitHub
+
+```sh
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+```
+
+## Run one SQLite job
+
+After installing, save the linked example under the indicated name in a **new demo project**, then run the last column. Do not overwrite an existing application entry point.
+
+| SDK | Requirements | Copy the linked file to | Run |
+| --- | --- | --- | --- |
+| [TypeScript](ts/README.md) | Node.js 22.16+ | [`reading.mjs`](ts/examples/reading_sqlite.mjs) | `node reading.mjs` |
+| [Rust](rust/README.md) | Cargo project, stable Rust, C toolchain | [`src/main.rs`](rust/examples/reading_sqlite.rs) | `cargo run` |
+| [Go](go/README.md) | Go 1.24+, go.mod, no CGO | [`main.go`](go/examples/reading_sqlite/main.go) | `go run main.go` |
+| [Python](python/README.md) | Python 3.10+, active virtual environment, Git | [`reading.py`](python/examples/reading_sqlite.py) | `python reading.py` |
+
+Here is the complete Node.js example, `reading.mjs`. The sample has 24 characters. At five characters per second, that rounds up to five seconds.
+
+```js
+import { JobLoom } from 'jobloom/worker'
+import { SQLiteBackend } from 'jobloom/sqlite'
+
+const backend = await SQLiteBackend.open({ path: 'reading.db', autoMigrate: true })
+try {
+  const app = new JobLoom({ backend })
+  app.registerJob('article.reading_time', ({ payload }) => {
+    const characters = Array.from(payload.body).length
+    return { title: payload.title, seconds: Math.ceil(characters / 5) }
+  })
+
+  const { job } = await app.enqueue('article.reading_time', {
+    title: '海边散步',
+    body: '清晨的海风吹过松林，小路的尽头是一片蓝色的大海。',
+  })
+  await app.runOnce()
+
+  const saved = await app.backend.getJob(job.id)
+  if (saved.status !== 'completed') throw new Error('Job did not complete')
+  console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
+} finally {
+  await backend.close()
+}
+```
+
+All four examples should print **`completed | 海边散步 | 5 s`**. Each initializes `reading.db` in the current directory, enqueues an article, processes one job and reads the result back by ID. Admission alone does not mean success. Use an empty demo queue with no competing consumers.
+
+## Inspect the job in the console
+
+[Download the CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0) and put `jobloom` on PATH, or install it with Go:
+
+```sh
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0
+```
+
+In the folder containing `reading.db`, run the following on macOS/Linux. Open the printed loopback URL and look for `article.reading_time` under Jobs. The CLI is a read-only observer, not a worker. Stop it with Ctrl+C.
+
+```sh
+JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
+```
+
+## Embed the console
 
 To reuse an existing host sidebar, mount the same [WebUI](webui/README.md)
 at `/_jobloom/?layout=embed&theme=auto&lang=en`. The standalone and embedded
@@ -102,6 +103,25 @@ TanStack Router and Query, and i18next (English and Simplified Chinese).
 It consumes the same 18 Ops operations as the native SDK clients. Cobra
 and the embedded SPA belong to the Go tool, not to your application's
 handler registry. Neither a second business API nor a JS server is required.
+
+## Use case: index an article after publication
+
+This HTTP demo uses files from a **source checkout**, not files installed by npm. In [ts/](ts/), run:
+
+```sh
+npm ci --ignore-scripts && npm run build && node examples/publish_server.mjs
+```
+
+Open the printed URL, submit an article and follow the status link. It should show `pending`. From another terminal in the same `ts/` directory, run `node examples/index_worker.mjs`. Refresh the link to see the same ID marked `completed`, then open `search-index.json`. The worker handles subsequent posts automatically. Stop both processes with Ctrl+C.
+
+This demo overwrites `article.json` and `search-index.json`. File writes and queue admission are not atomic. Use transactional admission or an outbox in production. Delivery is at least once within the retry budget: make indexing idempotent by article ID and version.
+
+## Jobs, batches and schedules
+
+- Submit a single job or group related jobs into a Run. Pause, resume or cancel a batch, then rerun only failed items.
+- Schedule recurring work by cron or interval. Manual triggers do not move the automatic schedule.
+- Workers renew leases and fence stale attempts. Switching stores does not migrate existing jobs.
+- Use one embedded console or federate several services under separate access policies.
 
 ## Optional production controls
 

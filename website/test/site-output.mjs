@@ -34,6 +34,8 @@ export function page(path) {
   const snippets = tags.filter(t => t.name === 'pre').map(t => text(t.node).trimEnd())
   const commands = tags.filter(t => t.name === 'pre' && t.attrs['data-command'] !== undefined)
     .map(t => text(t.node).trimEnd())
+  const installs = Object.fromEntries(tags.filter(t => t.name === 'pre' && t.attrs['data-install'])
+    .map(t => [t.attrs['data-install'], text(t.node).trimEnd()]))
   const archives = tags.filter(t => t.name === 'a' && t.attrs.href?.endsWith('.zip')).map(t => t.attrs.href)
-  return { ids, snippets, commands, archives, tags }
+  return { ids, snippets, commands, installs, archives, tags }
 }

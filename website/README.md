@@ -17,6 +17,7 @@ pnpm run dev
 ## 开发者入口
 
 - 首页的「在浏览器运行第一个任务」按需加载同仓 TypeScript Worker，入队一篇文章，执行一次，再按 ID 查询状态和结果。每次使用独立 Memory，输入不发送给本站。需要支持 Web Crypto 的现代浏览器和 HTTPS 或 localhost。
+- 在已有项目安装时优先使用 npm、crates.io 或 Go 模块；Python 使用带子目录的 Git 固定版本。试跑 ZIP 是独立选项，不需要先安装公开包。
 - `/examples/typescript/sqlite/` 等页面展示独立单文件，语言和后端分别选择。切换后端更换源码，不会迁移数据。
 - `/guide/` 从真实任务切入：发布端和索引 Worker 分进程运行；Node.js 表单示例提供本机 HTTP 请求和状态链接；Go CLI 可只读观察队列。
 - `/files/jobloom-{typescript,python,go,rust}.zip` 在构建时从 SDK、迁移资源、示例和许可文件生成。每份有一个项目目录和 `START-HERE.md`，无需检出仓库或假定 SDK 已在包管理器发布。仅 TypeScript 的 Memory / SQLite 示例不需下载额外依赖；其他路线首次运行通常需要联网。

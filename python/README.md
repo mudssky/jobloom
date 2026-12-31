@@ -1,9 +1,23 @@
 # JobLoom for Python
 
-Python 3.10+ development checkout. The core has no mandatory dependencies:
+Python 3.10+. The core has no mandatory dependencies:
 it includes a volatile Memory store, async workers, batch Runs, schedules,
 and a framework-independent ASGI 3.0 Ops mount. Importing the package or
 constructing a mount does not open a listener or run a worker.
+
+## Install from GitHub
+
+JobLoom is not published on PyPI. In an active virtual environment with Git
+available, install the SDK and SQLite driver from a pinned source revision:
+
+```sh
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+```
+
+Save the [SQLite example](examples/reading_sqlite.py) as `reading.py` and run
+`python reading.py`. For Memory only, remove the `[sqlite]` extra.
+
+## Work from a checkout
 
 From the `python/` directory install locally with `python -m pip install .`.
 Install the `progress` extra for Rich terminal rendering, and `tzdata` on

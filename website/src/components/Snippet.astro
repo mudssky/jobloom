@@ -1,14 +1,15 @@
 ---
 import { Code } from 'astro/components'
-import type { Locale } from '../site'
+import type { Host, Locale } from '../site'
 import Copy from './Copy.astro'
 interface Props {
   locale: Locale
   text: string
   title?: string
+  installFor?: Host
   syntax?: 'go' | 'python' | 'typescript' | 'rust' | 'html'
 }
-const {locale, title, text, syntax} = Astro.props
+const {locale, title, text, syntax, installFor} = Astro.props
 ---
 <div class:list={['snippet', { source: syntax }]} data-snippet>
   <div class="snippet-head">
@@ -16,5 +17,5 @@ const {locale, title, text, syntax} = Astro.props
     <Copy locale={locale} />
   </div>
   {syntax ? <Code code={text} lang={syntax} theme="github-dark-default" wrap /> :
-    <pre data-command><code>{text}</code></pre>}
+    <pre data-command={installFor ? undefined : true} data-install={installFor}><code>{text}</code></pre>}
 </div>

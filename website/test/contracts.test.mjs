@@ -111,3 +111,27 @@ test('site downloads and Ops method, path and permission inventory match spec/v1
     assert.deepEqual(actual, expected)
   }
 })
+
+test('both READMEs and both locales give consumers the same install path, separate from ZIP commands', () => {
+  const readmes = ['../README.md', '../README.zh-CN.md'].map(read)
+  const nodeExample = read('../ts/examples/reading_sqlite.mjs').trimEnd()
+  for (const doc of [...readmes, read('../ts/README.md')]) assert.ok(doc.includes(nodeExample))
+  for (const host of hosts) {
+    const command = pages.get('').installs[host]
+    assert.ok(command)
+    const sdk = read('../' + (host === 'typescript' ? 'ts' : host) + '/README.md')
+    for (const doc of [...readmes, sdk]) assert.ok(doc.includes(command), host + ' install drift')
+    for (const prefix of ['', 'en/']) {
+      assert.equal(pages.get(prefix).installs[host], command)
+      assert.equal(pages.get(prefix + 'guide/' + host + '/').installs[host], command)
+      assert.equal(pages.get(prefix + 'examples/' + host + '/sqlite/').installs[host], command)
+      for (const store of stores) {
+        const path = 'examples/' + host + '/' + store + '/'
+        const install = pages.get(prefix + path).installs[host]
+        assert.ok(install)
+        assert.equal(install, pages.get(path).installs[host])
+        assert.ok(!pages.get(prefix + path).commands.includes(install))
+      }
+    }
+  }
+})

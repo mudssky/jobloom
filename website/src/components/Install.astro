@@ -1,0 +1,8 @@
+---
+import { install, installLabel } from '../install'
+import type { Host, Locale, Store } from '../site'
+import Snippet from './Snippet.astro'
+interface Props { host: Host; locale: Locale; store?: Store }
+const { host, locale, store } = Astro.props
+---
+<Snippet locale={locale} title={installLabel(host,locale)} text={install(host,store)} installFor={host}/>

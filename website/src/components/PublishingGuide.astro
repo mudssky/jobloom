@@ -3,6 +3,7 @@ import { example, guide, hosts, sdk, type Locale, type Host } from '../site'
 import { program, setup } from '../examples'
 import { projectText } from '../files'
 import Snippet from './Snippet.astro'
+import Install from './Install.astro'
 import StartDownload from './StartDownload.astro'
 
 interface Props { locale: Locale; host: Host }
@@ -73,9 +74,10 @@ const prerequisite = {
   <Snippet locale={locale} title={worker.file} text={projectText(worker.path).trimEnd()} syntax={language.syntax}/>
 </details>
 <h2>{zh?'3. 放回已有服务':'3. Wire it into your application'}</h2>
+<Install host={host} locale={locale}/>
 <p>{language.integration[locale]}</p>
 <details class="explain">
-  <summary>{zh?'怎样在自己的项目里引入 SDK？':'How do I install this SDK in my host?'}</summary>
+  <summary>{zh?'改用 ZIP 里的本地 SDK':'Use the local SDK from the ZIP instead'}</summary>
   <p>{zh?`把解压出的 jobloom-${host} 目录放到宿主项目根目录下，再到宿主根目录执行以下命令。这是本地路径依赖，不需要已发布版本。`:
     `Place the extracted jobloom-${host} folder inside the host project root. Run these commands from that root. This is a local path dependency, not a registry release.`} {prerequisite}</p>
   <Snippet locale={locale} title={zh?'宿主项目根目录':'Host project root'} text={dependency}/>

@@ -1,10 +1,24 @@
 # JobLoom for Go
 
 A pure-Go job queue, batch runner and scheduler with an optional `net/http`
-Ops API. Requires Go 1.24 or later. This guide uses the development checkout;
-it does not assume a published module version.
+Ops API. Requires Go 1.24 or later.
 
-## Run one job
+## Install in an application
+
+Inside a module with a `go.mod`, choose `go get github.com/mudssky/jobloom/go@v0.1.0`
+for Memory or install the SQLite backend and core together:
+
+```sh
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+```
+
+Save the [SQLite example](examples/reading_sqlite/main.go) as `main.go`
+in a new demo module, then run `go run main.go`. See the
+[Go API](https://pkg.go.dev/github.com/mudssky/jobloom/go).
+The [standalone CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0)
+is optional: `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0`.
+
+## Run from a checkout
 
 From this module directory (the folder containing `go.mod`) choose one
 command. Neither requires a new module, a running server or a C compiler:
@@ -22,10 +36,6 @@ and then `go run ./examples/index_article` from the same directory. The
 [publisher](examples/publish/main.go) exits first; the
 [worker](examples/index_article/main.go) uses the same `articles.db`,
 prints the matching ID and writes `search-index.json`.
-
-For a separate Go host, import `github.com/mudssky/jobloom/go` and the
-selected driver in your application, add a local `replace` to this module's
-directory in your host's `go.mod` and run `go mod tidy`.
 
 ## Beyond Memory
 

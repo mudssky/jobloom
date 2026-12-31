@@ -1,9 +1,11 @@
 ---
 import { example, expected, guide, hosts, sdk, stores, storeNames, type Host, type Locale, type Store } from '../site'
+import { entry } from '../install'
 import { quickstart } from '../examples'
 import { projectText } from '../files'
 import Shell from './Shell.astro'
 import Snippet from './Snippet.astro'
+import Install from './Install.astro'
 import StartDownload from './StartDownload.astro'
 import '../styles/guide.css'
 
@@ -43,25 +45,30 @@ const driver = {
         {stores.map(id=><a aria-current={id===store?'page':undefined} href={example(locale,host,id)}>{storeNames[id]}</a>)}
       </nav>
       <p>{connection}</p>
-      <p>{language.requires[locale]} · {driver}{zh?'。示例包已包含 JobLoom SDK。':'. The ZIP includes the JobLoom SDK.'}
-        {host==='typescript' && !variable && (zh?' 解压后直接用 Node 运行，无需安装依赖。':' Run it directly in Node, with no install step.')}
-        {host==='rust' && store==='sqlite' && (zh?' 编译 SQLite 需要 C 工具链。':' Building SQLite requires a C toolchain.')}
+      <p>{language.requires[locale]} · {driver}
+        {host==='rust' && store==='sqlite' && (zh?'。编译 SQLite 需要 C 工具链。':'. Building SQLite requires a C toolchain.')}
       </p>
-      <StartDownload locale={locale} host={host}/>
+      <Install host={host} locale={locale} store={store}/>
+      <p>{zh?'在新项目里把':'In a new project, save the '}<a href="#source">{zh?'下方完整代码':'complete example'}</a>{zh?'保存为 ':' as '}<code>{entry[host].file}</code>{zh?'，然后执行 ':' and run '}<code>{entry[host].command}</code>{zh?'。':'.'}</p>
       {variable && <details class="explain">
         <summary>{zh?'如何在终端设置连接？':'How do I supply the connection?'}</summary>
         <p>{zh?'使用 Bash，在下面的提示出现后粘贴测试库的连接 URL，按回车。输入不会回显。不要把连接串粘到网页或源码里。':
           'In Bash, paste your test connection URL at the prompt, then press Enter. The value is not echoed. Keep it out of this page and source files.'}</p>
         <Snippet locale={locale} title="Bash" text={`read -rsp "${variable}: " ${variable} && export ${variable}; echo`}/>
       </details>}
-      <Snippet locale={locale} title={zh?'解压后执行 · macOS / Linux':'After extracting · macOS / Linux'} text={sample.command}/>
+      <details class="explain">
+        <summary>{zh?'没有现成项目？下载 ZIP 直接试跑':'No project yet? Run the ZIP instead'}</summary>
+        <p>{zh?'示例包已包含 SDK，不需要先执行上面的安装命令。':'The ZIP includes the SDK. Skip the install command above.'}</p>
+        <StartDownload locale={locale} host={host}/>
+        <Snippet locale={locale} title={zh?'解压后执行 · macOS / Linux':'After extracting · macOS / Linux'} text={sample.command}/>
+      </details>
       <p>{zh?'预期输出：':'Expected: '}<code>{expected}</code></p>
       <p>{zh?'这篇文章的正文共 24 个字符，按每秒读 5 个字符向上取整，得到 5 秒。改动正文再执行一次，结果会随之变化。':
         'The sample text has 24 characters. At five characters per second, that rounds up to 5 seconds. Edit the text and run it again to see the result change.'}</p>
-      <h2>{zh?'一个文件就够了':'One complete file'}</h2>
+      <h2 id="source">{zh?'一个文件就够了':'One complete file'}</h2>
       <p>{zh?'处理器接收文章，返回标题和秒数。入队只表示受理；执行一次后，程序按任务 ID 读回状态，确认 completed 才打印结果。':
         'The handler returns the title and reading time. Enqueue only confirms admission. After one pass the program looks up this job by ID and prints the result only if it completed.'}</p>
-      <Snippet locale={locale} title={sample.file} text={projectText(sample.path).trimEnd()} syntax={language.syntax}/>
+      <Snippet locale={locale} title={entry[host].file} text={projectText(sample.path).trimEnd()} syntax={language.syntax}/>
       <p>{zh?'这个示例假设没有其他消费者或积压任务。一次领取不保证拿到刚提交的任务。在业务系统中，通常由另一个进程持续消费。':
         'Use an empty demo queue without competing consumers. A single claim need not pick the newest job. Applications usually run a separate worker.'}</p>
       <div class="guide-next">
