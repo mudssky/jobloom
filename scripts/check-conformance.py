@@ -1,0 +1,189 @@
+"""Check JobLoom v1 vectors and optional per-target SDK execution reports."""
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+SCENARIOS = Path(__file__).resolve().parents[1] / "spec/v1/conformance/scenarios.yaml"
+CASES = {f"C{n:02}" for n in range(1, 31)}
+BACKENDS = {"memory", "sqlite", "postgres", "redis"}
+SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop"}
+SDKS = {"rust", "go", "python", "ts"}
+# Validate the common step envelope, not an SDK-specific call signature.
+OPS = {
+    "acquire_leader", "begin", "cancel_run", "claim", "claim_manual", "claim_schedule", "clone_run",
+    "commit", "complete", "disconnect", "drain_local", "enqueue", "enqueue_in_tx", "fail", "finish_schedule",
+    "heartbeat", "http", "inspect", "next_cron", "pause_run", "reconnect", "release_leader", "renew_leader",
+    "rerun_failed", "rescue_expired_leases", "rescue_schedules", "resume_run", "retry", "retry_dead_job",
+    "rollback", "run_once", "seed_token", "shutdown", "start", "submit_run", "tick",
+}
+
+
+# Object references and inputs that a driver must never silently invent.
+REQUIRED = {
+    "acquire_leader": {"lock", "ttl_ms"},
+    "begin": {"mode"},
+    "claim_manual": {"schedule"},
+    "claim_schedule": {"schedule", "revision", "scheduled_for_ms", "next_run_at_ms"},
+    "finish_schedule": {"execution", "status"},
+    "http": {"method", "path"},
+    "next_cron": {"cron_expr", "timezone", "after", "expect"},
+    "retry": {"attempt", "retry_at_ms"},
+    "retry_dead_job": {"job"},
+    "seed_token": {"job", "fencing_token"},
+    "submit_run": {"items"},
+    **{op: {"attempt"} for op in ("complete", "fail", "heartbeat")},
+    **{op: {"guard"} for op in ("renew_leader", "release_leader")},
+    **{op: {"run"} for op in ("pause_run", "resume_run", "cancel_run", "rerun_failed", "clone_run")},
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def strings(values, label):
+    require(isinstance(values, list) and values and
+            all(isinstance(x, str) and x.strip() for x in values),
+            f"{label}: expected a nonempty string list")
+    unique = set(values)
+    require(len(values) == len(unique), f"{label}: duplicate entries")
+    return unique
+
+
+def check_steps(case, code, actors):
+    steps = case["steps"]
+    require(isinstance(steps, list) and steps, f"{code}: no steps")
+    clock = -1
+    races = {}
+    aliases = set()
+    for i, step in enumerate(steps):
+        label = f"{code}.steps[{i}]"
+        require(isinstance(step, dict), f"{label}: expected an object")
+        actor, op, at = step.get("actor"), step.get("op"), step.get("at_ms")
+        require(actor in actors, f"{label}: invalid actor {actor!r}")
+        require(op in OPS, f"{label}: invalid op {op!r}")
+        missing = REQUIRED.get(op, set()) - step.keys()
+        require(not missing, f"{label}: missing inputs {sorted(missing)}")
+        require(type(at) is int and at >= max(0, clock), f"{label}: invalid clock offset")
+        clock = at
+        if "expect" in step:
+            require(isinstance(step["expect"], dict) and step["expect"], f"{label}: empty expect")
+        if "race" in step:
+            key = step["race"]
+            require(isinstance(key, str) and key, f"{label}: empty barrier name")
+            races.setdefault(key, []).append((i, at, actor))
+        for name in ("attempt", "execution", "guard"):
+            if name in step:
+                require(step[name] in aliases, f"{label}: unknown {name} alias")
+        if "as" in step:
+            key = step["as"]
+            require(isinstance(key, str) and key and key not in aliases,
+                    f"{label}: invalid or repeated binding {key!r}")
+            aliases.add(key)
+    for name, group in races.items():
+        indices, offsets, participants = zip(*group, strict=True)
+        require(len(group) >= 2 and len(set(participants)) == len(group) and
+                len(set(offsets)) == 1 and indices[-1] - indices[0] + 1 == len(group),
+                f"{code}: {name} needs contiguous simultaneous steps by distinct actors")
+
+
+def check_vectors(doc):
+    require(doc["spec_version"] == "v1", "wrong spec_version")
+    require(strings(doc["defaults"]["backends"], "defaults.backends") == BACKENDS,
+            "incomplete backend inventory")
+    coverage = doc["coverage"]
+    require(set(coverage) == SUITES, "unexpected/missing suite in coverage")
+    required = {}
+    for suite, gate in coverage.items():
+        backends = strings(gate["backends"], f"{suite}.backends")
+        require(backends <= BACKENDS, f"{suite}: unknown backend")
+        for code in strings(gate["cases"], f"{suite}.cases"):
+            require(code not in required, f"{code}: assigned to multiple suites")
+            required[code] = (suite, backends)
+    require(required.keys() == CASES, "coverage must contain C01–C30 exactly once")
+
+    ids = {}
+    for case in doc["scenarios"]:
+        name = case["id"]
+        require(re.fullmatch(r"C[0-9]{2}_[a-z0-9_]+", name), f"invalid id: {name}")
+        code = name[:3]
+        require(code in CASES and code not in ids, f"unknown/duplicate case {code}")
+        ids[code] = name
+        for key in ("category", "summary", "suite", "clock"):
+            require(isinstance(case.get(key), str) and case[key].strip(), f"{code}: missing {key}")
+        datetime.strptime(case["clock"], "%Y-%m-%dT%H:%M:%S.%fZ")
+        require(re.search(r"\.[0-9]{3}Z$", case["clock"]), f"{code}: expected UTC milliseconds")
+        targets = strings(case["applies_to"], f"{code}.applies_to")
+        require((case["suite"], targets) == required[code], f"{code}: scope differs from coverage")
+        require(isinstance(case["initial_state"], dict), f"{code}: invalid initial_state")
+        require(isinstance(case["expected"], dict) and case["expected"], f"{code}: empty expected")
+        if case["suite"] in ("fallback", "leader", "sqlite"):
+            require(case.get("fault_injection"), f"{code}: missing fault injection")
+        check_steps(case, code, strings(case["actors"], f"{code}.actors"))
+    require(ids.keys() == CASES, f"missing vectors: {sorted(CASES - ids.keys())}")
+    return ids
+
+
+def check_evidence(report, ids, coverage):
+    require(report["spec_version"] == "v1", "wrong report spec_version")
+    sdk, backend, suite = report["sdk"], report["backend"], report["suite"]
+    require(sdk in SDKS and suite in coverage and backend in coverage[suite]["backends"],
+            f"unsupported target {sdk}/{backend}/{suite}")
+    target = f"{sdk}/{backend}/{suite}"
+    if suite == "interop":
+        peer = report.get("peer_sdk")
+        require(peer in SDKS and peer != sdk, f"{target}: need a distinct peer_sdk")
+        target = f"{sdk}->{peer}/{backend}/{suite}"
+
+    required = set(coverage[suite]["cases"])
+    seen = set()
+    require(isinstance(report["results"], list), f"{target}: results must be a list")
+    for result in report["results"]:
+        code = result["id"]
+        require(code in required and code in ids and code not in seen,
+                f"{target}: duplicate, unknown or inapplicable case {code}")
+        require(isinstance(result.get("test"), str) and result["test"].strip(),
+                f"{target}/{code}: expected concrete test name")
+        require(result.get("status") == "passed",
+                f"{target}/{code}: execution did not pass ({result.get('status')!r})")
+        seen.add(code)
+    require(required == seen, f"{target}: missing executions: {sorted(required - seen)}")
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenarios", type=Path, default=SCENARIOS)
+    parser.add_argument("--list", action="store_true", help="print machine-readable gates and IDs")
+    parser.add_argument("--evidence", type=Path, action="append", default=[],
+                        help="validate a normalized SDK report (JSON); repeat for multiple targets")
+    args = parser.parse_args()
+    try:
+        doc = yaml.safe_load(args.scenarios.read_text(encoding="utf-8"))
+        ids = check_vectors(doc)
+        checked = []
+        for path in args.evidence:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            checked.append(check_evidence(report, ids, doc["coverage"]))
+        if args.list:
+            print(json.dumps({"spec_version": "v1", "ids": ids, "coverage": doc["coverage"],
+                              "evidence": checked}, indent=2))
+        else:
+            print(f"Validated {len(ids)} vectors; no SDK tests executed by this checker.")
+            for target in checked:
+                print(f"Evidence complete: {target}")
+    except (KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
+        print(f"conformance: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
