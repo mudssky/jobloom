@@ -1,0 +1,234 @@
+//! Input parsing for both Tower and Axum. Interpret paths and cursors once.
+use std::collections::{HashMap, HashSet};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use http::{Method, Uri};
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, de::DeserializeOwned};
+
+use super::Permission;
+use crate::backend::invalid;
+use crate::{Cursor, JobFilter, JobLoomError, Page, Result, RunFilter};
+
+pub(super) enum Route<'a> {
+    Health,
+    Stats,
+    Schedules,
+    History(&'a str),
+    Jobs,
+    Attempts(&'a str),
+    Runs,
+    RunNow(&'a str),
+    PauseSchedule(&'a str),
+    ResumeSchedule(&'a str),
+    PauseRun(&'a str),
+    ResumeRun(&'a str),
+    CancelRun(&'a str),
+    RerunFailed(&'a str),
+    CloneRun(&'a str),
+    RetryJob(&'a str),
+    RetryBatch,
+    CancelJob(&'a str),
+}
+
+impl<'a> Route<'a> {
+    pub(super) fn parse(method: &Method, uri: &'a Uri) -> Result<Self> {
+        let Some(path) = uri.path().strip_prefix("/api/v1/") else {
+            return Err(JobLoomError::NotFound("route".into()));
+        };
+        let mut parts = path.split('/');
+        let (resource, id, action) = (parts.next().unwrap_or(""), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return Err(JobLoomError::NotFound("route".into()));
+        }
+        Ok(match (method, resource, id, action) {
+            (&Method::GET, "health", None, None) => Self::Health,
+            (&Method::GET, "queues", Some("stats"), None) => Self::Stats,
+            (&Method::GET, "schedules", None, None) => Self::Schedules,
+            (&Method::GET, "schedules", Some(id), Some("runs")) => Self::History(id),
+            (&Method::GET, "jobs", None, None) => Self::Jobs,
+            (&Method::GET, "jobs", Some(id), Some("attempts")) => Self::Attempts(id),
+            (&Method::GET, "runs", None, None) => Self::Runs,
+            (&Method::POST, "schedules", Some(id), Some("run")) => Self::RunNow(id),
+            (&Method::POST, "schedules", Some(id), Some("pause")) => Self::PauseSchedule(id),
+            (&Method::POST, "schedules", Some(id), Some("resume")) => Self::ResumeSchedule(id),
+            (&Method::POST, "runs", Some(id), Some("pause")) => Self::PauseRun(id),
+            (&Method::POST, "runs", Some(id), Some("resume")) => Self::ResumeRun(id),
+            (&Method::POST, "runs", Some(id), Some("cancel")) => Self::CancelRun(id),
+            (&Method::POST, "runs", Some(id), Some("rerun-failed")) => Self::RerunFailed(id),
+            (&Method::POST, "runs", Some(id), Some("clone")) => Self::CloneRun(id),
+            (&Method::POST, "jobs", Some(id), Some("retry")) => Self::RetryJob(id),
+            (&Method::POST, "jobs", Some("retry-batch"), None) => Self::RetryBatch,
+            (&Method::POST, "jobs", Some(id), Some("cancel")) => Self::CancelJob(id),
+            _ => return Err(JobLoomError::NotFound("route".into())),
+        })
+    }
+
+    pub(super) fn permission(&self) -> Permission {
+        match self {
+            Self::Health
+            | Self::Stats
+            | Self::Schedules
+            | Self::History(_)
+            | Self::Jobs
+            | Self::Attempts(_)
+            | Self::Runs => Permission::Read,
+            Self::RerunFailed(_) | Self::CloneRun(_) | Self::RetryJob(_) | Self::RetryBatch => {
+                Permission::Replay
+            }
+            Self::RunNow(_)
+            | Self::PauseSchedule(_)
+            | Self::ResumeSchedule(_)
+            | Self::PauseRun(_)
+            | Self::ResumeRun(_)
+            | Self::CancelRun(_)
+            | Self::CancelJob(_) => Permission::Control,
+        }
+    }
+}
+
+fn valid_value(v: &str) -> bool {
+    !v.trim().is_empty() && !v.chars().any(char::is_control)
+}
+
+fn valid_id(id: &str) -> bool {
+    valid_value(id) && !matches!(id, "." | "..") && !id.contains(['/', '\\'])
+}
+
+fn validate_escapes(raw: &str) -> Result<()> {
+    // Both decoding crates leave malformed percent escapes as literal bytes.
+    // Reject them rather than silently mutating the selected resource/filter.
+    let bytes = raw.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'%'
+            && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+        {
+            return Err(invalid("invalid percent escape"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_id(raw: &str) -> Result<String> {
+    validate_escapes(raw)?;
+    let id = percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| invalid("invalid UTF-8"))?;
+    if !valid_id(&id) {
+        return Err(invalid("invalid id"));
+    }
+    Ok(id.into_owned())
+}
+
+fn cursor(raw: &str) -> Result<Cursor> {
+    let malformed = || invalid("invalid cursor");
+    if raw.len() > 1024 {
+        return Err(malformed());
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(raw).map_err(|_| malformed())?;
+    let text = std::str::from_utf8(&decoded).map_err(|_| malformed())?;
+    let (ms, id) = text.split_once(':').ok_or_else(malformed)?;
+    let before_ms = ms.parse::<i64>().map_err(|_| malformed())?;
+    if !(0..=99_999_999_999_999).contains(&before_ms)
+        || before_ms.to_string() != ms
+        || !valid_id(id)
+    {
+        return Err(malformed());
+    }
+    Ok(Cursor {
+        before_ms,
+        before_id: id.to_owned(),
+    })
+}
+
+fn query(uri: &Uri, allowed: &[&str]) -> Result<(Page, HashMap<String, String>)> {
+    let raw = uri.query().unwrap_or_default();
+    validate_escapes(raw)?;
+    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
+        return Err(invalid("invalid query"));
+    }
+    let mut fields = HashMap::new();
+    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
+        if !(matches!(name.as_ref(), "cursor" | "limit") || allowed.contains(&name.as_ref()))
+            || !valid_value(&value)
+            || fields
+                .insert(name.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(invalid("invalid or duplicate query field"));
+        }
+    }
+    let limit = match fields.remove("limit") {
+        None => 50,
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=200).contains(n) && n.to_string() == raw)
+            .ok_or_else(|| invalid("invalid limit"))?,
+    };
+    let before = fields.get("cursor").map(|v| cursor(v)).transpose()?;
+    // The extra matching row is never projected. It decides whether to emit
+    // a next_cursor even when the final page happens to be exactly full.
+    Ok((
+        Page {
+            limit: limit + 1,
+            before,
+        },
+        fields,
+    ))
+}
+
+fn status<T: DeserializeOwned>(fields: &mut HashMap<String, String>) -> Result<Option<T>> {
+    fields
+        .remove("status")
+        .map(|value| serde_json::from_value(value.into()).map_err(|_| invalid("unknown status")))
+        .transpose()
+}
+
+pub(super) fn jobs(uri: &Uri) -> Result<JobFilter> {
+    let (page, mut fields) = query(uri, &["status", "queue", "job_type", "run_id"])?;
+    Ok(JobFilter {
+        page,
+        status: status(&mut fields)?,
+        queue: fields.remove("queue"),
+        job_type: fields.remove("job_type"),
+        run_id: fields.remove("run_id"),
+    })
+}
+
+pub(super) fn runs(uri: &Uri) -> Result<RunFilter> {
+    let (page, mut fields) = query(uri, &["status"])?;
+    Ok(RunFilter {
+        page,
+        status: status(&mut fields)?,
+    })
+}
+
+pub(super) fn history(uri: &Uri) -> Result<Page> {
+    query(uri, &[]).map(|(page, _)| page)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    job_ids: Vec<String>,
+}
+
+pub(super) fn batch_ids(body: &[u8]) -> Result<Vec<String>> {
+    // Serde can otherwise accept a struct as a positional JSON sequence.
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(invalid("expected a JSON object"));
+    }
+    let Selection { job_ids } = serde_json::from_slice(body)?;
+    if !(1..=100).contains(&job_ids.len()) {
+        return Err(invalid("invalid selection size"));
+    }
+    let mut seen = HashSet::new();
+    for id in &job_ids {
+        if !valid_id(id) || id.len() > 255 || !seen.insert(id) {
+            return Err(invalid("invalid selection"));
+        }
+    }
+    Ok(job_ids)
+}

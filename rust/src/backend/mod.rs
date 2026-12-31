@@ -1,204 +1,217 @@
+//! Object-safe storage capabilities. Splitting traits must never split the
+//! atomic Job + Attempt + Run transition owned by the underlying store.
+pub mod config;
+#[cfg(test)]
+mod fencing_tests;
 pub mod memory;
-pub mod stubs;
+mod names;
+#[cfg(feature = "redis")]
+pub mod redis;
+mod requests;
+mod retention;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Result;
 use crate::types::{
-    Attempt, BackendMode, Job, JobStatus, Priority, QueueStats, Run, ScheduleDef, ScheduleRun,
-    ScheduleRunStatus, ScheduleState, TriggerSource,
+    Attempt, BackendMode, Job, QueueStats, Run, ScheduleDef, ScheduleRun, ScheduleRunStatus,
+    ScheduleState,
 };
+pub use names::DatabaseNames;
+pub use requests::*;
+pub use retention::{CleanupReport, RetentionPolicy, RetentionStore};
 
-#[derive(Debug, Clone)]
-pub struct EnqueueRequest {
-    pub queue: String,
-    pub job_type: String,
-    pub payload_json: Value,
-    pub run_id: Option<String>,
-    pub item_key: Option<String>,
-    pub dedup_key: Option<String>,
-    pub priority: Priority,
-    pub max_attempts: u32,
-    pub run_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnqueueOutcome {
-    pub job: Job,
-    pub deduplicated: bool,
-    pub priority_bumped: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubmitRunItem {
-    pub item_key: Option<String>,
-    pub dedup_key: Option<String>,
-    pub payload_json: Value,
-    pub priority: Option<Priority>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubmitRunRequest {
-    pub task_type: String,
-    pub queue: String,
-    pub run_concurrency: usize,
-    pub max_attempts: u32,
-    pub items: Vec<SubmitRunItem>,
-    pub metadata_json: Option<Value>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClaimRequest {
-    pub queue: String,
-    pub worker_id: String,
-    pub limit: usize,
-    pub lease_duration_ms: i64,
-    pub now: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClaimedJob {
-    pub job: Job,
-    pub attempt: Attempt,
-}
-
-#[derive(Debug, Clone)]
-pub struct JobFilter {
-    pub queue: Option<String>,
-    pub status: Option<JobStatus>,
-    pub run_id: Option<String>,
-    pub limit: usize,
-}
-
-impl Default for JobFilter {
-    fn default() -> Self {
-        Self {
-            queue: None,
-            status: None,
-            run_id: None,
-            limit: 50,
-        }
-    }
-}
-
-/// Unified pluggable persistence & dispatch backend (`Memory`, `SQLite`, `PostgreSQL`, `Redis`).
+/// Read-only queries never require a handler registry or write permission.
+/// Pages are newest first, with a bytewise descending ID tiebreaker.
 #[async_trait]
-pub trait Backend: Send + Sync {
-    fn mode(&self) -> BackendMode;
+pub trait OpsReader: Send + Sync {
+    /// Fetch a complete domain record. Never expose it as an Ops DTO.
+    async fn get_job(&self, job_id: &str) -> Result<Job>;
+    /// Apply all Job filters before the cursor and limit.
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>>;
+    /// Return the retained attempts, or not_found for an unknown parent.
+    async fn list_attempts(&self, job_id: &str, page: Page) -> Result<Vec<Attempt>>;
+    /// Count retained Job states per queue, in ascending queue order.
+    async fn queue_stats(&self) -> Result<Vec<QueueStats>>;
+    /// Look up a Run with its current counters.
+    async fn get_run(&self, run_id: &str) -> Result<Run>;
+    /// Read Runs by lifecycle state, newest first.
+    async fn list_runs(&self, filter: RunFilter) -> Result<Vec<Run>>;
+    /// Read a definition and its mutable execution cursor.
+    async fn get_schedule(&self, schedule_id: &str) -> Result<ScheduleState>;
+    /// List the registered inventory in ascending schedule ID order.
+    async fn list_schedules(&self) -> Result<Vec<ScheduleState>>;
+    /// Read a schedule’s retained execution history.
+    async fn list_schedule_runs(&self, schedule_id: &str, page: Page) -> Result<Vec<ScheduleRun>>;
+}
 
-    fn degraded_reason(&self) -> Option<String> {
-        None
-    }
-
-    // --- Jobs & Queue ---
+/// Atomic Job operations. Every worker write checks ownership and expiry
+/// against the authoritative clock *inside* the transition.
+#[async_trait]
+pub trait QueueStore: Send + Sync {
+    /// Admit, deduplicate or raise priority without disturbing active ownership.
     async fn enqueue(&self, req: EnqueueRequest) -> Result<EnqueueOutcome>;
+    /// Strict all-or-nothing insert. No receipt reuse or priority bumps.
+    async fn enqueue_batch(&self, items: Vec<EnqueueRequest>) -> Result<Vec<Job>>;
+    /// Reserve eligible jobs, Run slots and fresh Attempts atomically.
     async fn claim(&self, req: ClaimRequest) -> Result<Vec<ClaimedJob>>;
+    /// Extend a live lease and optionally update the observable phase.
     async fn heartbeat(
         &self,
-        job_id: &str,
-        attempt_id: &str,
-        fencing_token: i64,
+        lease: &JobLease,
         lease_duration_ms: i64,
         phase: Option<String>,
-        now: DateTime<Utc>,
     ) -> Result<()>;
-    async fn complete(
-        &self,
-        job_id: &str,
-        attempt_id: &str,
-        fencing_token: i64,
-        result_json: Option<Value>,
-        now: DateTime<Utc>,
-    ) -> Result<Job>;
+    /// Commit the result to the matching live Attempt and its Job.
+    async fn complete(&self, lease: &JobLease, result_json: Option<Value>) -> Result<Job>;
+    /// A missing retry_at indicates a permanent error, not a zero delay.
     async fn fail_or_retry(
         &self,
-        job_id: &str,
-        attempt_id: &str,
-        fencing_token: i64,
+        lease: &JobLease,
         error_code: Option<String>,
         error_message: String,
         retry_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
     ) -> Result<Job>;
-    async fn rescue_expired_leases(&self, now: DateTime<Utc>) -> Result<Vec<String>>;
-    async fn retry_dead_job(&self, job_id: &str, now: DateTime<Utc>) -> Result<Job>;
-    async fn cancel_job(&self, job_id: &str, now: DateTime<Utc>) -> Result<Job>;
-    async fn get_job(&self, job_id: &str) -> Result<Job>;
-    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>>;
-    async fn list_attempts(&self, job_id: &str) -> Result<Vec<Attempt>>;
-    async fn queue_stats(&self) -> Result<Vec<QueueStats>>;
+    /// Mark expired Attempts lost, returning affected Job IDs.
+    async fn rescue_expired_leases(&self) -> Result<Vec<String>>;
+    /// Reopen a dead Job without resetting its lifetime token.
+    async fn retry_dead_job(&self, job_id: &str) -> Result<Job>;
+    /// Invalidate the current owner and cancel a nonterminal Job.
+    async fn cancel_job(&self, job_id: &str) -> Result<Job>;
+}
 
-    // --- Batch Runs ---
-    async fn submit_run(&self, req: SubmitRunRequest, now: DateTime<Utc>) -> Result<Run>;
-    async fn get_run(&self, run_id: &str) -> Result<Run>;
-    async fn list_runs(&self, limit: usize) -> Result<Vec<Run>>;
-    async fn pause_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<Run>;
-    async fn resume_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<Run>;
-    async fn cancel_run(&self, run_id: &str, now: DateTime<Utc>) -> Result<Run>;
-    async fn rerun_failed(
-        &self,
-        source_run_id: &str,
-        reason: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<Run>;
-    async fn clone_run(
-        &self,
-        source_run_id: &str,
-        reason: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<Run>;
+/// Batch membership and lifecycle commands.
+#[async_trait]
+pub trait RunStore: Send + Sync {
+    /// Admit an entire Run or fail without publishing any members.
+    async fn submit_run(&self, req: SubmitRunRequest) -> Result<Run>;
+    /// Block new claims, allowing current attempts to finish.
+    async fn pause_run(&self, run_id: &str) -> Result<Run>;
+    /// Allow new claims on a paused Run.
+    async fn resume_run(&self, run_id: &str) -> Result<Run>;
+    /// Cancel a nonterminal Run and invalidate every live owner.
+    async fn cancel_run(&self, run_id: &str) -> Result<Run>;
+    /// Create a child from the dead members of the source Run.
+    async fn rerun_failed(&self, source_run_id: &str, reason: Option<String>) -> Result<Run>;
+    /// Copy all original inputs into an independent child Run.
+    async fn clone_run(&self, source_run_id: &str, reason: Option<String>) -> Result<Run>;
+}
 
-    // --- Schedules ---
+/// Schedule definitions, occurrence CAS and leased executions.
+#[async_trait]
+pub trait ScheduleStore: Send + Sync {
+    /// Keep the cursor unchanged unless the definition changes.
     async fn upsert_schedule(
         &self,
         def: ScheduleDef,
         initial_next_run_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
     ) -> Result<ScheduleState>;
-    async fn list_schedules(&self) -> Result<Vec<ScheduleState>>;
-    async fn pause_schedule(&self, schedule_id: &str, now: DateTime<Utc>) -> Result<ScheduleState>;
-    async fn resume_schedule(&self, schedule_id: &str, now: DateTime<Utc>) -> Result<ScheduleState>;
-    async fn claim_schedule_run(
+    /// Suppress automatic dispatch without cancelling an active execution.
+    async fn pause_schedule(&self, schedule_id: &str) -> Result<ScheduleState>;
+    /// Re-enable evaluation of the next scheduled occurrence.
+    async fn resume_schedule(&self, schedule_id: &str) -> Result<ScheduleState>;
+    /// Reserve an execution and atomically advance the automatic cursor.
+    async fn claim_schedule_run(&self, req: ScheduleClaim) -> Result<ScheduleRun>;
+    /// Extend only the matching, still-live execution.
+    async fn heartbeat_schedule_run(
         &self,
-        schedule_id: &str,
-        trigger: TriggerSource,
-        instance_id: &str,
-        next_run_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Result<ScheduleRun>;
+        lease: &ScheduleLease,
+        lease_duration_ms: i64,
+    ) -> Result<()>;
+    /// Apply an execution’s terminal result and statistics exactly once.
     async fn finish_schedule_run(
         &self,
-        schedule_id: &str,
-        schedule_run_id: &str,
+        lease: &ScheduleLease,
         status: ScheduleRunStatus,
         summary: Option<String>,
         error_message: Option<String>,
-        now: DateTime<Utc>,
     ) -> Result<ScheduleRun>;
-    async fn list_schedule_runs(
-        &self,
-        schedule_id: &str,
-        limit: usize,
-    ) -> Result<Vec<ScheduleRun>>;
+    /// Fail expired executions and release their own reentry guards.
+    async fn rescue_schedule_leases(&self) -> Result<Vec<String>>;
+}
 
-    // --- Optional Cache ---
-    async fn cache_get(&self, key: &str, now: DateTime<Utc>) -> Result<Option<Value>>;
+/// Optional, explicit-key result cache. An expired entry behaves as absent.
+#[async_trait]
+pub trait CacheStore: Send + Sync {
+    /// Look up a retained value by explicit cache identity.
+    async fn cache_get(&self, key: &str) -> Result<Option<Value>>;
+    /// Store until expiry, or indefinitely when expiry is absent.
     async fn cache_set(
         &self,
         key: &str,
         value: Value,
         expires_at: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
     ) -> Result<()>;
 }
 
-/// Optional distributed leader lock interface for `ScheduleMode::Leader` tasks.
+/// Optional leader authority. A failed renewal invalidates dispatch
+/// permission immediately, not just on the next scheduler tick.
 #[async_trait]
 pub trait LeaderLock: Send + Sync {
-    async fn try_acquire(&self, lock_name: &str, holder_id: &str, ttl_ms: i64) -> Result<bool>;
-    async fn renew(&self, lock_name: &str, holder_id: &str, ttl_ms: i64) -> Result<bool>;
-    async fn release(&self, lock_name: &str, holder_id: &str) -> Result<()>;
+    /// None indicates contention; transport errors must not masquerade as contention.
+    async fn try_acquire(
+        &self,
+        lock_name: &str,
+        holder_id: &str,
+        ttl_ms: i64,
+    ) -> Result<Option<LeaderGuard>>;
+    /// Return the renewed guard, or None when no longer the owner.
+    async fn renew(&self, guard: &LeaderGuard, ttl_ms: i64) -> Result<Option<LeaderGuard>>;
+    /// Release only the matching term; false if already lost.
+    async fn release(&self, guard: &LeaderGuard) -> Result<bool>;
+}
+
+/// Pluggable storage facade for the worker and control plane.
+#[async_trait]
+pub trait Backend: QueueStore + RunStore + ScheduleStore + OpsReader {
+    /// Current local operating mode, including fallback/drain.
+    fn mode(&self) -> BackendMode;
+
+    /// Whether the original schedule authority may be contacted. Health can
+    /// remain degraded after Redis recovers while local jobs are draining.
+    /// This is only a routing hint; CAS and leadership are checked in storage.
+    fn schedule_available(&self) -> bool {
+        self.mode() != BackendMode::RedisMemoryFallback
+    }
+
+    /// Authoritative time for planning. Implementations must sample it
+    /// again after obtaining their write lock, never trust a client timestamp.
+    async fn now(&self) -> Result<DateTime<Utc>>;
+
+    /// Compute a retry deadline against the authority that issued this claim.
+    async fn job_now(&self, _lease: &JobLease) -> Result<DateTime<Utc>> {
+        self.now().await
+    }
+
+    /// Fallback jobs must not read or populate the shared cache on recovery.
+    fn job_cache(&self, _lease: &JobLease) -> Option<&dyn CacheStore> {
+        self.cache_store()
+    }
+
+    /// Notification is a latency optimization only. Implementations with
+    /// LISTEN must also wake on a bounded timeout if the listener disconnects.
+    async fn wait_for_work(&self, _queue: &str, timeout: std::time::Duration) {
+        tokio::time::sleep(timeout).await;
+    }
+
+    /// Public, sanitized diagnostic for a degraded backend.
+    fn degraded_reason(&self) -> Option<String> {
+        None
+    }
+    /// Optional result cache, not required by read-only consumers.
+    fn cache_store(&self) -> Option<&dyn CacheStore> {
+        None
+    }
+    /// Explicit bounded maintenance. A reader or custom store need not offer it.
+    fn retention_store(&self) -> Option<&dyn RetentionStore> {
+        None
+    }
+    /// Optional authority for leader-only schedules.
+    fn leader_lock(&self) -> Option<&dyn LeaderLock> {
+        None
+    }
 }

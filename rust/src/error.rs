@@ -24,6 +24,19 @@ pub enum JobLoomError {
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),
 
+    /// SQLite requires the transaction owner to decide whether to restart.
+    #[error("SQLite write contention (extended code {code})")]
+    SqliteBusy { code: i32 },
+
+    #[error("submission or commit outcome unknown")]
+    OutcomeUnknown,
+
+    #[error("authentication required")]
+    Unauthorized,
+
+    #[error("operation forbidden")]
+    Forbidden,
+
     #[error("handler registry not configured for `{0}`")]
     RegistryNotConfigured(String),
 
@@ -47,7 +60,10 @@ impl JobLoomError {
             Self::ScheduleAlreadyRunning(_) => "schedule_already_running",
             Self::InvalidStateTransition(_) => "invalid_state_transition",
             Self::RateLimited(_) => "rate_limited",
-            Self::BackendUnavailable(_) => "backend_unavailable",
+            Self::BackendUnavailable(_) | Self::SqliteBusy { .. } => "backend_unavailable",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
             Self::RegistryNotConfigured(_) => "registry_not_configured",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Serialization(_) => "invalid_argument",

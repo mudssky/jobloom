@@ -1,23 +1,61 @@
+//! Lightweight, framework-independent JobLoom worker and storage API.
+//!
+//! ```
+//! # async fn example() -> jobloom::Result<()> {
+//! use jobloom::{ExecutionResult, JobLoom, Priority};
+//! let loom = JobLoom::memory();
+//! loom.register_job("fetch", |_ctx, job| async move {
+//!     ExecutionResult::completed(Some(job.payload_json))
+//! })?;
+//! loom.enqueue("fetch", 42)?.priority(Priority::HIGH).send().await?;
+//! assert_eq!(loom.run_once("default", 1).await?, 1);
+//! # Ok(()) }
+//! ```
+
 pub mod backend;
 pub mod error;
+pub mod monitor;
+pub use monitor::Monitor;
+#[cfg(feature = "webhook")]
+pub use monitor::{DeliveryStatus, Webhook, WebhookOptions};
+mod runtime;
 pub mod types;
+pub use runtime::{EnqueueChunks, JobOptions, Observation, RuntimeOptions};
+pub use tokio_util::sync::CancellationToken;
+#[cfg(feature = "http-service")]
+pub mod ops;
+#[cfg(feature = "webui")]
+pub mod webui;
+#[cfg(feature = "webui")]
+pub use webui::WebUiService;
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub use crate::backend::config::{PostgresConfig, RedisConfig, SqliteConfig};
 pub use crate::backend::memory::MemoryBackend;
-pub use crate::backend::stubs::{PostgresConfig, RedisConfig, SqliteConfig};
+#[cfg(feature = "redis")]
+pub use crate::backend::redis::RedisBackend;
+#[cfg(feature = "sqlite")]
+pub use crate::backend::sql::SqliteBackend;
+#[cfg(feature = "postgres")]
+pub use crate::backend::sql::{PostgresBackend, PostgresLeaderLock};
 pub use crate::backend::{
-    Backend, ClaimRequest, ClaimedJob, EnqueueOutcome, EnqueueRequest, JobFilter, LeaderLock,
-    SubmitRunItem, SubmitRunRequest,
+    Backend, CacheStore, ClaimRequest, ClaimedJob, CleanupReport, Cursor, DatabaseNames,
+    EnqueueOutcome, EnqueueRequest, JobFilter, JobLease, LeaderGuard, LeaderLock, OpsReader, Page,
+    QueueStore, RetentionPolicy, RetentionStore, RunFilter, RunStore, ScheduleClaim, ScheduleLease,
+    ScheduleStore, SubmitRunItem, SubmitRunRequest,
 };
+use crate::backend::{invalid, millis};
 pub use crate::error::{JobLoomError, Result};
+#[cfg(feature = "http-service")]
+pub use crate::ops::{MonitorService, OpsService, Permission};
 pub use crate::types::{
     Attempt, AttemptStatus, BackendMode, BackoffMode, CachePolicy, DatabaseNamingConfig,
     ExecutionResult, FallbackPolicy, HealthSnapshot, Job, JobStatus, LeadershipState, Priority,
@@ -30,81 +68,128 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Execution context passed to registered job handlers.
 #[derive(Clone)]
 pub struct JobContext {
+    runtime: Arc<runtime::State>,
     backend: Arc<dyn Backend>,
     pub job_id: String,
     pub attempt_id: String,
     pub fencing_token: i64,
+    /// Cancelled on lease loss, forced shutdown or the end of this execution.
+    pub cancellation: CancellationToken,
     lease_duration_ms: i64,
 }
 
 impl JobContext {
-    /// Renews the execution lease and records an observable phase label (e.g. `"downloading"`).
+    /// Renew the original lease and report an observable phase.
     pub async fn report_phase(&self, phase: impl Into<String>) -> Result<()> {
         self.backend
             .heartbeat(
-                &self.job_id,
-                &self.attempt_id,
-                self.fencing_token,
+                &JobLease {
+                    job_id: self.job_id.clone(),
+                    attempt_id: self.attempt_id.clone(),
+                    fencing_token: self.fencing_token,
+                },
                 self.lease_duration_ms,
                 Some(phase.into()),
-                Utc::now(),
             )
             .await
+            .inspect_err(|e| self.runtime.emit(Observation::Error { code: e.code() }))
     }
 }
 
-type JobHandlerFn = Arc<dyn Fn(JobContext, Job) -> BoxFuture<'static, ExecutionResult> + Send + Sync>;
+type JobHandlerFn =
+    Arc<dyn Fn(JobContext, Job) -> BoxFuture<'static, ExecutionResult> + Send + Sync>;
 type ScheduleHandlerFn =
     Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<Option<String>, String>> + Send + Sync>;
 
+#[derive(Clone)]
 struct RegisteredJob {
     handler: JobHandlerFn,
     retry: RetryPolicy,
+    gate: Option<Arc<runtime::Gate>>,
+    cache: CachePolicy,
+    coalesce_cache: bool,
 }
 
-/// Fluent builder returned by [`JobLoom::enqueue`].
+/// Fluent builder returned by [JobLoom::enqueue].
 pub struct EnqueueBuilder<'a> {
     loom: &'a JobLoom,
     req: EnqueueRequest,
 }
 
-impl<'a> EnqueueBuilder<'a> {
+impl EnqueueBuilder<'_> {
+    /// Choose a queue instead of the default.
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.req.queue = queue.into();
         self
     }
 
+    /// Deduplicate among active jobs on this queue.
     pub fn dedup_key(mut self, key: impl Into<String>) -> Self {
         self.req.dedup_key = Some(key.into());
         self
     }
 
+    /// Attach a host-defined member key without enabling deduplication.
     pub fn item_key(mut self, key: impl Into<String>) -> Self {
         self.req.item_key = Some(key.into());
         self
     }
 
+    /// A retry receipt scoped to the original store and queue.
+    pub fn submission_id(mut self, id: impl Into<String>) -> Self {
+        self.req.submission_id = Some(id.into());
+        self
+    }
+
+    /// Allow local execution if and only if a lossy fallback was configured.
+    pub fn disposable(mut self, disposable: bool) -> Self {
+        self.req.disposable = disposable;
+        self
+    }
+
+    /// Supply the versioned key for a registered cache policy.
+    pub fn cache_key(mut self, key: impl Into<String>) -> Self {
+        self.req.cache_key = Some(key.into());
+        self
+    }
+
+    /// Propagate the caller’s W3C traceparent value.
+    pub fn trace_parent(mut self, trace_parent: impl Into<String>) -> Self {
+        self.req.trace_parent = Some(trace_parent.into());
+        self
+    }
+
+    /// Set signed scheduling priority; higher goes first.
     pub fn priority(mut self, priority: Priority) -> Self {
         self.req.priority = priority;
         self
     }
 
+    /// Override the registered policy’s total attempt budget.
     pub fn max_attempts(mut self, max_attempts: u32) -> Self {
-        self.req.max_attempts = max_attempts.max(1);
+        self.req.max_attempts = max_attempts;
         self
     }
 
+    /// Defer eligibility until this instant.
     pub fn run_at(mut self, at: DateTime<Utc>) -> Self {
         self.req.run_at = Some(at);
         self
     }
 
+    /// Build without sending, for an atomic batch or a caller-owned transaction.
+    pub fn build(self) -> Result<EnqueueRequest> {
+        self.req.normalized()
+    }
+
+    /// Submit using the configured backend.
     pub async fn send(self) -> Result<EnqueueOutcome> {
-        self.loom.backend.enqueue(self.req).await
+        let backend = &self.loom.backend;
+        backend.enqueue(self.build()?).await
     }
 }
 
-/// Ergonomic facade unifying job queue, batch runs, cron schedules, and ops health.
+/// Cloneable facade over a store and this process's handler registrations.
 #[derive(Clone)]
 pub struct JobLoom {
     service_name: String,
@@ -112,15 +197,17 @@ pub struct JobLoom {
     backend: Arc<dyn Backend>,
     job_handlers: Arc<RwLock<HashMap<String, RegisteredJob>>>,
     schedule_handlers: Arc<RwLock<HashMap<String, ScheduleHandlerFn>>>,
+    runtime: Arc<runtime::State>,
     lease_duration_ms: i64,
 }
 
 impl JobLoom {
-    /// Zero-dependency in-memory instance (Level 0 quick start & testing).
+    /// A local in-memory instance for development and tests.
     pub fn memory() -> Self {
         Self::with_backend("default", Arc::new(MemoryBackend::new()))
     }
 
+    /// Create an independent handler registry over a shared store.
     pub fn with_backend(service_name: impl Into<String>, backend: Arc<dyn Backend>) -> Self {
         Self {
             service_name: service_name.into(),
@@ -128,28 +215,33 @@ impl JobLoom {
             backend,
             job_handlers: Arc::new(RwLock::new(HashMap::new())),
             schedule_handlers: Arc::new(RwLock::new(HashMap::new())),
+            runtime: Arc::default(),
             lease_duration_ms: 30_000,
         }
     }
 
+    /// Access the underlying storage capabilities directly.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.backend
     }
 
+    /// A snapshot does not poll the store or require a handler registry.
     pub fn health(&self) -> HealthSnapshot {
+        let backend_mode = self.backend.mode();
         let degraded_reason = self.backend.degraded_reason();
         HealthSnapshot {
             service_name: self.service_name.clone(),
             instance_id: self.instance_id.clone(),
-            backend_mode: self.backend.mode(),
-            degraded: degraded_reason.is_some(),
+            backend_mode,
+            degraded: backend_mode == BackendMode::RedisMemoryFallback || degraded_reason.is_some(),
             degraded_reason,
-            leadership: LeadershipState::Single,
+            leadership: self.runtime.leadership(),
             spec_version: "v1".to_string(),
-            timestamp: Utc::now(),
+            timestamp: millis(Utc::now()),
         }
     }
 
+    /// Register exactly one handler per type. Existing handlers are never silently replaced.
     pub fn register_job<F, Fut>(&self, job_type: impl Into<String>, handler: F) -> Result<()>
     where
         F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
@@ -158,6 +250,7 @@ impl JobLoom {
         self.register_job_with_policy(job_type, RetryPolicy::default(), handler)
     }
 
+    /// Register a handler and its default retry policy.
     pub fn register_job_with_policy<F, Fut>(
         &self,
         job_type: impl Into<String>,
@@ -168,147 +261,144 @@ impl JobLoom {
         F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ExecutionResult> + Send + 'static,
     {
+        self.register_job_with_options(
+            job_type,
+            JobOptions {
+                retry,
+                ..Default::default()
+            },
+            handler,
+        )
+    }
+
+    /// Register a job with shared resource limits and opt-in result caching.
+    pub fn register_job_with_options<F, Fut>(
+        &self,
+        job_type: impl Into<String>,
+        options: JobOptions,
+        handler: F,
+    ) -> Result<()>
+    where
+        F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ExecutionResult> + Send + 'static,
+    {
         let key = job_type.into();
-        let mut guard = self.job_handlers.write().expect("job handler lock poisoned");
+        if key.trim().is_empty() {
+            return Err(invalid("empty job type"));
+        }
+        options.retry.validate()?;
+        if options.cache.enabled
+            && (self.backend.cache_store().is_none()
+                || options
+                    .cache
+                    .ttl_seconds
+                    .is_none_or(|s| s == 0 || s > i32::MAX as u64))
+        {
+            return Err(invalid("caching requires a cache store and positive TTL"));
+        }
+        let mut guard = self.job_handlers.write().expect("job registry poisoned");
         if guard.contains_key(&key) {
             return Err(JobLoomError::AlreadyExists(key));
         }
+        let gate = options
+            .rate_limit
+            .map(|policy| runtime::Gate::shared(policy, &guard))
+            .transpose()?;
         guard.insert(
             key,
             RegisteredJob {
                 handler: Arc::new(move |ctx, job| Box::pin(handler(ctx, job))),
-                retry,
+                retry: options.retry,
+                gate,
+                cache: options.cache,
+                coalesce_cache: options.coalesce_cache,
             },
         );
         Ok(())
     }
 
+    fn budget(&self, job_type: &str) -> u32 {
+        self.job_handlers
+            .read()
+            .expect("job registry poisoned")
+            .get(job_type)
+            .map_or_else(
+                || RetryPolicy::default().max_attempts,
+                |r| r.retry.max_attempts,
+            )
+    }
+
+    /// Serialize before attempting admission. A producer needs no registered handler.
     pub fn enqueue<P: Serialize>(
         &self,
         job_type: impl Into<String>,
         payload: P,
     ) -> Result<EnqueueBuilder<'_>> {
-        let payload_json = serde_json::to_value(payload)?;
-        Ok(EnqueueBuilder {
-            loom: self,
-            req: EnqueueRequest {
-                queue: "default".to_string(),
-                job_type: job_type.into(),
-                payload_json,
-                run_id: None,
-                item_key: None,
-                dedup_key: None,
-                priority: Priority::NORMAL,
-                max_attempts: 3,
-                run_at: None,
-            },
+        let mut req = EnqueueRequest::new(job_type, serde_json::to_value(payload)?);
+        req.max_attempts = self.budget(&req.job_type);
+        Ok(EnqueueBuilder { loom: self, req })
+    }
+
+    /// Submit a strict, atomic standalone batch. Use individual send calls
+    /// when independent deduplication or per-item outcomes are required.
+    pub async fn enqueue_batch(&self, items: Vec<EnqueueRequest>) -> Result<Vec<Job>> {
+        self.backend.enqueue_batch(items).await
+    }
+
+    /// Atomically create a Run and all members with one effective retry budget.
+    pub async fn submit_run(&self, mut req: SubmitRunRequest) -> Result<Run> {
+        req.max_attempts
+            .get_or_insert_with(|| self.budget(&req.task_type));
+        self.backend.submit_run(req).await
+    }
+
+    /// Create a child without taking ownership of any existing Job.
+    pub async fn rerun_failed(&self, source_run_id: &str) -> Result<Run> {
+        self.backend.rerun_failed(source_run_id, None).await
+    }
+
+    fn claim_request(&self, queue: &str, slots: usize) -> Result<ClaimRequest> {
+        let guard = self.job_handlers.read().expect("job registry poisoned");
+        if guard.is_empty() {
+            return Err(JobLoomError::RegistryNotConfigured(queue.into()));
+        }
+        Ok(ClaimRequest {
+            queue: queue.to_owned(),
+            worker_id: self.instance_id.clone(),
+            limit: slots,
+            lease_duration_ms: self.lease_duration_ms,
+            accepted_job_types: Some(guard.keys().cloned().collect()),
         })
     }
 
-    /// Claims and executes up to `limit` due jobs on `queue` once (deterministic helper for workers & tests).
+    /// One serial worker slot. Limit bounds work, not prefetch: later jobs
+    /// receive a lease only after the previous attempt has been finalized.
     pub async fn run_once(&self, queue: &str, limit: usize) -> Result<usize> {
-        let now = Utc::now();
-        let claimed = self
-            .backend
-            .claim(ClaimRequest {
-                queue: queue.to_string(),
-                worker_id: self.instance_id.clone(),
-                limit,
-                lease_duration_ms: self.lease_duration_ms,
-                now,
-            })
-            .await?;
+        // Observe errors at the shared entry point, including one-shot calls.
+        // The background worker must not publish the same rejection twice.
+        self.run_batch(queue, limit)
+            .await
+            .inspect_err(|e| self.observe_error(e))
+    }
 
-        let count = claimed.len();
-        for item in claimed {
-            let registered = {
-                let guard = self.job_handlers.read().expect("job handler lock poisoned");
-                guard.get(&item.job.job_type).map(|r| (r.handler.clone(), r.retry.clone()))
+    async fn run_batch(&self, queue: &str, limit: usize) -> Result<usize> {
+        if limit == 0 {
+            return Err(invalid("limit must be positive"));
+        }
+        let request = self.claim_request(queue, 1)?;
+        let mut count = 0;
+        while count < limit {
+            let Some(item) = self.backend.claim(request.clone()).await?.pop() else {
+                break;
             };
-
-            let Some((handler, retry_policy)) = registered else {
-                let _ = self
-                    .backend
-                    .fail_or_retry(
-                        &item.job.id,
-                        &item.attempt.id,
-                        item.job.fencing_token,
-                        Some("registry_not_configured".to_string()),
-                        format!("no handler registered for job_type `{}`", item.job.job_type),
-                        None,
-                        Utc::now(),
-                    )
-                    .await;
-                continue;
-            };
-
-            let ctx = JobContext {
-                backend: self.backend.clone(),
-                job_id: item.job.id.clone(),
-                attempt_id: item.attempt.id.clone(),
-                fencing_token: item.job.fencing_token,
-                lease_duration_ms: self.lease_duration_ms,
-            };
-
-            let outcome = handler(ctx, item.job.clone()).await;
-            let finish_now = Utc::now();
-            match outcome {
-                ExecutionResult::Completed { result_json } => {
-                    let _ = self
-                        .backend
-                        .complete(
-                            &item.job.id,
-                            &item.attempt.id,
-                            item.job.fencing_token,
-                            result_json,
-                            finish_now,
-                        )
-                        .await;
-                }
-                ExecutionResult::Retry {
-                    error_code,
-                    error_message,
-                    retry_after_ms,
-                } => {
-                    let delay_ms = retry_after_ms
-                        .unwrap_or_else(|| retry_policy.compute_delay_ms(item.job.attempts));
-                    let retry_at = finish_now + Duration::milliseconds(delay_ms as i64);
-                    let _ = self
-                        .backend
-                        .fail_or_retry(
-                            &item.job.id,
-                            &item.attempt.id,
-                            item.job.fencing_token,
-                            error_code,
-                            error_message,
-                            Some(retry_at),
-                            finish_now,
-                        )
-                        .await;
-                }
-                ExecutionResult::Failed {
-                    error_code,
-                    error_message,
-                } => {
-                    let _ = self
-                        .backend
-                        .fail_or_retry(
-                            &item.job.id,
-                            &item.attempt.id,
-                            item.job.fencing_token,
-                            error_code,
-                            error_message,
-                            None,
-                            finish_now,
-                        )
-                        .await;
-                }
-            }
+            self.execute(item).await?;
+            count += 1;
         }
         Ok(count)
     }
 
-    /// Registers a scheduled task definition and its async callback.
+    /// Store the definition before publishing its callback locally. A failed
+    /// upsert must not replace a working handler in this process.
     pub async fn register_schedule<F, Fut>(
         &self,
         def: ScheduleDef,
@@ -318,69 +408,23 @@ impl JobLoom {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
     {
-        let now = Utc::now();
-        let initial_next = def
-            .interval_seconds
-            .map(|secs| now + Duration::seconds(secs as i64));
-        {
-            let mut guard = self
-                .schedule_handlers
-                .write()
-                .expect("schedule handler lock poisoned");
-            guard.insert(def.id.clone(), Arc::new(move || Box::pin(handler())));
-        }
-        self.backend.upsert_schedule(def, initial_next, now).await
+        def.validate()?;
+        let now = self.backend.now().await?;
+        let next = def.next_after(now, now)?;
+        let state = self.backend.upsert_schedule(def, Some(next)).await?;
+        self.schedule_handlers
+            .write()
+            .expect("schedule registry poisoned")
+            .insert(state.def.id.clone(), Arc::new(move || Box::pin(handler())));
+        Ok(state)
     }
 
-    /// Triggers a schedule manually (`Run Now`), enforcing the re-entrancy guard.
+    /// Synchronous-in-the-caller manual dispatch. HTTP acceptance is a
+    /// separate boundary and must return the initial admission, not this result.
     pub async fn trigger_schedule_now(&self, schedule_id: &str) -> Result<ScheduleRun> {
-        let handler = {
-            let guard = self
-                .schedule_handlers
-                .read()
-                .expect("schedule handler lock poisoned");
-            guard
-                .get(schedule_id)
-                .cloned()
-                .ok_or_else(|| JobLoomError::RegistryNotConfigured(schedule_id.to_string()))?
-        };
-
-        let started = self
-            .backend
-            .claim_schedule_run(
-                schedule_id,
-                TriggerSource::Manual,
-                &self.instance_id,
-                None,
-                Utc::now(),
-            )
-            .await?;
-
-        match handler().await {
-            Ok(summary) => {
-                self.backend
-                    .finish_schedule_run(
-                        schedule_id,
-                        &started.id,
-                        ScheduleRunStatus::Completed,
-                        summary,
-                        None,
-                        Utc::now(),
-                    )
-                    .await
-            }
-            Err(err) => {
-                self.backend
-                    .finish_schedule_run(
-                        schedule_id,
-                        &started.id,
-                        ScheduleRunStatus::Failed,
-                        None,
-                        Some(err),
-                        Utc::now(),
-                    )
-                    .await
-            }
-        }
+        let (run, handler) = self.admit_manual(schedule_id).await?;
+        self.execute_schedule(run, handler)
+            .await
+            .inspect_err(|e| self.observe_error(e))
     }
 }

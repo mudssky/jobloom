@@ -1,0 +1,323 @@
+//! Remote control-plane operations never switch to Memory. Job reads
+//! include retained local history on this instance, including after drain.
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use super::{RedisBackend, wire};
+use crate::{
+    Attempt, CacheStore, Job, JobFilter, LeaderGuard, LeaderLock, OpsReader, Page, QueueStats,
+    Result, Run, RunFilter, RunStore, ScheduleClaim, ScheduleDef, ScheduleLease, ScheduleRun,
+    ScheduleRunStatus, ScheduleState, ScheduleStore, SubmitRunRequest,
+};
+
+#[async_trait]
+impl OpsReader for RedisBackend {
+    async fn get_job(&self, job_id: &str) -> Result<Job> {
+        if let Some(local) = self.owner(job_id) {
+            return local.store.lock().await.get_job(job_id).await;
+        }
+        self.remote.read("get_job", json!({"job_id": job_id})).await
+    }
+
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>> {
+        let args = wire::paged(
+            &filter.page,
+            json!({
+                "queue": filter.queue, "status": filter.status,
+                "job_type": filter.job_type, "run_id": filter.run_id,
+            }),
+        )?;
+        let Some(local) = self.local.as_ref().filter(|_| filter.run_id.is_none()) else {
+            return self.remote.read("list_jobs", args).await;
+        };
+        let limit = filter.page.limit;
+        let mut rows = local.store.lock().await.list_jobs(filter).await?;
+        if !self.remote.unreachable() {
+            let remote: Vec<Job> = self.remote.read("list_jobs", args).await?;
+            rows.extend(remote);
+            // Both stores apply the same exclusive cursor, so taking the
+            // top k from each before merging cannot suppress a valid item.
+            rows.sort_by(|l, r| r.created_at.cmp(&l.created_at).then(r.id.cmp(&l.id)));
+            rows.truncate(limit);
+        }
+        Ok(rows)
+    }
+
+    async fn list_attempts(&self, job_id: &str, page: Page) -> Result<Vec<Attempt>> {
+        if let Some(local) = self.owner(job_id) {
+            return local.store.lock().await.list_attempts(job_id, page).await;
+        }
+        self.remote
+            .read(
+                "list_attempts",
+                wire::paged(&page, json!({"job_id": job_id}))?,
+            )
+            .await
+    }
+
+    async fn queue_stats(&self) -> Result<Vec<QueueStats>> {
+        let Some(local) = &self.local else {
+            return self.remote.read("queue_stats", json!({})).await;
+        };
+        let retained = local.store.lock().await.queue_stats().await?;
+        if self.remote.unreachable() {
+            return Ok(retained);
+        }
+        let remote: Vec<QueueStats> = self.remote.read("queue_stats", json!({})).await?;
+        let mut counts: BTreeMap<_, _> = remote.into_iter().map(|s| (s.queue.clone(), s)).collect();
+        for row in retained {
+            if let Some(total) = counts.get_mut(&row.queue) {
+                total.pending += row.pending;
+                total.retry_wait += row.retry_wait;
+                total.running += row.running;
+                total.completed += row.completed;
+                total.dead += row.dead;
+                total.cancelled += row.cancelled;
+            } else {
+                counts.insert(row.queue.clone(), row);
+            }
+        }
+        Ok(counts.into_values().collect())
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Run> {
+        self.remote.read("get_run", json!({"run_id": run_id})).await
+    }
+
+    async fn list_runs(&self, filter: RunFilter) -> Result<Vec<Run>> {
+        self.remote
+            .read(
+                "list_runs",
+                wire::paged(&filter.page, json!({"status": filter.status}))?,
+            )
+            .await
+    }
+
+    async fn get_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
+        self.remote
+            .read("get_schedule", json!({"schedule_id": schedule_id}))
+            .await
+    }
+
+    async fn list_schedules(&self) -> Result<Vec<ScheduleState>> {
+        self.remote.read("list_schedules", json!({})).await
+    }
+
+    async fn list_schedule_runs(&self, schedule_id: &str, page: Page) -> Result<Vec<ScheduleRun>> {
+        self.remote
+            .read(
+                "list_schedule_runs",
+                wire::paged(&page, json!({"schedule_id": schedule_id}))?,
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl RunStore for RedisBackend {
+    async fn submit_run(&self, req: SubmitRunRequest) -> Result<Run> {
+        req.validate()?;
+        let items: Vec<Value> = req
+            .items
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "item_key": item.item_key, "dedup_key": item.dedup_key, "priority": item.priority,
+                    "trace_parent": item.trace_parent, "cache_key": item.cache_key,
+                    "payload_json": item.payload_json.to_string(),
+                })
+            })
+            .collect();
+        self.remote
+            .write(
+                "submit_run",
+                json!({
+                    "id": wire::id(), "task_type": req.task_type, "queue": req.queue, "items": items,
+                    "max_attempts": req.max_attempts, "run_concurrency": req.run_concurrency,
+                    "metadata_json": req.metadata_json.as_ref().map(Value::to_string),
+                }),
+            )
+            .await
+    }
+
+    async fn pause_run(&self, run_id: &str) -> Result<Run> {
+        self.remote
+            .write("pause_run", json!({"run_id": run_id}))
+            .await
+    }
+
+    async fn resume_run(&self, run_id: &str) -> Result<Run> {
+        self.remote
+            .write("resume_run", json!({"run_id": run_id}))
+            .await
+    }
+
+    async fn cancel_run(&self, run_id: &str) -> Result<Run> {
+        self.remote
+            .write("cancel_run", json!({"run_id": run_id}))
+            .await
+    }
+
+    async fn rerun_failed(&self, source_run_id: &str, reason: Option<String>) -> Result<Run> {
+        self.remote
+            .write(
+                "rerun_failed",
+                json!({"id": wire::id(), "source_run_id": source_run_id, "reason": reason}),
+            )
+            .await
+    }
+
+    async fn clone_run(&self, source_run_id: &str, reason: Option<String>) -> Result<Run> {
+        self.remote
+            .write(
+                "clone_run",
+                json!({"id": wire::id(), "source_run_id": source_run_id, "reason": reason}),
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl ScheduleStore for RedisBackend {
+    async fn upsert_schedule(
+        &self,
+        def: ScheduleDef,
+        initial_next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<ScheduleState> {
+        def.validate()?;
+        let mut args = json!(def);
+        args["initial_next_run_at"] = json!(wire::millis(initial_next_run_at)?);
+        self.remote.write("upsert_schedule", args).await
+    }
+
+    async fn pause_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
+        self.remote
+            .write("pause_schedule", json!({"schedule_id": schedule_id}))
+            .await
+    }
+
+    async fn resume_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
+        self.remote
+            .write("resume_schedule", json!({"schedule_id": schedule_id}))
+            .await
+    }
+
+    async fn claim_schedule_run(&self, req: ScheduleClaim) -> Result<ScheduleRun> {
+        let args = json!({
+            "schedule_id": req.schedule_id,
+            "instance_id": req.instance_id,
+            "run_id": wire::id(),
+            "trigger_source": req.trigger_source,
+            "lease_duration_ms": req.lease_duration_ms,
+            "expected_revision": req.expected_revision,
+            "generation": req.generation.map(|n| n.to_string()),
+            "scheduled_for": wire::millis(req.scheduled_for)?,
+            "next_run_at": wire::millis(req.next_run_at)?,
+        });
+        self.remote.write("claim_schedule_run", args).await
+    }
+
+    async fn heartbeat_schedule_run(
+        &self,
+        lease: &ScheduleLease,
+        lease_duration_ms: i64,
+    ) -> Result<()> {
+        let args = json!({
+            "schedule_id": lease.schedule_id,
+            "run_id": lease.run_id,
+            "instance_id": lease.instance_id,
+            "lease_duration_ms": lease_duration_ms,
+        });
+        self.remote.write("heartbeat_schedule_run", args).await
+    }
+
+    async fn finish_schedule_run(
+        &self,
+        lease: &ScheduleLease,
+        status: ScheduleRunStatus,
+        summary: Option<String>,
+        error_message: Option<String>,
+    ) -> Result<ScheduleRun> {
+        let args = json!({
+            "schedule_id": lease.schedule_id,
+            "run_id": lease.run_id,
+            "instance_id": lease.instance_id,
+            "status": status,
+            "summary": summary,
+            "error_message": error_message,
+            "history_limit": self.history_limit,
+        });
+        self.remote.write("finish_schedule_run", args).await
+    }
+
+    async fn rescue_schedule_leases(&self) -> Result<Vec<String>> {
+        self.rescue("rescue_schedule_leases").await
+    }
+}
+
+#[async_trait]
+impl CacheStore for RedisBackend {
+    async fn cache_get(&self, key: &str) -> Result<Option<Value>> {
+        let encoded: Option<String> = self.remote.read("cache_get", json!({"key": key})).await?;
+        encoded
+            .map(|v| serde_json::from_str(&v).map_err(|_| wire::malformed()))
+            .transpose()
+    }
+
+    async fn cache_set(
+        &self,
+        key: &str,
+        value: Value,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        let args = json!({
+            "key": key,
+            "value_json": value.to_string(),
+            "expires_at": wire::millis(expires_at)?,
+        });
+        self.remote.write("cache_set", args).await
+    }
+}
+
+#[async_trait]
+impl LeaderLock for RedisBackend {
+    async fn try_acquire(
+        &self,
+        lock_name: &str,
+        holder_id: &str,
+        ttl_ms: i64,
+    ) -> Result<Option<LeaderGuard>> {
+        self.remote
+            .write(
+                "try_acquire",
+                json!({"lock_name": lock_name, "holder_id": holder_id, "ttl_ms": ttl_ms}),
+            )
+            .await
+    }
+
+    async fn renew(&self, guard: &LeaderGuard, ttl_ms: i64) -> Result<Option<LeaderGuard>> {
+        self.remote
+            .write(
+                "renew",
+                json!({
+                    "lock_name": guard.lock_name, "holder_id": guard.holder_id,
+                    "generation": guard.generation.to_string(), "ttl_ms": ttl_ms
+                }),
+            )
+            .await
+    }
+
+    async fn release(&self, guard: &LeaderGuard) -> Result<bool> {
+        self.remote
+            .write(
+                "release",
+                json!({
+                    "lock_name": guard.lock_name, "holder_id": guard.holder_id,
+                    "generation": guard.generation.to_string()
+                }),
+            )
+            .await
+    }
+}

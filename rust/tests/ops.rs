@@ -1,0 +1,451 @@
+#![cfg(feature = "http-service")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+#[cfg(feature = "axum")]
+use http::Request;
+#[cfg(feature = "axum")]
+use http::StatusCode;
+use http::header;
+use jobloom::ops::{OpsService, Permission};
+use jobloom::{
+    ClaimRequest, JobLoom, JobLoomError, JobStatus, MemoryBackend, Page, ScheduleDef,
+    ScheduleRunStatus, SubmitRunItem, SubmitRunRequest,
+};
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+#[cfg(feature = "axum")]
+use tower::ServiceExt;
+
+#[path = "ops/c29.rs"]
+mod c29;
+use c29::{get, message, post, send};
+
+fn writable(loom: &JobLoom) -> OpsService {
+    OpsService::new(loom.clone())
+        .with_writes()
+        .with_authorizer(|_, _| Ok(()))
+}
+
+#[tokio::test]
+async fn c29_memory() {
+    c29::check(JobLoom::memory()).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn c29_sqlite() {
+    let store = jobloom::backend::sql::SqliteBackend::connect(jobloom::SqliteConfig {
+        dsn: "sqlite::memory:".into(),
+        auto_migrate: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "needs disposable JOBLOOM_TEST_PG_DSN"]
+async fn c29_postgres() {
+    let store = jobloom::backend::sql::PostgresBackend::connect(jobloom::PostgresConfig {
+        dsn: std::env::var("JOBLOOM_TEST_PG_DSN").expect("set a disposable test database"),
+        naming: jobloom::DatabaseNamingConfig {
+            schema: Some(format!("ops_{}", uuid::Uuid::new_v4().simple())),
+            table_prefix: "q_".into(),
+        },
+        auto_migrate: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "needs disposable JOBLOOM_TEST_REDIS_URL"]
+async fn c29_redis() {
+    let store = jobloom::backend::redis::RedisBackend::connect(jobloom::RedisConfig {
+        url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("set a disposable test Redis"),
+        key_prefix: format!("ops-test-{}", uuid::Uuid::new_v4().simple()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+}
+
+#[tokio::test]
+async fn permission_requires_an_enabled_controller_and_verified_principal() {
+    let loom = JobLoom::memory();
+    let id = loom
+        .enqueue("fetch", "PRIVATE")
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .job
+        .id;
+    let path = format!("jobs/{id}/cancel");
+    let local = loom.clone();
+    let trusted = OpsService::read_only(loom.backend().clone(), move || local.health())
+        .with_authorizer(|_, _| Ok(()))
+        .with_writes();
+    for mount in [
+        trusted,
+        OpsService::new(loom.clone()).with_authorizer(|_, _| Ok(())),
+        OpsService::new(loom.clone()).with_writes(),
+    ] {
+        post(&mount, &path, 403).await;
+        assert_eq!(
+            get(&mount, "jobs", 200).await["jobs"][0]["status"],
+            "pending"
+        );
+    }
+    #[derive(Clone)]
+    struct Granted(Permission);
+    let verified = OpsService::new(loom.clone()).with_writes().with_authorizer(
+        |parts, permission| match parts.extensions.get::<Granted>() {
+            None => Err(JobLoomError::Unauthorized),
+            Some(grant) if grant.0 == permission => Ok(()),
+            _ => Err(JobLoomError::Internal("PRIVATE".into())),
+        },
+    );
+    let mut request = message("GET", "jobs", "");
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "unverified".parse().unwrap());
+    assert_eq!(send(&verified, request, 401).await["code"], "unauthorized");
+    let mut wrong = message("POST", &path, "");
+    wrong.extensions_mut().insert(Granted(Permission::Replay));
+    assert_eq!(send(&verified, wrong, 403).await["code"], "forbidden");
+    let mut control = message("POST", &path, "");
+    control
+        .extensions_mut()
+        .insert(Granted(Permission::Control));
+    assert_eq!(send(&verified, control, 200).await["status"], "cancelled");
+    let mut replay = message("POST", "jobs/retry-batch", r#"{"job_ids":["missing"]}"#);
+    replay.extensions_mut().insert(Granted(Permission::Replay));
+    assert_eq!(
+        send(&verified, replay, 200).await["results"][0]["error"]["code"],
+        "not_found"
+    );
+    let mut history = message("GET", "jobs", "");
+    history.extensions_mut().insert(Granted(Permission::Read));
+    assert_eq!(send(&verified, history, 200).await["jobs"][0]["id"], id);
+}
+
+#[tokio::test]
+async fn fallback_health_and_unregistered_dispatch_are_sanitized() {
+    let loom = JobLoom::with_backend(
+        "example",
+        Arc::new(MemoryBackend::as_redis_fallback("PRIVATE")),
+    );
+    let service = writable(&loom);
+    let h = get(&service, "health", 200).await;
+    assert_eq!(h["backend_mode"], "redis_memory_fallback");
+    assert_eq!(h["degraded"], true);
+    assert_eq!(
+        post(&service, "schedules/PRIVATE/run", 503).await["code"],
+        "registry_not_configured"
+    );
+}
+
+#[tokio::test]
+async fn exact_filters_and_tied_keyset_pages() {
+    let start = DateTime::<Utc>::from_timestamp_millis(1_767_225_600_000).unwrap();
+    let loom = JobLoom::with_backend("test", Arc::new(MemoryBackend::with_clock(move || start)));
+    for _ in 0..4 {
+        let mut req = SubmitRunRequest::new("fetch", vec![SubmitRunItem::new(json!("PRIVATE"))]);
+        req.queue = "my queue".into();
+        req.metadata_json = Some(json!("PRIVATE"));
+        loom.submit_run(req).await.unwrap();
+        loom.enqueue("convert", "PRIVATE")
+            .unwrap()
+            .queue("my queue")
+            .send()
+            .await
+            .unwrap();
+    }
+    let s = OpsService::new(loom);
+    for (path, collection) in [
+        (
+            "jobs?queue=my+queue&status=pending&job_type=fetch&limit=2",
+            "jobs",
+        ),
+        ("runs?status=pending&limit=2", "runs"),
+    ] {
+        let a = get(&s, path, 200).await;
+        let cursor = a["next_cursor"].as_str().unwrap();
+        let boundary = String::from_utf8(URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
+        assert_eq!(
+            boundary,
+            format!("1767225600000:{}", a[collection][1]["id"].as_str().unwrap())
+        );
+        let b = get(&s, &format!("{path}&cursor={cursor}"), 200).await;
+        assert!(b.get("next_cursor").is_none());
+        let mut ids = Vec::new();
+        for page in [&a, &b] {
+            let rows = page[collection].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row["created_at"], "2026-01-01T00:00:00.000Z");
+                if collection == "jobs" {
+                    assert_eq!(row["job_type"], "fetch");
+                }
+                ids.push(row["id"].as_str().unwrap());
+            }
+        }
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+    }
+    assert_eq!(get(&s, "jobs?run_id=other", 200).await, json!({"jobs":[]}));
+    assert_eq!(
+        get(&s, "runs?status=completed", 200).await,
+        json!({"runs":[]})
+    );
+    for path in [
+        "jobs?limit=0",
+        "jobs?limit=201",
+        "runs?status=dead",
+        "jobs?status=failed",
+        "jobs?status=dead&status=pending",
+        "jobs?queue=",
+        "jobs?bad=1",
+        "runs?cursor=x=",
+        "jobs?cursor=%%%",
+        "jobs?queue=%ff",
+        "jobs?queue=%0",
+        "jobs/a%2fb/attempts",
+        "jobs/%2E%2e/attempts",
+        "jobs/id/attempts?limit=0",
+        "schedules/x/runs?limit=0",
+    ] {
+        assert_eq!(get(&s, path, 400).await["code"], "invalid_argument");
+    }
+    for raw in [
+        "01:j",
+        "1:",
+        "-1:j",
+        "9999999999999999:j",
+        "missing_delimiter",
+    ] {
+        get(
+            &s,
+            &format!("jobs?cursor={}", URL_SAFE_NO_PAD.encode(raw)),
+            400,
+        )
+        .await;
+    }
+}
+
+async fn dead_job(l: &JobLoom) -> String {
+    let id = l
+        .enqueue("fetch", "PRIVATE")
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .job
+        .id;
+    let c = l
+        .backend()
+        .claim(ClaimRequest::new("a"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(c.job.id, id);
+    l.backend()
+        .fail_or_retry(&c.lease(), Some("PRIVATE".into()), "PRIVATE".into(), None)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn retry_batch_validates_every_id_and_preserves_partial_outcomes() {
+    let l = JobLoom::memory();
+    let a = dead_job(&l).await;
+    let b = dead_job(&l).await;
+    let s = writable(&l);
+    let path = "jobs/retry-batch";
+    for bad in [
+        json!({}).to_string(),
+        json!({"job_ids":[]}).to_string(),
+        json!({"job_ids":[a,a]}).to_string(),
+        json!({"job_ids":[a,""]}).to_string(),
+        json!({"job_ids":[a],"extra":true}).to_string(),
+        json!([[a]]).to_string(),
+        json!({"job_ids":(0..101).map(|x|x.to_string()).collect::<Vec<_>>()}).to_string(),
+        format!(r#"{{"job_ids":["x"],"job_ids":["{a}"]}}"#),
+        format!("{}{}", json!({"job_ids":[a]}), " ".repeat(64 * 1024)),
+    ] {
+        assert_eq!(
+            send(&s, message("POST", path, bad), 400).await["code"],
+            "invalid_argument"
+        );
+    }
+    let mut request = message("POST", path, json!({"job_ids":[a]}).to_string());
+    request
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+    send(&s, request, 400).await;
+    send(&s, message("POST", &format!("jobs/{a}/retry"), "{}"), 400).await;
+    assert_eq!(
+        l.backend().get_job(&a).await.unwrap().status,
+        JobStatus::Dead
+    );
+    let result = send(
+        &s,
+        message("POST", path, json!({"job_ids":["missing",a]}).to_string()),
+        200,
+    )
+    .await;
+    assert_eq!(result["results"][0]["error"]["code"], "not_found");
+    assert_eq!(result["results"][1], json!({"id":a,"ok":true}));
+    assert_eq!(
+        post(&s, &format!("jobs/{a}/retry"), 409).await["code"],
+        "invalid_state_transition"
+    );
+    assert_eq!(
+        post(&s, &format!("jobs/{b}/retry"), 200).await["status"],
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn run_controls_project_children_and_never_expose_metadata() {
+    let l = JobLoom::memory();
+    let mut req = SubmitRunRequest::new(
+        "work",
+        vec![
+            SubmitRunItem::new(json!("PRIVATE")),
+            SubmitRunItem::new(json!("PRIVATE")),
+        ],
+    );
+    req.metadata_json = Some(json!({"PRIVATE":true}));
+    let id = l.submit_run(req).await.unwrap().id;
+    let s = writable(&l);
+    assert_eq!(
+        post(&s, &format!("runs/{id}/pause"), 200).await["control_status"],
+        "paused"
+    );
+    assert_eq!(
+        post(&s, &format!("runs/{id}/resume"), 200).await["control_status"],
+        "active"
+    );
+    let c = l
+        .backend()
+        .claim(ClaimRequest::new("worker"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    l.backend()
+        .fail_or_retry(&c.lease(), None, "PRIVATE".into(), None)
+        .await
+        .unwrap();
+    let child = post(&s, &format!("runs/{id}/rerun-failed"), 201).await;
+    assert_eq!(child["parent_run_id"], id);
+    assert_eq!(child["total_items"], 1);
+    assert_eq!(
+        post(&s, &format!("runs/{id}/clone"), 201).await["total_items"],
+        2
+    );
+    assert_eq!(
+        post(&s, &format!("runs/{id}/cancel"), 200).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        post(&s, &format!("runs/{id}/cancel"), 409).await["code"],
+        "invalid_state_transition"
+    );
+}
+
+#[tokio::test]
+async fn manual_dispatch_returns_before_completion_and_survives_request_drop() {
+    let l = JobLoom::memory();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let mut def = ScheduleDef::every("daily task", 60);
+    def.description = Some("PRIVATE".into());
+    l.register_schedule(def, move || {
+        let gate = gate.clone();
+        async move {
+            gate.notified().await;
+            Ok(Some("PRIVATE".to_owned()))
+        }
+    })
+    .await
+    .unwrap();
+    let s = writable(&l);
+    assert_eq!(
+        post(&s, "schedules/daily%20task/pause", 200).await["paused"],
+        true
+    );
+    let initial = timeout(
+        Duration::from_secs(2),
+        post(&s, "schedules/daily%20task/run", 202),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial["status"], "running");
+    assert_eq!(initial["trigger_source"], "manual");
+    assert_eq!(
+        post(&s, "schedules/daily%20task/run", 409).await["code"],
+        "schedule_already_running"
+    );
+    release.notify_one();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let runs = l
+                .backend()
+                .list_schedule_runs("daily task", Page::default())
+                .await
+                .unwrap();
+            if runs[0].status == ScheduleRunStatus::Completed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        post(&s, "schedules/daily%20task/resume", 200).await["paused"],
+        false
+    );
+    assert_eq!(
+        get(&s, "schedules/daily%20task/runs?limit=1", 200).await["runs"][0]["status"],
+        "completed"
+    );
+    assert_eq!(
+        get(&s, "schedules", 200).await["schedules"][0]["last_status"],
+        "completed"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_mount_is_only_a_tower_forwarder() {
+    let s = OpsService::new(JobLoom::memory());
+    let app = axum::Router::new().nest("/_jobloom", s.into_router());
+    for (method, path, expected) in [
+        ("GET", "/jobs", StatusCode::OK),
+        ("POST", "/jobs/id/cancel", StatusCode::FORBIDDEN),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/_jobloom/api/v1{path}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+}

@@ -1,0 +1,129 @@
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+
+use super::{Instant, MemoryBackend, missing};
+use crate::backend::{JobFilter, OpsReader, Page, RunFilter};
+use crate::{Attempt, Job, JobStatus, QueueStats, Result, Run, ScheduleRun, ScheduleState};
+
+/// Filter before slicing. Sort borrowed references rather than cloning
+/// every payload; only the selected page crosses the store boundary.
+fn page<'a, T: Clone + 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    page: Page,
+    key: impl Fn(&'a T) -> (Instant, &'a str),
+) -> Result<Vec<T>> {
+    page.validate()?;
+    let mut rows: Vec<_> = rows
+        .filter(|row| {
+            page.before.as_ref().is_none_or(|cursor| {
+                let (ts, id) = key(row);
+                (ts.timestamp_millis(), id) < (cursor.before_ms, cursor.before_id.as_str())
+            })
+        })
+        .collect();
+    let compare = |a: &&'a T, b: &&'a T| key(b).cmp(&key(a));
+    if rows.len() > page.limit {
+        rows.select_nth_unstable_by(page.limit, compare);
+        rows.truncate(page.limit);
+    }
+    rows.sort_unstable_by(compare);
+    Ok(rows.into_iter().cloned().collect())
+}
+
+#[async_trait]
+impl OpsReader for MemoryBackend {
+    async fn get_job(&self, job_id: &str) -> Result<Job> {
+        self.lock()?.job(job_id).cloned()
+    }
+
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>> {
+        let state = self.lock()?;
+        let matching = state.jobs.values().filter(|job| {
+            filter.queue.as_ref().is_none_or(|q| q == &job.queue)
+                && filter.job_type.as_ref().is_none_or(|t| t == &job.job_type)
+                && filter.status.is_none_or(|s| s == job.status)
+                && filter
+                    .run_id
+                    .as_ref()
+                    .is_none_or(|r| Some(r) == job.run_id.as_ref())
+        });
+        page(matching, filter.page, |j| (j.created_at, &j.id))
+    }
+
+    async fn list_attempts(&self, job_id: &str, cursor: Page) -> Result<Vec<Attempt>> {
+        let state = self.lock()?;
+        state.job(job_id)?;
+        let rows = state.attempts.get(job_id).into_iter().flatten();
+        page(rows, cursor, |a| (a.started_at, &a.id))
+    }
+
+    async fn queue_stats(&self) -> Result<Vec<QueueStats>> {
+        let state = self.lock()?;
+        let mut by_queue = BTreeMap::new();
+        for j in state.jobs.values() {
+            let row = by_queue.entry(&j.queue).or_insert_with(|| QueueStats {
+                queue: j.queue.clone(),
+                pending: 0,
+                running: 0,
+                retry_wait: 0,
+                completed: 0,
+                dead: 0,
+                cancelled: 0,
+            });
+            match j.status {
+                JobStatus::Pending => row.pending += 1,
+                JobStatus::Running => row.running += 1,
+                JobStatus::RetryWait => row.retry_wait += 1,
+                JobStatus::Completed => row.completed += 1,
+                JobStatus::Dead => row.dead += 1,
+                JobStatus::Cancelled => row.cancelled += 1,
+            }
+        }
+        Ok(by_queue.into_values().collect())
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Run> {
+        self.lock()?.run(run_id).cloned()
+    }
+
+    async fn list_runs(&self, filter: RunFilter) -> Result<Vec<Run>> {
+        let state = self.lock()?;
+        let rows = state
+            .runs
+            .values()
+            .filter(|r| filter.status.is_none_or(|s| r.status == s));
+        page(rows, filter.page, |r| (r.created_at, &r.id))
+    }
+
+    async fn get_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
+        self.lock()?
+            .schedules
+            .get(schedule_id)
+            .cloned()
+            .ok_or_else(|| missing(schedule_id))
+    }
+
+    async fn list_schedules(&self) -> Result<Vec<ScheduleState>> {
+        let mut rows: Vec<_> = self.lock()?.schedules.values().cloned().collect();
+        rows.sort_by(|a, b| a.def.id.cmp(&b.def.id));
+        Ok(rows)
+    }
+
+    async fn list_schedule_runs(
+        &self,
+        schedule_id: &str,
+        cursor: Page,
+    ) -> Result<Vec<ScheduleRun>> {
+        let state = self.lock()?;
+        if !state.schedules.contains_key(schedule_id) {
+            return Err(missing(schedule_id));
+        }
+        let rows = state
+            .schedule_runs
+            .get(schedule_id)
+            .into_iter()
+            .flat_map(|runs| runs.values());
+        page(rows, cursor, |r| (r.started_at, &r.id))
+    }
+}

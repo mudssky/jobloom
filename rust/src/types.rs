@@ -2,6 +2,44 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{JobLoomError, Result};
+
+/// Always include milliseconds, even on an exact second.
+pub(crate) fn timestamp<S: serde::Serializer>(
+    at: &DateTime<Utc>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn optional_time<S: serde::Serializer>(
+    at: &Option<DateTime<Utc>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match at {
+        Some(at) => timestamp(at, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Keep integer ownership identities exact in JavaScript and Redis Lua.
+pub(crate) mod ordinal {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let value = text.parse::<i64>().map_err(D::Error::custom)?;
+        if value < 0 || value.to_string() != text {
+            return Err(D::Error::custom("expected a nonnegative decimal string"));
+        }
+        Ok(value)
+    }
+}
+
 /// Higher integer value means higher scheduling priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Priority(pub i32);
@@ -122,6 +160,7 @@ pub enum FallbackPolicy {
 
 /// Host database namespace isolation (`spec/v1/README.md` §2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DatabaseNamingConfig {
     /// Optional PostgreSQL schema name (ignored on SQLite).
     pub schema: Option<String>,
@@ -134,17 +173,6 @@ impl Default for DatabaseNamingConfig {
         Self {
             schema: None,
             table_prefix: "jobloom_".to_string(),
-        }
-    }
-}
-
-impl DatabaseNamingConfig {
-    /// Returns the qualified table name for a logical suffix like `"jobs"`.
-    pub fn table(&self, logical: &str) -> String {
-        let base = format!("{}{}", self.table_prefix, logical);
-        match &self.schema {
-            Some(schema) if !schema.is_empty() => format!("{schema}.{base}"),
-            _ => base,
         }
     }
 }
@@ -178,44 +206,49 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Compute retry delay in milliseconds for a given 1-based attempt number.
-    pub fn compute_delay_ms(&self, attempt_no: u32) -> u64 {
-        match self.backoff_mode {
-            BackoffMode::Fixed => self.base_delay_ms.min(self.max_delay_ms),
-            BackoffMode::Exponential => {
-                let shift = attempt_no.saturating_sub(1).min(16);
-                self.base_delay_ms
-                    .saturating_mul(1u64 << shift)
-                    .min(self.max_delay_ms)
-            }
+    /// Only delays representable by a v1 store are accepted.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=i32::MAX as u32).contains(&self.max_attempts)
+            || [self.base_delay_ms, self.max_delay_ms, self.jitter_ms]
+                .into_iter()
+                .any(|ms| ms > 99_999_999_999_999)
+        {
+            return Err(JobLoomError::InvalidArgument("invalid retry policy".into()));
         }
+        Ok(())
+    }
+
+    /// Bounded backoff with independent jitter. Explicit RetryAfter bypasses this method.
+    pub fn compute_delay_ms(&self, attempt_no: u32) -> u64 {
+        let multiplier = match self.backoff_mode {
+            BackoffMode::Fixed => 1,
+            BackoffMode::Exponential => 1_u64
+                .checked_shl(attempt_no.saturating_sub(1))
+                .unwrap_or(u64::MAX),
+        };
+        self.base_delay_ms
+            .saturating_mul(multiplier)
+            .saturating_add(fastrand::u64(0..=self.jitter_ms))
+            .min(self.max_delay_ms)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimitPolicy {
     pub resource: String,
     pub max_concurrency: Option<usize>,
     pub min_start_interval_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachePolicy {
     pub enabled: bool,
     pub ttl_seconds: Option<u64>,
 }
 
-impl Default for CachePolicy {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            ttl_seconds: None,
-        }
-    }
-}
-
 /// Outcome returned by a job handler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum ExecutionResult {
     Completed {
         result_json: Option<Value>,
@@ -233,10 +266,12 @@ pub enum ExecutionResult {
 }
 
 impl ExecutionResult {
+    /// Acknowledge the job with an optional JSON result.
     pub fn completed(result_json: Option<Value>) -> Self {
         Self::Completed { result_json }
     }
 
+    /// Request a retry, with an optional explicit delay overriding policy.
     pub fn retry(error_message: impl Into<String>, retry_after_ms: Option<u64>) -> Self {
         Self::Retry {
             error_code: None,
@@ -245,6 +280,7 @@ impl ExecutionResult {
         }
     }
 
+    /// Fail permanently, even when a retry budget remains.
     pub fn failed(error_message: impl Into<String>) -> Self {
         Self::Failed {
             error_code: None,
@@ -264,14 +300,19 @@ pub struct Run {
     pub rerun_kind: Option<RerunKind>,
     pub rerun_reason: Option<String>,
     pub run_concurrency: usize,
+    pub running_items: u64,
     pub total_items: u64,
     pub completed_items: u64,
     pub failed_items: u64,
     pub cancelled_items: u64,
     pub metadata_json: Option<Value>,
+    #[serde(serialize_with = "timestamp")]
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "optional_time")]
     pub started_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "optional_time")]
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "timestamp")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -283,6 +324,9 @@ pub struct Job {
     pub job_type: String,
     pub item_key: Option<String>,
     pub dedup_key: Option<String>,
+    pub submission_id: Option<String>,
+    pub cache_key: Option<String>,
+    pub trace_parent: Option<String>,
     pub priority: Priority,
     pub status: JobStatus,
     pub payload_json: Value,
@@ -290,24 +334,40 @@ pub struct Job {
     pub phase: Option<String>,
     pub attempts: u32,
     pub max_attempts: u32,
+    #[serde(with = "ordinal")]
     pub fencing_token: i64,
     pub active_attempt_id: Option<String>,
     pub locked_by: Option<String>,
+    #[serde(serialize_with = "optional_time")]
     pub locked_until: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "timestamp")]
     pub run_at: DateTime<Utc>,
     pub last_error_code: Option<String>,
     pub last_error_message: Option<String>,
+    #[serde(serialize_with = "timestamp")]
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "optional_time")]
     pub started_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "optional_time")]
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "timestamp")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl Job {
+    /// Deserialize the input without giving the handler access to mutable store state.
+    pub fn payload<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        Ok(T::deserialize(&self.payload_json)?)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attempt {
     pub id: String,
     pub job_id: String,
-    pub attempt_no: u32,
+    #[serde(with = "ordinal")]
+    pub attempt_no: i64,
+    #[serde(with = "ordinal")]
     pub fencing_token: i64,
     pub worker_id: String,
     pub status: AttemptStatus,
@@ -315,11 +375,13 @@ pub struct Attempt {
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub result_json: Option<Value>,
+    #[serde(serialize_with = "timestamp")]
     pub started_at: DateTime<Utc>,
+    #[serde(serialize_with = "optional_time")]
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleDef {
     pub id: String,
     pub name: String,
@@ -332,6 +394,34 @@ pub struct ScheduleDef {
 }
 
 impl ScheduleDef {
+    /// Validate both the portable grammar and the IANA time zone.
+    pub fn validate(&self) -> Result<()> {
+        let valid = match (&self.cron_expr, self.interval_seconds) {
+            (None, Some(secs)) => (1..=i32::MAX as u64).contains(&secs),
+            (Some(expr), None) => {
+                matches!(expr.split_whitespace().count(), 5 | 6)
+                    && expr
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || b"* /,-".contains(&c))
+            }
+            _ => false,
+        };
+        if !valid
+            || self.id.trim().is_empty()
+            || self.name.trim().is_empty()
+            || self.timezone.is_empty()
+            || matches!(self.id.as_str(), "." | "..")
+            || self.id.contains(['/', '\\'])
+            || self.id.chars().any(char::is_control)
+        {
+            return Err(JobLoomError::InvalidArgument(
+                "invalid schedule definition".into(),
+            ));
+        }
+        self.validate_calendar()
+    }
+
+    /// UTC fixed-rate interval from the scheduled instant.
     pub fn every(id: impl Into<String>, interval_seconds: u64) -> Self {
         let id = id.into();
         Self {
@@ -346,6 +436,7 @@ impl ScheduleDef {
         }
     }
 
+    /// Common five- or six-field cron expression in UTC by default.
     pub fn cron(id: impl Into<String>, cron_expr: impl Into<String>) -> Self {
         let id = id.into();
         Self {
@@ -363,17 +454,22 @@ impl ScheduleDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleState {
+    #[serde(flatten)]
     pub def: ScheduleDef,
+    pub revision: i64,
     pub enabled: bool,
     pub paused: bool,
     pub running_run_id: Option<String>,
+    #[serde(serialize_with = "optional_time")]
     pub next_run_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "optional_time")]
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_status: Option<ScheduleRunStatus>,
     pub last_duration_ms: Option<i64>,
     pub last_summary: Option<String>,
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
+    #[serde(serialize_with = "timestamp")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -381,12 +477,18 @@ pub struct ScheduleState {
 pub struct ScheduleRun {
     pub id: String,
     pub schedule_id: String,
+    #[serde(serialize_with = "optional_time")]
+    pub scheduled_for: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "optional_time")]
+    pub locked_until: Option<DateTime<Utc>>,
     pub trigger_source: TriggerSource,
     pub instance_id: String,
     pub status: ScheduleRunStatus,
     pub summary: Option<String>,
     pub error_message: Option<String>,
+    #[serde(serialize_with = "timestamp")]
     pub started_at: DateTime<Utc>,
+    #[serde(serialize_with = "optional_time")]
     pub finished_at: Option<DateTime<Utc>>,
     pub duration_ms: Option<i64>,
 }
@@ -400,6 +502,7 @@ pub struct HealthSnapshot {
     pub degraded_reason: Option<String>,
     pub leadership: LeadershipState,
     pub spec_version: String,
+    #[serde(serialize_with = "timestamp")]
     pub timestamp: DateTime<Utc>,
 }
 
@@ -412,4 +515,68 @@ pub struct QueueStats {
     pub completed: u64,
     pub dead: u64,
     pub cancelled: u64,
+}
+
+impl JobStatus {
+    /// Membership of the pending/retry claim index.
+    pub fn waiting(self) -> bool {
+        matches!(self, Self::Pending | Self::RetryWait)
+    }
+
+    /// Membership of the active dedup key index.
+    pub fn active(self) -> bool {
+        self.waiting() || self == Self::Running
+    }
+}
+
+impl RunStatus {
+    /// Terminal runs cannot be paused, resumed, or cancelled again.
+    pub fn terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+impl Run {
+    /// Move exactly one member under the parent lock. Waiting jobs are the
+    /// residual count, so retry/cancel cannot spend a slot twice.
+    pub(crate) fn record_transition(&mut self, old: JobStatus, new: JobStatus, now: DateTime<Utc>) {
+        for (status, counter) in [
+            (JobStatus::Running, &mut self.running_items),
+            (JobStatus::Completed, &mut self.completed_items),
+            (JobStatus::Dead, &mut self.failed_items),
+            (JobStatus::Cancelled, &mut self.cancelled_items),
+        ] {
+            if old == status {
+                *counter -= 1;
+            }
+            if new == status {
+                *counter += 1;
+            }
+        }
+        if new == JobStatus::Running {
+            self.started_at.get_or_insert(now);
+        }
+        self.updated_at = now;
+        let terminal = self.completed_items + self.failed_items + self.cancelled_items;
+        self.status = if self.control_status == RunControlStatus::Cancelled {
+            RunStatus::Cancelled
+        } else if terminal < self.total_items {
+            if self.started_at.is_some() {
+                RunStatus::Running
+            } else {
+                RunStatus::Pending
+            }
+        } else if self.completed_items == self.total_items {
+            RunStatus::Completed
+        } else if self.completed_items == 0 {
+            RunStatus::Failed
+        } else {
+            RunStatus::PartialFailed
+        };
+        if self.status.terminal() {
+            self.finished_at.get_or_insert(now);
+        } else {
+            self.finished_at = None;
+        }
+    }
 }
