@@ -36,8 +36,11 @@ func children(s *scenario) {
 	_, err := s.Store.RerunFailed(s.ctx, r.ID, "empty")
 	s.code(err, "invalid_argument")
 	items := s.items(r.ID)
-	s.complete(s.claim("a", 1, items["x"].ID)[0])
-	s.fail(s.claim("a", 1, items["y"].ID)[0], nil)
+	first := s.claim("a", 1, items["x"].ID)[0]
+	s.complete(first)
+	s.at(first.Attempt.StartedAt.Add(time.Millisecond))
+	second := s.claim("a", 1, items["y"].ID)[0]
+	dead := s.fail(second, nil)
 	subset, err := s.Store.RerunFailed(s.ctx, r.ID, "failed")
 	s.check(err)
 	all, err := s.Store.CloneRun(s.ctx, r.ID, "clone")
@@ -45,6 +48,8 @@ func children(s *scenario) {
 	s.totals(5, 3)
 	r = s.state(r.ID)
 	s.want(r.Status == jl.RunStatusPartialFailed && r.FailedItems == 1 && r.CompletedItems == 1, "partial result")
+	s.want(r.StartedAt != nil && r.StartedAt.Equal(first.Attempt.StartedAt) && r.FinishedAt != nil &&
+		r.FinishedAt.Equal(dead.UpdatedAt) && r.RunningItems == 0, "partial result timestamps or slot")
 	s.want(subset.RerunKind == "failed" && subset.TotalItems == 1 && all.RerunKind == "clone" && all.TotalItems == 2, "child counts")
 	seen := map[string]bool{items["x"].ID: true, items["y"].ID: true}
 	for _, child := range []jl.Run{subset, all} {
@@ -61,6 +66,28 @@ func children(s *scenario) {
 			seen[j.ID] = true
 		}
 	}
+
+	// Keep child jobs out of the claim while replaying the original dead member.
+	for _, child := range []jl.Run{subset, all} {
+		_, err := s.Store.PauseRun(s.ctx, child.ID)
+		s.check(err)
+	}
+	s.at(r.FinishedAt.Add(time.Millisecond))
+	pending, err := s.Store.RetryDeadJob(s.ctx, dead.ID)
+	s.check(err)
+	reopened := s.state(r.ID)
+	s.want(reopened.Status == jl.RunStatusRunning && reopened.RunningItems == 0 && reopened.CompletedItems == 1 &&
+		reopened.FailedItems == 0 && reopened.StartedAt != nil && reopened.StartedAt.Equal(*r.StartedAt) &&
+		reopened.FinishedAt == nil && reopened.UpdatedAt.Equal(pending.UpdatedAt), "partial result not reopened")
+	retry := s.claim("a", 1, dead.ID)[0]
+	_, err = s.Store.Complete(s.ctx, dead.ID, second.Attempt.ID, second.Job.FencingToken, nil)
+	s.code(err, "fencing_mismatch")
+	s.want(s.state(r.ID).RunningItems == 1, "stale completion released the retry slot")
+	done := s.complete(retry)
+	final := s.state(r.ID)
+	s.want(final.Status == jl.RunStatusCompleted && final.RunningItems == 0 && final.CompletedItems == 2 &&
+		final.FailedItems == 0 && final.CancelledItems == 0 && final.StartedAt != nil && final.StartedAt.Equal(*r.StartedAt) &&
+		final.FinishedAt != nil && final.FinishedAt.After(*r.FinishedAt) && final.FinishedAt.Equal(done.UpdatedAt), "replayed result")
 }
 
 func cancel(s *scenario) {

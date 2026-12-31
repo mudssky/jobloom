@@ -6,6 +6,7 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/runstate"
 )
 
 // SubmitRun creates an immutable batch and all its members in one transaction.
@@ -161,43 +162,14 @@ func (q session) transition(r *jl.Run, from, to jl.JobStatus, now time.Time) err
 	if r == nil {
 		return nil
 	}
-	switch from {
-	case jl.JobStatusRunning:
-		r.RunningItems--
-	case jl.JobStatusDead:
-		r.FailedItems--
-	}
-	switch to {
-	case jl.JobStatusRunning:
-		r.RunningItems++
-		if r.StartedAt == nil {
-			r.StartedAt = &now
-		}
-	case jl.JobStatusCompleted:
-		r.CompletedItems++
-	case jl.JobStatusDead:
-		r.FailedItems++
-	case jl.JobStatusCancelled:
-		r.CancelledItems++
-	}
-	r.UpdatedAt = now
-	if r.CompletedItems+r.FailedItems+r.CancelledItems == r.TotalItems {
-		r.FinishedAt = &now
-		switch {
-		case r.ControlStatus == jl.RunControlCancelled:
-			r.Status = jl.RunStatusCancelled
-		case r.CompletedItems == r.TotalItems:
-			r.Status = jl.RunStatusCompleted
-		case r.CompletedItems == 0:
-			r.Status = jl.RunStatusFailed
-		default:
-			r.Status = jl.RunStatusPartialFailed
-		}
-	} else {
-		r.FinishedAt = nil
-		if r.StartedAt != nil {
-			r.Status = jl.RunStatusRunning
-		}
-	}
+	p := runstate.Transition(runstate.Progress[jl.RunStatus]{
+		Status: r.Status, StartedAt: r.StartedAt, Total: r.TotalItems,
+		Running: r.RunningItems, Completed: r.CompletedItems, Failed: r.FailedItems, Cancelled: r.CancelledItems,
+		ControlCancelled: r.ControlStatus == jl.RunControlCancelled,
+	}, from, to, &now)
+	r.RunningItems, r.CompletedItems = p.Running, p.Completed
+	r.FailedItems, r.CancelledItems = p.Failed, p.Cancelled
+	r.Status, r.UpdatedAt = p.Status, now
+	r.StartedAt, r.FinishedAt = p.StartedAt, p.FinishedAt
 	return q.saveRun(r)
 }

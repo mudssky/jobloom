@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"time"
+
+	"github.com/mudssky/jobloom/go/internal/runstate"
 )
 
 // transition updates secondary indexes and batch counters once, under the
@@ -24,44 +26,15 @@ func (m *MemoryBackend) transition(j *Job, status JobStatus, now time.Time) {
 		return
 	}
 	r := m.runs[j.RunID]
-	if previous == JobStatusRunning {
-		r.RunningItems--
-	}
-	if previous == JobStatusDead {
-		r.FailedItems--
-	}
-	switch status {
-	case JobStatusRunning:
-		r.RunningItems++
-		if r.StartedAt == nil {
-			r.StartedAt = &now
-		}
-	case JobStatusDead:
-		r.FailedItems++
-	case JobStatusCancelled:
-		r.CancelledItems++
-	case JobStatusCompleted:
-		r.CompletedItems++
-	}
-	r.UpdatedAt = now
-	if r.CompletedItems+r.FailedItems+r.CancelledItems == r.TotalItems {
-		r.FinishedAt = &now
-		switch {
-		case r.ControlStatus == RunControlCancelled:
-			r.Status = RunStatusCancelled
-		case r.CompletedItems == r.TotalItems:
-			r.Status = RunStatusCompleted
-		case r.CompletedItems == 0:
-			r.Status = RunStatusFailed
-		default:
-			r.Status = RunStatusPartialFailed
-		}
-	} else {
-		r.FinishedAt = nil
-		if r.StartedAt != nil {
-			r.Status = RunStatusRunning
-		}
-	}
+	p := runstate.Transition(runstate.Progress[RunStatus]{
+		Status: r.Status, StartedAt: r.StartedAt, Total: r.TotalItems,
+		Running: r.RunningItems, Completed: r.CompletedItems, Failed: r.FailedItems, Cancelled: r.CancelledItems,
+		ControlCancelled: r.ControlStatus == RunControlCancelled,
+	}, previous, status, &now)
+	r.RunningItems, r.CompletedItems = p.Running, p.Completed
+	r.FailedItems, r.CancelledItems = p.Failed, p.Cancelled
+	r.Status, r.UpdatedAt = p.Status, now
+	r.StartedAt, r.FinishedAt = p.StartedAt, p.FinishedAt
 }
 
 func (m *MemoryBackend) SubmitRun(ctx context.Context, req SubmitRunRequest) (Run, error) {
