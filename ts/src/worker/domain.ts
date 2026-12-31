@@ -1,4 +1,4 @@
-import type { BackendMode, ErrorCode, JobStatus, QueueStatsView, RunStatus } from '../types.js'
+import type { BackendMode, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
 
 /** Values accepted by the durable JSON boundary. Use strings for large identifiers. */
 export type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string]: JsonValue }
@@ -23,6 +23,7 @@ export interface EnqueueOptions {
   maxAttempts?: number
   itemKey?: string
   dedupKey?: string
+  concurrencyKey?: string
   submissionId?: string
   traceParent?: string
   cacheKey?: string
@@ -43,6 +44,7 @@ export interface Job {
   runId?: string
   itemKey?: string
   dedupKey?: string
+  concurrencyKey?: string
   submissionId?: string
   traceParent?: string
   cacheKey?: string
@@ -119,6 +121,7 @@ export interface Failure {
 export interface SubmitRunItem {
   itemKey?: string
   dedupKey?: string
+  concurrencyKey?: string
   priority?: number
   payload?: JsonValue
   traceParent?: string
@@ -247,6 +250,61 @@ export interface RunFilter extends StorePage {
 }
 export type QueueStats = QueueStatsView
 
+export interface Worker {
+  workerId: string
+  serviceName: string
+  queues: string[]
+  jobTypes: string[]
+  concurrency: number
+  metadata?: JsonValue
+  status: WorkerStatus
+  startedAt: Instant
+  lastHeartbeatAt: Instant
+  expiresAt: Instant
+  updatedAt: Instant
+}
+
+export interface WorkerRegistration {
+  workerId: string
+  serviceName?: string
+  queues?: readonly string[]
+  jobTypes?: readonly string[]
+  concurrency?: number
+  metadata?: JsonValue
+  status?: WorkerStatus
+  ttlMs?: number
+}
+
+export interface WorkerHeartbeat {
+  workerId: string
+  status?: WorkerStatus
+  ttlMs?: number
+  queues?: readonly string[]
+  jobTypes?: readonly string[]
+  concurrency?: number
+  metadata?: JsonValue
+}
+
+export interface WorkerFilter {
+  status?: WorkerStatus
+  queue?: string
+  jobType?: string
+}
+
+export interface ResourceLimit {
+  resourceKey: string
+  maxConcurrency?: number
+  minIntervalMs?: number
+  nextAllowedAt?: Instant
+  updatedAt: Instant
+}
+
+export interface ResourceLimitInput {
+  resourceKey: string
+  maxConcurrency?: number
+  minIntervalMs?: number
+}
+
 /** A read-only mount needs no claim API, business registry or driver-specific methods. */
 export interface OpsReader {
   listJobs(filter?: JobFilter): Promise<Job[]>
@@ -255,6 +313,21 @@ export interface OpsReader {
   listSchedules(): Promise<ScheduleState[]>
   listScheduleRuns(id: string, page?: StorePage): Promise<ScheduleRun[]>
   queueStats(): Promise<QueueStats[]>
+  listWorkers(filter?: WorkerFilter): Promise<Worker[]>
+}
+
+export interface WorkerStore {
+  upsertWorker(registration: WorkerRegistration): Promise<Worker>
+  heartbeatWorker(heartbeat: WorkerHeartbeat): Promise<Worker>
+  deregisterWorker(workerId: string): Promise<boolean>
+  listWorkers(filter?: WorkerFilter): Promise<Worker[]>
+}
+
+export interface ResourceLimitStore {
+  setResourceLimit(limit: ResourceLimitInput): Promise<ResourceLimit>
+  deleteResourceLimit(resourceKey: string): Promise<boolean>
+  getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined>
+  listResourceLimits(): Promise<ResourceLimit[]>
 }
 
 export interface QueueStore {
@@ -326,7 +399,7 @@ export interface BackendInfo {
 }
 
 /** Required storage capabilities. A host owns its adapter's lifetime. */
-export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore {
+export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore {
   enqueueBatch?: BatchEnqueuer['enqueueBatch']
   cache?: CacheStore
   leader?: LeaderLock

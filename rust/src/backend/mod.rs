@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::error::Result;
 use crate::types::{
-    Attempt, BackendMode, Job, QueueStats, Run, ScheduleDef, ScheduleRun, ScheduleRunStatus,
-    ScheduleState,
+    Attempt, BackendMode, Job, QueueStats, ResourceLimit, Run, ScheduleDef, ScheduleRun,
+    ScheduleRunStatus, ScheduleState, Worker,
 };
 pub use names::DatabaseNames;
 pub use requests::*;
@@ -47,6 +47,32 @@ pub trait OpsReader: Send + Sync {
     async fn list_schedules(&self) -> Result<Vec<ScheduleState>>;
     /// Read a schedule’s retained execution history.
     async fn list_schedule_runs(&self, schedule_id: &str, page: Page) -> Result<Vec<ScheduleRun>>;
+    /// List registered workers in ascending worker_id order, projecting expired rows as offline.
+    async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>>;
+}
+
+/// Durable worker registration and heartbeat lifecycle (revision 0002).
+#[async_trait]
+pub trait WorkerStore: Send + Sync {
+    /// Register or update a worker, preserving `started_at` on updates.
+    async fn upsert_worker(&self, req: WorkerUpsertRequest) -> Result<Worker>;
+    /// Refresh an existing worker's heartbeat and TTL; returns `NotFound` if missing.
+    async fn heartbeat_worker(&self, req: WorkerHeartbeatRequest) -> Result<Worker>;
+    /// Mark an existing worker `offline` with `expires_at = now`. Returns `false` if absent.
+    async fn deregister_worker(&self, worker_id: &str) -> Result<bool>;
+}
+
+/// Durable shared resource limits enforced atomically during `claim` (revision 0002).
+#[async_trait]
+pub trait ResourceLimitStore: Send + Sync {
+    /// Insert or update a resource limit, preserving `next_allowed_at`.
+    async fn set_resource_limit(&self, req: ResourceLimitRequest) -> Result<ResourceLimit>;
+    /// Delete a resource limit by key. Returns `false` if absent.
+    async fn delete_resource_limit(&self, resource_key: &str) -> Result<bool>;
+    /// Fetch one resource limit if configured.
+    async fn get_resource_limit(&self, resource_key: &str) -> Result<Option<ResourceLimit>>;
+    /// List all configured resource limits ordered by `resource_key` ascending.
+    async fn list_resource_limits(&self) -> Result<Vec<ResourceLimit>>;
 }
 
 /// Atomic Job operations. Every worker write checks ownership and expiry
@@ -167,7 +193,9 @@ pub trait LeaderLock: Send + Sync {
 
 /// Pluggable storage facade for the worker and control plane.
 #[async_trait]
-pub trait Backend: QueueStore + RunStore + ScheduleStore + OpsReader {
+pub trait Backend:
+    QueueStore + RunStore + ScheduleStore + OpsReader + WorkerStore + ResourceLimitStore
+{
     /// Current local operating mode, including fallback/drain.
     fn mode(&self) -> BackendMode;
 

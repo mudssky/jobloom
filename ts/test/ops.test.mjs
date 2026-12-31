@@ -27,8 +27,35 @@ test('every operationId reaches the declared method + path, preserving mount and
       if (op.requestBody) assert.deepEqual(JSON.parse(call.body), {job_ids: ['j1', 'j2']})
     }
   }
-  assert.equal(n, 18)
+  assert.equal(n, 19)
   assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
+})
+
+test('listWorkers round-trips filters and rejects metadata_json in worker views', async () => {
+  const send = async (url, init) => {
+    assert.equal(init.method, 'GET')
+    const u = new URL(url)
+    assert.equal(u.pathname, '/custom/api/v1/workers')
+    assert.deepEqual(Object.fromEntries(u.searchParams), {
+      status: 'online', queue: 'bulk', job_type: 'crawl.a',
+    })
+    return Response.json({
+      workers: [{
+        worker_id: 'worker_py', service_name: 'ingest', queues: ['bulk'], job_types: ['crawl.a'],
+        concurrency: 2, status: 'online',
+        started_at: '2026-01-01T00:00:00.000Z', last_heartbeat_at: '2026-01-01T00:00:00.500Z',
+        expires_at: '2026-01-01T00:00:01.500Z',
+      }],
+    })
+  }
+  const c = new JobLoomOpsClient('https://example.org/custom/', { fetch: send })
+  const data = await c.listWorkers({ status: 'online', queue: 'bulk', job_type: 'crawl.a' })
+  assert.equal(data.workers.length, 1)
+  assert.equal(data.workers[0].worker_id, 'worker_py')
+  await assert.rejects(
+    client(async () => Response.json({ workers: [{ worker_id: 'w', metadata_json: '{}' }] })).listWorkers(),
+    { code: 'invalid_response' },
+  )
 })
 
 test('scopes token to one client and round-trips filters, cursor and precise token', async () => {

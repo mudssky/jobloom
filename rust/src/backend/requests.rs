@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     Attempt, Job, JobLoomError, JobStatus, Priority, Result, RunStatus, ScheduleRun, ScheduleState,
-    TriggerSource,
+    TriggerSource, WorkerStatus,
 };
 
 pub(crate) fn invalid(reason: &str) -> JobLoomError {
@@ -58,6 +58,7 @@ pub struct EnqueueRequest {
     pub payload_json: Value,
     pub item_key: Option<String>,
     pub dedup_key: Option<String>,
+    pub concurrency_key: Option<String>,
     pub submission_id: Option<String>,
     pub cache_key: Option<String>,
     pub trace_parent: Option<String>,
@@ -76,6 +77,7 @@ impl Default for EnqueueRequest {
             payload_json: serde_json::json!({}),
             item_key: None,
             dedup_key: None,
+            concurrency_key: None,
             submission_id: None,
             cache_key: None,
             trace_parent: None,
@@ -105,6 +107,7 @@ impl EnqueueRequest {
         validate_budget(self.max_attempts)?;
         self.item_key = optional(self.item_key);
         self.dedup_key = optional(self.dedup_key);
+        self.concurrency_key = optional(self.concurrency_key);
         self.submission_id = optional(self.submission_id);
         self.cache_key = optional(self.cache_key);
         self.trace_parent = optional(self.trace_parent);
@@ -126,6 +129,7 @@ pub struct EnqueueOutcome {
 pub struct SubmitRunItem {
     pub item_key: Option<String>,
     pub dedup_key: Option<String>,
+    pub concurrency_key: Option<String>,
     pub payload_json: Value,
     pub priority: Option<Priority>,
     pub cache_key: Option<String>,
@@ -138,6 +142,7 @@ impl SubmitRunItem {
         Self {
             item_key: None,
             dedup_key: None,
+            concurrency_key: None,
             payload_json,
             priority: None,
             cache_key: None,
@@ -389,4 +394,176 @@ pub struct LeaderGuard {
     pub generation: i64,
     #[serde(serialize_with = "crate::types::timestamp")]
     pub expires_at: DateTime<Utc>,
+}
+
+fn validate_nonempty(s: &str, name: &str) -> Result<()> {
+    if s.trim().is_empty() || s.chars().any(char::is_control) {
+        return Err(invalid(name));
+    }
+    Ok(())
+}
+
+fn validate_string_list(values: &[String], max: usize, name: &str) -> Result<()> {
+    if values.len() > max
+        || values
+            .iter()
+            .any(|v| v.trim().is_empty() || v.chars().any(char::is_control))
+    {
+        return Err(invalid(name));
+    }
+    Ok(())
+}
+
+/// Register or update durable worker presence and advertised capabilities.
+#[derive(Debug, Clone)]
+pub struct WorkerUpsertRequest {
+    pub worker_id: String,
+    pub service_name: String,
+    pub queues: Vec<String>,
+    pub job_types: Vec<String>,
+    pub concurrency: u32,
+    pub metadata_json: Option<Value>,
+    pub status: WorkerStatus,
+    pub ttl_ms: i64,
+}
+
+impl WorkerUpsertRequest {
+    /// Construct an online worker registration with default service `"default"` and 30s TTL.
+    pub fn new(worker_id: impl Into<String>) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            service_name: "default".into(),
+            queues: Vec::new(),
+            job_types: Vec::new(),
+            concurrency: 1,
+            metadata_json: None,
+            status: WorkerStatus::Online,
+            ttl_ms: 30_000,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_nonempty(&self.worker_id, "invalid worker_id")?;
+        validate_nonempty(&self.service_name, "invalid service_name")?;
+        validate_string_list(&self.queues, 64, "invalid worker queues")?;
+        validate_string_list(&self.job_types, 1024, "invalid worker job_types")?;
+        if !(1..=4096).contains(&self.concurrency) || self.ttl_ms <= 0 {
+            return Err(invalid("invalid worker concurrency or ttl_ms"));
+        }
+        Ok(())
+    }
+}
+
+/// Refresh an existing worker registration's TTL and optional capability fields.
+#[derive(Debug, Clone)]
+pub struct WorkerHeartbeatRequest {
+    pub worker_id: String,
+    pub status: Option<WorkerStatus>,
+    pub ttl_ms: i64,
+    pub queues: Option<Vec<String>>,
+    pub job_types: Option<Vec<String>>,
+    pub concurrency: Option<u32>,
+    /// `None` preserves existing metadata; `Some(v)` replaces it.
+    pub metadata_json: Option<Option<Value>>,
+}
+
+impl WorkerHeartbeatRequest {
+    pub fn new(worker_id: impl Into<String>) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            status: None,
+            ttl_ms: 30_000,
+            queues: None,
+            job_types: None,
+            concurrency: None,
+            metadata_json: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_nonempty(&self.worker_id, "invalid worker_id")?;
+        if self.ttl_ms <= 0 {
+            return Err(invalid("ttl_ms must be positive"));
+        }
+        if let Some(queues) = &self.queues {
+            validate_string_list(queues, 64, "invalid worker queues")?;
+        }
+        if let Some(job_types) = &self.job_types {
+            validate_string_list(job_types, 1024, "invalid worker job_types")?;
+        }
+        if let Some(conc) = self.concurrency
+            && !(1..=4096).contains(&conc)
+        {
+            return Err(invalid("invalid worker concurrency"));
+        }
+        Ok(())
+    }
+}
+
+/// Exact conjunctive filters for listing workers (`GET /api/v1/workers`).
+#[derive(Debug, Clone, Default)]
+pub struct WorkerFilter {
+    pub status: Option<WorkerStatus>,
+    pub queue: Option<String>,
+    pub job_type: Option<String>,
+}
+
+impl WorkerFilter {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(q) = &self.queue {
+            validate_nonempty(q, "invalid queue filter")?;
+        }
+        if let Some(t) = &self.job_type {
+            validate_nonempty(t, "invalid job_type filter")?;
+        }
+        Ok(())
+    }
+}
+
+/// Configure a durable shared concurrency cap and/or minimum start interval.
+#[derive(Debug, Clone)]
+pub struct ResourceLimitRequest {
+    pub resource_key: String,
+    pub max_concurrency: Option<u32>,
+    pub min_interval_ms: Option<u64>,
+}
+
+impl ResourceLimitRequest {
+    pub fn new(resource_key: impl Into<String>) -> Self {
+        Self {
+            resource_key: resource_key.into(),
+            max_concurrency: None,
+            min_interval_ms: None,
+        }
+    }
+
+    pub fn max_concurrency(mut self, max: u32) -> Self {
+        self.max_concurrency = Some(max);
+        self
+    }
+
+    pub fn min_interval_ms(mut self, ms: u64) -> Self {
+        self.min_interval_ms = Some(ms);
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_nonempty(&self.resource_key, "invalid resource_key")?;
+        if self.max_concurrency.is_none() && self.min_interval_ms.is_none() {
+            return Err(invalid(
+                "at least one of max_concurrency or min_interval_ms is required",
+            ));
+        }
+        if let Some(mc) = self.max_concurrency
+            && (mc == 0 || mc > i32::MAX as u32)
+        {
+            return Err(invalid("max_concurrency must be between 1 and 2147483647"));
+        }
+        if let Some(mi) = self.min_interval_ms
+            && mi > 99_999_999_999_999
+        {
+            return Err(invalid("min_interval_ms out of range"));
+        }
+        Ok(())
+    }
 }

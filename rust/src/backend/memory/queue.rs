@@ -8,8 +8,8 @@ use super::{
     transition,
 };
 use crate::backend::{
-    ClaimRequest, ClaimedJob, EnqueueOutcome, EnqueueRequest, JobLease, QueueStore, deadline,
-    instant, invalid, optional,
+    ClaimRequest, ClaimedJob, EnqueueOutcome, EnqueueRequest, JobLease, QueueStore, add_ms,
+    deadline, instant, invalid, optional,
 };
 use crate::{Attempt, AttemptStatus, Job, JobStatus, Result, RunControlStatus};
 
@@ -22,6 +22,7 @@ impl Job {
             job_type: req.job_type,
             item_key: req.item_key,
             dedup_key: req.dedup_key,
+            concurrency_key: req.concurrency_key,
             submission_id: req.submission_id,
             cache_key: req.cache_key,
             trace_parent: req.trace_parent,
@@ -116,6 +117,20 @@ impl MemoryState {
                 self.leases.remove(&(until, id.clone()));
             }
             if previous.status != job.status {
+                if let Some(ck) = &job.concurrency_key {
+                    if previous.status == JobStatus::Running && job.status != JobStatus::Running {
+                        if let Some(n) = self.conc_running.get_mut(ck) {
+                            *n = n.saturating_sub(1);
+                            if *n == 0 {
+                                self.conc_running.remove(ck);
+                            }
+                        }
+                    } else if previous.status != JobStatus::Running
+                        && job.status == JobStatus::Running
+                    {
+                        *self.conc_running.entry(ck.clone()).or_insert(0) += 1;
+                    }
+                }
                 if let Some(rid) = &job.run_id {
                     let run = self.runs.get_mut(rid).expect("Run member");
                     let terminal = run.status.terminal();
@@ -179,9 +194,15 @@ impl MemoryState {
         Ok(())
     }
 
-    fn select(&self, req: &ClaimRequest, now: Instant) -> Result<Vec<String>> {
+    fn select(
+        &self,
+        req: &ClaimRequest,
+        now: Instant,
+    ) -> Result<(Vec<String>, HashMap<String, Instant>)> {
         let mut selected = Vec::new();
         let mut remaining: HashMap<&str, u64> = HashMap::new();
+        let mut key_picked: HashMap<&str, u32> = HashMap::new();
+        let mut key_next: HashMap<String, Instant> = HashMap::new();
         for (_, at, id) in self.waiting.get(&req.queue).into_iter().flatten() {
             let job = &self.jobs[id];
             if *at > now
@@ -203,17 +224,44 @@ impl MemoryState {
                 if *free == 0 {
                     continue;
                 }
-                *free -= 1;
+            }
+            if let Some(ck) = job.concurrency_key.as_deref()
+                && let Some(rl) = self.resource_limits.get(ck)
+            {
+                if let Some(max) = rl.max_concurrency {
+                    let running = self.conc_running.get(ck).copied().unwrap_or(0);
+                    let picked = key_picked.get(ck).copied().unwrap_or(0);
+                    if running.saturating_add(picked) >= max {
+                        continue;
+                    }
+                }
+                if rl.min_interval_ms.is_some() {
+                    let gate = key_next.get(ck).copied().or(rl.next_allowed_at);
+                    if gate.is_some_and(|t| t > now) {
+                        continue;
+                    }
+                }
             }
             if job.fencing_token == i64::MAX {
                 return Err(transition("fencing token exhausted"));
+            }
+            if let Some(rid) = job.run_id.as_deref() {
+                *remaining.get_mut(rid).expect("run capacity") -= 1;
+            }
+            if let Some(ck) = job.concurrency_key.as_deref()
+                && let Some(rl) = self.resource_limits.get(ck)
+            {
+                *key_picked.entry(ck).or_insert(0) += 1;
+                if let Some(ms) = rl.min_interval_ms {
+                    key_next.insert(ck.to_owned(), add_ms(now, ms as i64)?);
+                }
             }
             selected.push(id.clone());
             if selected.len() == req.limit {
                 break;
             }
         }
-        Ok(selected)
+        Ok((selected, key_next))
     }
 
     fn finish_failed(
@@ -334,7 +382,7 @@ impl QueueStore for MemoryBackend {
         let mut state = self.lock()?;
         let now = self.current_time();
         let until = deadline(now, req.lease_duration_ms)?;
-        let selected = state.select(&req, now)?;
+        let (selected, key_next) = state.select(&req, now)?;
         let mut claims = Vec::with_capacity(selected.len());
         for id in selected {
             let mut job = state.jobs[&id].clone();
@@ -364,6 +412,12 @@ impl QueueStore for MemoryBackend {
             state.attempts.entry(id).or_default().push(attempt.clone());
             state.put_job(job.clone());
             claims.push(ClaimedJob { job, attempt });
+        }
+        for (ck, next_at) in key_next {
+            if let Some(rl) = state.resource_limits.get_mut(&ck) {
+                rl.next_allowed_at = Some(next_at);
+                rl.updated_at = now;
+            }
         }
         Ok(claims)
     }

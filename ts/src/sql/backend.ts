@@ -1,14 +1,19 @@
 import type {
   Backend, BatchEnqueuer, ClaimRequest, EnqueueRequest, Failure, Job, JobOwner, JsonValue,
+  ResourceLimit, ResourceLimitInput, Worker, WorkerHeartbeat, WorkerRegistration,
 } from '../worker/domain.js'
 import { retention } from '../worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from '../worker/retention.js'
-import { check, deadline, instant, json, normalizeClaim, normalizeEnqueue, optional, TOKEN_MAX } from '../worker/validation.js'
+import {
+  check, deadline, instant, json, normalizeClaim, normalizeEnqueue, normalizeResourceLimit,
+  normalizeWorkerHeartbeat, normalizeWorkerUpsert, optional, text, TOKEN_MAX,
+} from '../worker/validation.js'
 import { admit, insertJobs, lookup, pending } from './admission.js'
 import type { Pair } from './admission.js'
 import { claim } from './claim.js'
 import { cleanup } from './cleanup.js'
 import type { Session, Value } from './driver.js'
+import * as records from './records.js'
 import { jsonText } from './records.js'
 import { SqlRuns, transition } from './runs.js'
 
@@ -190,5 +195,81 @@ export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueu
       }
       return ids
     })
+  }
+
+  async upsertWorker(registration: WorkerRegistration): Promise<Worker> {
+    const r = normalizeWorkerUpsert(registration)
+    return this.driver.run(true, async q => {
+      const now = await q.now()
+      const expiresAt = r.status === 'offline' ? now : deadline(now, r.ttlMs)
+      await q.change('INSERT INTO ' + q.t.workers +
+        ' (worker_id,service_name,queues_json,job_types_json,concurrency,metadata_json,status,started_at,last_heartbeat_at,expires_at,updated_at) ' +
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET ' +
+        'service_name=excluded.service_name,queues_json=excluded.queues_json,job_types_json=excluded.job_types_json,' +
+        'concurrency=excluded.concurrency,metadata_json=excluded.metadata_json,status=excluded.status,' +
+        'last_heartbeat_at=excluded.last_heartbeat_at,expires_at=excluded.expires_at,updated_at=excluded.updated_at',
+      [
+        r.workerId, r.serviceName, jsonText(r.queues), jsonText(r.jobTypes), r.concurrency, jsonText(r.metadata),
+        r.status, q.stamp(now), q.stamp(now), q.stamp(expiresAt), q.stamp(now),
+      ])
+      return records.worker(await q.one('SELECT ' + records.workers + ' FROM ' + q.t.workers + ' WHERE worker_id=?', [r.workerId]))
+    })
+  }
+
+  async heartbeatWorker(heartbeat: WorkerHeartbeat): Promise<Worker> {
+    const r = normalizeWorkerHeartbeat(heartbeat)
+    return this.driver.run(true, async q => {
+      const row = await q.one('SELECT ' + records.workers + ' FROM ' + q.t.workers + ' WHERE worker_id=?' + q.lock(),
+        [r.workerId], 'not_found')
+      const w = records.worker(row)
+      const now = await q.now()
+      const status = r.status ?? w.status
+      const queues = r.queues ?? w.queues
+      const jobTypes = r.jobTypes ?? w.jobTypes
+      const concurrency = r.concurrency ?? w.concurrency
+      const metadata = r.hasMetadata ? r.metadata : w.metadata
+      const expiresAt = status === 'offline' ? now : deadline(now, r.ttlMs)
+      await q.change('UPDATE ' + q.t.workers +
+        ' SET queues_json=?,job_types_json=?,concurrency=?,metadata_json=?,status=?,last_heartbeat_at=?,expires_at=?,updated_at=? ' +
+        'WHERE worker_id=?',
+      [
+        jsonText(queues), jsonText(jobTypes), concurrency, jsonText(metadata), status,
+        q.stamp(now), q.stamp(expiresAt), q.stamp(now), r.workerId,
+      ])
+      return {
+        ...w, queues, jobTypes, concurrency, metadata, status,
+        lastHeartbeatAt: now, expiresAt, updatedAt: now,
+      }
+    })
+  }
+
+  async deregisterWorker(workerId: string): Promise<boolean> {
+    const id = text(workerId)
+    return this.driver.run(true, async q => {
+      const now = await q.now()
+      const n = await q.exec('UPDATE ' + q.t.workers + " SET status='offline',expires_at=?,updated_at=? WHERE worker_id=?",
+        [q.stamp(now), q.stamp(now), id])
+      return n > 0
+    })
+  }
+
+  async setResourceLimit(limit: ResourceLimitInput): Promise<ResourceLimit> {
+    const r = normalizeResourceLimit(limit)
+    return this.driver.run(true, async q => {
+      const now = await q.now()
+      await q.change('INSERT INTO ' + q.t.resource_limits +
+        ' (resource_key,max_concurrency,min_interval_ms,updated_at) VALUES (?,?,?,?) ' +
+        'ON CONFLICT(resource_key) DO UPDATE SET max_concurrency=excluded.max_concurrency,' +
+        'min_interval_ms=excluded.min_interval_ms,updated_at=excluded.updated_at',
+      [r.resourceKey, r.maxConcurrency ?? null, r.minIntervalMs ?? null, q.stamp(now)])
+      return records.resourceLimit(await q.one('SELECT ' + records.resourceLimits + ' FROM ' + q.t.resource_limits +
+        ' WHERE resource_key=?', [r.resourceKey]))
+    })
+  }
+
+  async deleteResourceLimit(resourceKey: string): Promise<boolean> {
+    const key = text(resourceKey)
+    return this.driver.run(true, async q =>
+      (await q.exec('DELETE FROM ' + q.t.resource_limits + ' WHERE resource_key=?', [key])) > 0)
   }
 }

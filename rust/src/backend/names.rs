@@ -3,7 +3,8 @@
 use crate::{DatabaseNamingConfig, JobLoomError, Result};
 
 // Keep the identifier allowlist and migration catalog check in DDL order.
-pub(super) const TABLES: &[&str] = &[
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) const TABLES_0001: &[&str] = &[
     "schema_migrations",
     "runs",
     "jobs",
@@ -13,10 +14,25 @@ pub(super) const TABLES: &[&str] = &[
     "leader_leases",
     "cache",
 ];
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) const TABLES_0002: &[&str] = &["workers", "resource_limits"];
+pub(super) const TABLES: &[&str] = &[
+    "schema_migrations",
+    "runs",
+    "jobs",
+    "attempts",
+    "schedules",
+    "schedule_runs",
+    "leader_leases",
+    "cache",
+    "workers",
+    "resource_limits",
+];
 const INDEXES: &[&str] = &[
     "idx_runs_status_created",
     "idx_runs_recent",
     "idx_jobs_claim",
+    "idx_jobs_conc",
     "uq_jobs_active_dedup",
     "idx_jobs_lease",
     "idx_jobs_run",
@@ -31,6 +47,7 @@ const INDEXES: &[&str] = &[
     "idx_schedule_live",
     "idx_schedule_gc",
     "idx_cache_expires",
+    "idx_workers_exp",
 ];
 
 /// Validated namespace for a single host database. Construct through

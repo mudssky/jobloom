@@ -27,6 +27,7 @@ impl MemoryState {
                     job_type: req.task_type.clone(),
                     item_key: item.item_key,
                     dedup_key: item.dedup_key,
+                    concurrency_key: item.concurrency_key,
                     payload_json: item.payload_json,
                     priority: item.priority.unwrap_or_default(),
                     cache_key: item.cache_key,
@@ -84,6 +85,7 @@ impl MemoryState {
             .map(|j| SubmitRunItem {
                 item_key: j.item_key.clone(),
                 dedup_key: j.dedup_key.clone(),
+                concurrency_key: j.concurrency_key.clone(),
                 payload_json: j.payload_json.clone(),
                 priority: Some(j.priority),
                 cache_key: j.cache_key.clone(),

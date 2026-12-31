@@ -1,5 +1,5 @@
 import type { CacheStore, Job, JsonValue, ScheduleRun } from './domain.js'
-import { check, integer, text } from './validation.js'
+import { check, customErrorCode, integer, text } from './validation.js'
 
 export type Awaitable<T> = T | PromiseLike<T>
 
@@ -7,6 +7,8 @@ export interface JobContext {
   readonly signal: AbortSignal
   /** Report progress on the original attempt. Automatic renewal is independent. */
   heartbeat(phase?: string): Promise<void>
+  /** Update the active attempt phase via a fenced heartbeat (safe label <= 64 chars). */
+  setPhase(phase: string): Promise<void>
 }
 
 export interface ScheduleContext {
@@ -55,13 +57,22 @@ export class RetryAfter extends Error {
   }
 }
 
+export interface PermanentErrorOptions {
+  /** Low-cardinality ASCII machine code matching ^[a-z][a-z0-9_.-]{0,63}$. */
+  code?: string
+}
+
 /** Throw to send a failed attempt directly to the DLQ. */
 export class PermanentFailure extends Error {
-  constructor(message = 'permanent failure') {
+  readonly code?: string
+  constructor(message = 'permanent failure', options?: PermanentErrorOptions) {
     super(message)
+    if (options?.code !== undefined) this.code = customErrorCode(options.code)
     this.name = 'PermanentFailure'
   }
 }
+
+export { PermanentFailure as PermanentError, RetryAfter as RetryAfterError }
 
 export function normalizeRetry(policy: RetryPolicy = {}): Required<RetryPolicy> {
   const backoff = policy.backoff ?? 'exponential'

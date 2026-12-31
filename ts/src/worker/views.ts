@@ -1,8 +1,8 @@
 import { isOrdinal } from '../ordinal.js'
 import type {
-  AttemptView, HealthSnapshot, JobView, QueueStatsView, RunView, ScheduleRunView, ScheduleView,
+  AttemptView, HealthSnapshot, JobView, QueueStatsView, RunView, ScheduleRunView, ScheduleView, WorkerView,
 } from '../types.js'
-import type { Attempt, Job, QueueStats, Run, ScheduleRun, ScheduleState } from './domain.js'
+import type { Attempt, Job, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
 import { check, instant } from './validation.js'
 
 function stamp(ms: number): string {
@@ -68,6 +68,20 @@ export function statsView(row: QueueStats): QueueStatsView {
   return {
     queue: row.queue, pending: row.pending, retry_wait: row.retry_wait, running: row.running,
     dead: row.dead, completed: row.completed, cancelled: row.cancelled,
+  }
+}
+
+export function workerView(w: Worker): WorkerView {
+  return {
+    worker_id: w.workerId,
+    service_name: w.serviceName,
+    queues: [...w.queues],
+    job_types: [...w.jobTypes],
+    concurrency: w.concurrency,
+    status: w.status,
+    started_at: stamp(w.startedAt),
+    last_heartbeat_at: stamp(w.lastHeartbeatAt),
+    expires_at: stamp(w.expiresAt),
   }
 }
 

@@ -49,8 +49,9 @@ pub use crate::backend::sql::{PostgresBackend, PostgresLeaderLock};
 pub use crate::backend::{
     Backend, CacheStore, ClaimRequest, ClaimedJob, CleanupReport, Cursor, DatabaseNames,
     EnqueueOutcome, EnqueueRequest, JobFilter, JobLease, LeaderGuard, LeaderLock, OpsReader, Page,
-    QueueStore, RetentionPolicy, RetentionStore, RunFilter, RunStore, ScheduleClaim, ScheduleLease,
-    ScheduleStore, SubmitRunItem, SubmitRunRequest,
+    QueueStore, ResourceLimitRequest, ResourceLimitStore, RetentionPolicy, RetentionStore,
+    RunFilter, RunStore, ScheduleClaim, ScheduleLease, ScheduleStore, SubmitRunItem,
+    SubmitRunRequest, WorkerFilter, WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest,
 };
 use crate::backend::{invalid, millis};
 pub use crate::error::{JobLoomError, Result};
@@ -59,8 +60,9 @@ pub use crate::ops::{MonitorService, OpsService, Permission};
 pub use crate::types::{
     Attempt, AttemptStatus, BackendMode, BackoffMode, CachePolicy, DatabaseNamingConfig,
     ExecutionResult, FallbackPolicy, HealthSnapshot, Job, JobStatus, LeadershipState, Priority,
-    QueueStats, RateLimitPolicy, RerunKind, RetryPolicy, Run, RunControlStatus, RunStatus,
-    ScheduleDef, ScheduleMode, ScheduleRun, ScheduleRunStatus, ScheduleState, TriggerSource,
+    QueueStats, RateLimitPolicy, RerunKind, ResourceLimit, RetryPolicy, Run, RunControlStatus,
+    RunStatus, ScheduleDef, ScheduleMode, ScheduleRun, ScheduleRunStatus, ScheduleState,
+    TriggerSource, Worker, WorkerList, WorkerStatus, WorkerView,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -76,6 +78,7 @@ pub struct JobContext {
     /// Cancelled on lease loss, forced shutdown or the end of this execution.
     pub cancellation: CancellationToken,
     lease_duration_ms: i64,
+    last_phase: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
 
 impl JobContext {
@@ -93,6 +96,24 @@ impl JobContext {
             )
             .await
             .inspect_err(|e| self.runtime.emit(Observation::Error { code: e.code() }))
+    }
+
+    /// Update the active attempt phase via a fenced heartbeat (validated safe label <= 64 chars).
+    pub async fn set_phase(&self, phase: impl Into<String>) -> Result<()> {
+        let phase = phase.into();
+        crate::types::validate_phase(&phase)?;
+        {
+            let mut guard = self.last_phase.lock().expect("phase throttle poisoned");
+            let now = std::time::Instant::now();
+            if let Some((prev, at)) = guard.as_ref()
+                && prev == &phase
+                && now.duration_since(*at) < std::time::Duration::from_millis(100)
+            {
+                return Ok(());
+            }
+            *guard = Some((phase.clone(), now));
+        }
+        self.report_phase(phase).await
     }
 }
 
@@ -126,6 +147,12 @@ impl EnqueueBuilder<'_> {
     /// Deduplicate among active jobs on this queue.
     pub fn dedup_key(mut self, key: impl Into<String>) -> Self {
         self.req.dedup_key = Some(key.into());
+        self
+    }
+
+    /// Associate a shared cross-worker concurrency / pacing resource key.
+    pub fn concurrency_key(mut self, key: impl Into<String>) -> Self {
+        self.req.concurrency_key = Some(key.into());
         self
     }
 
@@ -355,6 +382,31 @@ impl JobLoom {
     /// Create a child without taking ownership of any existing Job.
     pub async fn rerun_failed(&self, source_run_id: &str) -> Result<Run> {
         self.backend.rerun_failed(source_run_id, None).await
+    }
+
+    /// List registered workers, projecting expired online/draining records as offline.
+    pub async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>> {
+        self.backend.list_workers(filter).await
+    }
+
+    /// Configure or update a shared cross-worker resource limit.
+    pub async fn set_resource_limit(&self, req: ResourceLimitRequest) -> Result<ResourceLimit> {
+        self.backend.set_resource_limit(req).await
+    }
+
+    /// Delete a shared cross-worker resource limit.
+    pub async fn delete_resource_limit(&self, resource_key: &str) -> Result<bool> {
+        self.backend.delete_resource_limit(resource_key).await
+    }
+
+    /// Fetch one shared cross-worker resource limit if configured.
+    pub async fn get_resource_limit(&self, resource_key: &str) -> Result<Option<ResourceLimit>> {
+        self.backend.get_resource_limit(resource_key).await
+    }
+
+    /// List all configured shared resource limits ordered by resource_key ascending.
+    pub async fn list_resource_limits(&self) -> Result<Vec<ResourceLimit>> {
+        self.backend.list_resource_limits().await
     }
 
     fn claim_request(&self, queue: &str, slots: usize) -> Result<ClaimRequest> {

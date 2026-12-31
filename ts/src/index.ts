@@ -3,6 +3,7 @@ import { errorCodes } from './types.js'
 import type {
   AttemptView, BatchRetryItem, ErrorCode, HealthSnapshot, JobQuery, JobView,
   Page, PageQuery, QueueStatsView, RunQuery, RunView, ScheduleRunView, ScheduleView,
+  WorkerList, WorkerQuery,
 } from './types.js'
 
 export * from './types.js'
@@ -206,5 +207,15 @@ export class JobLoomOpsClient {
   /** Read counts for every retained queue. */
   queueStats(): Promise<{ queues: QueueStatsView[] }> {
     return this.#request('/queues/stats')
+  }
+
+  /** List registered workers in ascending worker_id order. Expired online/draining rows project as offline. */
+  listWorkers(query: WorkerQuery = {}): Promise<WorkerList> {
+    const params = new URLSearchParams()
+    for (const key of ['status', 'queue', 'job_type'] as const) {
+      const value = query[key]
+      if (value !== undefined) params.set(key, String(value))
+    }
+    return this.#request('/workers' + (params.size ? '?' + params.toString() : ''))
   }
 }

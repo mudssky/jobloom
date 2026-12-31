@@ -15,9 +15,13 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Backend, CacheStore, LeaderGuard, LeaderLock, invalid, millis};
+use super::{
+    Backend, CacheStore, LeaderGuard, LeaderLock, ResourceLimitRequest, ResourceLimitStore,
+    WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest, deadline, invalid, millis,
+};
 use crate::{
-    Attempt, BackendMode, Job, JobLoomError, Priority, Result, Run, ScheduleRun, ScheduleState,
+    Attempt, BackendMode, Job, JobLoomError, Priority, ResourceLimit, Result, Run, ScheduleRun,
+    ScheduleState, Worker, WorkerStatus,
 };
 
 type Instant = DateTime<Utc>;
@@ -40,6 +44,9 @@ struct MemoryState {
     schedule_leases: BTreeSet<(Instant, String, String)>,
     leaders: HashMap<String, LeaderGuard>,
     cache: HashMap<String, (Value, Option<Instant>)>,
+    workers: HashMap<String, Worker>,
+    resource_limits: HashMap<String, ResourceLimit>,
+    conc_running: HashMap<String, u32>,
 }
 
 /// Process-local state. Dropping the instance discards all tasks and receipts.
@@ -175,5 +182,130 @@ impl CacheStore for MemoryBackend {
             state.cache.insert(key.into(), (value, expiry));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl WorkerStore for MemoryBackend {
+    async fn upsert_worker(&self, req: WorkerUpsertRequest) -> Result<Worker> {
+        req.validate()?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let expires_at = if req.status == WorkerStatus::Offline {
+            now
+        } else {
+            deadline(now, req.ttl_ms)?
+        };
+        let started_at = state
+            .workers
+            .get(&req.worker_id)
+            .map_or(now, |prev| prev.started_at);
+        let worker = Worker {
+            worker_id: req.worker_id.clone(),
+            service_name: req.service_name,
+            queues: req.queues,
+            job_types: req.job_types,
+            concurrency: req.concurrency,
+            metadata_json: req.metadata_json,
+            status: req.status,
+            started_at,
+            last_heartbeat_at: now,
+            expires_at,
+            updated_at: now,
+        };
+        state.workers.insert(req.worker_id, worker.clone());
+        Ok(worker)
+    }
+
+    async fn heartbeat_worker(&self, req: WorkerHeartbeatRequest) -> Result<Worker> {
+        req.validate()?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let worker = state
+            .workers
+            .get_mut(&req.worker_id)
+            .ok_or_else(|| missing(&req.worker_id))?;
+        let status = req.status.unwrap_or(worker.status);
+        let expires_at = if status == WorkerStatus::Offline {
+            now
+        } else {
+            deadline(now, req.ttl_ms)?
+        };
+        worker.status = status;
+        if let Some(queues) = req.queues {
+            worker.queues = queues;
+        }
+        if let Some(job_types) = req.job_types {
+            worker.job_types = job_types;
+        }
+        if let Some(concurrency) = req.concurrency {
+            worker.concurrency = concurrency;
+        }
+        if let Some(metadata_json) = req.metadata_json {
+            worker.metadata_json = metadata_json;
+        }
+        worker.last_heartbeat_at = now;
+        worker.expires_at = expires_at;
+        worker.updated_at = now;
+        Ok(worker.clone())
+    }
+
+    async fn deregister_worker(&self, worker_id: &str) -> Result<bool> {
+        if worker_id.trim().is_empty() || worker_id.chars().any(char::is_control) {
+            return Err(invalid("invalid worker_id"));
+        }
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let Some(worker) = state.workers.get_mut(worker_id) else {
+            return Ok(false);
+        };
+        worker.status = WorkerStatus::Offline;
+        worker.expires_at = now;
+        worker.updated_at = now;
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ResourceLimitStore for MemoryBackend {
+    async fn set_resource_limit(&self, req: ResourceLimitRequest) -> Result<ResourceLimit> {
+        req.validate()?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let next_allowed_at = state
+            .resource_limits
+            .get(&req.resource_key)
+            .and_then(|prev| prev.next_allowed_at);
+        let limit = ResourceLimit {
+            resource_key: req.resource_key.clone(),
+            max_concurrency: req.max_concurrency,
+            min_interval_ms: req.min_interval_ms,
+            next_allowed_at,
+            updated_at: now,
+        };
+        state
+            .resource_limits
+            .insert(req.resource_key, limit.clone());
+        Ok(limit)
+    }
+
+    async fn delete_resource_limit(&self, resource_key: &str) -> Result<bool> {
+        if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
+            return Err(invalid("invalid resource_key"));
+        }
+        Ok(self.lock()?.resource_limits.remove(resource_key).is_some())
+    }
+
+    async fn get_resource_limit(&self, resource_key: &str) -> Result<Option<ResourceLimit>> {
+        if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
+            return Err(invalid("invalid resource_key"));
+        }
+        Ok(self.lock()?.resource_limits.get(resource_key).cloned())
+    }
+
+    async fn list_resource_limits(&self) -> Result<Vec<ResourceLimit>> {
+        let mut rows: Vec<_> = self.lock()?.resource_limits.values().cloned().collect();
+        rows.sort_by(|a, b| a.resource_key.cmp(&b.resource_key));
+        Ok(rows)
     }
 }

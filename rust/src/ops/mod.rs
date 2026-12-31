@@ -188,6 +188,11 @@ impl OpsService {
                 let rows = self.reader.list_schedules().await?;
                 json!({"schedules":rows.iter().map(view::schedule).collect::<Vec<_>>()})
             }
+            Route::Workers => {
+                let filters = request::workers(uri)?;
+                let rows = self.reader.list_workers(filters).await?;
+                json!({"workers":rows.iter().map(view::worker).collect::<Vec<_>>()})
+            }
             Route::Jobs => {
                 let filters = request::jobs(uri)?;
                 let fetch = filters.page.limit;

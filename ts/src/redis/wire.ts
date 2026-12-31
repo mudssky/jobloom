@@ -1,17 +1,17 @@
 import { isOrdinal } from '../ordinal.js'
 import type {
   Attempt, ClaimedJob, EnqueueOutcome, Job, JobOwner, JsonValue, LeaderGuard, QueueStats,
-  Run, ScheduleOwner, ScheduleRun, ScheduleState, StorePage,
+  ResourceLimit, Run, ScheduleOwner, ScheduleRun, ScheduleState, StorePage, Worker,
 } from '../worker/domain.js'
 import type { CleanupReport } from '../worker/retention.js'
-import { check, instant, integer, jobStatuses, newId, page, runStatuses, text } from '../worker/validation.js'
+import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, workerStatuses } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 
 const ordinals = new Set(['fencing_token', 'attempt_no', 'generation'])
 const numbers = new Set([
   'attempts', 'max_attempts', 'running_items', 'total_items', 'completed_items', 'failed_items',
   'cancelled_items', 'run_concurrency', 'interval_seconds', 'revision', 'last_duration_ms',
-  'consecutive_failures', 'duration_ms',
+  'consecutive_failures', 'duration_ms', 'concurrency', 'max_concurrency', 'min_interval_ms',
 ])
 const flags = new Set(['allow_concurrent', 'paused', 'enabled'])
 
@@ -67,7 +67,7 @@ function record<T>(value: unknown, required: string, optional = ''): T {
 export function job(value: unknown) {
   const j = record<Job>(value,
     'id queue job_type priority status payload_json attempts max_attempts fencing_token run_at created_at updated_at',
-    'run_id item_key dedup_key submission_id trace_parent cache_key result_json phase active_attempt_id ' +
+    'run_id item_key dedup_key concurrency_key submission_id trace_parent cache_key result_json phase active_attempt_id ' +
     'locked_by locked_until last_error_code last_error_message started_at finished_at')
   check(j.id && jobStatuses.includes(j.status) && j.maxAttempts > 0 && j.attempts <= j.maxAttempts)
   if (j.status === 'running') check(j.activeAttemptId && j.lockedBy && j.lockedUntil !== undefined)
@@ -110,6 +110,26 @@ export function guard(value: unknown) {
   const g = record<Omit<LeaderGuard, 'lost'>>(value, 'lock_name holder_id generation expires_at')
   check(g.generation !== '0' && g.lockName && g.holderId)
   return g
+}
+
+export function worker(value: unknown): Worker {
+  const w = record<Worker>(value,
+    'worker_id service_name queues_json job_types_json concurrency status started_at last_heartbeat_at expires_at updated_at',
+    'metadata_json')
+  check(w.workerId && w.serviceName && workerStatuses.includes(w.status) && w.concurrency >= 1 &&
+    Array.isArray(w.queues) && w.queues.every(v => typeof v === 'string') &&
+    Array.isArray(w.jobTypes) && w.jobTypes.every(v => typeof v === 'string'))
+  return w
+}
+
+export function resourceLimit(value: unknown): ResourceLimit {
+  const rl = record<ResourceLimit>(value, 'resource_key updated_at', 'max_concurrency min_interval_ms next_allowed_at')
+  check(rl.resourceKey && (rl.maxConcurrency !== undefined || rl.minIntervalMs !== undefined))
+  return rl
+}
+
+export function optionalResourceLimit(value: unknown): ResourceLimit | undefined {
+  return value === null ? undefined : resourceLimit(value)
 }
 
 export function stats(value: unknown) {
@@ -162,8 +182,8 @@ export function id(value: unknown) { check(typeof value === 'string'); return te
 
 export function item(r: Input) {
   return {
-    item_key: r.itemKey, dedup_key: r.dedupKey, trace_parent: r.traceParent, cache_key: r.cacheKey,
-    priority: r.priority, payload_json: jsonText(r.payload),
+    item_key: r.itemKey, dedup_key: r.dedupKey, concurrency_key: r.concurrencyKey, trace_parent: r.traceParent,
+    cache_key: r.cacheKey, priority: r.priority, payload_json: jsonText(r.payload),
   }
 }
 export function input(r: Input) {

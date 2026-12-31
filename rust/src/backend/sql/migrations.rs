@@ -1,6 +1,8 @@
-//! Revision 0001 is the unrendered file, not a language-specific migration.
+//! Revisions 0001 and 0002 are the unrendered canonical files, not language-specific migrations.
+use std::collections::HashSet;
+
 use super::*;
-use crate::backend::names::TABLES;
+use crate::backend::names::{TABLES, TABLES_0001, TABLES_0002};
 use sha2::{Digest, Sha256};
 
 pub(super) fn checksum(bytes: &[u8]) -> String {
@@ -13,7 +15,7 @@ pub(super) fn checksum(bytes: &[u8]) -> String {
 }
 
 impl Layout {
-    fn ddl(&self) -> &'static str {
+    fn ddl_0001(&self) -> &'static str {
         if self.pg {
             include_str!("../../../contracts/postgres.sql")
         } else {
@@ -21,14 +23,19 @@ impl Layout {
         }
     }
 
-    // Tokens are taken from the trusted baseline, not from user SQL. Only
+    fn ddl_0002(&self) -> &'static str {
+        if self.pg {
+            include_str!("../../../contracts/postgres_0002.sql")
+        } else {
+            include_str!("../../../contracts/sqlite_0002.sql")
+        }
+    }
+
+    // Tokens are taken from the trusted canonical DDL, not from user SQL. Only
     // allowlisted names are rendered; an index cannot be schema-qualified.
-    fn rendered(&self) -> Result<String> {
+    fn render(&self, source: &str) -> Result<String> {
         let mut out = String::new();
-        for piece in self
-            .ddl()
-            .split_inclusive(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        {
+        for piece in source.split_inclusive(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
             let word = piece.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
             if let Some(suffix) = word.strip_prefix("jobloom_") {
                 out.push_str(&self.names.table(suffix)?);
@@ -41,11 +48,19 @@ impl Layout {
         }
         Ok(out)
     }
+
+    fn rendered(&self) -> Result<String> {
+        Ok(format!(
+            "{}\n{}",
+            self.render(self.ddl_0001())?,
+            self.render(self.ddl_0002())?
+        ))
+    }
 }
 
 impl<D: Database> SqlBackend<D> {
-    /// Render the baseline for inspection. Execution also verifies the
-    /// migration history, acquires a lock and writes the original checksum.
+    /// Render the canonical schema for inspection. Execution also verifies the
+    /// migration history, acquires a lock and writes the original checksums.
     pub fn schema_sql(&self) -> Result<String> {
         self.layout.rendered()
     }
@@ -66,6 +81,21 @@ struct Version {
 }
 
 impl Session<'_> {
+    async fn apply_revision(&mut self, version: &str, canonical: &str, sum: &str) -> Result<()> {
+        let ddl = self.layout.render(canonical)?;
+        for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            self.execute(statement.into(), vec![]).await?;
+        }
+        let now = self.now().await?;
+        let migrations = self.table("schema_migrations");
+        self.execute(
+            format!("INSERT INTO {migrations}(version,checksum,applied_at) VALUES ($1,$2,$3)"),
+            vec![version.into(), sum.into(), now.into()],
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn migration(&mut self, migrate: bool) -> Result<()> {
         let names = &self.layout.names;
         if self.layout.pg && migrate {
@@ -104,42 +134,69 @@ impl Session<'_> {
                 + &models
                 + ")"
         };
-        let tables = self.query::<Table>(catalog, args).await?;
-        let checksum = checksum(self.layout.ddl().as_bytes());
+        let found: HashSet<String> = self
+            .query::<Table>(catalog, args)
+            .await?
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        let c1 = TABLES_0001
+            .iter()
+            .filter(|t| found.contains(&format!("{}{t}", names.prefix())))
+            .count();
+        let c2 = TABLES_0002
+            .iter()
+            .filter(|t| found.contains(&format!("{}{t}", names.prefix())))
+            .count();
+        let ddl1 = self.layout.ddl_0001();
+        let ddl2 = self.layout.ddl_0002();
+        let sum1 = checksum(ddl1.as_bytes());
+        let sum2 = checksum(ddl2.as_bytes());
         let migrations = self.table("schema_migrations");
-        if !tables.is_empty() {
-            if tables.len() != TABLES.len()
-                || !tables
-                    .iter()
-                    .any(|t| t.name == format!("{}schema_migrations", names.prefix()))
-            {
-                return Err(state("unversioned or incomplete schema; migrate offline"));
+
+        if c1 == 0 && c2 == 0 {
+            if !migrate {
+                return Err(state("schema not initialized; enable explicit migration"));
             }
+            self.apply_revision("0001", ddl1, &sum1).await?;
+            self.apply_revision("0002", ddl2, &sum2).await?;
+            return Ok(());
+        }
+        if c1 == TABLES_0001.len() && c2 == 0 {
             let records = self
                 .query::<Version>(
-                    format!("SELECT version,checksum FROM {migrations} LIMIT 2"),
+                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 3"),
                     vec![],
                 )
                 .await?;
-            if records.len() != 1 || records[0].version != "0001" || records[0].checksum != checksum
+            if records.len() != 1 || records[0].version != "0001" || records[0].checksum != sum1 {
+                return Err(state("unsupported migration history or checksum mismatch"));
+            }
+            if !migrate {
+                return Err(state(
+                    "schema at revision 0001 requires explicit migration to 0002",
+                ));
+            }
+            self.apply_revision("0002", ddl2, &sum2).await?;
+            return Ok(());
+        }
+        if c1 == TABLES_0001.len() && c2 == TABLES_0002.len() {
+            let records = self
+                .query::<Version>(
+                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 3"),
+                    vec![],
+                )
+                .await?;
+            if records.len() != 2
+                || records[0].version != "0001"
+                || records[0].checksum != sum1
+                || records[1].version != "0002"
+                || records[1].checksum != sum2
             {
                 return Err(state("unsupported migration history or checksum mismatch"));
             }
             return Ok(());
         }
-        if !migrate {
-            return Err(state("schema not initialized; enable explicit migration"));
-        }
-        let ddl = self.layout.rendered()?;
-        for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            self.execute(statement.into(), vec![]).await?;
-        }
-        let now = self.now().await?;
-        self.execute(
-            format!("INSERT INTO {migrations}(version,checksum,applied_at) VALUES ('0001',$1,$2)"),
-            vec![checksum.into(), now.into()],
-        )
-        .await?;
-        Ok(())
+        Err(state("unversioned or incomplete schema; migrate offline"))
     }
 }

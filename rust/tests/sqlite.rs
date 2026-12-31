@@ -194,3 +194,101 @@ async fn atomic_batch_rolls_back_earlier_chunks_and_keeps_exact_tokens() {
         "9007199254740993"
     );
 }
+
+#[tokio::test]
+async fn upgrades_existing_0001_database_to_0002_and_validates_both_checksums() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = dir.path().join("upgrade.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            dsn.to_str()
+                .unwrap()
+                .parse::<sqlx::sqlite::SqliteConnectOptions>()
+                .unwrap()
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    let ddl1 = include_str!("../contracts/sqlite.sql");
+    let ddl2 = include_str!("../contracts/sqlite_0002.sql");
+    let hex = |bytes: &[u8]| -> String {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(64);
+        for b in Sha256::digest(bytes) {
+            write!(&mut s, "{b:02x}").unwrap();
+        }
+        s
+    };
+    let sum1 = hex(ddl1.as_bytes());
+    let sum2 = hex(ddl2.as_bytes());
+    let legacy_ddl = ddl1.replace("jobloom_", "legacy_");
+    for stmt in legacy_ddl
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sqlx::query(sqlx::AssertSqlSafe(stmt.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0001',$1,1000)")
+        .bind(&sum1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO legacy_jobs (id,queue,job_type,priority,status,payload_json,attempts,max_attempts,fencing_token,run_at,created_at,updated_at) \
+         VALUES ('legacy_j1','default','fetch',0,'pending','{\"v\":1}',0,3,0,1000,1000,1000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let naming = DatabaseNamingConfig {
+        schema: None,
+        table_prefix: "legacy_".into(),
+    };
+    // Non-migrating open refuses an unmigrated 0001 database.
+    assert_eq!(
+        SqliteBackend::from_pool(pool.clone(), naming.clone(), false)
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    // Explicit auto_migrate upgrades cleanly without losing existing jobs.
+    let db = SqliteBackend::from_pool(pool.clone(), naming.clone(), true)
+        .await
+        .unwrap();
+    let job = db.get_job("legacy_j1").await.unwrap();
+    assert_eq!(job.id, "legacy_j1");
+    assert_eq!(job.concurrency_key, None);
+    assert_eq!(job.payload_json, serde_json::json!({"v": 1}));
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT version,checksum FROM legacy_schema_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![("0001".into(), sum1), ("0002".into(), sum2)]);
+
+    // Unknown revision 0003 is rejected.
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0003','future',2000)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        SqliteBackend::from_pool(pool.clone(), naming, true)
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+}

@@ -1,12 +1,25 @@
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
 struct Candidate {
     id: String,
     run_id: Option<String>,
+    concurrency_key: Option<String>,
     priority: i32,
     run_at: Time,
+}
+
+#[derive(Deserialize)]
+struct CountRow {
+    n: u64,
+}
+
+struct LimitState {
+    limit: ResourceLimit,
+    running: u32,
+    picked: u32,
+    next_at: Option<Time>,
 }
 
 #[derive(Deserialize)]
@@ -116,11 +129,12 @@ impl Session<'_> {
         &mut self,
         req: &ClaimRequest,
         now: Time,
+        blocked_keys: &[String],
         after: Option<&Candidate>,
     ) -> Result<Vec<Candidate>> {
         let mut args = vec![req.queue.clone().into(), now.into()];
         let mut sql = format!(
-            "SELECT j.id,j.run_id,j.priority,j.run_at FROM {} j
+            "SELECT j.id,j.run_id,j.concurrency_key,j.priority,j.run_at FROM {} j
             WHERE j.queue=$1 AND j.status IN ('pending','retry_wait') AND j.run_at<=$2
             AND (j.run_id IS NULL OR EXISTS (SELECT 1 FROM {} r WHERE r.id=j.run_id
                 AND r.control_status='active' AND r.running_items<r.run_concurrency))",
@@ -134,6 +148,16 @@ impl Session<'_> {
                 .collect::<Vec<_>>()
                 .join(",");
             sql.push_str(&format!(" AND j.job_type IN ({params})"));
+        }
+        if !blocked_keys.is_empty() {
+            let params = blocked_keys
+                .iter()
+                .map(|k| push(&mut args, k.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            sql.push_str(&format!(
+                " AND (j.concurrency_key IS NULL OR j.concurrency_key NOT IN ({params}))"
+            ));
         }
         let collation = self.by_id();
         if let Some(prev) = after {
@@ -212,19 +236,29 @@ impl Session<'_> {
         if req.accepted_job_types.as_ref().is_some_and(Vec::is_empty) {
             return Ok(vec![]);
         }
-        // Discover and lock the entire selected set first. Even a maximum
-        // token at the end of the page must reject the claim before any
-        // Attempt, budget or Run slot is written.
+        // Discover and lock the entire selected set first in ResourceLimit ->
+        // Run -> Job -> Attempt order. Even a maximum token at the end of the
+        // page must reject the claim before any Attempt, budget or Run slot is written.
         let mut selected = Vec::new();
         let mut parents = HashMap::<String, (Run, u64)>::new();
+        let mut limits = HashMap::<String, Option<LimitState>>::new();
+        let mut blocked_keys = Vec::<String>::new();
+        let mut blocked_set = HashSet::<String>::new();
         let mut after = None;
         let cutoff = self.now().await?;
         while selected.len() < req.limit {
-            let list = self.candidates(&req, cutoff, after.as_ref()).await?;
+            let list = self
+                .candidates(&req, cutoff, &blocked_keys, after.as_ref())
+                .await?;
             let more = list.len() == 64;
             for row in list {
                 after = Some(row);
                 let candidate = after.as_ref().expect("candidate");
+                if let Some(ck) = candidate.concurrency_key.as_deref()
+                    && blocked_set.contains(ck)
+                {
+                    continue;
+                }
                 if candidate
                     .run_id
                     .as_ref()
@@ -233,12 +267,75 @@ impl Session<'_> {
                 {
                     continue;
                 }
+                if let Some(ck) = candidate.concurrency_key.as_deref() {
+                    if !limits.contains_key(ck) {
+                        let sql = format!(
+                            "SELECT * FROM {} WHERE resource_key=$1{}",
+                            self.table("resource_limits"),
+                            self.lock(false)
+                        );
+                        let entry = match self
+                            .query::<ResourceLimit>(sql, vec![ck.into()])
+                            .await?
+                            .pop()
+                        {
+                            Some(rl) => {
+                                let running = if rl.max_concurrency.is_some() {
+                                    let count_sql = format!(
+                                        "SELECT count(*) AS n FROM {} WHERE concurrency_key=$1 AND status='running'",
+                                        self.table("jobs")
+                                    );
+                                    self.query::<CountRow>(count_sql, vec![ck.into()])
+                                        .await?
+                                        .pop()
+                                        .map_or(0, |r| r.n as u32)
+                                } else {
+                                    0
+                                };
+                                Some(LimitState {
+                                    limit: rl,
+                                    running,
+                                    picked: 0,
+                                    next_at: None,
+                                })
+                            }
+                            None => None,
+                        };
+                        limits.insert(ck.to_owned(), entry);
+                    }
+                    if let Some(Some(ls)) = limits.get(ck) {
+                        if let Some(max) = ls.limit.max_concurrency
+                            && ls.running.saturating_add(ls.picked) >= max
+                        {
+                            if blocked_set.insert(ck.to_owned()) && blocked_keys.len() < 64 {
+                                blocked_keys.push(ck.to_owned());
+                            }
+                            continue;
+                        }
+                        if ls.limit.min_interval_ms.is_some() {
+                            let gate = ls.next_at.or(ls.limit.next_allowed_at);
+                            if gate.is_some_and(|t| t > cutoff) {
+                                let check_now = self.now().await?;
+                                if gate.is_some_and(|t| t > check_now) {
+                                    if blocked_set.insert(ck.to_owned()) && blocked_keys.len() < 64
+                                    {
+                                        blocked_keys.push(ck.to_owned());
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 let Some((j, run)) = self
                     .locked_pair(&candidate.id, candidate.run_id.as_deref(), true)
                     .await?
                 else {
                     continue;
                 };
+                if j.concurrency_key.as_deref() != candidate.concurrency_key.as_deref() {
+                    return Err(state("job concurrency_key changed"));
+                }
                 if !j.status.waiting()
                     || j.run_at > cutoff
                     || run.as_ref().is_some_and(|r| {
@@ -258,6 +355,24 @@ impl Session<'_> {
                     let free = run.run_concurrency as u64 - run.running_items;
                     parents.entry(run.id.clone()).or_insert((run, free)).1 -= 1;
                 }
+                if let Some(ck) = j.concurrency_key.as_deref()
+                    && let Some(Some(ls)) = limits.get_mut(ck)
+                {
+                    ls.picked += 1;
+                    if let Some(ms) = ls.limit.min_interval_ms {
+                        ls.next_at = Some(add_ms(cutoff, ms as i64)?);
+                        if ms > 0 && blocked_set.insert(ck.to_owned()) && blocked_keys.len() < 64 {
+                            blocked_keys.push(ck.to_owned());
+                        }
+                    }
+                    if let Some(max) = ls.limit.max_concurrency
+                        && ls.running.saturating_add(ls.picked) >= max
+                        && blocked_set.insert(ck.to_owned())
+                        && blocked_keys.len() < 64
+                    {
+                        blocked_keys.push(ck.to_owned());
+                    }
+                }
                 selected.push(j);
                 if selected.len() == req.limit {
                     break;
@@ -273,6 +388,7 @@ impl Session<'_> {
         let now = self.now().await?;
         let until = deadline(now, req.lease_duration_ms)?;
         let mut out = Vec::with_capacity(selected.len());
+        let mut key_next = HashMap::<String, Time>::new();
         for mut j in selected {
             if j.run_at > now {
                 return Err(state("authority clock moved before claim eligibility"));
@@ -283,6 +399,12 @@ impl Session<'_> {
                     .expect("locked Run")
                     .0
                     .record_transition(j.status, JobStatus::Running, now);
+            }
+            if let Some(ck) = j.concurrency_key.as_deref()
+                && let Some(Some(ls)) = limits.get(ck)
+                && let Some(ms) = ls.limit.min_interval_ms
+            {
+                key_next.insert(ck.to_owned(), add_ms(now, ms as i64)?);
             }
             j.status = JobStatus::Running;
             j.attempts += 1;
@@ -313,6 +435,16 @@ impl Session<'_> {
         }
         for (run, _) in parents.into_values() {
             self.update(&run).await?;
+        }
+        let rl_table = self.table("resource_limits");
+        for (ck, next_at) in key_next {
+            self.execute(
+                format!(
+                    "UPDATE {rl_table} SET next_allowed_at=$1,updated_at=$2 WHERE resource_key=$3"
+                ),
+                vec![next_at.into(), now.into(), ck.into()],
+            )
+            .await?;
         }
         Ok(out)
     }

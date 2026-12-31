@@ -213,7 +213,16 @@ fn field(k: &str, v: Value) -> Result<Arg> {
         Value::String(s) => Ok(s.into()),
         Value::Bool(b) => Ok(Arg::Bool(b)),
         Value::Number(n) => Ok(n.as_i64().ok_or_else(corrupt)?.into()),
-        Value::Null if matches!(k, "last_duration_ms" | "duration_ms" | "interval_seconds") => {
+        Value::Null
+            if matches!(
+                k,
+                "last_duration_ms"
+                    | "duration_ms"
+                    | "interval_seconds"
+                    | "max_concurrency"
+                    | "min_interval_ms"
+            ) =>
+        {
             Ok(Arg::Number(None))
         }
         Value::Null => Ok(Arg::Text(None)),
@@ -385,6 +394,7 @@ impl Session<'_> {
                     | "run_id"
                     | "item_key"
                     | "dedup_key"
+                    | "concurrency_key"
                     | "submission_id"
                     | "trace_parent"
                     | "cache_key"

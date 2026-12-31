@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::OpsService;
 use crate::{
     Attempt, BackendMode, HealthSnapshot, Job, JobLoomError, QueueStats, Run, ScheduleRun,
-    ScheduleState,
+    ScheduleState, Worker,
 };
 
 fn stamp(time: DateTime<Utc>) -> String {
@@ -34,6 +34,20 @@ pub(super) fn health(s: HealthSnapshot) -> Value {
 pub(super) fn stats(s: &QueueStats) -> Value {
     json!({"queue":s.queue,"pending":s.pending,"running":s.running,"retry_wait":s.retry_wait,
         "completed":s.completed,"dead":s.dead,"cancelled":s.cancelled})
+}
+
+pub(super) fn worker(w: &Worker) -> Value {
+    json!({
+        "worker_id": w.worker_id,
+        "service_name": w.service_name,
+        "queues": w.queues,
+        "job_types": w.job_types,
+        "concurrency": w.concurrency,
+        "status": w.status,
+        "started_at": stamp(w.started_at),
+        "last_heartbeat_at": stamp(w.last_heartbeat_at),
+        "expires_at": stamp(w.expires_at),
+    })
 }
 
 impl OpsService {

@@ -2,17 +2,17 @@ import { errorCodes } from '../types.js'
 import type { ErrorCode, HealthSnapshot, JobStatus, LeadershipState } from '../types.js'
 import { JobLoomError } from './domain.js'
 import type {
-  Backend, ClaimedJob, EnqueueOptions, EnqueueRequest, Job, JsonValue, ScheduleDef,
-  ScheduleOutcome, ScheduleRun, SubmitRunRequest,
+  Backend, ClaimedJob, EnqueueOptions, EnqueueRequest, Job, JsonValue, ResourceLimit, ResourceLimitInput,
+  ScheduleDef, ScheduleOutcome, ScheduleRun, SubmitRunRequest, Worker, WorkerFilter,
 } from './domain.js'
 import { leased } from './lease.js'
 import { MemoryBackend } from './memory.js'
 import { registry } from './monitor.js'
 import type { Monitor } from './monitor.js'
-import { abortable, CacheFills, normalizeRetry, PermanentFailure, ResourceGate, retryDelay, wait } from './policy.js'
+import { abortable, CacheFills, normalizeRetry, PermanentFailure, ResourceGate, RetryAfter, retryDelay, wait } from './policy.js'
 import type { Awaitable, JobHandler, JobOptions, RetryPolicy, ScheduleHandler } from './policy.js'
 import { Scheduler, scheduleAvailable } from './scheduler.js'
-import { check, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
+import { check, compare, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
 
 /** Best-effort postcommit notifications. No application identifiers or error text. */
 export type Observation =
@@ -37,6 +37,8 @@ export interface JobLoomOptions {
   schedulerIntervalMs?: number
   rescueIntervalMs?: number
   shutdownTimeoutMs?: number
+  /** Optional non-sensitive worker metadata persisted in the durable worker registry. */
+  workerMetadata?: JsonValue
   observe?: (event: Observation) => Awaitable<void>
 }
 
@@ -110,7 +112,8 @@ export class JobLoom {
   readonly backend: Backend
   readonly serviceName: string
   readonly instanceId: string
-  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue'>>
+  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue' | 'workerMetadata'>>
+  readonly #workerMetadata?: JsonValue
   readonly #observer: JobLoomOptions['observe']
   readonly #handlers = new Map<string, Registration>()
   readonly #gates = new Map<string, ResourceGate>()
@@ -127,6 +130,7 @@ export class JobLoom {
     this.backend = options.backend ?? new MemoryBackend()
     this.serviceName = text(options.serviceName ?? 'default')
     this.instanceId = text(options.instanceId ?? newId('inst'))
+    this.#workerMetadata = options.workerMetadata === undefined ? undefined : json(options.workerMetadata)
     this.#observer = options.observe
     if (options.fairQueues === undefined) this.#queues = [text(options.queue ?? 'default')]
     else {
@@ -258,6 +262,31 @@ export class JobLoom {
   /** Create a new Run from failed members without changing the parent. */
   async rerunFailed(id: string, reason?: string) { return this.backend.rerunFailed(id, reason) }
 
+  /** List registered workers, projecting expired online/draining rows as offline. */
+  async listWorkers(filter?: WorkerFilter): Promise<Worker[]> {
+    return this.backend.listWorkers(filter)
+  }
+
+  /** Configure or update a shared cross-worker resource limit. */
+  async setResourceLimit(limit: ResourceLimitInput): Promise<ResourceLimit> {
+    return this.backend.setResourceLimit(limit)
+  }
+
+  /** Remove a shared cross-worker resource limit. */
+  async deleteResourceLimit(resourceKey: string): Promise<boolean> {
+    return this.backend.deleteResourceLimit(resourceKey)
+  }
+
+  /** Read one shared resource limit if configured. */
+  async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {
+    return this.backend.getResourceLimit(resourceKey)
+  }
+
+  /** List all shared resource limits ordered by resourceKey ascending. */
+  async listResourceLimits(): Promise<ResourceLimit[]> {
+    return this.backend.listResourceLimits()
+  }
+
   #jobNow(id: string) {
     return this.backend.jobNow ? this.backend.jobNow(id) : this.backend.now()
   }
@@ -304,7 +333,14 @@ export class JobLoom {
         const delay = retryDelay(retry, attempts, failure.error)
         const retryAt = delay === undefined ? undefined : instant(await this.#jobNow(id) + delay)
         parent.throwIfAborted()
-        settled = await this.backend.failOrRetry(owner, { code: 'handler_error', message: 'handler failed', retryAt })
+        const code = failure.error instanceof PermanentFailure && failure.error.code
+          ? failure.error.code
+          : 'handler_error'
+        const message = (failure.error instanceof PermanentFailure || failure.error instanceof RetryAfter) &&
+          failure.error.message
+          ? failure.error.message
+          : 'handler failed'
+        settled = await this.backend.failOrRetry(owner, { code, message, retryAt })
       } else {
         settled = await this.backend.complete(owner, result)
       }
@@ -431,13 +467,58 @@ export class JobLoom {
     }
   }
 
+  async #registerWorker(status: 'online' | 'draining' = 'online') {
+    await this.backend.upsertWorker({
+      workerId: this.instanceId,
+      serviceName: this.serviceName,
+      queues: this.#queues,
+      jobTypes: [...this.#handlers.keys()].sort(compare),
+      concurrency: this.#options.concurrency,
+      metadata: this.#workerMetadata,
+      status,
+      ttlMs: this.#options.leaseMs,
+    })
+  }
+
   async #serve(group: Group, signal?: AbortSignal) {
     const stop = () => group.admission.abort()
     signal?.addEventListener('abort', stop, { once: true })
     if (signal?.aborted) stop()
-    const { concurrency, schedulerOnly, pollIntervalMs, schedulerIntervalMs,
+    const { concurrency, schedulerOnly, leaseMs, pollIntervalMs, schedulerIntervalMs,
       rescueIntervalMs, shutdownTimeoutMs } = this.#options
     const admission = group.admission.signal, work = group.work.signal
+    let registered = false
+    if (!admission.aborted) {
+      try {
+        await this.#registerWorker('online')
+        registered = true
+      } catch (error) {
+        if (!admission.aborted && this.backend.mode !== 'redis_memory_fallback') this.#error(error)
+      }
+    }
+    const heartbeatPeriod = Math.max(1, Math.floor(leaseMs / 3))
+    group.track((async () => {
+      while (!admission.aborted) {
+        await wait(heartbeatPeriod, admission)
+        if (admission.aborted) break
+        try {
+          if (!registered) {
+            await this.#registerWorker('online')
+            registered = true
+          } else {
+            try {
+              await this.backend.heartbeatWorker({ workerId: this.instanceId, status: 'online', ttlMs: leaseMs })
+            } catch (error) {
+              if (error instanceof JobLoomError && error.code === 'not_found') {
+                await this.#registerWorker('online')
+              } else throw error
+            }
+          }
+        } catch (error) {
+          if (!admission.aborted && this.backend.mode !== 'redis_memory_fallback') this.#error(error)
+        }
+      }
+    })())
     if (!schedulerOnly && this.#handlers.size) {
       for (let i = 0; i < concurrency; i++) group.track(this.#loop(group, pollIntervalMs, async () =>
         await this.#pass(undefined, 1, admission, work) > 0))
@@ -451,6 +532,11 @@ export class JobLoom {
       admission.addEventListener('abort', () => resolve(), { once: true })
     })
     signal?.removeEventListener('abort', stop)
+    if (registered) {
+      try {
+        await this.backend.heartbeatWorker({ workerId: this.instanceId, status: 'draining', ttlMs: leaseMs })
+      } catch { /* best-effort status transition during shutdown */ }
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const timedOut = new Promise<never>((_, reject) => {
@@ -460,6 +546,9 @@ export class JobLoom {
     } finally {
       clearTimeout(timer)
       group.work.abort()
+      if (registered) {
+        try { await this.backend.deregisterWorker(this.instanceId) } catch { /* best-effort deregister */ }
+      }
       // Do not let a previous scheduler release the next loop's guard if
       // a slow store call returns after our grace deadline has elapsed.
       if (group.tasks.size) {

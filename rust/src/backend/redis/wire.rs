@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::backend::{instant, invalid};
 use crate::{
     Attempt, ClaimedJob, EnqueueOutcome, EnqueueRequest, Job, JobLoomError, LeaderGuard, Page,
-    QueueStats, Result, Run, ScheduleRun, ScheduleState,
+    QueueStats, ResourceLimit, Result, Run, ScheduleRun, ScheduleState, Worker,
 };
 
 pub(super) fn id() -> String {
@@ -27,7 +27,8 @@ pub(super) fn input(req: EnqueueRequest) -> Result<Value> {
         "id": id(), "queue": req.queue, "job_type": req.job_type,
         "payload_json": req.payload_json.to_string(),
         "priority": req.priority, "max_attempts": req.max_attempts,
-        "dedup_key": req.dedup_key, "item_key": req.item_key, "submission_id": req.submission_id,
+        "dedup_key": req.dedup_key, "concurrency_key": req.concurrency_key,
+        "item_key": req.item_key, "submission_id": req.submission_id,
         "trace_parent": req.trace_parent, "cache_key": req.cache_key, "run_at": millis(req.run_at)?,
     }))
 }
@@ -53,10 +54,18 @@ pub(super) fn paged(page: &Page, mut args: Value) -> Result<Value> {
 pub(super) fn domain_error(code: &str, args: &Value) -> JobLoomError {
     // Echo only the relevant caller-owned identity to the SDK. The public
     // adapter must independently project the stable code to a safe message.
-    let key = ["job_id", "schedule_id", "source_run_id", "run_id", "id"]
-        .iter()
-        .find_map(|name| args[*name].as_str())
-        .unwrap_or("resource");
+    let key = [
+        "job_id",
+        "schedule_id",
+        "source_run_id",
+        "run_id",
+        "worker_id",
+        "resource_key",
+        "id",
+    ]
+    .iter()
+    .find_map(|name| args[*name].as_str())
+    .unwrap_or("resource");
     match code {
         "not_found" => JobLoomError::NotFound(key.into()),
         "already_exists" => JobLoomError::AlreadyExists(key.into()),
@@ -97,6 +106,8 @@ fn row<T: DeserializeOwned>(mut data: Value) -> Result<T> {
         "scheduled_for",
         "next_run_at",
         "last_run_at",
+        "last_heartbeat_at",
+        "next_allowed_at",
         "expires_at",
     ] {
         if let Some(field) = object.get_mut(column)
@@ -203,6 +214,25 @@ impl Reply for QueueStats {
         deserialize(data)
     }
 }
+impl Reply for Worker {
+    fn decode(mut data: Value) -> Result<Self> {
+        let queues = business_json(&mut data, "queues_json")?.ok_or_else(malformed)?;
+        let job_types = business_json(&mut data, "job_types_json")?.ok_or_else(malformed)?;
+        let metadata = business_json(&mut data, "metadata_json")?;
+        let obj = data.as_object_mut().ok_or_else(malformed)?;
+        obj.insert("queues".into(), queues);
+        obj.insert("job_types".into(), job_types);
+        obj.insert("metadata_json".into(), Value::Null);
+        let mut worker: Worker = row(data)?;
+        worker.metadata_json = metadata;
+        Ok(worker)
+    }
+}
+impl Reply for ResourceLimit {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
+}
 impl Reply for crate::CleanupReport {
     fn decode(data: Value) -> Result<Self> {
         let counts: Self = deserialize(data)?;
@@ -280,5 +310,38 @@ mod tests {
         assert_eq!(job.run_at.timestamp_millis(), 1);
         assert!(Job::decode(json!(true)).is_err());
         assert!(ClaimedJob::decode(json!({})).is_err());
+    }
+
+    #[test]
+    fn decodes_worker_resource_limit_and_job_concurrency_key() {
+        let raw_job = json!({
+            "id":"j1","queue":"q","job_type":"fetch","concurrency_key":"site:a","priority":0,"status":"pending",
+            "attempts":0,"max_attempts":3,"fencing_token":"0","payload_json":"{}",
+            "run_at":1,"created_at":0,"updated_at":2,
+        });
+        let job = Job::decode(raw_job).unwrap();
+        assert_eq!(job.concurrency_key.as_deref(), Some("site:a"));
+
+        let raw_worker = json!({
+            "worker_id":"w1","service_name":"ingest","queues_json":"[\"bulk\"]","job_types_json":"[\"crawl.a\"]",
+            "concurrency":2,"metadata_json":"{\"lang\":\"rust\"}","status":"online",
+            "started_at":1000,"last_heartbeat_at":1500,"expires_at":2500,"updated_at":1500,
+        });
+        let w = Worker::decode(raw_worker).unwrap();
+        assert_eq!(w.worker_id, "w1");
+        assert_eq!(w.queues, vec!["bulk"]);
+        assert_eq!(w.job_types, vec!["crawl.a"]);
+        assert_eq!(w.metadata_json, Some(json!({"lang": "rust"})));
+        assert_eq!(w.last_heartbeat_at.timestamp_millis(), 1500);
+
+        let raw_rl = json!({
+            "resource_key":"site:a","max_concurrency":2,"min_interval_ms":500,
+            "next_allowed_at":2000,"updated_at":1500,
+        });
+        let rl = ResourceLimit::decode(raw_rl).unwrap();
+        assert_eq!(rl.resource_key, "site:a");
+        assert_eq!(rl.max_concurrency, Some(2));
+        assert_eq!(rl.min_interval_ms, Some(500));
+        assert_eq!(rl.next_allowed_at.unwrap().timestamp_millis(), 2000);
     }
 }

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
-  JobLoom, JobLoomError, MemoryBackend, nextAfter, PermanentFailure, RetryAfter, scheduleOwner,
+  JobLoom, JobLoomError, MemoryBackend, nextAfter, PermanentError, PermanentFailure,
+  RetryAfter, RetryAfterError, scheduleOwner, setPhase,
 } from 'jobloom/worker'
 import { eventually } from './conformance.mjs'
 
@@ -341,4 +342,77 @@ test('numeric cron validation, Sunday, DOM/DOW OR, leap centuries and non-hour D
   }
   assert.throws(() => next('* * * * *', '2026-01-01T00:00:00Z', 'Invalid/Place'), { code: 'invalid_argument' })
   assert.equal(nextAfter({ id: 's', intervalSeconds: 10 }, 0, 33500), 40000)
+})
+
+test('start registers worker with metadata, refreshes heartbeat, and deregisters on stop', { timeout: 4000 }, async () => {
+  const b = new MemoryBackend()
+  const app = new JobLoom({
+    backend: b,
+    serviceName: 'crawler',
+    instanceId: 'worker_ts_auto',
+    fairQueues: ['fast', 'bulk'],
+    concurrency: 3,
+    leaseMs: 180,
+    pollIntervalMs: 20,
+    workerMetadata: { region: 'ap-east', version: '1.0' },
+  })
+  app.registerJob('crawl.a', async () => 'ok')
+  app.registerJob('crawl.b', async () => 'ok')
+  const loop = app.start()
+  try {
+    await eventually(async () => (await app.listWorkers({ status: 'online' })).length === 1, 'worker not registered')
+    const [initial] = await app.listWorkers({ status: 'online' })
+    assert.equal(initial.workerId, 'worker_ts_auto')
+    assert.equal(initial.serviceName, 'crawler')
+    assert.deepEqual(initial.queues, ['fast', 'bulk'])
+    assert.deepEqual(initial.jobTypes, ['crawl.a', 'crawl.b'])
+    assert.equal(initial.concurrency, 3)
+    assert.deepEqual(initial.metadata, { region: 'ap-east', version: '1.0' })
+    await eventually(async () => {
+      const [refreshed] = await app.listWorkers({ status: 'online' })
+      return refreshed && refreshed.lastHeartbeatAt > initial.lastHeartbeatAt
+    }, 'worker heartbeat did not refresh')
+  } finally {
+    await app.stop()
+    await loop
+  }
+  const [after] = await app.listWorkers({ status: 'offline' })
+  assert.equal(after.workerId, 'worker_ts_auto')
+  assert.equal(after.status, 'offline')
+})
+
+test('handler setPhase (context & AsyncLocalStorage) and structured PermanentError/RetryAfterError', async () => {
+  const b = new MemoryBackend()
+  const app = new JobLoom({ backend: b })
+  await assert.rejects(setPhase('outside'), { code: 'invalid_state_transition' })
+  for (const badCode of ['', 'UPPER', '1abc', 'a/b', 'a'.repeat(65)]) {
+    assert.throws(() => new PermanentError('bad', { code: badCode }), { code: 'invalid_argument' })
+  }
+  app.registerJob('auth_fail', async (_job, ctx) => {
+    await ctx.setPhase('fetch_page_1')
+    await setPhase('page_3_of_10')
+    await assert.rejects(setPhase('x'.repeat(65)), { code: 'invalid_argument' })
+    throw new PermanentError('credentials expired', { code: 'auth_required' })
+  })
+  app.registerJob('retry_once', async job => {
+    if (job.attempts === 1) throw new RetryAfterError(0, 'rate limited upstream')
+    return { recovered: true }
+  })
+  const { job: j1 } = await app.enqueue('auth_fail', {}, { maxAttempts: 3 })
+  assert.equal(await app.runOnce(), 1)
+  const settled1 = await b.getJob(j1.id)
+  assert.equal(settled1.status, 'dead')
+  assert.equal(settled1.attempts, 1)
+  assert.equal(settled1.phase, 'page_3_of_10')
+  assert.equal(settled1.lastErrorCode, 'auth_required')
+  const [att1] = await b.listAttempts(j1.id)
+  assert.equal(att1.status, 'failed')
+  assert.equal(att1.phase, 'page_3_of_10')
+  assert.equal(att1.errorCode, 'auth_required')
+
+  const { job: j2 } = await app.enqueue('retry_once', {}, { maxAttempts: 3 })
+  assert.equal(await app.runOnce(), 1)
+  assert.equal((await b.getJob(j2.id)).status, 'retry_wait')
+  assert.equal(await app.runOnce(), 1)
+  assert.equal((await b.getJob(j2.id)).status, 'completed')
 })

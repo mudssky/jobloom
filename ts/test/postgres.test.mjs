@@ -128,11 +128,14 @@ if (postgresEnabled) {
     const { PostgresBackend } = await import('jobloom/postgres')
     const naming = { tablePrefix: 'concurrent_' }
     await Promise.all([open({ autoMigrate: true, naming }), open({ autoMigrate: true, naming })])
-    const ledger = (await pool.query('SELECT version,checksum FROM ' + schema + '.concurrent_schema_migrations')).rows
-    assert.equal(ledger.length, 1)
+    const ledger = (await pool.query('SELECT version,checksum FROM ' + schema + '.concurrent_schema_migrations ORDER BY version')).rows
+    assert.equal(ledger.length, 2)
     assert.equal(ledger[0].version, '0001')
-    const canonical = readFileSync(new URL('../contracts/postgres.sql', import.meta.url))
-    assert.equal(ledger[0].checksum, createHash('sha256').update(canonical).digest('hex'))
+    assert.equal(ledger[1].version, '0002')
+    const canonical1 = readFileSync(new URL('../contracts/postgres.sql', import.meta.url))
+    const canonical2 = readFileSync(new URL('../contracts/postgres_0002.sql', import.meta.url))
+    assert.equal(ledger[0].checksum, createHash('sha256').update(canonical1).digest('hex'))
+    assert.equal(ledger[1].checksum, createHash('sha256').update(canonical2).digest('hex'))
     const index = await pool.query('SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname=$1 AND indexname=$2',
       [schema, 'idx_concurrent_jobs_claim'])
     assert.equal(index.rows.length, 1)
@@ -142,10 +145,10 @@ if (postgresEnabled) {
     }
     await pool.query('CREATE TABLE ' + schema + '.old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
-    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0002','future')")
+    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0003','future')")
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })
-    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0002'")
-    await pool.query("UPDATE " + schema + ".concurrent_schema_migrations SET checksum='drift'")
+    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0003'")
+    await pool.query("UPDATE " + schema + ".concurrent_schema_migrations SET checksum='drift' WHERE version='0002'")
     await assert.rejects(open({ readOnly: true, naming }), { code: 'invalid_state_transition' })
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })
   })

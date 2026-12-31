@@ -62,6 +62,7 @@ impl JobLoom {
             fencing_token: lease.fencing_token,
             lease_duration_ms: self.lease_duration_ms,
             cancellation,
+            last_phase: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         let cache = if registered.cache.enabled {
             self.backend
@@ -135,6 +136,9 @@ impl JobLoom {
                 error_code,
                 error_message,
             } => {
+                if let Some(code) = error_code.as_deref() {
+                    crate::types::validate_error_code(code)?;
+                }
                 self.backend
                     .fail_or_retry(&lease, error_code, error_message, None)
                     .await?

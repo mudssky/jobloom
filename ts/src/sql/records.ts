@@ -1,11 +1,11 @@
 import { isOrdinal } from '../ordinal.js'
 import { JobLoomError } from '../worker/domain.js'
-import type { Attempt, Job, JsonValue, Run, ScheduleRun, ScheduleState } from '../worker/domain.js'
+import type { Attempt, Job, JsonValue, ResourceLimit, Run, ScheduleRun, ScheduleState, Worker } from '../worker/domain.js'
 import { check, instant } from '../worker/validation.js'
 import type { Row } from './driver.js'
 
 const fields = {
-  jobs: 'id run_id queue job_type item_key dedup_key submission_id cache_key trace_parent priority status payload_json ' +
+  jobs: 'id run_id queue job_type item_key dedup_key concurrency_key submission_id cache_key trace_parent priority status payload_json ' +
     'result_json phase attempts max_attempts fencing_token active_attempt_id locked_by locked_until run_at ' +
     'last_error_code last_error_message created_at started_at finished_at updated_at',
   attempts: 'id job_id attempt_no fencing_token worker_id status phase error_code error_message result_json started_at finished_at',
@@ -15,12 +15,15 @@ const fields = {
     'next_run_at last_run_at last_status last_duration_ms last_summary last_error consecutive_failures updated_at',
   schedule_runs: 'id schedule_id scheduled_for locked_until trigger_source instance_id status summary error_message started_at finished_at duration_ms',
   leader_leases: 'lock_name holder_id generation expires_at updated_at',
+  workers: 'worker_id service_name queues_json job_types_json concurrency metadata_json status started_at last_heartbeat_at expires_at updated_at',
+  resource_limits: 'resource_key max_concurrency min_interval_ms next_allowed_at updated_at',
 }
 const ordinals = new Set(['attempt_no', 'fencing_token', 'generation'])
 const flags = new Set(['enabled', 'paused', 'allow_concurrent'])
 const numeric = new Set([
   'priority', 'attempts', 'max_attempts', 'run_concurrency', 'total_items', 'running_items', 'completed_items',
   'failed_items', 'cancelled_items', 'interval_seconds', 'revision', 'last_duration_ms', 'duration_ms', 'consecutive_failures',
+  'concurrency', 'max_concurrency', 'min_interval_ms',
 ])
 
 /** Cast ordinals before any driver can parse them as a Number. JSON text
@@ -36,6 +39,8 @@ export const attempts = columns(fields.attempts)
 export const schedules = columns(fields.schedules)
 export const executions = columns(fields.schedule_runs)
 export const leaders = columns(fields.leader_leases)
+export const workers = columns(fields.workers)
+export const resourceLimits = columns(fields.resource_limits)
 
 export function jsonText(value?: JsonValue) {
   return value === undefined ? null : JSON.stringify(value)
@@ -80,3 +85,5 @@ export const execution = (row: Row) => decode<ScheduleRun>(row, fields.schedule_
 export const leader = (row: Row) => decode<{
   lockName: string; holderId: string; generation: string; expiresAt: number; updatedAt: number
 }>(row, fields.leader_leases)
+export const worker = (row: Row) => decode<Worker>(row, fields.workers)
+export const resourceLimit = (row: Row) => decode<ResourceLimit>(row, fields.resource_limits)

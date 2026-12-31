@@ -22,8 +22,8 @@ pub(crate) use policy::Gate;
 pub use policy::JobOptions;
 
 use crate::{
-    CancellationToken, JobLoom, JobLoomError, JobStatus, LeadershipState, Result,
-    ScheduleRunStatus, invalid,
+    BackendMode, CancellationToken, JobLoom, JobLoomError, JobStatus, LeadershipState, Result,
+    ScheduleRunStatus, WorkerHeartbeatRequest, WorkerStatus, WorkerUpsertRequest, invalid,
 };
 
 /// Control loop bounds. The defaults intentionally use a single worker slot.
@@ -39,6 +39,8 @@ pub struct RuntimeOptions {
     pub rescue_interval: Duration,
     pub leader_ttl: Duration,
     pub shutdown_grace: Duration,
+    /// Optional non-sensitive metadata stored in the durable worker registry.
+    pub worker_metadata: Option<serde_json::Value>,
 }
 
 impl Default for RuntimeOptions {
@@ -52,6 +54,7 @@ impl Default for RuntimeOptions {
             rescue_interval: Duration::from_secs(5),
             leader_ttl: Duration::from_secs(15),
             shutdown_grace: Duration::from_secs(30),
+            worker_metadata: None,
         }
     }
 }
@@ -187,18 +190,50 @@ impl JobLoom {
         let mut tasks = JoinSet::new();
         let child = stop.child_token();
         let _cancel = child.clone().drop_guard();
-        if !self
+        let registered_queues = options
+            .fair_queues
+            .clone()
+            .unwrap_or_else(|| vec![options.queue.clone()]);
+        let mut registered_types: Vec<String> = self
             .job_handlers
             .read()
             .expect("job registry poisoned")
-            .is_empty()
+            .keys()
+            .cloned()
+            .collect();
+        registered_types.sort();
+        let worker_registration = (options.concurrency > 0).then(|| WorkerUpsertRequest {
+            worker_id: self.instance_id.clone(),
+            service_name: self.service_name.clone(),
+            queues: registered_queues.clone(),
+            job_types: registered_types.clone(),
+            concurrency: options.concurrency as u32,
+            metadata_json: options.worker_metadata.clone(),
+            status: WorkerStatus::Online,
+            ttl_ms: self.lease_duration_ms,
+        });
+        let mut worker_registered = false;
+        if let Some(req) = worker_registration.clone()
+            && !stop.is_cancelled()
         {
-            let queues = Arc::new(
-                options
-                    .fair_queues
-                    .clone()
-                    .unwrap_or_else(|| vec![options.queue.clone()]),
-            );
+            match self.backend.upsert_worker(req).await {
+                Ok(_) => worker_registered = true,
+                Err(e) if self.backend.mode() != BackendMode::RedisMemoryFallback => {
+                    self.observe_error(&e);
+                }
+                Err(_) => {}
+            }
+            let loom = self.clone();
+            let halt = child.clone();
+            let reg = worker_registration.clone().expect("registration");
+            let period = Duration::from_millis((self.lease_duration_ms as u64 / 3).max(1));
+            tasks.spawn(async move {
+                loom.worker_heartbeat_loop(reg, worker_registered, period, halt)
+                    .await
+            });
+        }
+        if !registered_types.is_empty() {
+            let queues = Arc::new(registered_queues);
             let cursor = Arc::new(AtomicUsize::new(0));
             for _ in 0..options.concurrency {
                 let (loom, names, cursor, halt) =
@@ -220,6 +255,12 @@ impl JobLoom {
             result = tasks.join_next() => { crashed = !matches!(result, Some(Ok(()))) || !stop.is_cancelled(); }
         }
         child.cancel();
+        if worker_registration.is_some() {
+            let mut hb = WorkerHeartbeatRequest::new(&self.instance_id);
+            hb.status = Some(WorkerStatus::Draining);
+            hb.ttl_ms = self.lease_duration_ms;
+            let _ = self.backend.heartbeat_worker(hb).await;
+        }
         let drained = timeout(options.shutdown_grace, async {
             while let Some(result) = tasks.join_next().await {
                 crashed |= result.is_err();
@@ -228,9 +269,15 @@ impl JobLoom {
         .await;
         if drained.is_err() {
             tasks.shutdown().await;
+            if worker_registration.is_some() {
+                let _ = self.backend.deregister_worker(&self.instance_id).await;
+            }
             return Err(JobLoomError::BackendUnavailable(
                 "shutdown grace elapsed".into(),
             ));
+        }
+        if worker_registration.is_some() {
+            let _ = self.backend.deregister_worker(&self.instance_id).await;
         }
         if crashed {
             return Err(JobLoomError::Internal(
@@ -238,6 +285,46 @@ impl JobLoom {
             ));
         }
         Ok(())
+    }
+
+    async fn worker_heartbeat_loop(
+        &self,
+        reg: WorkerUpsertRequest,
+        mut registered: bool,
+        period: Duration,
+        stop: CancellationToken,
+    ) {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = sleep(period) => {}
+            }
+            if stop.is_cancelled() {
+                return;
+            }
+            let outcome = if !registered {
+                self.backend.upsert_worker(reg.clone()).await.map(|_| {
+                    registered = true;
+                })
+            } else {
+                let mut hb = WorkerHeartbeatRequest::new(&self.instance_id);
+                hb.status = Some(WorkerStatus::Online);
+                hb.ttl_ms = self.lease_duration_ms;
+                match self.backend.heartbeat_worker(hb).await {
+                    Ok(_) => Ok(()),
+                    Err(JobLoomError::NotFound(_)) => {
+                        self.backend.upsert_worker(reg.clone()).await.map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = outcome
+                && !stop.is_cancelled()
+                && self.backend.mode() != BackendMode::RedisMemoryFallback
+            {
+                self.observe_error(&e);
+            }
+        }
     }
 
     async fn worker(

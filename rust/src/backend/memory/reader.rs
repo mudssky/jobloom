@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 
 use super::{Instant, MemoryBackend, missing};
-use crate::backend::{JobFilter, OpsReader, Page, RunFilter};
-use crate::{Attempt, Job, JobStatus, QueueStats, Result, Run, ScheduleRun, ScheduleState};
+use crate::backend::{JobFilter, OpsReader, Page, RunFilter, WorkerFilter};
+use crate::{
+    Attempt, Job, JobStatus, QueueStats, Result, Run, ScheduleRun, ScheduleState, Worker,
+    WorkerStatus,
+};
 
 /// Filter before slicing. Sort borrowed references rather than cloning
 /// every payload; only the selected page crosses the store boundary.
@@ -125,5 +128,32 @@ impl OpsReader for MemoryBackend {
             .into_iter()
             .flat_map(|runs| runs.values());
         page(rows, cursor, |r| (r.started_at, &r.id))
+    }
+
+    async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>> {
+        filter.validate()?;
+        let state = self.lock()?;
+        let now = self.current_time();
+        let mut rows: Vec<Worker> = state
+            .workers
+            .values()
+            .cloned()
+            .map(|mut w| {
+                if w.status != WorkerStatus::Offline && w.expires_at <= now {
+                    w.status = WorkerStatus::Offline;
+                }
+                w
+            })
+            .filter(|w| {
+                filter.status.is_none_or(|s| w.status == s)
+                    && filter.queue.as_ref().is_none_or(|q| w.queues.contains(q))
+                    && filter
+                        .job_type
+                        .as_ref()
+                        .is_none_or(|t| w.job_types.contains(t))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        Ok(rows)
     }
 }

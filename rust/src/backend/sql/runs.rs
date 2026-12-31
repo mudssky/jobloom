@@ -40,6 +40,7 @@ impl Session<'_> {
                     job_type: run.task_type.clone(),
                     item_key: i.item_key,
                     dedup_key: i.dedup_key,
+                    concurrency_key: i.concurrency_key,
                     cache_key: i.cache_key,
                     trace_parent: i.trace_parent,
                     payload_json: i.payload_json,
@@ -76,6 +77,7 @@ impl Session<'_> {
             .map(|j| SubmitRunItem {
                 item_key: j.item_key,
                 dedup_key: j.dedup_key,
+                concurrency_key: j.concurrency_key,
                 priority: Some(j.priority),
                 payload_json: j.payload_json,
                 trace_parent: j.trace_parent,

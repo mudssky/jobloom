@@ -1,7 +1,7 @@
 import type {
-  CacheStore, JobFilter, JsonValue, OpsReader, QueueStats, RunFilter, StorePage,
+  CacheStore, JobFilter, JsonValue, OpsReader, QueueStats, ResourceLimit, RunFilter, StorePage, Worker, WorkerFilter,
 } from '../worker/domain.js'
-import { check, jobsFilter, jobStatuses, json, page, runsFilter, text } from '../worker/validation.js'
+import { check, jobsFilter, jobStatuses, json, page, runsFilter, text, workersFilter } from '../worker/validation.js'
 import type { Driver, Session, Value } from './driver.js'
 import * as records from './records.js'
 
@@ -102,6 +102,39 @@ export abstract class SqlReader implements OpsReader, CacheStore {
       }
       return [...stats.values()]
     })
+  }
+
+  async listWorkers(filter: WorkerFilter = {}): Promise<Worker[]> {
+    const f = workersFilter(filter)
+    return this.driver.run(false, async q => {
+      const now = await q.now()
+      const rows = (await q.rows('SELECT ' + records.workers + ' FROM ' + q.t.workers + ' ORDER BY worker_id' + q.collation))
+        .map(records.worker)
+      const out: Worker[] = []
+      for (const w of rows) {
+        if (w.status !== 'offline' && w.expiresAt <= now) w.status = 'offline'
+        if ((!f.status || w.status === f.status) &&
+            (!f.queue || w.queues.includes(f.queue)) &&
+            (!f.jobType || w.jobTypes.includes(f.jobType))) {
+          out.push(w)
+        }
+      }
+      return out
+    })
+  }
+
+  async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {
+    const key = text(resourceKey)
+    return this.driver.run(false, async q => {
+      const row = await q.first('SELECT ' + records.resourceLimits + ' FROM ' + q.t.resource_limits + ' WHERE resource_key=?', [key])
+      return row ? records.resourceLimit(row) : undefined
+    })
+  }
+
+  listResourceLimits(): Promise<ResourceLimit[]> {
+    return this.driver.run(false, async q =>
+      (await q.rows('SELECT ' + records.resourceLimits + ' FROM ' + q.t.resource_limits + ' ORDER BY resource_key' + q.collation))
+        .map(records.resourceLimit))
   }
 
   async cacheGet(key: string) {

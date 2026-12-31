@@ -1,7 +1,8 @@
 import type { JobStatus } from '../types.js'
 import type {
   Attempt, Backend, BatchEnqueuer, CacheStore, ClaimedJob, ClaimRequest, EnqueueOutcome, EnqueueRequest,
-  Failure, Job, JobFilter, JobOwner, JsonValue, QueueStats, Run, RunFilter, StorePage, SubmitRunRequest,
+  Failure, Job, JobFilter, JobOwner, JsonValue, QueueStats, ResourceLimit, ResourceLimitInput, Run, RunFilter,
+  StorePage, SubmitRunRequest, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 import { MemorySchedules } from './memory-schedules.js'
 import { ReadyQueues } from './ready.js'
@@ -10,7 +11,8 @@ import type { CleanupReport, RetentionPolicy, RetentionStore } from './retention
 import { applyRunTransition } from './run-state.js'
 import {
   check, compare, deadline, instant, integer, jobsFilter, json, newId, normalizeClaim, normalizeEnqueue,
-  normalizeRun, optional, paginate, runsFilter, text, TOKEN_MAX,
+  normalizeResourceLimit, normalizeRun, normalizeWorkerHeartbeat, normalizeWorkerUpsert, optional, paginate,
+  runsFilter, text, TOKEN_MAX, workersFilter,
 } from './validation.js'
 import type { Input } from './validation.js'
 
@@ -40,6 +42,9 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   readonly #ready = new ReadyQueues()
   readonly #finishedJobs = new TerminalIndex<Job>()
   readonly #finishedRuns = new TerminalIndex<Run>()
+  readonly #workers = new Map<string, Worker>()
+  readonly #resourceLimits = new Map<string, ResourceLimit>()
+  readonly #concRunning = new Map<string, number>()
 
   constructor(options: MemoryOptions = {}) {
     super(options.clock ?? Date.now, integer(options.historyLimit ?? 100, 1, 1000))
@@ -119,6 +124,15 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const previous = job.status
     job.status = state
     job.updatedAt = now
+    if (job.concurrencyKey) {
+      if (state === 'running' && previous !== 'running') {
+        this.#concRunning.set(job.concurrencyKey, (this.#concRunning.get(job.concurrencyKey) ?? 0) + 1)
+      } else if (previous === 'running' && state !== 'running') {
+        const next = (this.#concRunning.get(job.concurrencyKey) ?? 1) - 1
+        if (next <= 0) this.#concRunning.delete(job.concurrencyKey)
+        else this.#concRunning.set(job.concurrencyKey, next)
+      }
+    }
     if (state === 'pending' || state === 'retry_wait') {
       this.#ready.push(job, now)
     } else if (state !== 'running') {
@@ -136,8 +150,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async claim(request: ClaimRequest): Promise<ClaimedJob[]> {
     const r = normalizeClaim(request), now = this.time(), until = deadline(now, r.leaseMs)
-    const rows = this.#ready.take(r.queue, r.limit, r.acceptedJobTypes, now, this.#runs)
-    return rows.map(job => {
+    const { chosen: rows, keyNext } = this.#ready.take(
+      r.queue, r.limit, r.acceptedJobTypes, now, this.#runs, this.#resourceLimits, this.#concRunning,
+    )
+    const out = rows.map(job => {
       const token = (BigInt(job.fencingToken) + 1n).toString()
       const attempt: Attempt = {
         id: newId('att'), workerId: r.workerId, jobId: job.id, fencingToken: token,
@@ -156,6 +172,14 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
       const owner = { jobId: job.id, attemptId: attempt.id, fencingToken: token }
       return structuredClone({ job, attempt, owner })
     })
+    for (const [ck, nextAt] of keyNext) {
+      const rl = this.#resourceLimits.get(ck)
+      if (rl) {
+        rl.nextAllowedAt = nextAt
+        rl.updatedAt = now
+      }
+    }
+    return out
   }
 
   #latest(j: Job) { return this.#attempts.get(j.id)!.at(-1)! }
@@ -390,5 +414,93 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     text(key)
     if (expiresAt !== undefined && instant(expiresAt) <= this.time()) this.#values.delete(key)
     else this.#values.set(key, { value: snapshot, expiresAt })
+  }
+
+  async upsertWorker(registration: WorkerRegistration): Promise<Worker> {
+    const r = normalizeWorkerUpsert(registration), now = this.time()
+    const prev = this.#workers.get(r.workerId)
+    const w: Worker = {
+      workerId: r.workerId,
+      serviceName: r.serviceName,
+      queues: r.queues,
+      jobTypes: r.jobTypes,
+      concurrency: r.concurrency,
+      metadata: r.metadata,
+      status: r.status,
+      startedAt: prev?.startedAt ?? now,
+      lastHeartbeatAt: now,
+      expiresAt: r.status === 'offline' ? now : deadline(now, r.ttlMs),
+      updatedAt: now,
+    }
+    this.#workers.set(w.workerId, w)
+    return structuredClone(w)
+  }
+
+  async heartbeatWorker(heartbeat: WorkerHeartbeat): Promise<Worker> {
+    const r = normalizeWorkerHeartbeat(heartbeat), now = this.time()
+    const w = this.#workers.get(r.workerId)
+    check(w, 'not_found')
+    const status = r.status ?? w.status
+    w.status = status
+    if (r.queues !== undefined) w.queues = r.queues
+    if (r.jobTypes !== undefined) w.jobTypes = r.jobTypes
+    if (r.concurrency !== undefined) w.concurrency = r.concurrency
+    if (r.hasMetadata) w.metadata = r.metadata
+    w.lastHeartbeatAt = now
+    w.expiresAt = status === 'offline' ? now : deadline(now, r.ttlMs)
+    w.updatedAt = now
+    return structuredClone(w)
+  }
+
+  async deregisterWorker(workerId: string): Promise<boolean> {
+    const id = text(workerId), now = this.time()
+    const w = this.#workers.get(id)
+    if (!w) return false
+    w.status = 'offline'
+    w.expiresAt = now
+    w.updatedAt = now
+    return true
+  }
+
+  async listWorkers(filter: WorkerFilter = {}): Promise<Worker[]> {
+    const f = workersFilter(filter), now = this.time()
+    const out: Worker[] = []
+    for (const raw of this.#workers.values()) {
+      const w = structuredClone(raw)
+      if (w.status !== 'offline' && w.expiresAt <= now) w.status = 'offline'
+      if ((!f.status || w.status === f.status) &&
+          (!f.queue || w.queues.includes(f.queue)) &&
+          (!f.jobType || w.jobTypes.includes(f.jobType))) {
+        out.push(w)
+      }
+    }
+    return out.sort((a, b) => compare(a.workerId, b.workerId))
+  }
+
+  async setResourceLimit(limit: ResourceLimitInput): Promise<ResourceLimit> {
+    const r = normalizeResourceLimit(limit), now = this.time()
+    const prev = this.#resourceLimits.get(r.resourceKey)
+    const entry: ResourceLimit = {
+      resourceKey: r.resourceKey,
+      maxConcurrency: r.maxConcurrency,
+      minIntervalMs: r.minIntervalMs,
+      nextAllowedAt: prev?.nextAllowedAt,
+      updatedAt: now,
+    }
+    this.#resourceLimits.set(entry.resourceKey, entry)
+    return structuredClone(entry)
+  }
+
+  async deleteResourceLimit(resourceKey: string): Promise<boolean> {
+    return this.#resourceLimits.delete(text(resourceKey))
+  }
+
+  async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {
+    const entry = this.#resourceLimits.get(text(resourceKey))
+    return entry ? structuredClone(entry) : undefined
+  }
+
+  async listResourceLimits(): Promise<ResourceLimit[]> {
+    return structuredClone([...this.#resourceLimits.values()].sort((a, b) => compare(a.resourceKey, b.resourceKey)))
   }
 }

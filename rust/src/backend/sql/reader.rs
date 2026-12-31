@@ -153,6 +153,9 @@ impl<D: Database> OpsReader for SqlBackend<D> {
     async fn queue_stats(&self) -> Result<Vec<QueueStats>> {
         read!(self, s, s.stats().await)
     }
+    async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>> {
+        read!(self, s, s.list_workers(filter).await)
+    }
 }
 
 #[derive(Deserialize)]

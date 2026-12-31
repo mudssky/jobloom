@@ -24,9 +24,11 @@ export interface SqlOptions {
   readOnly?: boolean
 }
 
-const suffixes = [
+const suffixes0001 = [
   'schema_migrations', 'runs', 'jobs', 'attempts', 'schedules', 'schedule_runs', 'leader_leases', 'cache',
 ] as const
+const suffixes0002 = ['workers', 'resource_limits'] as const
+const suffixes = [...suffixes0001, ...suffixes0002] as const
 type Logical = typeof suffixes[number]
 type Tables = Record<Logical, string>
 
@@ -165,12 +167,17 @@ export abstract class Driver {
 
   async initialize() {
     const { dialect, prefix, schema, autoMigrate } = this.layout
-    const url = new URL('../../contracts/' + dialect + '.sql', import.meta.url)
-    const bytes = await readFile(url)
-    // The ledger fingerprints the untouched release bytes, not rendered names.
-    const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))
-    const checksum = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')
-    const ddl = this.layout.render(new TextDecoder().decode(bytes))
+    const loadRevision = async (filename: string) => {
+      const url = new URL('../../contracts/' + filename, import.meta.url)
+      const bytes = await readFile(url)
+      // The ledger fingerprints the untouched release bytes, not rendered names.
+      const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))
+      const checksum = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')
+      const ddl = this.layout.render(new TextDecoder().decode(bytes))
+      return { checksum, ddl }
+    }
+    const rev1 = await loadRevision(dialect + '.sql')
+    const rev2 = await loadRevision(dialect + '_0002.sql')
     await this.run(autoMigrate, async q => {
       if (q.pg && autoMigrate) {
         await q.rows('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ['jobloom:migrate:' + schema + ':' + prefix])
@@ -184,24 +191,45 @@ export abstract class Driver {
       const names: Value[] = suffixes.map(suffix => prefix + suffix)
       const list = marks(names.length)
       const catalog = q.pg
-        ? 'SELECT count(*) AS n FROM pg_catalog.pg_tables WHERE tablename IN ' + list +
+        ? 'SELECT tablename AS name FROM pg_catalog.pg_tables WHERE tablename IN ' + list +
           ' AND schemaname=COALESCE(?::text,current_schema()::text)'
-        : "SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name IN " + list
+        : "SELECT name FROM sqlite_schema WHERE type='table' AND name IN " + list
       if (q.pg) names.push(schema || null)
-      const count = Number((await q.one(catalog, names)).n)
-      if (count !== 0) {
-        check(count === suffixes.length, 'invalid_state_transition')
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' LIMIT 2')
-        check(ledger.length === 1 && ledger[0]?.version === '0001' && ledger[0].checksum === checksum,
-          'invalid_state_transition')
+      const found = new Set((await q.rows(catalog, names)).map(row => String(row.name)))
+      const c1 = suffixes0001.filter(s => found.has(prefix + s)).length
+      const c2 = suffixes0002.filter(s => found.has(prefix + s)).length
+      const applyDdl = async (version: string, checksum: string, ddl: string) => {
+        for (const sql of ddl.split(';')) if (sql.trim()) await q.exec(sql)
+        await q.change('INSERT INTO ' + q.t.schema_migrations + ' (version,checksum,applied_at) VALUES (?,?,?)',
+          [version, checksum, q.stamp(await q.now())])
+      }
+      if (c1 === 0 && c2 === 0) {
+        check(autoMigrate, 'invalid_state_transition')
+        // Revisions 0001 and 0002 contain only ordinary DDL; no procedural blocks
+        // or semicolons in literals. Do not accept collisions via IF NOT EXISTS.
+        await applyDdl('0001', rev1.checksum, rev1.ddl)
+        await applyDdl('0002', rev2.checksum, rev2.ddl)
         return
       }
-      check(autoMigrate, 'invalid_state_transition')
-      // Revision 0001 contains only ordinary DDL; no procedural blocks or
-      // semicolons in literals. Do not accept collisions via IF NOT EXISTS.
-      for (const sql of ddl.split(';')) if (sql.trim()) await q.exec(sql)
-      await q.change('INSERT INTO ' + q.t.schema_migrations + ' (version,checksum,applied_at) VALUES (?,?,?)',
-        ['0001', checksum, q.stamp(await q.now())])
+      if (c1 === suffixes0001.length && c2 === 0) {
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 3')
+        check(ledger.length === 1 && ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum,
+          'invalid_state_transition')
+        check(autoMigrate, 'invalid_state_transition')
+        await applyDdl('0002', rev2.checksum, rev2.ddl)
+        return
+      }
+      if (c1 === suffixes0001.length && c2 === suffixes0002.length) {
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 3')
+        check(
+          ledger.length === 2 &&
+          ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum &&
+          ledger[1]?.version === '0002' && ledger[1].checksum === rev2.checksum,
+          'invalid_state_transition',
+        )
+        return
+      }
+      throw new JobLoomError('invalid_state_transition')
     })
   }
 }

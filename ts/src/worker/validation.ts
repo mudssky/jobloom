@@ -1,7 +1,8 @@
-import type { ErrorCode, JobStatus, RunStatus } from '../types.js'
+import type { ErrorCode, JobStatus, RunStatus, WorkerStatus } from '../types.js'
 import { JobLoomError } from './domain.js'
 import type {
-  ClaimRequest, EnqueueRequest, JobFilter, JsonValue, RunFilter, StorePage, SubmitRunRequest,
+  ClaimRequest, EnqueueRequest, JobFilter, JsonValue, ResourceLimitInput, RunFilter, StorePage,
+  SubmitRunRequest, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 
 export { TOKEN_MAX } from '../ordinal.js'
@@ -42,6 +43,19 @@ export function optional(value: string | undefined): string | undefined {
 
 export function resource(value: string): string {
   check(text(value) !== '.' && value !== '..' && !/[\\/]/.test(value))
+  return value
+}
+
+const customCodePattern = /^[a-z][a-z0-9_.-]{0,63}$/
+
+export function customErrorCode(value: string): string {
+  check(typeof value === 'string' && customCodePattern.test(value))
+  return value
+}
+
+export function phaseLabel(value: string): string {
+  text(value)
+  check([...value].length <= 64)
   return value
 }
 
@@ -94,7 +108,8 @@ export function normalizeEnqueue(r: EnqueueRequest) {
     jobType: text(r.jobType), queue: text(r.queue ?? 'default'),
     priority: integer(r.priority ?? 0, -2147483648), maxAttempts: integer(r.maxAttempts ?? 3),
     payload: json(r.payload === undefined ? {} : r.payload),
-    itemKey: optional(r.itemKey), dedupKey: optional(r.dedupKey), submissionId: optional(r.submissionId),
+    itemKey: optional(r.itemKey), dedupKey: optional(r.dedupKey), concurrencyKey: optional(r.concurrencyKey),
+    submissionId: optional(r.submissionId),
     traceParent: optional(r.traceParent), cacheKey: optional(r.cacheKey),
     runAt: r.runAt === undefined ? undefined : instant(r.runAt), disposable: r.disposable ?? false,
   }
@@ -121,6 +136,7 @@ export function normalizeRun(r: SubmitRunRequest) {
     check(item && typeof item === 'object')
     const input = normalizeEnqueue({
       jobType: taskType, queue, maxAttempts, itemKey: item.itemKey, dedupKey: item.dedupKey,
+      concurrencyKey: item.concurrencyKey,
       payload: item.payload, priority: item.priority, traceParent: item.traceParent, cacheKey: item.cacheKey,
     })
     if (input.dedupKey) {
@@ -143,6 +159,61 @@ export function page(p: StorePage) {
 
 export const jobStatuses: readonly JobStatus[] = ['pending', 'running', 'retry_wait', 'completed', 'dead', 'cancelled']
 export const runStatuses: readonly RunStatus[] = ['pending', 'running', 'completed', 'failed', 'partial_failed', 'cancelled']
+export const workerStatuses: readonly WorkerStatus[] = ['online', 'draining', 'offline']
+
+function stringList(values: readonly string[] | undefined, max: number): string[] {
+  if (values === undefined) return []
+  check(Array.isArray(values) && values.length <= max)
+  return Array.from(values, v => text(v))
+}
+
+export function normalizeWorkerUpsert(r: WorkerRegistration) {
+  check(r && typeof r === 'object')
+  const status = r.status ?? 'online'
+  check(workerStatuses.includes(status))
+  return {
+    workerId: text(r.workerId),
+    serviceName: text(r.serviceName ?? 'default'),
+    queues: stringList(r.queues, 64),
+    jobTypes: stringList(r.jobTypes, 1024),
+    concurrency: integer(r.concurrency ?? 1, 1, 4096),
+    metadata: r.metadata === undefined ? undefined : json(r.metadata),
+    status,
+    ttlMs: integer(r.ttlMs ?? DEFAULT_LEASE, 1, Number.MAX_SAFE_INTEGER),
+  }
+}
+
+export function normalizeWorkerHeartbeat(r: WorkerHeartbeat) {
+  check(r && typeof r === 'object')
+  if (r.status !== undefined) check(workerStatuses.includes(r.status))
+  return {
+    workerId: text(r.workerId),
+    status: r.status,
+    ttlMs: integer(r.ttlMs ?? DEFAULT_LEASE, 1, Number.MAX_SAFE_INTEGER),
+    queues: r.queues === undefined ? undefined : stringList(r.queues, 64),
+    jobTypes: r.jobTypes === undefined ? undefined : stringList(r.jobTypes, 1024),
+    concurrency: r.concurrency === undefined ? undefined : integer(r.concurrency, 1, 4096),
+    hasMetadata: r.metadata !== undefined,
+    metadata: r.metadata === undefined ? undefined : json(r.metadata),
+  }
+}
+
+export function workersFilter(f: WorkerFilter = {}) {
+  check(f && typeof f === 'object')
+  check(f.status === undefined || workerStatuses.includes(f.status))
+  if (f.queue !== undefined) text(f.queue)
+  if (f.jobType !== undefined) text(f.jobType)
+  return f
+}
+
+export function normalizeResourceLimit(r: ResourceLimitInput) {
+  check(r && typeof r === 'object')
+  const resourceKey = text(r.resourceKey)
+  const maxConcurrency = r.maxConcurrency === undefined ? undefined : integer(r.maxConcurrency, 1, INT_MAX)
+  const minIntervalMs = r.minIntervalMs === undefined ? undefined : integer(r.minIntervalMs, 0, 99_999_999_999_999)
+  check(maxConcurrency !== undefined || minIntervalMs !== undefined)
+  return { resourceKey, maxConcurrency, minIntervalMs }
+}
 
 export function jobsFilter(f: JobFilter) {
   check(f.status === undefined || jobStatuses.includes(f.status))

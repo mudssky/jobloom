@@ -261,3 +261,136 @@ async fn c28_two_schedulers_coalesce_once_and_release_leadership() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn start_registers_heartbeats_and_deregisters_worker_with_metadata() {
+    let loom = JobLoom::memory()
+        .with_lease_duration(Duration::from_millis(180))
+        .unwrap();
+    loom.register_job("crawl.a", |_ctx, _job| async {
+        ExecutionResult::completed(None)
+    })
+    .unwrap();
+    let stop = CancellationToken::new();
+    let runner = loom.clone();
+    let token = stop.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .start_with(
+                RuntimeOptions {
+                    fair_queues: Some(vec!["fast".into(), "bulk".into()]),
+                    concurrency: 2,
+                    poll_interval: Duration::from_millis(20),
+                    scheduler_interval: Duration::from_millis(50),
+                    rescue_interval: Duration::from_millis(50),
+                    leader_ttl: Duration::from_millis(200),
+                    worker_metadata: Some(serde_json::json!({"region": "ap-east"})),
+                    ..Default::default()
+                },
+                token,
+            )
+            .await
+    });
+    let initial = timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = loom
+                .list_workers(WorkerFilter {
+                    status: Some(WorkerStatus::Online),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if let Some(w) = rows.into_iter().next() {
+                return w;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(initial.queues, vec!["fast", "bulk"]);
+    assert_eq!(initial.job_types, vec!["crawl.a"]);
+    assert_eq!(initial.concurrency, 2);
+    assert_eq!(
+        initial.metadata_json,
+        Some(serde_json::json!({"region": "ap-east"}))
+    );
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = loom
+                .list_workers(WorkerFilter {
+                    status: Some(WorkerStatus::Online),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if rows
+                .first()
+                .is_some_and(|w| w.last_heartbeat_at > initial.last_heartbeat_at)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    let after = loom
+        .list_workers(WorkerFilter {
+            status: Some(WorkerStatus::Offline),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].worker_id, initial.worker_id);
+    assert_eq!(after[0].status, WorkerStatus::Offline);
+}
+
+#[tokio::test]
+async fn handler_set_phase_and_permanent_with_code_ergonomics() {
+    for bad in ["", "UPPER", "1bad", "a/b", &"a".repeat(65)] {
+        assert_eq!(
+            ExecutionResult::permanent_with_code(bad, "msg")
+                .unwrap_err()
+                .code(),
+            "invalid_argument"
+        );
+    }
+    let loom = JobLoom::memory();
+    loom.register_job("auth_fail", |ctx, _job| async move {
+        ctx.set_phase("fetch_page_1").await.unwrap();
+        ctx.set_phase("page_3_of_10").await.unwrap();
+        assert_eq!(
+            ctx.set_phase("x".repeat(65)).await.unwrap_err().code(),
+            "invalid_argument"
+        );
+        ExecutionResult::permanent_with_code("auth_required", "credentials expired").unwrap()
+    })
+    .unwrap();
+    let j = loom
+        .enqueue("auth_fail", serde_json::json!({}))
+        .unwrap()
+        .max_attempts(3)
+        .send()
+        .await
+        .unwrap()
+        .job;
+    assert_eq!(loom.run_once("default", 1).await.unwrap(), 1);
+    let settled = loom.backend().get_job(&j.id).await.unwrap();
+    assert_eq!(settled.status, JobStatus::Dead);
+    assert_eq!(settled.attempts, 1);
+    assert_eq!(settled.phase.as_deref(), Some("page_3_of_10"));
+    assert_eq!(settled.last_error_code.as_deref(), Some("auth_required"));
+    let attempts = loom
+        .backend()
+        .list_attempts(&j.id, Page::default())
+        .await
+        .unwrap();
+    assert_eq!(attempts[0].status, AttemptStatus::Failed);
+    assert_eq!(attempts[0].phase.as_deref(), Some("page_3_of_10"));
+    assert_eq!(attempts[0].error_code.as_deref(), Some("auth_required"));
+}

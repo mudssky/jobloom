@@ -484,6 +484,7 @@ async fn axum_mount_is_only_a_tower_forwarder() {
     let app = axum::Router::new().nest("/_jobloom", s.into_router());
     for (method, path, expected) in [
         ("GET", "/jobs", StatusCode::OK),
+        ("GET", "/workers", StatusCode::OK),
         ("POST", "/jobs/id/cancel", StatusCode::FORBIDDEN),
     ] {
         let req = Request::builder()
@@ -494,4 +495,78 @@ async fn axum_mount_is_only_a_tower_forwarder() {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), expected);
     }
+}
+
+#[tokio::test]
+async fn workers_endpoint_filters_projects_expiry_and_strips_metadata() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let clock_ms = Arc::new(AtomicI64::new(1_767_225_600_000));
+    let clk = clock_ms.clone();
+    let backend = Arc::new(MemoryBackend::with_clock(move || {
+        DateTime::from_timestamp_millis(clk.load(Ordering::SeqCst)).unwrap()
+    }));
+    let l = JobLoom::with_backend("ops", backend);
+    let mut w_b = jobloom::WorkerUpsertRequest::new("w_b");
+    w_b.service_name = "ingest".into();
+    w_b.queues = vec!["bulk".into()];
+    w_b.job_types = vec!["crawl.a".into()];
+    w_b.concurrency = 2;
+    w_b.metadata_json = Some(json!({"host": "PRIVATE_HOST"}));
+    w_b.ttl_ms = 1000;
+    l.backend().upsert_worker(w_b).await.unwrap();
+
+    let mut w_a = jobloom::WorkerUpsertRequest::new("w_a");
+    w_a.service_name = "ingest".into();
+    w_a.queues = vec!["fast".into()];
+    w_a.job_types = vec!["crawl.b".into()];
+    w_a.concurrency = 1;
+    w_a.ttl_ms = 500;
+    l.backend().upsert_worker(w_a).await.unwrap();
+
+    clock_ms.fetch_add(600, Ordering::SeqCst);
+    let s = OpsService::new(l.clone()).with_authorizer(|_, p| {
+        if p == Permission::Read {
+            Ok(())
+        } else {
+            Err(JobLoomError::Forbidden)
+        }
+    });
+    let all = get(&s, "workers", 200).await;
+    let raw = all.to_string();
+    assert!(!raw.contains("PRIVATE_HOST"));
+    assert!(!raw.contains("metadata_json"));
+    assert!(!raw.contains("updated_at"));
+    assert_eq!(all["workers"][0]["worker_id"], "w_a");
+    assert_eq!(all["workers"][0]["status"], "offline");
+    assert_eq!(all["workers"][1]["worker_id"], "w_b");
+    assert_eq!(all["workers"][1]["status"], "online");
+
+    let filtered = get(&s, "workers?status=online&queue=bulk&job_type=crawl.a", 200).await;
+    assert_eq!(filtered["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["workers"][0]["worker_id"], "w_b");
+    assert_eq!(
+        get(&s, "workers?", 200).await["workers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    for bad in [
+        "workers?limit=5",
+        "workers?cursor=abc",
+        "workers?status=unknown",
+        "workers?status=online&status=offline",
+        "workers?queue=",
+        "workers?job_type=",
+        "workers?extra=1",
+    ] {
+        assert_eq!(get(&s, bad, 400).await["code"], "invalid_argument", "{bad}");
+    }
+
+    let denied = OpsService::new(l).with_authorizer(|_, _| Err(JobLoomError::Forbidden));
+    assert_eq!(
+        get(&denied, "workers?limit=5", 403).await["code"],
+        "forbidden"
+    );
 }

@@ -1035,6 +1035,266 @@ pub async fn c28_fixed_rate_dispatch(f: Fixture) {
     assert_eq!(history[0].status, ScheduleRunStatus::Completed);
 }
 
+pub async fn c31_worker_registry_lifecycle(f: Fixture) {
+    let ttl = if f.clock.is_some() { 1000 } else { 300 };
+    let half = if f.clock.is_some() { 500 } else { 120 };
+    let after = if f.clock.is_some() { 600 } else { 260 };
+
+    let mut w1 = WorkerUpsertRequest::new("worker_py");
+    w1.service_name = "ingest".into();
+    w1.queues = vec!["bulk".into()];
+    w1.job_types = vec!["crawl.a".into()];
+    w1.concurrency = 2;
+    w1.metadata_json = Some(json!({"lang": "python"}));
+    w1.ttl_ms = ttl;
+    let first = f.store.upsert_worker(w1).await.unwrap();
+    assert_eq!(first.status, WorkerStatus::Online);
+
+    let mut w2 = WorkerUpsertRequest::new("worker_ts");
+    w2.service_name = "ingest".into();
+    w2.queues = vec!["interactive".into()];
+    w2.job_types = vec!["crawl.b".into()];
+    w2.concurrency = 1;
+    w2.ttl_ms = ttl;
+    let second = f.store.upsert_worker(w2).await.unwrap();
+    assert_eq!(second.status, WorkerStatus::Online);
+
+    f.advance(half).await;
+    let mut hb = WorkerHeartbeatRequest::new("worker_py");
+    hb.ttl_ms = ttl;
+    let renewed = f.store.heartbeat_worker(hb).await.unwrap();
+    assert_eq!(renewed.status, WorkerStatus::Online);
+    assert_eq!(renewed.started_at, first.started_at);
+
+    f.advance(after).await;
+    let online = f
+        .store
+        .list_workers(WorkerFilter {
+            status: Some(WorkerStatus::Online),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        online
+            .iter()
+            .map(|w| w.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["worker_py"]
+    );
+    let offline = f
+        .store
+        .list_workers(WorkerFilter {
+            status: Some(WorkerStatus::Offline),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        offline
+            .iter()
+            .map(|w| w.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["worker_ts"]
+    );
+    let by_queue = f
+        .store
+        .list_workers(WorkerFilter {
+            queue: Some("bulk".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        by_queue
+            .iter()
+            .map(|w| w.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["worker_py"]
+    );
+
+    assert!(f.store.deregister_worker("worker_py").await.unwrap());
+    assert!(!f.store.deregister_worker("missing_worker").await.unwrap());
+    assert!(
+        f.store
+            .list_workers(WorkerFilter {
+                status: Some(WorkerStatus::Online),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let all = f.store.list_workers(WorkerFilter::default()).await.unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|w| (w.worker_id.as_str(), w.status))
+            .collect::<Vec<_>>(),
+        vec![
+            ("worker_py", WorkerStatus::Offline),
+            ("worker_ts", WorkerStatus::Offline)
+        ]
+    );
+}
+
+pub async fn c32_shared_concurrency_key_cap(f: Fixture) {
+    f.store
+        .set_resource_limit(ResourceLimitRequest::new("site:a").max_concurrency(1))
+        .await
+        .unwrap();
+    let mut r1 = EnqueueRequest::new("fetch", json!({"n": 1}));
+    r1.concurrency_key = Some("site:a".into());
+    r1.priority = Priority::HIGH;
+    let mut r2 = EnqueueRequest::new("fetch", json!({"n": 2}));
+    r2.concurrency_key = Some("site:a".into());
+    r2.priority = Priority::HIGH;
+    let mut r3 = EnqueueRequest::new("fetch", json!({"n": 3}));
+    r3.concurrency_key = Some("site:b".into());
+    r3.priority = Priority::NORMAL;
+
+    let mut a1 = f.store.enqueue(r1).await.unwrap().job;
+    let mut a2 = f.store.enqueue(r2).await.unwrap().job;
+    if (a1.run_at, &a1.id) > (a2.run_at, &a2.id) {
+        std::mem::swap(&mut a1, &mut a2);
+    }
+    let b1 = f.store.enqueue(r3).await.unwrap().job;
+
+    let c1 = f.store.claim(ClaimRequest::new("w1")).await.unwrap();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].job.id, a1.id);
+
+    let c2 = f.store.claim(ClaimRequest::new("w2")).await.unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0].job.id, b1.id);
+
+    assert!(
+        f.store
+            .claim(ClaimRequest::new("w2"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    f.advance(100).await;
+    f.store.complete(&c1[0].lease(), None).await.unwrap();
+
+    let c3 = f.store.claim(ClaimRequest::new("w2")).await.unwrap();
+    assert_eq!(c3.len(), 1);
+    assert_eq!(c3[0].job.id, a2.id);
+
+    assert_eq!(
+        f.store.get_job(&a1.id).await.unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        f.store.get_job(&a2.id).await.unwrap().status,
+        JobStatus::Running
+    );
+    assert_eq!(
+        f.store.get_job(&b1.id).await.unwrap().status,
+        JobStatus::Running
+    );
+
+    // Clone and rerun_failed preserve concurrency_key.
+    let mut run_item = SubmitRunItem::new(json!({"x": 1}));
+    run_item.concurrency_key = Some("site:a".into());
+    let run = f
+        .store
+        .submit_run(SubmitRunRequest::new("fetch", vec![run_item]))
+        .await
+        .unwrap();
+    let cloned = f.store.clone_run(&run.id, None).await.unwrap();
+    let cloned_jobs = members(&f.store, &cloned.id).await;
+    assert_eq!(cloned_jobs[0].concurrency_key.as_deref(), Some("site:a"));
+}
+
+pub async fn c33_shared_concurrency_min_interval(f: Fixture) {
+    let interval_ms: u64 = if f.clock.is_some() { 5000 } else { 350 };
+    let mid_ms: i64 = if f.clock.is_some() { 1000 } else { 80 };
+
+    f.store
+        .set_resource_limit(ResourceLimitRequest::new("site:paced").min_interval_ms(interval_ms))
+        .await
+        .unwrap();
+    let mut r1 = EnqueueRequest::new("fetch", json!({"p": 1}));
+    r1.concurrency_key = Some("site:paced".into());
+    let mut r2 = EnqueueRequest::new("fetch", json!({"p": 2}));
+    r2.concurrency_key = Some("site:paced".into());
+    let mut p1 = f.store.enqueue(r1).await.unwrap().job;
+    let mut p2 = f.store.enqueue(r2).await.unwrap().job;
+    if (p1.run_at, &p1.id) > (p2.run_at, &p2.id) {
+        std::mem::swap(&mut p1, &mut p2);
+    }
+
+    let c1 = f.store.claim(ClaimRequest::new("w1")).await.unwrap();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].job.id, p1.id);
+    f.store.complete(&c1[0].lease(), None).await.unwrap();
+
+    f.advance(mid_ms).await;
+    assert!(
+        f.store
+            .claim(ClaimRequest::new("w2"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    f.advance(interval_ms as i64 - mid_ms + 30).await;
+    let c2 = f.store.claim(ClaimRequest::new("w2")).await.unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0].job.id, p2.id);
+
+    assert_eq!(
+        f.store.get_job(&p1.id).await.unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        f.store.get_job(&p2.id).await.unwrap().status,
+        JobStatus::Running
+    );
+    assert_eq!(f.store.list_resource_limits().await.unwrap().len(), 1);
+    assert!(f.store.delete_resource_limit("site:paced").await.unwrap());
+    assert!(
+        f.store
+            .get_resource_limit("site:paced")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+pub async fn c34_handler_phase_and_custom_error_code(f: Fixture) {
+    let mut req = EnqueueRequest::new("fetch", json!({}));
+    req.max_attempts = 3;
+    let j = f.store.enqueue(req).await.unwrap().job;
+    let claimed = f.store.claim(ClaimRequest::new("w1")).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    let lease = claimed[0].lease();
+    f.store
+        .heartbeat(&lease, 5000, Some("page_3_of_10".into()))
+        .await
+        .unwrap();
+    f.store
+        .fail_or_retry(
+            &lease,
+            Some("auth_required".into()),
+            "credentials expired".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let done = f.store.get_job(&j.id).await.unwrap();
+    assert_eq!(done.status, JobStatus::Dead);
+    assert_eq!(done.attempts, 1);
+    assert_eq!(done.phase.as_deref(), Some("page_3_of_10"));
+    assert_eq!(done.last_error_code.as_deref(), Some("auth_required"));
+    let attempts = history(&f.store, &j.id).await;
+    assert_eq!(attempts[0].status, AttemptStatus::Failed);
+    assert_eq!(attempts[0].phase.as_deref(), Some("page_3_of_10"));
+    assert_eq!(attempts[0].error_code.as_deref(), Some("auth_required"));
+}
+
 macro_rules! conformance {
     ($factory:path $(, $reason:literal)?) => {
         macro_rules! check {
@@ -1069,6 +1329,10 @@ macro_rules! conformance {
         check!(c22_typed_worker_filter);
         check!(c23_crashed_schedule_recovery);
         check!(c28_fixed_rate_dispatch);
+        check!(c31_worker_registry_lifecycle);
+        check!(c32_shared_concurrency_key_cap);
+        check!(c33_shared_concurrency_min_interval);
+        check!(c34_handler_phase_and_custom_error_code);
     };
 }
 pub(crate) use conformance;

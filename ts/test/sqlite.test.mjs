@@ -99,12 +99,18 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
   const { path, open } = await sqliteFixture(t)
   const raw = new DatabaseSync(path)
   try {
-    const canonical = readFileSync(new URL('../contracts/sqlite.sql', import.meta.url))
-    const ledger = raw.prepare('SELECT version,checksum FROM suite_schema_migrations').all()
-    assert.equal(ledger.length, 1)
+    const canonical1 = readFileSync(new URL('../contracts/sqlite.sql', import.meta.url))
+    const canonical2 = readFileSync(new URL('../contracts/sqlite_0002.sql', import.meta.url))
+    const ledger = raw.prepare('SELECT version,checksum FROM suite_schema_migrations ORDER BY version').all()
+    assert.equal(ledger.length, 2)
     assert.equal(ledger[0].version, '0001')
-    assert.equal(ledger[0].checksum, createHash('sha256').update(canonical).digest('hex'))
+    assert.equal(ledger[0].checksum, createHash('sha256').update(canonical1).digest('hex'))
+    assert.equal(ledger[1].version, '0002')
+    assert.equal(ledger[1].checksum, createHash('sha256').update(canonical2).digest('hex'))
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='idx_suite_jobs_claim'").get().name, 'idx_suite_jobs_claim')
+    assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='idx_suite_jobs_conc'").get().name, 'idx_suite_jobs_conc')
+    assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='suite_workers'").get().name, 'suite_workers')
+    assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='suite_resource_limits'").get().name, 'suite_resource_limits')
     for (const tablePrefix of ['X_', 'bad"prefix', 'bad;drop', 'q'.repeat(41)]) {
       await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix } }), { code: 'invalid_argument' })
     }
@@ -114,13 +120,41 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
     raw.exec('CREATE TABLE old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='old_schema_migrations'").get(), undefined)
-    raw.exec("INSERT INTO suite_schema_migrations VALUES('0002','future',0)")
+    raw.exec("INSERT INTO suite_schema_migrations VALUES('0003','future',0)")
     await assert.rejects(open({ autoMigrate: true }), { code: 'invalid_state_transition' })
-    raw.exec("DELETE FROM suite_schema_migrations WHERE version='0002'; UPDATE suite_schema_migrations SET checksum='mismatch'")
+    raw.exec("DELETE FROM suite_schema_migrations WHERE version='0003'; UPDATE suite_schema_migrations SET checksum='mismatch' WHERE version='0002'")
     await assert.rejects(open(), { code: 'invalid_state_transition' })
     await assert.rejects(open({ readOnly: true }), { code: 'invalid_state_transition' })
-    assert.equal(raw.prepare('SELECT checksum FROM suite_schema_migrations').get().checksum, 'mismatch')
+    assert.equal(raw.prepare("SELECT checksum FROM suite_schema_migrations WHERE version='0002'").get().checksum, 'mismatch')
     await assert.rejects(SQLiteBackend.open({ path: path + '?mode=ro', autoMigrate: true }), { code: 'invalid_argument' })
+  } finally { raw.close() }
+})
+
+test('sqlite upgrades an existing 0001 database to 0002 without losing existing jobs', async t => {
+  const { path, open } = await sqliteFixture(t)
+  const raw = new DatabaseSync(path)
+  try {
+    const ddl0001 = readFileSync(new URL('../contracts/sqlite.sql', import.meta.url), 'utf8')
+      .replace(/\b(idx_|uq_)?jobloom_([a-z0-9_]+)\b/g, (_m, idx, suffix) => '"' + (idx ?? '') + 'legacy_' + suffix + '"')
+    const sum1 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite.sql', import.meta.url))).digest('hex')
+    const sum2 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite_0002.sql', import.meta.url))).digest('hex')
+    raw.exec(ddl0001)
+    raw.prepare('INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES (?,?,?)').run('0001', sum1, 1000)
+    raw.prepare(
+      "INSERT INTO legacy_jobs (id,queue,job_type,priority,status,payload_json,attempts,max_attempts,fencing_token,run_at,created_at,updated_at) " +
+      "VALUES ('legacy_j1','default','fetch',0,'pending','{\"v\":1}',0,3,0,1000,1000,1000)",
+    ).run()
+    // Non-migrating open refuses an unmigrated 0001 namespace.
+    await assert.rejects(open({ naming: { tablePrefix: 'legacy_' } }), { code: 'invalid_state_transition' })
+    const upgraded = await open({ autoMigrate: true, naming: { tablePrefix: 'legacy_' } })
+    const existing = await upgraded.getJob('legacy_j1')
+    assert.equal(existing.id, 'legacy_j1')
+    assert.equal(existing.concurrencyKey, undefined)
+    assert.deepEqual(existing.payload, { v: 1 })
+    const ledger = raw.prepare('SELECT version,checksum FROM legacy_schema_migrations ORDER BY version').all()
+    assert.deepEqual(ledger.map(row => ({ ...row })), [{ version: '0001', checksum: sum1 }, { version: '0002', checksum: sum2 }])
+    await upgraded.setResourceLimit({ resourceKey: 'site:a', maxConcurrency: 1 })
+    assert.equal((await upgraded.getResourceLimit('site:a')).maxConcurrency, 1)
   } finally { raw.close() }
 })
 

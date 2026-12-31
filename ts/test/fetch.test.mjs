@@ -40,6 +40,10 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
   })
   const [c] = await b.claim({ workerId: 'PRIVATE_WORKER' })
   await b.failOrRetry(c.owner, { message: 'PRIVATE_FAILURE' })
+  await b.upsertWorker({
+    workerId: 'worker_a', serviceName: 'demo', queues: ['single'], jobTypes: ['fetch'],
+    concurrency: 2, metadata: { secret: 'PRIVATE_WORKER_META' }, ttlMs: 30000,
+  })
 
   const grants = []
   const serve = createFetchHandler(app, {
@@ -93,7 +97,10 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
     ['absent', false, 'not_found'], [batch, true, undefined], [c.job.id, false, 'invalid_state_transition'],
   ])
   assert.equal((await client.queueStats()).queues.find(row => row.queue === 'batch').pending, 1)
-  assert.equal(success.size, 18)
+  const workers = await client.listWorkers({ status: 'online', queue: 'single', job_type: 'fetch' })
+  assert.equal(workers.workers.length, 1)
+  assert.equal(workers.workers[0].worker_id, 'worker_a')
+  assert.equal(success.size, 19)
 })
 
 test('Fetch: explicit independent grants precede storage, lookup, and body parsing', async () => {
@@ -261,4 +268,42 @@ test('Fetch: explicit public labels, wide tokens and safe errors even for an ins
       assert.equal(row.phase, 'reviewed')
     }
   }
+})
+
+test('Fetch: GET /api/v1/workers validates filters strictly, projects expiry and strips metadata_json', async () => {
+  let now = 1767225600000
+  const b = new MemoryBackend({ clock: () => now }), app = new JobLoom({ backend: b })
+  await b.upsertWorker({
+    workerId: 'w_b', serviceName: 'svc', queues: ['bulk'], jobTypes: ['crawl.a'],
+    concurrency: 2, metadata: { host: 'PRIVATE_HOST' }, ttlMs: 1000,
+  })
+  await b.upsertWorker({
+    workerId: 'w_a', serviceName: 'svc', queues: ['fast'], jobTypes: ['crawl.b'],
+    concurrency: 1, ttlMs: 500,
+  })
+  now += 600
+  const serve = createFetchHandler(app, { mount, authorize: (_req, perm) => perm === 'ops:read' })
+  const get = path => serve(new Request(api + path))
+
+  const all = await get('workers')
+  assert.equal(all.status, 200)
+  const rawAll = await all.text()
+  assert.doesNotMatch(rawAll, /PRIVATE_HOST|metadata_json|updated_at/)
+  const parsed = JSON.parse(rawAll)
+  assert.deepEqual(parsed.workers.map(w => [w.worker_id, w.status]), [['w_a', 'offline'], ['w_b', 'online']])
+
+  const filtered = await (await get('workers?status=online&queue=bulk&job_type=crawl.a')).json()
+  assert.deepEqual(filtered.workers.map(w => w.worker_id), ['w_b'])
+  assert.equal((await get('workers?')).status, 200)
+
+  for (const bad of [
+    'workers?limit=5', 'workers?cursor=abc', 'workers?status=unknown', 'workers?status=online&status=offline',
+    'workers?queue=', 'workers?job_type=', 'workers?extra=1', 'workers?queue=%FF',
+  ]) {
+    const res = await get(bad)
+    assert.equal(res.status, 400, bad)
+    assert.equal((await res.json()).code, 'invalid_argument')
+  }
+  const denied = createFetchHandler(app, { mount, authorize: () => false })
+  assert.equal((await denied(new Request(api + 'workers?limit=5'))).status, 403)
 })

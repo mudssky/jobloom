@@ -501,12 +501,121 @@ async function readOnly(s) {
   assert.equal((await s.store.getJob(s.jobs.j)).status, 'completed')
 }
 
-const custom = { C06: retryAfter, C15: rateAndCache, C22: typedWorker, C28: misfire, C29: readOnly }
+async function workerRegistry(s) {
+  const ttl = s.advance ? 1000 : 300
+  const half = s.advance ? 500 : 120
+  const afterExpire = s.advance ? 1100 : 380
+  const w1 = await s.store.upsertWorker({
+    workerId: 'worker_py', serviceName: 'ingest', queues: ['bulk'], jobTypes: ['crawl.a'],
+    concurrency: 2, metadata: { lang: 'python' }, ttlMs: ttl,
+  })
+  assert.equal(w1.status, 'online')
+  const w2 = await s.store.upsertWorker({
+    workerId: 'worker_ts', serviceName: 'ingest', queues: ['interactive'], jobTypes: ['crawl.b'],
+    concurrency: 1, ttlMs: ttl,
+  })
+  assert.equal(w2.status, 'online')
+  await s.at(half)
+  const hb = await s.store.heartbeatWorker({ workerId: 'worker_py', ttlMs: ttl })
+  assert.equal(hb.status, 'online')
+  assert.equal(hb.startedAt, w1.startedAt)
+  await s.at(afterExpire)
+  const online = await s.peer.listWorkers({ status: 'online' })
+  assert.deepEqual(online.map(w => w.workerId), ['worker_py'])
+  const offline = await s.peer.listWorkers({ status: 'offline' })
+  assert.deepEqual(offline.map(w => w.workerId), ['worker_ts'])
+  const app = new JobLoom({ backend: s.peer })
+  const send = createFetchHandler(app)
+  const response = await send(new Request('https://example.test/api/v1/workers?queue=bulk'))
+  assert.equal(response.status, 200)
+  const raw = await response.text()
+  assert.ok(!raw.includes('metadata_json') && !raw.includes('python'))
+  const body = JSON.parse(raw)
+  assert.deepEqual(body.workers.map(w => w.worker_id), ['worker_py'])
+  assert.equal(await s.store.deregisterWorker('worker_py'), true)
+  assert.deepEqual(await s.peer.listWorkers({ status: 'online' }), [])
+  const all = await s.peer.listWorkers()
+  assert.deepEqual(all.map(w => [w.workerId, w.status]), [['worker_py', 'offline'], ['worker_ts', 'offline']])
+}
+
+async function concurrencyCap(s) {
+  await s.store.setResourceLimit({ resourceKey: 'site:a', maxConcurrency: 1 })
+  let a1 = (await s.store.enqueue({ jobType: 'fetch', concurrencyKey: 'site:a', priority: 10 })).job
+  let a2 = (await s.store.enqueue({ jobType: 'fetch', concurrencyKey: 'site:a', priority: 10 })).job
+  if (a1.runAt > a2.runAt || (a1.runAt === a2.runAt && a1.id > a2.id)) [a1, a2] = [a2, a1]
+  const b1 = (await s.store.enqueue({ jobType: 'fetch', concurrencyKey: 'site:b', priority: 0 })).job
+  const [c1] = await s.store.claim({ workerId: 'w1' })
+  assert.equal(c1.job.id, a1.id)
+  const [c2] = await s.peer.claim({ workerId: 'w2' })
+  assert.equal(c2.job.id, b1.id)
+  assert.deepEqual(await s.peer.claim({ workerId: 'w2' }), [])
+  await s.at(100)
+  await s.store.complete(c1.owner)
+  const [c3] = await s.peer.claim({ workerId: 'w2' })
+  assert.equal(c3.job.id, a2.id)
+  assert.equal((await s.store.getJob(a1.id)).status, 'completed')
+  assert.equal((await s.store.getJob(a2.id)).status, 'running')
+  assert.equal((await s.store.getJob(b1.id)).status, 'running')
+  // Verify Run clone preserves concurrencyKey.
+  const run = await s.store.submitRun({
+    taskType: 'fetch', items: [{ itemKey: 'k1', concurrencyKey: 'site:a' }],
+  })
+  const cloned = await s.store.cloneRun(run.id)
+  const clonedJobs = await s.store.listJobs({ runId: cloned.id })
+  assert.equal(clonedJobs[0].concurrencyKey, 'site:a')
+}
+
+async function concurrencyInterval(s) {
+  const interval = s.advance ? 5000 : 350
+  const mid = s.advance ? 1000 : 80
+  await s.store.setResourceLimit({ resourceKey: 'site:paced', minIntervalMs: interval })
+  let p1 = (await s.store.enqueue({ jobType: 'fetch', concurrencyKey: 'site:paced' })).job
+  let p2 = (await s.store.enqueue({ jobType: 'fetch', concurrencyKey: 'site:paced' })).job
+  if (p1.runAt > p2.runAt || (p1.runAt === p2.runAt && p1.id > p2.id)) [p1, p2] = [p2, p1]
+  const [c1] = await s.store.claim({ workerId: 'w1' })
+  assert.equal(c1.job.id, p1.id)
+  await s.store.complete(c1.owner)
+  await s.at(mid)
+  assert.deepEqual(await s.peer.claim({ workerId: 'w2' }), [])
+  if (s.advance) await s.at(interval)
+  else {
+    const rl = await s.store.getResourceLimit('site:paced')
+    await eventually(async () => await s.store.now() >= rl.nextAllowedAt, 'interval did not elapse')
+  }
+  const [c2] = await s.peer.claim({ workerId: 'w2' })
+  assert.equal(c2.job.id, p2.id)
+  assert.equal((await s.store.getJob(p1.id)).status, 'completed')
+  assert.equal((await s.store.getJob(p2.id)).status, 'running')
+  assert.equal(await s.store.deleteResourceLimit('site:paced'), true)
+  assert.equal(await s.store.getResourceLimit('site:paced'), undefined)
+}
+
+async function phaseAndErrorCode(s) {
+  const j = (await s.store.enqueue({ jobType: 'fetch', maxAttempts: 3 })).job
+  const [c] = await s.store.claim({ workerId: 'w1', leaseMs: 5000 })
+  assert.equal(c.job.id, j.id)
+  await s.store.heartbeat(c.owner, 5000, 'page_3_of_10')
+  await s.store.failOrRetry(c.owner, { code: 'auth_required', message: 'credentials expired' })
+  const done = await s.peer.getJob(j.id)
+  assert.equal(done.status, 'dead')
+  assert.equal(done.attempts, 1)
+  assert.equal(done.phase, 'page_3_of_10')
+  assert.equal(done.lastErrorCode, 'auth_required')
+  const [att] = await s.peer.listAttempts(j.id)
+  assert.equal(att.status, 'failed')
+  assert.equal(att.phase, 'page_3_of_10')
+  assert.equal(att.errorCode, 'auth_required')
+}
+
+const custom = {
+  C06: retryAfter, C15: rateAndCache, C22: typedWorker, C28: misfire, C29: readOnly,
+  C31: workerRegistry, C32: concurrencyCap, C33: concurrencyInterval, C34: phaseAndErrorCode,
+}
 
 /** Each factory creates a fresh namespace. Only Memory may inject advanceTo. */
 export function runConformance(name, factory) {
   for (const vector of spec.scenarios) {
-    if (!vector.applies_to.includes(name) || !['backend', 'runtime', 'http'].includes(vector.suite)) continue
+    if (!vector.applies_to.includes(name) || !['backend', 'runtime', 'http', 'worker_limits'].includes(vector.suite)) continue
     const code = codeOf(vector)
     test(name + ' ' + code + ' ' + vector.id.slice(4).replaceAll('_', ' '), { timeout: 20000 }, async t => {
       const fixture = await factory(t, Date.parse(vector.clock))

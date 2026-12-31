@@ -4,8 +4,8 @@ import { JobLoomError } from './domain.js'
 import type { OpsReader, StorePage } from './domain.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
-import { check, instant, integer, jobStatuses, resource, runStatuses, text } from './validation.js'
-import { attemptView, executionView, healthView, jobView, runView, scheduleView, statsView } from './views.js'
+import { check, instant, integer, jobStatuses, resource, runStatuses, text, workerStatuses } from './validation.js'
+import { attemptView, executionView, healthView, jobView, runView, scheduleView, statsView, workerView } from './views.js'
 
 export type Permission = 'ops:read' | 'ops:control' | 'ops:replay'
 export type FetchHandler = (request: Request) => Promise<Response>
@@ -28,7 +28,7 @@ const status: Record<ErrorCode, number> = {
 }
 
 const routes = new Map<string, Permission>()
-for (const path of ['health', 'jobs', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs', 'queues/stats']) {
+for (const path of ['health', 'jobs', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs', 'queues/stats', 'workers']) {
   routes.set('GET ' + path, 'ops:read')
 }
 for (const path of [
@@ -113,6 +113,16 @@ function query(url: URL, filters: string[] = []) {
   const cursor = args.get('cursor')
   const page: StorePage = { limit: limit + 1, before: cursor ? decodeCursor(cursor) : undefined }
   return { page, limit, args }
+}
+
+function filterQuery(url: URL, allowed: string[]) {
+  decode(url.search)
+  const args = url.searchParams, keys = new Set(allowed)
+  for (const [key, value] of args) {
+    check(keys.delete(key))
+    text(value)
+  }
+  return args
 }
 
 function statusFilter<T extends string>(args: URLSearchParams, allowed: readonly T[]): T | undefined {
@@ -219,6 +229,15 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
             const { page, limit } = query(url)
             return respond(projectPage('runs', await reader.listScheduleRuns(id, page), limit, executionView, r => r.startedAt))
           }
+          case 'workers': {
+            const args = filterQuery(url, ['status', 'queue', 'job_type'])
+            const rows = await reader.listWorkers({
+              status: statusFilter(args, workerStatuses),
+              queue: args.get('queue') ?? undefined,
+              jobType: args.get('job_type') ?? undefined,
+            })
+            return respond({ workers: rows.map(workerView) })
+          }
         }
         check(!url.search)
         if (path === 'health') return respond(healthView(await health()))
@@ -261,7 +280,7 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
   }
 }
 
-/** Mount all 18 v1 operations. Reads are trusted-local by default; remote
+/** Mount all 19 v1 operations. Reads are trusted-local by default; remote
  * hosts must authenticate them too. Cookie-based writes require host CSRF protection. */
 export function createFetchHandler(app: JobLoom, options: FetchOptions = {}): FetchHandler {
   return mount(app.backend, () => app.health(), options, app)

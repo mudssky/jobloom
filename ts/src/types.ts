@@ -3,6 +3,7 @@ export type BackendMode = 'memory' | 'sqlite' | 'postgres' | 'redis' | 'redis_me
 export type LeadershipState = 'single' | 'leader' | 'standby' | 'unavailable'
 export type JobStatus = 'pending' | 'running' | 'retry_wait' | 'completed' | 'dead' | 'cancelled'
 export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'partial_failed' | 'cancelled'
+export type WorkerStatus = 'online' | 'draining' | 'offline'
 
 /** A stable machine code; the HTTP status alone does not establish write safety. */
 export const errorCodes = [
@@ -112,6 +113,28 @@ export interface QueueStatsView {
   completed: number
   dead: number
   cancelled: number
+}
+
+export interface WorkerView {
+  worker_id: string
+  service_name: string
+  queues: string[]
+  job_types: string[]
+  concurrency: number
+  status: WorkerStatus
+  started_at: string
+  last_heartbeat_at: string
+  expires_at: string
+}
+
+export interface WorkerList {
+  workers: WorkerView[]
+}
+
+export interface WorkerQuery {
+  status?: WorkerStatus
+  queue?: string
+  job_type?: string
 }
 
 export type BatchRetryItem =

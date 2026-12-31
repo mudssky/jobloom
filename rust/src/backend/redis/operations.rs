@@ -6,10 +6,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::{RedisBackend, wire};
+use crate::backend::invalid;
 use crate::{
     Attempt, CacheStore, Job, JobFilter, LeaderGuard, LeaderLock, OpsReader, Page, QueueStats,
-    Result, Run, RunFilter, RunStore, ScheduleClaim, ScheduleDef, ScheduleLease, ScheduleRun,
-    ScheduleRunStatus, ScheduleState, ScheduleStore, SubmitRunRequest,
+    ResourceLimit, ResourceLimitRequest, ResourceLimitStore, Result, Run, RunFilter, RunStore,
+    ScheduleClaim, ScheduleDef, ScheduleLease, ScheduleRun, ScheduleRunStatus, ScheduleState,
+    ScheduleStore, SubmitRunRequest, Worker, WorkerFilter, WorkerHeartbeatRequest, WorkerStore,
+    WorkerUpsertRequest,
 };
 
 #[async_trait]
@@ -113,6 +116,113 @@ impl OpsReader for RedisBackend {
             )
             .await
     }
+
+    async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>> {
+        filter.validate()?;
+        self.remote
+            .read(
+                "list_workers",
+                json!({
+                    "status": filter.status,
+                    "queue": filter.queue,
+                    "job_type": filter.job_type,
+                }),
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl WorkerStore for RedisBackend {
+    async fn upsert_worker(&self, req: WorkerUpsertRequest) -> Result<Worker> {
+        req.validate()?;
+        self.remote
+            .write(
+                "upsert_worker",
+                json!({
+                    "worker_id": req.worker_id,
+                    "service_name": req.service_name,
+                    "queues_json": serde_json::to_string(&req.queues)?,
+                    "job_types_json": serde_json::to_string(&req.job_types)?,
+                    "concurrency": req.concurrency,
+                    "metadata_json": req.metadata_json.as_ref().map(Value::to_string),
+                    "status": req.status,
+                    "ttl_ms": req.ttl_ms,
+                }),
+            )
+            .await
+    }
+
+    async fn heartbeat_worker(&self, req: WorkerHeartbeatRequest) -> Result<Worker> {
+        req.validate()?;
+        let mut args = json!({
+            "worker_id": req.worker_id,
+            "status": req.status,
+            "ttl_ms": req.ttl_ms,
+            "concurrency": req.concurrency,
+        });
+        if let Some(queues) = req.queues {
+            args["queues_json"] = json!(serde_json::to_string(&queues)?);
+        }
+        if let Some(job_types) = req.job_types {
+            args["job_types_json"] = json!(serde_json::to_string(&job_types)?);
+        }
+        if let Some(metadata) = req.metadata_json {
+            args["metadata_json"] = json!(metadata.as_ref().map(Value::to_string));
+        }
+        self.remote.write("heartbeat_worker", args).await
+    }
+
+    async fn deregister_worker(&self, worker_id: &str) -> Result<bool> {
+        if worker_id.trim().is_empty() || worker_id.chars().any(char::is_control) {
+            return Err(invalid("invalid worker_id"));
+        }
+        self.remote
+            .write("deregister_worker", json!({"worker_id": worker_id}))
+            .await
+    }
+}
+
+#[async_trait]
+impl ResourceLimitStore for RedisBackend {
+    async fn set_resource_limit(&self, req: ResourceLimitRequest) -> Result<ResourceLimit> {
+        req.validate()?;
+        self.remote
+            .write(
+                "upsert_resource_limit",
+                json!({
+                    "resource_key": req.resource_key,
+                    "max_concurrency": req.max_concurrency,
+                    "min_interval_ms": req.min_interval_ms,
+                }),
+            )
+            .await
+    }
+
+    async fn delete_resource_limit(&self, resource_key: &str) -> Result<bool> {
+        if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
+            return Err(invalid("invalid resource_key"));
+        }
+        self.remote
+            .write(
+                "delete_resource_limit",
+                json!({"resource_key": resource_key}),
+            )
+            .await
+    }
+
+    async fn get_resource_limit(&self, resource_key: &str) -> Result<Option<ResourceLimit>> {
+        if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
+            return Err(invalid("invalid resource_key"));
+        }
+        self.remote
+            .read("get_resource_limit", json!({"resource_key": resource_key}))
+            .await
+    }
+
+    async fn list_resource_limits(&self) -> Result<Vec<ResourceLimit>> {
+        self.remote.read("list_resource_limits", json!({})).await
+    }
 }
 
 #[async_trait]
@@ -124,7 +234,8 @@ impl RunStore for RedisBackend {
             .into_iter()
             .map(|item| {
                 json!({
-                    "item_key": item.item_key, "dedup_key": item.dedup_key, "priority": item.priority,
+                    "item_key": item.item_key, "dedup_key": item.dedup_key,
+                    "concurrency_key": item.concurrency_key, "priority": item.priority,
                     "trace_parent": item.trace_parent, "cache_key": item.cache_key,
                     "payload_json": item.payload_json.to_string(),
                 })

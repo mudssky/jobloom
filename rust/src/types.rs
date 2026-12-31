@@ -91,6 +91,14 @@ pub enum RunStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum WorkerStatus {
+    Online,
+    Draining,
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunControlStatus {
     Active,
     Paused,
@@ -265,6 +273,32 @@ pub enum ExecutionResult {
     },
 }
 
+/// Validate a low-cardinality custom error code (`^[a-z][a-z0-9_.-]{0,63}$`).
+pub(crate) fn validate_error_code(code: &str) -> Result<()> {
+    let bytes = code.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_lowercase()
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+    {
+        return Err(JobLoomError::InvalidArgument(
+            "invalid custom error code".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an observable attempt phase label (nonempty safe label <= 64 chars).
+pub(crate) fn validate_phase(phase: &str) -> Result<()> {
+    if phase.trim().is_empty() || phase.chars().count() > 64 || phase.chars().any(char::is_control)
+    {
+        return Err(JobLoomError::InvalidArgument("invalid phase label".into()));
+    }
+    Ok(())
+}
+
 impl ExecutionResult {
     /// Acknowledge the job with an optional JSON result.
     pub fn completed(result_json: Option<Value>) -> Self {
@@ -286,6 +320,19 @@ impl ExecutionResult {
             error_code: None,
             error_message: error_message.into(),
         }
+    }
+
+    /// Fail permanently with a validated low-cardinality machine error code.
+    pub fn permanent_with_code(
+        code: impl Into<String>,
+        error_message: impl Into<String>,
+    ) -> Result<Self> {
+        let code = code.into();
+        validate_error_code(&code)?;
+        Ok(Self::Failed {
+            error_code: Some(code),
+            error_message: error_message.into(),
+        })
     }
 }
 
@@ -324,6 +371,7 @@ pub struct Job {
     pub job_type: String,
     pub item_key: Option<String>,
     pub dedup_key: Option<String>,
+    pub concurrency_key: Option<String>,
     pub submission_id: Option<String>,
     pub cache_key: Option<String>,
     pub trace_parent: Option<String>,
@@ -508,6 +556,78 @@ pub struct QueueStats {
     pub completed: u64,
     pub dead: u64,
     pub cancelled: u64,
+}
+
+/// Durable worker presence and capability record (revision 0002).
+/// Never serialize this directly through public Ops HTTP endpoints; use [WorkerView].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Worker {
+    pub worker_id: String,
+    pub service_name: String,
+    pub queues: Vec<String>,
+    pub job_types: Vec<String>,
+    pub concurrency: u32,
+    pub metadata_json: Option<Value>,
+    pub status: WorkerStatus,
+    #[serde(serialize_with = "timestamp")]
+    pub started_at: DateTime<Utc>,
+    #[serde(serialize_with = "timestamp")]
+    pub last_heartbeat_at: DateTime<Utc>,
+    #[serde(serialize_with = "timestamp")]
+    pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "timestamp")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Public sanitized projection of a registered worker without raw `metadata_json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerView {
+    pub worker_id: String,
+    pub service_name: String,
+    pub queues: Vec<String>,
+    pub job_types: Vec<String>,
+    pub concurrency: u32,
+    pub status: WorkerStatus,
+    #[serde(serialize_with = "timestamp")]
+    pub started_at: DateTime<Utc>,
+    #[serde(serialize_with = "timestamp")]
+    pub last_heartbeat_at: DateTime<Utc>,
+    #[serde(serialize_with = "timestamp")]
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<&Worker> for WorkerView {
+    fn from(w: &Worker) -> Self {
+        Self {
+            worker_id: w.worker_id.clone(),
+            service_name: w.service_name.clone(),
+            queues: w.queues.clone(),
+            job_types: w.job_types.clone(),
+            concurrency: w.concurrency,
+            status: w.status,
+            started_at: w.started_at,
+            last_heartbeat_at: w.last_heartbeat_at,
+            expires_at: w.expires_at,
+        }
+    }
+}
+
+/// Complete worker inventory response matching `GET /api/v1/workers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerList {
+    pub workers: Vec<WorkerView>,
+}
+
+/// Shared cross-worker concurrency and minimum-interval limit (revision 0002).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceLimit {
+    pub resource_key: String,
+    pub max_concurrency: Option<u32>,
+    pub min_interval_ms: Option<u64>,
+    #[serde(serialize_with = "optional_time")]
+    pub next_allowed_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "timestamp")]
+    pub updated_at: DateTime<Utc>,
 }
 
 impl JobStatus {

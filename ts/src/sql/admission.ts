@@ -48,7 +48,8 @@ export async function insertJobs(q: Session, jobs: Job[], ignore = false, raw?: 
     const params: Value[] = []
     const groups = jobs.slice(offset, offset + 64).map((j, index) => {
       const values: Value[] = [
-        j.id, j.runId ?? null, j.queue, j.jobType, j.itemKey ?? null, j.dedupKey ?? null, j.submissionId ?? null,
+        j.id, j.runId ?? null, j.queue, j.jobType, j.itemKey ?? null, j.dedupKey ?? null, j.concurrencyKey ?? null,
+        j.submissionId ?? null,
         j.cacheKey ?? null, j.traceParent ?? null, j.priority, raw?.[offset + index] ?? records.jsonText(j.payload),
         j.maxAttempts, q.stamp(j.runAt), q.stamp(j.createdAt), q.stamp(j.updatedAt),
       ]
@@ -56,7 +57,7 @@ export async function insertJobs(q: Session, jobs: Job[], ignore = false, raw?: 
       return marks(values.length)
     })
     const affected = await q.exec('INSERT INTO ' + q.t.jobs +
-      ' (id,run_id,queue,job_type,item_key,dedup_key,submission_id,cache_key,trace_parent,priority,payload_json,' +
+      ' (id,run_id,queue,job_type,item_key,dedup_key,concurrency_key,submission_id,cache_key,trace_parent,priority,payload_json,' +
       'max_attempts,run_at,created_at,updated_at) VALUES ' + groups.join(',') + (ignore ? ' ON CONFLICT DO NOTHING' : ''), params)
     check(ignore || affected === groups.length, 'invalid_state_transition')
     total += affected

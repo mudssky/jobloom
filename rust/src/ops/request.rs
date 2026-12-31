@@ -8,12 +8,13 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use super::Permission;
 use crate::backend::invalid;
-use crate::{Cursor, JobFilter, JobLoomError, Page, Result, RunFilter};
+use crate::{Cursor, JobFilter, JobLoomError, Page, Result, RunFilter, WorkerFilter};
 
 pub(super) enum Route<'a> {
     Health,
     Stats,
     Schedules,
+    Workers,
     History(&'a str),
     Jobs,
     Attempts(&'a str),
@@ -45,6 +46,7 @@ impl<'a> Route<'a> {
             (&Method::GET, "health", None, None) => Self::Health,
             (&Method::GET, "queues", Some("stats"), None) => Self::Stats,
             (&Method::GET, "schedules", None, None) => Self::Schedules,
+            (&Method::GET, "workers", None, None) => Self::Workers,
             (&Method::GET, "schedules", Some(id), Some("runs")) => Self::History(id),
             (&Method::GET, "jobs", None, None) => Self::Jobs,
             (&Method::GET, "jobs", Some(id), Some("attempts")) => Self::Attempts(id),
@@ -69,6 +71,7 @@ impl<'a> Route<'a> {
             Self::Health
             | Self::Stats
             | Self::Schedules
+            | Self::Workers
             | Self::History(_)
             | Self::Jobs
             | Self::Attempts(_)
@@ -207,6 +210,30 @@ pub(super) fn runs(uri: &Uri) -> Result<RunFilter> {
 
 pub(super) fn history(uri: &Uri) -> Result<Page> {
     query(uri, &[]).map(|(page, _)| page)
+}
+
+pub(super) fn workers(uri: &Uri) -> Result<WorkerFilter> {
+    let raw = uri.query().unwrap_or_default();
+    validate_escapes(raw)?;
+    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
+        return Err(invalid("invalid query"));
+    }
+    let mut fields = HashMap::new();
+    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
+        if !matches!(name.as_ref(), "status" | "queue" | "job_type")
+            || !valid_value(&value)
+            || fields
+                .insert(name.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(invalid("invalid or duplicate query field"));
+        }
+    }
+    Ok(WorkerFilter {
+        status: status(&mut fields)?,
+        queue: fields.remove("queue"),
+        job_type: fields.remove("job_type"),
+    })
 }
 
 #[derive(Deserialize)]

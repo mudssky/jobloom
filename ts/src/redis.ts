@@ -1,13 +1,15 @@
 /** JobLoom's standalone Redis 7+ backend. Requires the optional @redis/client peer. */
 import type {
   Backend, BatchEnqueuer, CacheStore, ClaimRequest, EnqueueRequest, Failure, JobFilter, JobOwner, JsonValue,
-  RunFilter, StorePage, SubmitRunRequest,
+  ResourceLimit, ResourceLimitInput, RunFilter, StorePage, SubmitRunRequest, Worker, WorkerFilter,
+  WorkerHeartbeat, WorkerRegistration,
 } from './worker/domain.js'
 import { retention } from './worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from './worker/retention.js'
 import {
-  check, compare, instant, jobsFilter, jobStatuses, json, newId, normalizeClaim, normalizeEnqueue, normalizeRun,
-  optional, paginate, runsFilter, text,
+  check, compare, instant, jobsFilter, jobStatuses, json, newId, normalizeClaim, normalizeEnqueue,
+  normalizeResourceLimit, normalizeRun, normalizeWorkerHeartbeat, normalizeWorkerUpsert,
+  optional, paginate, runsFilter, text, workersFilter,
 } from './worker/validation.js'
 import { Local } from './redis/local.js'
 import { lease, RedisSchedules } from './redis/schedules.js'
@@ -205,5 +207,66 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
       key: text(key), value_json: wire.jsonText(json(value)),
       expires_at: expiresAt === undefined ? undefined : instant(expiresAt),
     }, wire.ack)
+  }
+
+  async upsertWorker(registration: WorkerRegistration): Promise<Worker> {
+    const r = normalizeWorkerUpsert(registration)
+    return this.remote.call('upsert_worker', {
+      worker_id: r.workerId,
+      service_name: r.serviceName,
+      queues_json: wire.jsonText(r.queues),
+      job_types_json: wire.jsonText(r.jobTypes),
+      concurrency: r.concurrency,
+      metadata_json: wire.jsonText(r.metadata),
+      status: r.status,
+      ttl_ms: r.ttlMs,
+    }, wire.worker)
+  }
+
+  async heartbeatWorker(heartbeat: WorkerHeartbeat): Promise<Worker> {
+    const r = normalizeWorkerHeartbeat(heartbeat)
+    return this.remote.call('heartbeat_worker', {
+      worker_id: r.workerId,
+      status: r.status,
+      ttl_ms: r.ttlMs,
+      queues_json: r.queues === undefined ? undefined : wire.jsonText(r.queues),
+      job_types_json: r.jobTypes === undefined ? undefined : wire.jsonText(r.jobTypes),
+      concurrency: r.concurrency,
+      metadata_json: r.hasMetadata ? wire.jsonText(r.metadata) : undefined,
+    }, wire.worker)
+  }
+
+  async deregisterWorker(workerId: string): Promise<boolean> {
+    return this.remote.call('deregister_worker', { worker_id: text(workerId) }, wire.boolean)
+  }
+
+  async listWorkers(filter: WorkerFilter = {}): Promise<Worker[]> {
+    const f = workersFilter(filter)
+    return this.remote.call('list_workers', {
+      status: f.status,
+      queue: f.queue,
+      job_type: f.jobType,
+    }, wire.list(wire.worker))
+  }
+
+  async setResourceLimit(limit: ResourceLimitInput): Promise<ResourceLimit> {
+    const r = normalizeResourceLimit(limit)
+    return this.remote.call('upsert_resource_limit', {
+      resource_key: r.resourceKey,
+      max_concurrency: r.maxConcurrency,
+      min_interval_ms: r.minIntervalMs,
+    }, wire.resourceLimit)
+  }
+
+  async deleteResourceLimit(resourceKey: string): Promise<boolean> {
+    return this.remote.call('delete_resource_limit', { resource_key: text(resourceKey) }, wire.boolean)
+  }
+
+  async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {
+    return this.remote.call('get_resource_limit', { resource_key: text(resourceKey) }, wire.optionalResourceLimit)
+  }
+
+  async listResourceLimits(): Promise<ResourceLimit[]> {
+    return this.remote.call('list_resource_limits', {}, wire.list(wire.resourceLimit))
   }
 }
