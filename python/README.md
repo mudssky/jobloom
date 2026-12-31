@@ -10,32 +10,27 @@ Install the `progress` extra for Rich terminal rendering, and `tzdata` on
 systems without an IANA time-zone database. Install the `sqlite`, `postgres` or
 `redis` extra only when selecting that backend.
 
-## Run a single pass
+## Run one job
 
-```python
-import asyncio
+In this directory (next to `pyproject.toml`) use a virtual environment and
+install only the selected driver. For SQLite, on macOS or Linux:
 
-from jobloom import JobLoom, RetryPolicy
-
-app = JobLoom()
-
-
-@app.task("catalog.refresh", retry=RetryPolicy(max_attempts=3))
-async def refresh(job):
-    # Use a stable business key for idempotent external effects.
-    return {"refreshed": job.payload_json["item"]}
-
-
-async def main():
-    admission = await app.enqueue("catalog.refresh", {"item": 42})
-    assert await app.run_once(limit=1) == 1
-    row = await app.backend.get_job(admission.job.id)
-    print(row.status, row.result_json)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install '.[sqlite]'
+.venv/bin/python examples/reading_sqlite.py
 ```
+
+The [SQLite example](examples/reading_sqlite.py) opens `reading.db`, queues
+an article, estimates its reading time and checks the stored result by ID.
+Expect `completed | 海边散步 | 5 s`. The [Memory version](examples/basic.py)
+works with the base package alone.
+
+For two independent processes, run `.venv/bin/python examples/publish.py`
+then `.venv/bin/python examples/index_article.py` in the same directory.
+The [publisher](examples/publish.py) exits after admission to `articles.db`;
+the [worker](examples/index_article.py) writes `search-index.json` and
+prints the same job ID.
 
 `register_job(name, handler, retry=..., limit=..., cache=...)` is equivalent
 to the decorator. A handler receives a detached `Job`; return a JSON value

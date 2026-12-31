@@ -3,26 +3,26 @@
 A queue, batch runner and cron scheduler with fenced attempts. In-memory by
 default. No external broker or web framework required.
 
-```rust
-use jobloom::{ExecutionResult, JobLoom, Priority};
+## Run one job
 
-#[tokio::main]
-async fn main() -> jobloom::Result<()> {
-    let loom = JobLoom::memory();
-    loom.register_job("catalog.refresh", |_ctx, job| async move {
-        ExecutionResult::completed(Some(job.payload_json))
-    })?;
-    let admission = loom
-        .enqueue("catalog.refresh", 42)?
-        .dedup_key("catalog:42")
-        .priority(Priority::HIGH)
-        .send()
-        .await?;
-    let processed = loom.run_once("default", 1).await?;
-    println!("{}: {processed} settled", admission.job.id);
-    Ok(())
-}
+In the directory containing `Cargo.toml`, use stable Rust and choose **one**:
+
+- [Memory](examples/basic.rs): `cargo run --locked --example basic`. No storage driver.
+- [SQLite](examples/reading_sqlite.rs): `cargo run --locked --features sqlite --example reading_sqlite`. This creates `reading.db` and requires a C toolchain to build SQLite.
+
+The worker estimates reading time and retrieves the stored result by ID.
+Expect `completed | 海边散步 | 5 s`.
+
+For a separate publisher and worker, use the same directory for both:
+
+```sh
+cargo run --locked --features sqlite --example publish
+cargo run --locked --features sqlite --example index_article
 ```
+
+The [publisher](examples/publish.rs) exits after admission to `articles.db`.
+The [worker](examples/index_article.rs) writes `search-index.json` and
+prints the same job ID.
 
 Use `loom.start(stop)` with a `jobloom::CancellationToken` to run continuously.
 `start_with(RuntimeOptions { concurrency: 4, ..Default::default() }, stop)`

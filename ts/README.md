@@ -3,6 +3,32 @@
 Independent ESM entry points. Importing the client or Worker does not open a listener,
 start a worker, install signal handlers, or load a database driver.
 
+## Run a local job
+
+In a **source checkout** start in `ts/` with Node.js 22.16+ and npm:
+
+```sh
+npm ci --ignore-scripts
+npm run build
+node examples/reading_sqlite.mjs
+```
+
+If using the website ZIP, the SDK is already compiled: just run the last
+line next to `START-HERE.md`. The [SQLite example](examples/reading_sqlite.mjs)
+creates `reading.db`, estimates reading time and retrieves the stored result.
+Expect `completed | 海边散步 | 5 s`. For no file at all, run the
+[Memory example](examples/basic.mjs) with `node examples/basic.mjs`.
+
+## Publish an article, index it later
+
+Start `node examples/publish_server.mjs`, open the loopback address and
+submit the form. This [local HTTP host](examples/publish_server.mjs) saves
+one article and returns a status link after admitting a job to `articles.db`.
+Run `node examples/index_worker.mjs` in another terminal **in the same
+directory**. Check the [worker](examples/index_worker.mjs) output,
+refresh the status and inspect `search-index.json`. The worker stays up for subsequent posts. Stop both processes with
+Ctrl+C. Keep this demo local; its file write and admission are not atomic.
+
 ## Ops client — `jobloom`
 
 Zero runtime dependencies. Use a Web Fetch implementation (Node 20+ or a

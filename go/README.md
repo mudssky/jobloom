@@ -6,54 +6,26 @@ it does not assume a published module version.
 
 ## Run one job
 
-Create a demo directory next to the `jobloom` checkout. Inside the demo:
+From this module directory (the folder containing `go.mod`) choose one
+command. Neither requires a new module, a running server or a C compiler:
 
-```sh
-go mod init example.org/demo
-go mod edit -replace github.com/mudssky/jobloom/go=../jobloom/go
-```
+- [SQLite](examples/reading_sqlite/main.go): `go run ./examples/reading_sqlite`
+  creates `reading.db` and initializes its tables.
+- [Memory](examples/basic/main.go): `go run ./examples/basic` discards the
+  queue when the process exits.
 
-Save this as `main.go`:
+Both jobs estimate an article's reading time and read it back by ID. Expect
+`completed | 海边散步 | 5 s`. Acknowledged attempts can include retries.
 
-```go
-package main
+To let the request finish before indexing, run `go run ./examples/publish`
+and then `go run ./examples/index_article` from the same directory. The
+[publisher](examples/publish/main.go) exits first; the
+[worker](examples/index_article/main.go) uses the same `articles.db`,
+prints the matching ID and writes `search-index.json`.
 
-import (
-    "context"
-    "encoding/json"
-    "fmt"
-    "log"
-
-    jl "github.com/mudssky/jobloom/go"
-)
-
-func main() {
-    ctx := context.Background()
-    loom := jl.New() // in-process Memory; no workers started
-    err := loom.RegisterJob("catalog.refresh", func(ctx context.Context, job *jl.Job) error {
-        var id int
-        if err := json.Unmarshal(job.Payload, &id); err != nil {
-            return jl.Permanent(err)
-        }
-        // Perform an idempotent update for id, honoring ctx.
-        return ctx.Err()
-    })
-    if err != nil {
-        log.Fatal(err)
-    }
-    if _, err := loom.Enqueue(ctx, "catalog.refresh", 42); err != nil {
-        log.Fatal(err)
-    }
-    n, err := loom.RunOnce(ctx, "default", 1)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println(n, "settled")
-}
-```
-
-Run `go mod tidy`, then `CGO_ENABLED=0 go run .`. Expect `1 settled`.
-This counts acknowledged transitions, including retries, not business successes.
+For a separate Go host, import `github.com/mudssky/jobloom/go` and the
+selected driver in your application, add a local `replace` to this module's
+directory in your host's `go.mod` and run `go mod tidy`.
 
 ## Beyond Memory
 

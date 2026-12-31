@@ -45,100 +45,52 @@ within the retry budget. External effects must be idempotent.
  • Redis (+ fallback)    • Webhook Notifications    • jobloom db upgrade
 ```
 
-## Quick Start
+## Run one job
 
-### Rust
+Choose **one** row and open a terminal in that SDK's directory in this
+checkout. These commands are for macOS/Linux. They use the local SDK, not
+an assumed registry release. Use a checkout without an existing demo file;
+the commands create `reading.db` in the current working directory.
 
-From `rust/`, run `cargo run --example basic`. See the [Rust guide](rust/README.md)
-and [storage notes (中文)](docs/rust.md) for optional features.
+| SDK directory | Prerequisite | Run with SQLite | Complete example |
+| --- | --- | --- | --- |
+| [ts/](ts/README.md) | Node.js 22.16+ and npm | `npm ci --ignore-scripts && npm run build && node examples/reading_sqlite.mjs` | [Node ESM](ts/examples/reading_sqlite.mjs) |
+| [python/](python/README.md) | Python 3.10+, venv and pip | `python3 -m venv .venv && .venv/bin/python -m pip install '.[sqlite]' && .venv/bin/python examples/reading_sqlite.py` | [Python](python/examples/reading_sqlite.py) |
+| [go/](go/README.md) | Go 1.24+, zero CGO | `go run ./examples/reading_sqlite` | [Go](go/examples/reading_sqlite/main.go) |
+| [rust/](rust/README.md) | Current stable Rust and a C toolchain for SQLite | `cargo run --locked --features sqlite --example reading_sqlite` | [Rust](rust/examples/reading_sqlite.rs) |
 
-```rust
-use jobloom::{ExecutionResult, JobLoom, Priority};
+The worker estimates the reading time for the 24-character article
+*海边散步* at five characters per second, rounded up. The program reads
+the stored job back by ID before printing **`completed | 海边散步 | 5 s`**.
+Edit the article to change the result. Acknowledging an attempt is not
+the same as completing a job.
 
-#[tokio::main]
-async fn main() -> jobloom::Result<()> {
-    let loom = JobLoom::memory();
-    loom.register_job("catalog.refresh", |_ctx, job| async move {
-        ExecutionResult::completed(Some(job.payload_json))
-    })?;
-    let admission = loom
-        .enqueue("catalog.refresh", 42)?
-        .dedup_key("catalog:42")
-        .priority(Priority::HIGH)
-        .send()
-        .await?;
-    let processed = loom.run_once("default", 1).await?;
-    println!("{}: {processed} settled", admission.job.id);
-    Ok(())
-}
-```
+## Connect a publishing endpoint
 
-### Go (pure Go, zero CGO)
+After the Node build above, run `node examples/publish_server.mjs` in
+`ts/`, open the loopback URL and submit an article. The host saves
+`article.json` and enqueues `search.index` in `articles.db`. Follow the
+status link: the job is pending. In another terminal in the same folder,
+run `node examples/index_worker.mjs`, then refresh the status and inspect
+`search-index.json`. Publish again without restarting the worker. Stop both processes with Ctrl+C. These are single-article
+demo files, not a production index or an atomic file-and-database transaction.
 
-See the [standalone example](go/README.md) and [Go & CLI guide (中文)](docs/go.md).
-Use module `github.com/mudssky/jobloom/go`. A worker is not needed to query
-health and history. An unauthenticated read-only mount is for a trusted local
-environment only.
-
-```go
-loom := jobloom.New()
-if err := loom.RegisterJob("catalog.refresh", func(ctx context.Context, j *jobloom.Job) error {
-    return refresh(ctx, j.Payload)
-}); err != nil { return err }
-if _, err := loom.Enqueue(ctx, "catalog.refresh", 42, jobloom.WithDedupKey("catalog:42")); err != nil {
-    return err
-}
-if _, err := loom.RunOnce(ctx, "default", 1); err != nil { return err }
-mux.Handle("/_jobloom/", http.StripPrefix("/_jobloom", loom.HTTPHandler()))
-```
-
-### Python
-
-Install from this checkout with `python -m pip install ./python`.
-The [Python SDK](python/README.md) requires Python 3.10+ and no database
-driver for Memory. Pass `app.asgi()` to an ASGI host to mount Ops.
-
-```python
-import asyncio
-from jobloom import JobLoom
-
-app = JobLoom()
-
-@app.task("catalog.refresh")
-async def refresh(job):
-    return {"updated": job.payload_json["id"]}
-
-async def main():
-    await app.enqueue("catalog.refresh", {"id": 42})
-    await app.run_once()
-
-asyncio.run(main())
-```
-
-### TypeScript
-
-From `ts/`, run `npm ci --ignore-scripts && npm run build`, then use ESM
-with Node 22+ or Bun. The [TypeScript SDK](ts/README.md) keeps database
-drivers and the Worker out of its browser client.
-
-```ts
-import { JobLoom, createFetchHandler } from 'jobloom/worker'
-
-const app = new JobLoom()
-app.registerJob('catalog.refresh', async job => ({ updated: job.payload }))
-await app.enqueue('catalog.refresh', 42)
-await app.runOnce()
-const ops = createFetchHandler(app) // give the Fetch handler to your host
-```
-
-### Browser console
+## Browser console
 
 Run `go run ./webui/example` in `go/` or
 `cargo run --features webui,axum --example webui` in `rust/`. Each example
-prints a temporary loopback URL; press Enter to stop. The CLI's
-`jobloom ui` also works without a Node installation. Supply an initialized
-store via `JOBLOOM_DSN` for read-only inspection or a fixed
-`--endpoints "catalog=$CATALOG_BASE,media=$MEDIA_BASE"` for federation.
+prints a temporary loopback URL; press Enter to stop. No Node installation
+is required. To inspect a real job, run these commands from `go/`:
+
+```sh
+go run ./examples/publish &&
+JOBLOOM_DSN=sqlite:articles.db go run ./cmd/jobloom ui --addr 127.0.0.1:0
+```
+
+Open the printed console URL. In a second terminal in `go/`, run
+`go run ./examples/index_article` and refresh the Jobs view. The CLI is a
+read-only observer, not the worker. Stop it with Ctrl+C. See the
+[Go guide](docs/go.md) for connecting existing stores or federating services.
 
 To reuse an existing host sidebar, mount the same [WebUI](webui/README.md)
 at `/_jobloom/?layout=embed&theme=auto&lang=en`. The standalone and embedded
@@ -151,7 +103,7 @@ It consumes the same 18 Ops operations as the native SDK clients. Cobra
 and the embedded SPA belong to the Go tool, not to your application's
 handler registry. Neither a second business API nor a JS server is required.
 
-### Optional production controls
+## Optional production controls
 
 - [Throughput and retention](spec/v1/retention.md): rotate across local
   queues, admit a stream in individually atomic chunks, coalesce cache
@@ -178,6 +130,7 @@ JobLoom synthesizes battle-tested patterns while staying intentionally small:
 - [rust](rust/README.md) — native implementation with optional drivers, Tower and Axum.
 - [go](go/README.md) — zero-CGO module; CLI entry point in [go/cmd/jobloom](go/cmd/jobloom/).
 - [python](python/README.md) and [ts](ts/README.md) — async SDKs, optional stores, ASGI and Fetch.
+- [website](website/README.md) — bilingual static site, in-browser job and downloadable examples.
 - [webui](webui/README.md) — embedded and standalone React console.
 - [Verification](docs/verification.md) — local isolated gates, release artifacts and tag policy.
 

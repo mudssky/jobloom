@@ -6,16 +6,44 @@
 
 Rust、Go、Python、TypeScript 均提供四种后端、Worker、调度器和框架无关的运维接口。独立 Go CLI 支持迁移、运维命令和本机联邦代理。开发分支的能力不等于已发布版本，阶段安排见[路线图](.fernflow/roadmaps/v0-polyglot-release/roadmap.md)。
 
-第一次接入可在 `rust/` 执行 `cargo run --example basic`，再看 [Rust 接入说明](docs/rust.md)；Go 从[独立示例](go/README.md)和 [Go 接入与 CLI](docs/go.md) 开始。[Python 3.10+](python/README.md) 可用装饰器声明任务，[TypeScript](ts/README.md) 从 `jobloom/worker` 引入运行时，浏览器只需包根的运维客户端。同一条逻辑队列只使用一个权威后端。切换配置不会自动迁移任务；重试预算内按至少一次投递设计，外部副作用须由业务保证幂等。
+同一条逻辑队列只使用一个权威后端。切换配置不会自动迁移任务；重试预算内按至少一次投递设计，外部副作用须由业务保证幂等。
 
 - **单作业 + 批任务 + 定时调度一体化**：统一 `Run（批次）→ Job（条目）→ Attempt（尝试）` 与 `Schedule（定时任务）→ ScheduleRun（运行历史）` 模型，天然适用于音乐刮削、媒体下载、爬虫采集、定时运维巡检等全场景。
 - **跨语言接入与联邦监控**：原生 Rust crate、零 CGO Go module、Python / TypeScript SDK、独立 CLI 与共享 React 监控面板。控制台按服务切换和授权，不混用不同服务的同名资源。
+
+## 跑通一个任务
+
+在完整源码中选择**一种语言**，进入对应目录，执行该行命令（macOS / Linux）。首次运行会下载依赖，使用当前目录下的 `reading.db`，不用另起数据库服务，也不假设已发布 SDK。请勿使用已有的业务数据库文件。
+
+| 目录 | 环境 | SQLite 运行命令 | 完整示例 |
+| --- | --- | --- | --- |
+| [ts/](ts/README.md) | Node.js 22.16+ 和 npm | `npm ci --ignore-scripts && npm run build && node examples/reading_sqlite.mjs` | [Node ESM](ts/examples/reading_sqlite.mjs) |
+| [python/](python/README.md) | Python 3.10+、venv 和 pip | `python3 -m venv .venv && .venv/bin/python -m pip install '.[sqlite]' && .venv/bin/python examples/reading_sqlite.py` | [Python](python/examples/reading_sqlite.py) |
+| [go/](go/README.md) | Go 1.24+，零 CGO | `go run ./examples/reading_sqlite` | [Go](go/examples/reading_sqlite/main.go) |
+| [rust/](rust/README.md) | 稳定版 Rust，编译 SQLite 需 C 工具链 | `cargo run --locked --features sqlite --example reading_sqlite` | [Rust](rust/examples/reading_sqlite.rs) |
+
+任务内容是估算《海边散步》的阅读时长。正文有 24 个字符，按每秒 5 个字符向上取整，得到 5 秒。示例按任务 ID 回查状态，确认完成后输出 **`completed | 海边散步 | 5 s`**。改写正文后可以再执行一次。
+
+## 把索引生成移出发布请求
+
+完成上面的 TypeScript 构建后，在 `ts/` 执行 `node examples/publish_server.mjs`。用浏览器打开打印的本机地址，发布文章，进入状态链接。此时文章已写入 `article.json`，任务保存在 `articles.db`，状态为 `pending`。
+
+另开终端，在同一目录执行 `node examples/index_worker.mjs`。刷新状态链接，核对同一 ID 变为 `completed`，再打开 `search-index.json` 检查标题和摘要。再次发布时 Worker 会自动处理。两个终端分别按 Ctrl+C 退出。示例只演示一篇文章；文件写入与入队不在同一事务中，实际接入见[最佳实践](docs/best-practices.md)。
 
 ## 打开控制台
 
 在 `go/` 运行 `go run ./webui/example`，或在 `rust/` 执行 `cargo run --features webui,axum --example webui`。打开终端打印的本机地址即可查看真实内存任务，按回车退出。两种示例默认只读，不需要 Node 或外部数据库。
 
-已有队列可用 `jobloom ui` 直连已初始化的 `JOBLOOM_DSN`（只读），或用 `jobloom ui --endpoints "catalog=$CATALOG_BASE,media=$MEDIA_BASE"` 查看多个服务。已有管理后台则挂载 `/_jobloom/?layout=embed&theme=auto&lang=zh-CN`，保留宿主侧栏。详见[控制台接入](webui/README.md)和[联邦授权](docs/go.md#本地查看与联邦)。
+要查看真实入队的任务，在 `go/` 执行：
+
+```sh
+go run ./examples/publish &&
+JOBLOOM_DSN=sqlite:articles.db go run ./cmd/jobloom ui --addr 127.0.0.1:0
+```
+
+打开终端打印的控制台地址。另开终端，在 `go/` 执行 `go run ./examples/index_article` 后刷新任务列表。CLI 只读观察队列，不会代替 Worker 执行任务。按 Ctrl+C 退出。
+
+已有管理后台可以挂载 `/_jobloom/?layout=embed&theme=auto&lang=zh-CN`，保留宿主侧栏。详见[控制台接入](webui/README.md)和[联邦授权](docs/go.md#本地查看与联邦)。
 
 前端是独立的 pnpm、React、Vite、TypeScript 工程，使用 Tailwind、shadcn/ui、TanStack Router 与 Query、i18next，支持中英文和自动、浅色、暗色主题。Go CLI 用 Cobra，内置同一份静态资源。控制台复用 18 项 Ops，不另建业务 WebAPI，接入 SDK 不需要引入 CLI 或前端框架。
 
@@ -53,6 +81,7 @@ Rust、Go、Python、TypeScript 均提供四种后端、Worker、调度器和框
 - [rust](rust/README.md)：原生实现、可选后端、Tower 和 Axum 适配器。
 - [go](go/README.md)：零 CGO 模块，导入路径 `github.com/mudssky/jobloom/go`，CLI 位于 [go/cmd/jobloom](go/cmd/jobloom/)。
 - [python](python/README.md)、[ts](ts/README.md)：异步 SDK、可选存储驱动、ASGI / Fetch 接口。
+- [website](website/README.md)：双语静态官网、浏览器试跑和可下载示例。
 - [webui](webui/)：共享与联邦运维界面。
 - [验证与发布检查](docs/verification.md)：隔离测试、本地门禁、包资源及标签规则。
 
