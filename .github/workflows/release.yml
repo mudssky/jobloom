@@ -81,7 +81,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      PACKAGE: ts/jobloom-${{ needs.gate.outputs.version }}.tgz
+      PACKAGE: ./ts/jobloom-${{ needs.gate.outputs.version }}.tgz
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
