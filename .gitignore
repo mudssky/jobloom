@@ -39,3 +39,10 @@ __pycache__/
 *.db-wal
 *.sqlite
 *.sqlite3
+
+# Files written by the local article publishing examples
+/ts/article.json
+/ts/search-index.json
+/python/search-index.json
+/go/search-index.json
+/rust/search-index.json

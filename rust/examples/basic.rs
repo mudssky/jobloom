@@ -1,18 +1,36 @@
-use jobloom::{ExecutionResult, JobLoom, Priority};
+use jobloom::{ExecutionResult, JobLoom, JobStatus};
+use serde_json::json;
 
 #[tokio::main]
-async fn main() -> jobloom::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let loom = JobLoom::memory();
-    loom.register_job("catalog.refresh", |_ctx, job| async move {
-        ExecutionResult::completed(Some(job.payload_json))
+    loom.register_job("article.reading_time", |_ctx, job| async move {
+        let article = job.payload_json;
+        let Some(body) = article["body"].as_str() else {
+            return ExecutionResult::failed("Expected article text");
+        };
+        ExecutionResult::completed(Some(json!({
+            "title": article["title"],
+            "seconds": body.chars().count().div_ceil(5),
+        })))
     })?;
+
+    let article = json!({
+        "title": "海边散步",
+        "body": "清晨的海风吹过松林，小路的尽头是一片蓝色的大海。",
+    });
     let admission = loom
-        .enqueue("catalog.refresh", 42)?
-        .dedup_key("catalog:42")
-        .priority(Priority::HIGH)
+        .enqueue("article.reading_time", article)?
         .send()
         .await?;
-    let processed = loom.run_once("default", 1).await?;
-    println!("{}: {processed} settled", admission.job.id);
+    loom.run_once("default", 1).await?;
+
+    let saved = loom.backend().get_job(&admission.job.id).await?;
+    if saved.status != JobStatus::Completed {
+        return Err("Job did not complete".into());
+    }
+    let result = saved.result_json.ok_or("Missing result")?;
+    let title = result["title"].as_str().ok_or("Missing title")?;
+    println!("completed | {title} | {} s", result["seconds"]);
     Ok(())
 }

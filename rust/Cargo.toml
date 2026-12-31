@@ -64,3 +64,23 @@ required-features = ["sqlite", "postgres", "redis", "http-service"]
 [[example]]
 name = "webui"
 required-features = ["webui"]
+
+[[example]]
+name = "reading_sqlite"
+required-features = ["sqlite"]
+
+[[example]]
+name = "reading_postgres"
+required-features = ["postgres"]
+
+[[example]]
+name = "reading_redis"
+required-features = ["redis"]
+
+[[example]]
+name = "publish"
+required-features = ["sqlite"]
+
+[[example]]
+name = "index_article"
+required-features = ["sqlite"]
