@@ -92,16 +92,24 @@ jobs:
           node-version: '24'
       - working-directory: ts
         run: npm ci --ignore-scripts && npm pack
-      - run: |
-          python3 scripts/release.py "$TAG" --archive "$PACKAGE"
-          npm publish "$PACKAGE" --ignore-scripts --dry-run --access public
-      - if: github.event_name == 'push'
+      # Even --dry-run rejects an existing version. Probe and verify first,
+      # including manual rechecks of packages bootstrapped outside Actions.
+      - name: Compare an existing package or publish a new one
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           state=$(python3 scripts/release.py "$TAG" --archive "$PACKAGE" --registry probe)
-          if [[ "$state" == missing ]]; then
-            npm publish "$PACKAGE" --ignore-scripts --provenance --access public
+          if [[ "$state" == present ]]; then
+            echo "Public npm package matches the build; no upload."
+          elif [[ "$state" == missing ]]; then
+            npm publish "$PACKAGE" --ignore-scripts --dry-run --access public
+            if [[ "$EVENT" == push ]]; then
+              npm publish "$PACKAGE" --ignore-scripts --provenance --access public
+              python3 scripts/release.py "$TAG" --archive "$PACKAGE" --registry verify
+            fi
+          else
+            exit 1
           fi
-          python3 scripts/release.py "$TAG" --archive "$PACKAGE" --registry verify
 
   crates:
     needs: gate

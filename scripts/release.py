@@ -137,9 +137,11 @@ def main():
     expected = check_archive(component, version, args.archive.read_bytes())
     if not args.registry:
         return
-    for attempt in range(12 if args.registry == "verify" else 1):
+    # Processing and CDN propagation of a successful npm upload may take
+    # several minutes. Retry reads, never the publish operation itself.
+    for attempt in range(31 if args.registry == "verify" else 1):
         if attempt:
-            time.sleep(10)
+            time.sleep(15)
         try:
             if registry(component, version, expected):
                 print("present")
