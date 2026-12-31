@@ -2,6 +2,7 @@ name: JobLoom CI
 
 on:
   push:
+    branches: ["**"]
     # Component releases require an already-green main commit in release.yml.
     tags-ignore: ['go/v*', 'rust/v*', 'ts/v*']
   pull_request:
