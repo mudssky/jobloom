@@ -53,6 +53,17 @@
       "tasks": [
         "12-31-m4-python-ts-sdks-interop"
       ]
+    },
+    {
+      "id": "v0-5-observability-hardening",
+      "title": "M5 · 可观测性增强、数据留存清理与生产压测加固",
+      "target_version": "v0.5.0",
+      "acceptance": "暴露 Prometheus /metrics、W3C trace_parent 透传、SSE 实时事件流、异常 Webhook、自动留存清理与并发混沌压测，严格遵守零敏感 payload 泄漏红线",
+      "checkpoint": null,
+      "external_ref": null,
+      "tasks": [
+        "12-31-m5-observability-hardening"
+      ]
     }
   ]
 }
