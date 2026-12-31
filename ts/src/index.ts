@@ -1,176 +1,211 @@
-export type BackendMode =
-  | 'memory'
-  | 'sqlite'
-  | 'postgres'
-  | 'redis'
-  | 'redis_memory_fallback'
+import { errorCodes } from './types.js'
+import type {
+  AttemptView, BatchRetryItem, ErrorCode, HealthSnapshot, JobQuery, JobView,
+  Page, PageQuery, QueueStatsView, RunQuery, RunView, ScheduleRunView, ScheduleView,
+} from './types.js'
 
-export type LeadershipState = 'single' | 'leader' | 'standby' | 'unavailable'
+export * from './types.js'
 
-export type JobStatus =
-  | 'pending'
-  | 'running'
-  | 'retry_wait'
-  | 'completed'
-  | 'dead'
-  | 'cancelled'
-
-export type RunStatus =
-  | 'pending'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'partial_failed'
-  | 'cancelled'
-
-export interface HealthSnapshot {
-  service_name: string
-  instance_id: string
-  backend_mode: BackendMode
-  degraded: boolean
-  degraded_reason?: string | null
-  leadership: LeadershipState
-  spec_version: 'v1'
-  timestamp: string
+/** An API or transport failure without the upstream's untrusted response body. */
+export class JobLoomApiError extends Error {
+  constructor(readonly code: ErrorCode | 'invalid_response', readonly status: number) {
+    super(`JobLoom Ops: ${code} (HTTP ${status})`)
+    this.name = 'JobLoomApiError'
+  }
 }
 
-export interface ScheduleView {
-  id: string
-  name: string
-  cron_expr?: string | null
-  interval_seconds?: number | null
-  timezone: string
-  mode: 'cas' | 'leader'
-  enabled: boolean
-  paused: boolean
-  running_run_id?: string | null
-  next_run_at?: string | null
-  last_run_at?: string | null
-  last_status?: 'running' | 'completed' | 'failed' | 'skipped' | null
-  last_duration_ms?: number | null
-  last_summary?: string | null
-  last_error?: string | null
-  consecutive_failures: number
+/** Construct a separate client per service; never reuse a bearer token across services. */
+export interface ClientOptions {
+  token?: string
+  fetch?: typeof fetch
+  signal?: AbortSignal
 }
 
-export interface ScheduleRunView {
-  id: string
-  schedule_id: string
-  trigger_source: 'schedule' | 'manual' | 'event'
-  instance_id: string
-  status: 'running' | 'completed' | 'failed' | 'skipped'
-  summary?: string | null
-  error_message?: string | null
-  started_at: string
-  finished_at?: string | null
-  duration_ms?: number | null
+function segment(id: string): string {
+  if (!id || id === '.' || id === '..' || /[\/\\\x00-\x1f\x7f]/.test(id)) {
+    throw new TypeError('Expected one nonempty resource ID')
+  }
+  return encodeURIComponent(id)
 }
 
-export interface RunView {
-  id: string
-  task_type: string
-  queue: string
-  status: RunStatus
-  control_status: 'active' | 'paused' | 'cancelled'
-  total_items: number
-  completed_items: number
-  failed_items: number
-  cancelled_items: number
-  created_at: string
+function search<T extends PageQuery>(query: T, filters: (keyof T & string)[] = []): string {
+  const { limit, cursor } = query
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+    throw new RangeError('limit must be between 1 and 200')
+  }
+  if (cursor !== undefined && !/^[A-Za-z0-9_-]{1,1024}$/.test(cursor)) {
+    throw new TypeError('Invalid cursor')
+  }
+  const params = new URLSearchParams()
+  for (const key of [...filters, 'limit', 'cursor']) {
+    const value = query[key as keyof T]
+    if (value !== undefined) params.set(key, String(value))
+  }
+  return params.size ? '?' + params.toString() : ''
 }
 
-export interface JobView {
-  id: string
-  run_id?: string | null
-  queue: string
-  job_type: string
-  item_key?: string | null
-  dedup_key?: string | null
-  priority: number
-  status: JobStatus
-  phase?: string | null
-  attempts: number
-  max_attempts: number
-  fencing_token: number
-  last_error_code?: string | null
-  last_error_message?: string | null
+function knownCode(value: unknown): value is ErrorCode {
+  return errorCodes.some(code => code === value)
 }
 
-export interface QueueStatsView {
-  queue: string
-  pending: number
-  running: number
-  retry_wait: number
-  completed: number
-  dead: number
-  cancelled: number
-}
-
-/** Zero-dependency typed client for any service mounting JobLoom Spec v1 Ops API. */
+/** Zero-runtime-dependency Fetch client. baseUrl includes the host mount, not /api/v1. */
 export class JobLoomOpsClient {
-  private readonly baseUrl: string
-  private readonly headers: Record<string, string>
+  readonly #base: string
+  readonly #options: ClientOptions
 
-  constructor(baseUrl: string, token?: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '')
-    this.headers = token ? { Authorization: `Bearer ${token}` } : {}
-  }
-
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...this.headers,
-        ...init?.headers,
-      },
-    })
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '')
-      throw new Error(`JobLoom API ${resp.status} ${path}: ${body}`)
+  constructor(baseUrl: string, options: ClientOptions | string = {}) {
+    if (/[?#\\\s]/.test(baseUrl) || baseUrl.startsWith('//')) {
+      throw new TypeError('Invalid service base URL')
     }
-    return (await resp.json()) as T
+    if (baseUrl && !baseUrl.startsWith('/')) {
+      const url = new URL(baseUrl)
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+        throw new TypeError('Expected an HTTP(S) service URL without credentials')
+      }
+    }
+    this.#base = baseUrl.replace(/\/+$/, '') + '/api/v1'
+    this.#options = typeof options === 'string' ? { token: options } : { ...options }
   }
 
-  health(): Promise<HealthSnapshot> {
-    return this.request('/api/v1/health')
-  }
-
-  listSchedules(): Promise<{ schedules: ScheduleView[] }> {
-    return this.request('/api/v1/schedules')
-  }
-
-  triggerScheduleNow(id: string): Promise<ScheduleRunView> {
-    return this.request(`/api/v1/schedules/${encodeURIComponent(id)}/run`, {
-      method: 'POST',
-    })
-  }
-
-  listRuns(): Promise<{ runs: RunView[] }> {
-    return this.request('/api/v1/runs')
-  }
-
-  rerunFailed(runId: string): Promise<RunView> {
-    return this.request(
-      `/api/v1/runs/${encodeURIComponent(runId)}/rerun-failed`,
-      { method: 'POST' },
+  async #request<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: string): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (this.#options.token) headers.Authorization = 'Bearer ' + this.#options.token
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const send = this.#options.fetch ?? globalThis.fetch
+    let response: Response
+    try {
+      response = await send(this.#base + path, {
+        method, headers, body, signal: this.#options.signal, redirect: 'error',
+        cache: 'no-store', credentials: 'same-origin',
+      })
+    } catch {
+      // A failed write response never proves non-admission, including on abort.
+      throw new JobLoomApiError(method === 'POST' ? 'outcome_unknown' : 'backend_unavailable', 0)
+    }
+    const invalid = () => new JobLoomApiError(
+      method === 'POST' ? 'outcome_unknown' : 'invalid_response', response.status,
     )
+    let value: unknown
+    try {
+      value = await response.json()
+    } catch {
+      throw invalid()
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid()
+    if (!response.ok) {
+      if ('code' in value && knownCode(value.code)) {
+        throw new JobLoomApiError(value.code, response.status)
+      }
+      throw invalid()
+    }
+    // Fail closed on old services that return their storage rows, including in lists.
+    const rows: unknown[] = [value, ...Object.values(value).filter(Array.isArray).flat()]
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') throw invalid()
+      for (const [key, val] of Object.entries(row)) {
+        if (['payload_json', 'result_json', 'metadata_json', 'dedup_key', 'item_key',
+          'active_attempt_id', 'last_error_message', 'error_message', 'last_error',
+          'trace_parent', 'cache_key', 'submission_id', 'locked_by', 'locked_until'].includes(key)) throw invalid()
+        if ((key === 'fencing_token' || key === 'attempt_no') &&
+            (typeof val !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(val) ||
+             BigInt(val) > 9223372036854775807n)) throw invalid()
+      }
+    }
+    return value as T
   }
 
-  listJobs(query?: {
-    queue?: string
-    status?: JobStatus
-    run_id?: string
-  }): Promise<{ jobs: JobView[] }> {
-    const params = new URLSearchParams()
-    if (query?.queue) params.set('queue', query.queue)
-    if (query?.status) params.set('status', query.status)
-    if (query?.run_id) params.set('run_id', query.run_id)
-    const qs = params.toString()
-    return this.request(`/api/v1/jobs${qs ? `?${qs}` : ''}`)
+  /** Read service and backend health without a worker registry. */
+  health(): Promise<HealthSnapshot> {
+    return this.#request('/health')
   }
 
+  /** List schedules in stable identifier order. */
+  listSchedules(): Promise<{ schedules: ScheduleView[] }> {
+    return this.#request('/schedules')
+  }
+
+  /** Accept a manual run; poll listScheduleRuns for its outcome. */
+  triggerScheduleNow(id: string): Promise<ScheduleRunView> {
+    return this.#request(`/schedules/${segment(id)}/run`, 'POST')
+  }
+
+  /** Suspend automatic firing. */
+  pauseSchedule(id: string): Promise<ScheduleView> {
+    return this.#request(`/schedules/${segment(id)}/pause`, 'POST')
+  }
+
+  /** Re-enable automatic firing. */
+  resumeSchedule(id: string): Promise<ScheduleView> {
+    return this.#request(`/schedules/${segment(id)}/resume`, 'POST')
+  }
+
+  /** Page through retained executions, newest first. */
+  listScheduleRuns(id: string, query: PageQuery = {}): Promise<Page<'runs', ScheduleRunView>> {
+    return this.#request(`/schedules/${segment(id)}/runs` + search(query))
+  }
+
+  /** Page through batch runs. */
+  listRuns(query: RunQuery = {}): Promise<Page<'runs', RunView>> {
+    return this.#request('/runs' + search(query, ['status']))
+  }
+
+  /** Prevent new claims while allowing in-flight jobs to finish. */
+  pauseRun(id: string): Promise<RunView> {
+    return this.#request(`/runs/${segment(id)}/pause`, 'POST')
+  }
+
+  /** Resume a paused batch. */
+  resumeRun(id: string): Promise<RunView> {
+    return this.#request(`/runs/${segment(id)}/resume`, 'POST')
+  }
+
+  /** Invalidate nonterminal work in the named batch. */
+  cancelRun(id: string): Promise<RunView> {
+    return this.#request(`/runs/${segment(id)}/cancel`, 'POST')
+  }
+
+  /** Create an independent child containing only dead items. */
+  rerunFailed(id: string): Promise<RunView> {
+    return this.#request(`/runs/${segment(id)}/rerun-failed`, 'POST')
+  }
+
+  /** Copy all inputs into a new batch. */
+  cloneRun(id: string): Promise<RunView> {
+    return this.#request(`/runs/${segment(id)}/clone`, 'POST')
+  }
+
+  /** Page through the public Job projection. */
+  listJobs(query: JobQuery = {}): Promise<Page<'jobs', JobView>> {
+    return this.#request('/jobs' + search(query, ['queue', 'status', 'job_type', 'run_id']))
+  }
+
+  /** Inspect the retained attempt history without result or payload data. */
+  listAttempts(id: string, query: PageQuery = {}): Promise<Page<'attempts', AttemptView>> {
+    return this.#request(`/jobs/${segment(id)}/attempts` + search(query))
+  }
+
+  /** Reset the retry budget of a dead job. */
+  retryJob(id: string): Promise<JobView> {
+    return this.#request(`/jobs/${segment(id)}/retry`, 'POST')
+  }
+
+  /** Requeue each selected dead job independently. A 200 may contain item errors. */
+  retryJobs(ids: readonly string[]): Promise<{ results: BatchRetryItem[] }> {
+    if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length ||
+        ids.some(id => !id || [...id].length > 255)) throw new TypeError('Invalid job selection')
+    const body = JSON.stringify({ job_ids: ids })
+    ids.forEach(segment)
+    if (new TextEncoder().encode(body).length > 65536) throw new RangeError('Batch too large')
+    return this.#request('/jobs/retry-batch', 'POST', body)
+  }
+
+  /** Cancel a nonterminal job. */
+  cancelJob(id: string): Promise<JobView> {
+    return this.#request(`/jobs/${segment(id)}/cancel`, 'POST')
+  }
+
+  /** Read counts for every retained queue. */
   queueStats(): Promise<{ queues: QueueStatsView[] }> {
-    return this.request('/api/v1/queues/stats')
+    return this.#request('/queues/stats')
   }
 }

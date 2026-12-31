@@ -1,0 +1,80 @@
+import type {
+  AttemptView, HealthSnapshot, JobView, QueueStatsView, RunView, ScheduleRunView, ScheduleView,
+} from '../types.js'
+import type { Attempt, Job, QueueStats, Run, ScheduleRun, ScheduleState } from './domain.js'
+import { check, instant, TOKEN_MAX } from './validation.js'
+
+function stamp(ms: number): string {
+  return new Date(instant(ms)).toISOString()
+}
+
+function optional(ms?: number) { return ms === undefined ? undefined : stamp(ms) }
+
+function ordinal(value: string) {
+  check(typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= TOKEN_MAX, 'internal_error')
+  return value
+}
+
+/** Allowlists rather than omissions: fields added to a storage row are
+ * private by default, for mutations and history just as for list calls. */
+export function jobView(j: Job, labels: ReadonlySet<string>): JobView {
+  return {
+    id: j.id, queue: j.queue, job_type: j.jobType, run_id: j.runId, status: j.status,
+    priority: j.priority, max_attempts: j.maxAttempts, attempts: j.attempts, fencing_token: ordinal(j.fencingToken),
+    created_at: stamp(j.createdAt), run_at: stamp(j.runAt), started_at: optional(j.startedAt),
+    finished_at: optional(j.finishedAt), phase: j.phase && labels.has(j.phase) ? j.phase : undefined,
+    last_error_code: j.lastErrorCode && labels.has(j.lastErrorCode) ? j.lastErrorCode : undefined,
+  }
+}
+
+export function attemptView(a: Attempt, labels: ReadonlySet<string>): AttemptView {
+  return {
+    id: a.id, job_id: a.jobId, status: a.status, attempt_no: ordinal(a.attemptNo), fencing_token: ordinal(a.fencingToken),
+    started_at: stamp(a.startedAt), finished_at: optional(a.finishedAt),
+    phase: a.phase && labels.has(a.phase) ? a.phase : undefined,
+    error_code: a.errorCode && labels.has(a.errorCode) ? a.errorCode : undefined,
+  }
+}
+
+export function runView(r: Run): RunView {
+  return {
+    id: r.id, queue: r.queue, task_type: r.taskType, status: r.status, control_status: r.controlStatus,
+    parent_run_id: r.parentRunId, rerun_kind: r.rerunKind, run_concurrency: r.runConcurrency,
+    total_items: r.totalItems, completed_items: r.completedItems, running_items: r.runningItems,
+    failed_items: r.failedItems, cancelled_items: r.cancelledItems, created_at: stamp(r.createdAt),
+    started_at: optional(r.startedAt), finished_at: optional(r.finishedAt),
+  }
+}
+
+export function scheduleView(s: ScheduleState): ScheduleView {
+  return {
+    id: s.id, name: s.name, timezone: s.timezone, mode: s.mode, cron_expr: s.cronExpr, interval_seconds: s.intervalSeconds,
+    allow_concurrent: s.allowConcurrent, enabled: s.enabled, paused: s.paused, running_run_id: s.runningRunId,
+    next_run_at: optional(s.nextRunAt), last_run_at: optional(s.lastRunAt), last_status: s.lastStatus,
+    last_duration_ms: s.lastDurationMs, consecutive_failures: s.consecutiveFailures,
+  }
+}
+
+export function executionView(r: ScheduleRun): ScheduleRunView {
+  return {
+    id: r.id, schedule_id: r.scheduleId, instance_id: r.instanceId, trigger_source: r.triggerSource,
+    status: r.status, scheduled_for: optional(r.scheduledFor), started_at: stamp(r.startedAt),
+    finished_at: optional(r.finishedAt), duration_ms: r.durationMs,
+  }
+}
+
+export function statsView(row: QueueStats): QueueStatsView {
+  return {
+    queue: row.queue, pending: row.pending, retry_wait: row.retry_wait, running: row.running,
+    dead: row.dead, completed: row.completed, cancelled: row.cancelled,
+  }
+}
+
+export function healthView(s: HealthSnapshot): HealthSnapshot {
+  const fallback = s.backend_mode === 'redis_memory_fallback', degraded = fallback || s.degraded
+  return {
+    service_name: s.service_name, instance_id: s.instance_id, leadership: s.leadership, degraded,
+    degraded_reason: degraded ? (fallback ? 'local memory fallback' : 'backend degraded') : undefined,
+    backend_mode: s.backend_mode, spec_version: 'v1', timestamp: stamp(Date.parse(s.timestamp)),
+  }
+}

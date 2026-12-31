@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { parse } from 'yaml'
+import { errorCodes, JobLoomApiError, JobLoomOpsClient } from '../dist/index.js'
+
+const spec = parse(readFileSync(new URL('../../spec/v1/openapi.yaml', import.meta.url), 'utf8'))
+const client = (send) => new JobLoomOpsClient('/mount/', {fetch: send})
+
+test('every operationId reaches the declared method + path, preserving mount and IDs', async () => {
+  const calls = []
+  const c = client(async (url, init) => {
+    calls.push({url, ...init})
+    return Response.json({})
+  })
+  let n = 0
+  for (const [path, methods] of Object.entries(spec.paths)) {
+    for (const [method, op] of Object.entries(methods)) {
+      const id = 's #房间'
+      const args = path.includes('{id}') ? [id] : op.requestBody ? [['j1', 'j2']] : []
+      await c[op.operationId](...args)
+      const call = calls[n++]
+      assert.equal(call.url, '/mount' + path.replace('{id}', encodeURIComponent(id)))
+      assert.equal(call.method, method.toUpperCase())
+      assert.equal(call.redirect, 'error')
+      assert.equal(call.headers['Content-Type'], op.requestBody ? 'application/json' : undefined)
+      if (op.requestBody) assert.deepEqual(JSON.parse(call.body), {job_ids: ['j1', 'j2']})
+    }
+  }
+  assert.equal(n, 18)
+  assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
+})
+
+test('scopes token to one client and round-trips filters, cursor and precise token', async () => {
+  const send = async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer demo')
+    const u = new URL(url)
+    assert.equal(u.pathname, '/custom/api/v1/jobs')
+    assert.deepEqual(Object.fromEntries(u.searchParams), {
+      queue: '日本語', job_type: 'album/art', status: 'dead', run_id: 'r&1', limit: '1', cursor: 'ab-_',
+    })
+    return Response.json({jobs:[{fencing_token:'9007199254740993'}],next_cursor:'n'})
+  }
+  const c = new JobLoomOpsClient('https://example.org/custom/', {token:'demo', fetch:send})
+  const data = await c.listJobs({
+    queue: '日本語', job_type: 'album/art', status: 'dead', run_id: 'r&1', limit: 1, cursor: 'ab-_',
+  })
+  assert.equal(data.jobs[0].fencing_token, '9007199254740993')
+  assert.equal(data.next_cursor,'n')
+  await client(async (_, init) => {
+    assert.equal(init.headers.Authorization, undefined)
+    return Response.json({jobs: []})
+  }).listJobs()
+})
+
+test('invalid selections, cursor and paths never reach a service', () => {
+  const c = client(() => {throw Error('unreachable')})
+  for (const path of ['//elsewhere', '/path?q=1', 'file:///tmp', '/path#fragment']) {
+    assert.throws(() => new JobLoomOpsClient(path), TypeError)
+  }
+  for (const id of ['.', '..', '/x', 'x\\y', '', 'x\n']) {
+    assert.throws(() => c.triggerScheduleNow(id), TypeError)
+  }
+  for (const ids of [[], ['x','x'], [''], ['x'.repeat(256)], Array.from({length:101},(_,i)=>String(i))]) {
+    assert.throws(() => c.retryJobs(ids), TypeError)
+  }
+  assert.throws(() => c.listScheduleRuns('s', {limit:0}), RangeError)
+  assert.throws(() => c.listRuns({limit:201}), RangeError)
+  assert.throws(() => c.listAttempts('j',{cursor:'xx?'}), TypeError)
+})
+
+test('typed failures do not include response bodies, and writes are never retried', async () => {
+  const c = client(async () => Response.json({code:'schedule_already_running', message:'SECRET'}, {status:409}))
+  await assert.rejects(c.triggerScheduleNow('s'), error =>
+    error instanceof JobLoomApiError && error.code === 'schedule_already_running' &&
+    error.status === 409 && !String(error).includes('SECRET'))
+  let calls = 0
+  const broken = client(async () => { calls++; throw Error('SECRET') })
+  await assert.rejects(broken.retryJob('j'), {code:'outcome_unknown'})
+  assert.equal(calls,1)
+  await assert.rejects(broken.health(), {code:'backend_unavailable'})
+  const proxy = client(async () => new Response('SECRET',{status:502}))
+  await assert.rejects(proxy.pauseRun('r'), {code:'outcome_unknown'})
+  for (const row of [{fencing_token:1}, {attempt_no:'9223372036854775808'}, {payload_json:{}}]) {
+    await assert.rejects(client(async () => Response.json({jobs:[row]})).listJobs(), {code:'invalid_response'})
+  }
+})

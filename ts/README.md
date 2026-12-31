@@ -1,0 +1,360 @@
+# JobLoom for TypeScript
+
+Independent ESM entry points. Importing the client or Worker does not open a listener,
+start a worker, install signal handlers, or load a database driver.
+
+## Ops client — `jobloom`
+
+Zero runtime dependencies. Use a Web Fetch implementation (Node 20+ or a
+browser). The package root is a management client, not a Worker.
+
+```ts
+import { JobLoomOpsClient } from 'jobloom'
+
+const ops = new JobLoomOpsClient('/_jobloom') // browser; use a full URL on a server
+const { jobs, next_cursor } = await ops.listJobs({ status: 'dead', limit: 20 })
+```
+
+Use one client per service, behind a trusted host mount. Keep service-specific
+upstream credentials in the server, never in a browser bundle. The transport
+does not follow redirects or retry writes. On an `outcome_unknown` error inspect
+the original service before repeating the action. Treat tokens and attempt
+ordinals as decimal strings.
+
+## Async runtime — `jobloom/worker`
+
+Use Node 22+ or Bun with Web Crypto, Fetch, AbortSignal and IANA time zone
+support. The default backend is **isolated, volatile Memory**. Keep a reference
+to the same backend when sharing it between producers, a Worker and Ops.
+The host owns the backend's lifetime.
+
+```ts
+import { JobLoom, MemoryBackend, RetryAfter } from 'jobloom/worker'
+
+const backend = new MemoryBackend()
+const app = new JobLoom({ backend, serviceName: 'catalog', concurrency: 4 })
+app.registerJob('fetch', async (job, { signal, heartbeat }) => {
+  await heartbeat('reading')
+  signal.throwIfAborted()
+  // Replace with an idempotent async operation; pass signal to fetch or other I/O.
+  if (job.attempts === 1) throw new RetryAfter(1000)
+  return { processed: true }
+}, {
+  retry: { maxAttempts: 3 },
+  rateLimit: { resource: 'origin', maxConcurrency: 2, minStartIntervalMs: 100 },
+  cache: { ttlMs: 60_000 },
+})
+
+await app.registerSchedule({ id: 'refresh', cronExpr: '*/5 * * * *', timezone: 'UTC' }, async () => {
+  await app.enqueue('fetch', { item: 'recent' }, { dedupKey: 'recent', cacheKey: 'v1:recent' })
+})
+await app.triggerScheduleNow('refresh') // await completion, do not advance cron
+await app.runOnce()                   // one slot; counts acknowledged attempts
+const batch = await app.submitRun({
+  taskType: 'fetch', runConcurrency: 2,
+  items: [{ itemKey: 'a', payload: { n: 1 } }, { itemKey: 'b', payload: { n: 2 } }],
+})
+```
+
+- Register before `start`. Pass an `AbortSignal` to `await app.start(signal)`,
+  or retain the returned promise and `await app.stop()` from a host lifecycle
+  hook. Shutdown stops new claims and allows callbacks to drain until
+  `shutdownTimeoutMs`. Lease loss aborts the callback's signal; abort cannot
+  undo an external side effect. Never block the event loop with CPU work.
+- The default queue is `default`; concurrency defaults to one and the lease
+  to 30 seconds. Automatic renewal continues independently of progress calls.
+  A handler receives a detached, private Job snapshot. Return JSON or no
+  result; throw `PermanentFailure` to bypass retries. Opt-in rate gates are
+  local to a runtime, not cluster quotas. A cache hit skips the handler but
+  still settles a fenced Attempt. Only explicit, versioned cache keys are used.
+- `enqueueBatch` is strict and atomic. `submitRun` creates one homogeneous
+  batch; `rerunFailed(id)` and `backend.cloneRun(id)` create independent
+  children. A matching `submissionId` reuses its retained receipt; `dedupKey`
+  only covers active work in the same queue. Do not use a sleep or a lease
+  alone to implement exactly-once external actions.
+- Domain fields are camelCase; internal timestamps are UTC Unix milliseconds.
+  Use JSON values, not executable objects or class instances. Represent large
+  application IDs as strings. Ops uses snake_case, UTC RFC 3339 timestamps and
+  exact decimal-string fencing tokens. A selected Job already at the signed
+  64-bit maximum rejects the whole claim. Cancellation still revokes ownership
+  and marks the active Attempt lost, without wrapping that token.
+
+### Optional throughput policies
+
+```ts
+import { JobLoom, MemoryBackend, type EnqueueRequest } from 'jobloom/worker'
+
+const backend = new MemoryBackend()
+const app = new JobLoom({ backend, fairQueues: ['interactive', 'bulk'], concurrency: 4 })
+app.registerJob('fetch', async job => ({ fetched: job.itemKey ?? null }), {
+  cache: { ttlMs: 60_000, coalesce: true },
+})
+
+async function ingest(source: AsyncIterable<EnqueueRequest>, signal: AbortSignal) {
+  let confirmed = 0
+  for await (const jobs of app.enqueueChunks(source, { chunkSize: 128, signal })) {
+    confirmed += jobs.length // checkpoint the confirmed prefix here
+  }
+  return confirmed
+}
+```
+
+- Instead of a single worker `queue`, choose 1–64 distinct `fairQueues`.
+  Worker slots share a local rotating cursor, probing each queue at most
+  once per empty sweep. Normal priority, supported-type and Run limits apply
+  inside each queue. No cluster quota or fairness within one queue is implied.
+  Set the destination queue explicitly on submissions; `runOnce({ queue })`
+  can override rotation for one pass.
+- `enqueueChunks` consumes a sync or async iterable of standalone requests.
+  Each 1–1024-item chunk is atomic, not the stream. It does not prefetch the
+  next chunk before your loop advances. Cancel the producer with the same
+  signal. Reconcile ambiguous writes with receipt IDs on the original store;
+  never resubmit a whole stream blindly. Redis's 8 MiB limit is per chunk.
+- Cache coalescing is off by default. When enabled, a fill is serialized
+  within one runtime per cache authority and explicit versioned key, not
+  per task type. Namespace keys by application, tenant and input version.
+  Waiting Jobs renew independent leases, check the cache after admission and
+  settle independently. Only a confirmed completion can publish a result;
+  failures and cancellations allow the next waiter to try. Jobs without
+  a key or cache (including local Redis fallback) bypass coalescing.
+
+### Explicit retention
+
+All four concrete backends implement the separate `RetentionStore` capability.
+No sweep runs automatically. A host can schedule a single pass, for example:
+
+```ts
+const day = 86_400_000
+const { jobs, runs, scheduleRuns } = await backend.cleanup({
+  jobsMs: 7 * day, deadMs: 30 * day, receiptsMs: 60 * day, scheduleRunsMs: day, limit: 16,
+})
+```
+
+Omitting a window or specifying zero retains that class indefinitely.
+Enabled windows are integer milliseconds up to 315360000000. Receipted
+Jobs require **both** windows to expire; choose a receipt window longer than
+any retry or reconciliation horizon. Deletion ends submission idempotency.
+Cleanup removes standalone terminal Jobs with their Attempts, eligible whole
+Runs with their members, and finished schedule history independently. Run
+members age from the later of Job and Run finish times. A protected member
+keeps the entire group. Cloned children are independent. The per-class
+limit is 1–64 units (default 16), with at most 1024 Run members per pass.
+Larger Runs require offline administration. `jobs` includes removed members.
+A short or empty result does not prove exhaustion; schedule another bounded
+pass later. Read-only handles reject maintenance. Redis cleanup always uses
+the remote script, never local fallback. An ambiguous reply is not a count.
+
+## Fetch server
+
+```ts
+import { createFetchHandler } from 'jobloom/worker'
+
+// The surrounding host authenticates reads. Mount this function on its router.
+const handle = createFetchHandler(app, { mount: '/_jobloom' })
+const response = await handle(new Request('https://example.test/_jobloom/api/v1/health'))
+```
+
+The handler serves all 18 Ops v1 routes relative to the mount. A trusted
+local read mount needs no registered handlers. Use `createReadOnlyHandler(
+reader, health, options)` to give the adapter only the reader capability.
+For a remote mount, configure `authorize(request, permission)` or protect
+reads at the host. Return `true` for a verified grant, `'unauthorized'` for
+missing/invalid credentials, or `false` for insufficient scope.
+
+POST additionally requires `writes: true` and an explicit authorizer. Check
+`ops:read`, `ops:control` and `ops:replay` independently; cookie-authenticated
+hosts must enforce CSRF protection. Phase and error labels are omitted unless
+explicitly reviewed and included in `publicLabels`. Run Now accepts a manual
+execution (HTTP 202); keep the host event loop alive and poll the schedule
+history for its terminal result. A successful batch retry response contains
+one outcome **per ID**, not a promise that every job succeeded.
+
+### Optional authenticated monitoring
+
+```ts
+import type { MonitorFetchOptions, WebhookConfig } from 'jobloom/worker'
+
+const monitor = app.monitor() // start collecting local runtime observations
+function mountMonitor(authorize: NonNullable<MonitorFetchOptions['authorize']>) {
+  return monitor.createFetchHandler({ mount: '/internal', authorize })
+}
+function superviseAlerts(config: WebhookConfig, signal: AbortSignal) {
+  return monitor.runWebhook(config, signal) // await this in a separate host lifecycle task
+}
+```
+
+- Mount the returned Fetch handler separately from Ops. Only GET
+  `/api/v1/metrics` and `/api/v1/events` relative to its mount are accepted.
+  An explicit `ops:read` grant is mandatory for **both**, including on a
+  local listener. No query credentials, CORS grant, extra mutation or
+  automatic forwarding through federation. Mounting it never starts alerts.
+- `monitor.metrics()` emits the seven v1 Prometheus text families with no
+  application labels. Claim wait, confirmed duration, rescues and rejected
+  fencing proofs are runtime-local. Depth and schedule lag are live store
+  gauges; do not sum the same authority across replicas. Failed required
+  reads reject the scrape (HTTP 503), not a zero backlog.
+- SSE sends a ready comment and best-effort invalidations, not diagnostics
+  or durable history. Up to 32 readers per runtime, 64 frames per reader;
+  slow clients can miss hints. Refresh snapshots periodically and after
+  reconnect. Pass through request cancellation and cancel abandoned response
+  bodies. Use a header-capable streaming client for Bearer credentials.
+- Only a supervised Webhook loop sends outbound POSTs. Supply a fixed
+  deployment-approved HTTPS `target` (HTTP only for a literal loopback IP),
+  without credentials, query or fragment. Enforce egress policy at the host.
+  Dead Jobs and rescue spikes (default 10 leases per pass) trigger alerts.
+  Schedule failures (default 3 consecutive) and degraded health alert on
+  first detection and rearm after observed recovery. Sampling defaults to
+  30 seconds. One in-flight delivery, 64 waiting and 5 seconds per request
+  by default. No redirects, credentials or retries. Inspect
+  `monitor.webhookStatus()` for failures and drops. Abort the signal and
+  await the loop before closing storage; queued alerts may be abandoned.
+- Handlers can validate the original `job.traceParent` and start a child span
+  there. No tracing or metrics driver is required. For private local diagnostics
+  only, `await monitor.privatePayload(job, redactor)` passes detached JSON to
+  the host filter. Missing, failing or invalid filters yield `undefined`.
+  Neither the filter nor its output participates in public telemetry.
+
+## Optional SQL storage
+
+Import only the adapter you need. The SQLite and PostgreSQL subpaths share
+the v1 tables, exact decimal-string ordinals, migration checksums and UTC
+timestamps with the other SDKs. Always await `close()` **after** draining
+workers. Opening without `autoMigrate` verifies an existing namespace.
+Setting `autoMigrate: true` permits initialization of an empty namespace;
+unversioned tables, unknown revisions and checksum drift are not adopted.
+
+### SQLite — `jobloom/sqlite`
+
+Use Node **22.16+** (`node:sqlite`) or Bun **1.4+** (`bun:sqlite`, tested
+with 1.4.5), with SQLite 3.37+ and worker threads enabled. No external driver
+is needed. Supply a local file path, not a connection URL. Managed connections
+run on a dedicated thread, with foreign keys enabled, WAL for files and
+a default 5-second busy timeout. Use `preserveJournalMode: true` for a
+host-owned file whose journal mode must not change. SQLite is single-host.
+
+```ts
+import { SQLiteBackend } from 'jobloom/sqlite'
+import { JobLoom } from 'jobloom/worker'
+
+const db = await SQLiteBackend.open({
+  path: 'catalog.db', autoMigrate: true, naming: { tablePrefix: 'catalog_' },
+})
+try {
+  const app = new JobLoom({ backend: db })
+  await app.enqueue('fetch', { item: 'recent' })
+} finally {
+  await db.close()
+}
+```
+
+### PostgreSQL — `jobloom/postgres`
+
+Install the optional `pg` peer (8.23.1+, compatible 8.x). Pass a server-side
+PostgreSQL URL, not a browser credential. Use a dedicated schema or prefix;
+identifiers must be lowercase ASCII letters, digits and underscores, must
+not start with a digit and must fit the 63-byte limit including index names.
+Both adapters default to prefix `jobloom_`. SQLite ignores `schema`.
+
+```ts
+import { PostgresBackend } from 'jobloom/postgres'
+
+const db = await PostgresBackend.open({
+  dsn: process.env.DATABASE_URL!, naming: { schema: 'catalog', tablePrefix: 'jobs_' },
+  autoMigrate: true,
+})
+try {
+  await db.enqueue({ jobType: 'fetch', payload: { item: 'recent' } })
+} finally {
+  await db.close()
+}
+```
+
+Concurrent claimers use `FOR UPDATE SKIP LOCKED` and reserve Run slots
+before locking members. Scheduler leadership uses expiring durable generations
+rather than a session advisory lock. Dispatch still checks the current
+generation and occurrence CAS at the database. There is no implicit worker,
+LISTEN session or HTTP server.
+
+### Host transactions and readers
+
+Both adapters expose `await db.enqueueInTx(connection, request)` for a
+**caller-owned transaction already in progress** on the same database and
+namespace. Use a native `DatabaseSync` or Bun `Database` after `BEGIN`,
+or a checked-out `pg.Client` / `PoolClient` after `BEGIN`. Await each call
+before issuing other statements on that connection. Do not pass a pool.
+The SDK does not configure, commit, roll back, retry or release the borrowed
+connection. On `SQLiteBusyError` with `sqliteCode === 'SQLITE_BUSY_SNAPSHOT'`,
+the host must restart the entire transaction, including its business writes.
+Managed SQLite writes instead retry busy failures with a bounded backoff.
+An ambiguous commit is `outcome_unknown`, not a safe retry.
+
+Set `readOnly: true` (mutually exclusive with `autoMigrate`) for an inspection
+handle. A read-only SQLite file is opened natively read-only; PostgreSQL
+reads use `BEGIN READ ONLY`. Pair either with `createReadOnlyHandler`.
+
+## Optional standalone Redis — `jobloom/redis`
+
+Install `@redis/client` (5.12.5+, compatible 5.x). Requires **standalone
+Redis 7+** with Lua scripting; Redis Cluster is not supported. Configure
+an isolated prefix, appropriate persistence and a no-eviction policy.
+Use a server-side `redis:` or `rediss:` URL with an optional database
+number, without query parameters or a fragment.
+
+```ts
+import { RedisBackend } from 'jobloom/redis'
+import { JobLoom } from 'jobloom/worker'
+
+const db = await RedisBackend.open({
+  url: process.env.REDIS_URL!,
+  keyPrefix: 'catalog',
+  fallback: 'fail_closed', // default
+})
+try {
+  const app = new JobLoom({ backend: db })
+  await app.enqueue('fetch', { item: 'recent' }, { submissionId: 'catalog:refresh:42' })
+} finally {
+  await db.close()
+}
+```
+
+- Remote operations use the packaged Lua dispatcher. An atomic Run or batch
+  accepts up to 1,024 jobs and the encoded request must fit in 8 MiB. An
+  individual claim accepts up to 256 jobs. `historyLimit` defaults to 100
+  finished executions per schedule; `attemptLimit` defaults to 20 attempts
+  per job. A retention cap never resets a fencing token.
+- Transport-level reconnect/replay and offline queueing are disabled. Only a
+  definitive `NOSCRIPT` response permits switching from `EVALSHA` to `EVAL`.
+  If a response is lost, `outcome_unknown` means the script may have applied.
+  Inspect the **original** authority and reconcile using the original
+  `submissionId`; do not submit another copy elsewhere.
+- Explicit `fallback: 'fallback_memory'` is for **disposable work only**.
+  Only unsent standalone jobs with `{ disposable: true }` and no receipt may
+  enter Memory after a detected connection outage. Local work can be lost
+  on process exit. Neither deduplication nor the cache spans authorities.
+- Once a probe succeeds, new work, scheduling and schedule recovery use
+  Redis. Local pending, delayed, retrying and running work drains in the same
+  process. Health remains `redis_memory_fallback` with `degraded: true` until
+  `localBacklog` reaches zero and Redis is connected. Stop admission and
+  drain before closing if local results matter.
+- Set `readOnly: true` for an inspection handle. It uses `EVAL_RO`, does not
+  initialize storage or start periodic probes, and cannot enable fallback.
+
+## Local checks
+
+`npm ci`, `npm run typecheck`, `npm test` and `npm pack --dry-run`.
+The native tests read the repository's v1 vectors; the distributed package
+contains the three storage contract resources, not the test harness.
+By default the worker suites use Memory and real temporary SQLite files.
+The PostgreSQL suite additionally requires `JOBLOOM_TEST_EPHEMERAL=1` and
+`JOBLOOM_TEST_PG_DSN` pointing to a disposable server. It creates and removes
+randomly named test schemas; never run it against production.
+The Redis suite requires `JOBLOOM_TEST_EPHEMERAL=1` and
+`JOBLOOM_TEST_REDIS_URL` for a disposable non-TLS Redis server. Each test
+uses a random private namespace. Fault tests isolate their own TCP streams
+with a loopback proxy instead of stopping the server or clearing its data.
+
+To check real monitoring wire samples, set `JOBLOOM_MONITOR_EVIDENCE` to a
+new empty directory for one test run. The suite stores only `metrics.txt`,
+`events.sse` and `alert.json`. From the repository root, run
+`python3 scripts/check-extensions.py --samples "$JOBLOOM_MONITOR_EVIDENCE"`
+with PyYAML and jsonschema installed.

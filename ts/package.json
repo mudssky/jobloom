@@ -1,7 +1,7 @@
 {
   "name": "jobloom",
   "version": "0.1.0",
-  "description": "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI client (TypeScript SDK, Spec v1)",
+  "description": "JobLoom browser Ops client and asynchronous Worker SDK with a Fetch API",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -10,10 +10,53 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
+    },
+    "./sqlite": {
+      "types": "./dist/sqlite.d.ts",
+      "import": "./dist/sqlite.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres.d.ts",
+      "import": "./dist/postgres.js"
+    },
+    "./redis": {
+      "types": "./dist/redis.d.ts",
+      "import": "./dist/redis.js"
     }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "files": [
+    "dist",
+    "contracts"
+  ],
+  "sideEffects": false,
+  "devDependencies": {
+    "@redis/client": "^5.12.5",
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
+    "typescript": "^5.9.3",
+    "yaml": "^2.8.2"
+  },
+  "peerDependencies": {
+    "pg": "^8.23.1",
+    "@redis/client": "^5.12.5"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    },
+    "@redis/client": {
+      "optional": true
+    }
   }
 }

@@ -1,0 +1,344 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  JobLoom, JobLoomError, MemoryBackend, nextAfter, PermanentFailure, RetryAfter, scheduleOwner,
+} from 'jobloom/worker'
+import { eventually } from './conformance.mjs'
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('private snapshots, atomic receipts, active keys and input validation', async () => {
+  const b = new MemoryBackend()
+  const payload = { nested: [1, null, { a: 'original' }] }
+  const input = { jobType: 'fetch', payload, submissionId: 's', dedupKey: 'v', traceParent: 'trace' }
+  const [a, duplicate] = await Promise.all([b.enqueue(input), b.enqueue(input)])
+  assert.equal(a.job.id, duplicate.job.id)
+  assert.equal(a.deduplicated, false)
+  assert.equal(duplicate.deduplicated, true)
+  payload.nested[2].a = 'changed'
+  duplicate.job.payload.nested.length = 0
+  assert.equal((await b.getJob(a.job.id)).payload.nested[2].a, 'original')
+  await assert.rejects(b.enqueue({ ...input, submissionId: 'other' }), { code: 'already_exists' })
+  await assert.rejects(b.enqueueBatch([{ jobType: 'fine' }, input]), { code: 'already_exists' })
+  const cycle = {}
+  cycle.loop = cycle
+  let executed = false
+  for (const invalid of [cycle, { get private() { executed = true } }, { toJSON() { executed = true } },
+    Infinity, NaN, 1n, new Map(), new Date(), [undefined], Array(2), { c: Symbol() }]) {
+    await assert.rejects(b.enqueueBatch([{ jobType: 'fine' }, { jobType: 'no', payload: invalid }]), { code: 'invalid_argument' })
+  }
+  assert.equal(executed, false)
+  assert.equal((await b.listJobs()).length, 1)
+  const [first] = await b.claim({ workerId: 'a' })
+  assert.equal(first.job.traceParent, 'trace')
+  first.job.payload.nested.length = 0
+  const result = { count: 1 }
+  const done = await b.complete(first.owner, result)
+  result.count = 2
+  done.result.count = 3
+  const replay = await b.enqueue(input)
+  assert.equal(replay.job.status, 'completed')
+  assert.equal(replay.job.id, first.job.id)
+  assert.deepEqual(replay.job.result, { count: 1 })
+  assert.equal(replay.job.payload.nested.length, 3)
+  assert.notEqual((await b.enqueue({ ...input, submissionId: 'other' })).job.id, first.job.id)
+  await assert.rejects(b.enqueueBatch([
+    { jobType: 'x', submissionId: 'dup' }, { jobType: 'y', submissionId: 'dup' },
+  ]), { code: 'already_exists' })
+  assert.equal((await b.listJobs()).length, 2)
+})
+
+test('indexed queue order survives cancellations, priority bumps, type filtering and backward clock steps', async () => {
+  let now = 10000
+  const b = new MemoryBackend({ clock: () => now })
+  const jobs = await b.enqueueBatch(Array.from({ length: 1200 }, (_, i) => ({
+    jobType: i % 11 ? 'fetch' : 'unrelated', priority: (i * 17) % 29 - 14,
+    runAt: now - 20 + (i * 13) % 50, dedupKey: String(i),
+  })))
+  for (let i = 0; i < jobs.length; i += 7) await b.cancelJob(jobs[i].id)
+  for (let i = 1; i < jobs.length; i += 9) {
+    if (i % 7 === 0) continue
+    const out = await b.enqueue({ jobType: 'fetch', priority: 100, dedupKey: String(i) })
+    assert.equal(out.priorityBumped, true)
+  }
+  const all = []
+  let before
+  for (;;) {
+    const rows = await b.listJobs({ status: 'pending', jobType: 'fetch', limit: 200, before })
+    all.push(...rows)
+    if (rows.length < 200) break
+    before = { ms: rows.at(-1).createdAt, id: rows.at(-1).id }
+  }
+  assert.ok(all.length > 900)
+  assert.equal(new Set(all.map(j => j.id)).size, all.length)
+  now -= 10
+  for (const upper of [now, now + 50]) {
+    now = upper
+    const expected = all.filter(j => j.runAt <= now).sort((a, b) =>
+      b.priority - a.priority || a.runAt - b.runAt || (a.id < b.id ? -1 : 1))
+    assert.deepEqual(await b.claim({ workerId: 'ignored', acceptedJobTypes: [] }), [])
+    const actual = await b.claim({ workerId: 'worker', acceptedJobTypes: ['fetch'], limit: 2000 })
+    assert.deepEqual(actual.map(c => c.job.id), expected.map(j => j.id))
+    for (const job of expected) all.splice(all.indexOf(job), 1)
+  }
+  assert.equal(all.length, 0)
+})
+
+test('a saturated Run cannot block other streams; cancellation wins against a late completion', async () => {
+  const b = new MemoryBackend()
+  const r = await b.submitRun({
+    taskType: 'fetch', runConcurrency: 2, maxAttempts: 7, metadata: { scope: 1 },
+    items: Array.from({ length: 100 }, (_, i) => ({ priority: 100, itemKey: String(i), traceParent: 'parent', cacheKey: 'v:1' })),
+  })
+  const standalone = await b.enqueue({ jobType: 'fetch' })
+  const batch = await b.claim({ workerId: 'w', limit: 100 })
+  assert.equal(batch.length, 3)
+  assert.equal(batch[2].job.id, standalone.job.id)
+  assert.equal((await b.getRun(r.id)).runningItems, 2)
+  const [cancel, complete] = await Promise.allSettled([b.cancelRun(r.id), b.complete(batch[0].owner)])
+  assert.equal(cancel.value.cancelledItems, 100)
+  assert.equal(complete.reason.code, 'fencing_mismatch')
+  assert.equal((await b.listAttempts(batch[0].job.id))[0].status, 'lost')
+  const copy = await b.cloneRun(r.id)
+  assert.equal(copy.runConcurrency, 2)
+  const [child] = await b.listJobs({ runId: copy.id })
+  assert.equal(child.maxAttempts, 7)
+  assert.equal(child.traceParent, 'parent')
+  assert.equal(child.cacheKey, 'v:1')
+  assert.equal(child.fencingToken, '0')
+  assert.deepEqual(copy.metadata, { scope: 1 })
+})
+
+test('worker automatically renews an independent lease and aborts a blocked handler on cancellation', { timeout: 4000 }, async () => {
+  const b = new MemoryBackend(), app = new JobLoom({ backend: b, leaseMs: 360 })
+  const started = deferred(), lost = deferred()
+  app.registerJob('fetch', async (job, ctx) => {
+    await ctx.heartbeat('reading')
+    started.resolve(job.lockedUntil)
+    await new Promise(resolve => ctx.signal.addEventListener('abort', resolve, { once: true }))
+    lost.resolve(ctx.signal.reason)
+    return { stale: true }
+  })
+  const { job } = await app.enqueue('fetch')
+  const run = app.runOnce()
+  const original = await started.promise
+  await eventually(async () => (await b.getJob(job.id)).lockedUntil > original, 'automatic heartbeat not observed')
+  await b.cancelJob(job.id)
+  await assert.rejects(run, { code: 'fencing_mismatch' })
+  assert.equal((await lost.promise).code, 'fencing_mismatch')
+  const row = await b.getJob(job.id)
+  assert.equal(row.status, 'cancelled')
+  assert.equal(row.result, undefined)
+  const history = await b.listAttempts(job.id)
+  assert.equal(history[0].phase, 'reading')
+  assert.equal(history[0].status, 'lost')
+})
+
+test('ambiguous acknowledgement never reinvokes the handler, fails the job or publishes a cache result', async () => {
+  let calls = 0, failures = 0
+  class LostReply extends MemoryBackend {
+    async complete(owner, result) {
+      await super.complete(owner, result)
+      throw new JobLoomError('outcome_unknown')
+    }
+    async failOrRetry(...args) { failures++; return super.failOrRetry(...args) }
+  }
+  const b = new LostReply(), events = []
+  const app = new JobLoom({ backend: b, observe: event => events.push(event) })
+  app.registerJob('fetch', j => {
+    calls++
+    j.id = j.activeAttemptId = j.fencingToken = 'mutated'
+    j.cacheKey = 'mutated'
+    return { ok: true }
+  }, { cache: { ttlMs: 1000 } })
+  const { job } = await app.enqueue('fetch', null, { cacheKey: 'v1:key' })
+  await assert.rejects(app.runOnce(), { code: 'outcome_unknown' })
+  assert.equal(await app.runOnce(), 0)
+  assert.equal(calls, 1)
+  assert.equal(failures, 0)
+  assert.deepEqual((await b.getJob(job.id)).result, { ok: true })
+  assert.equal(await b.cacheGet('v1:key'), undefined)
+  assert.deepEqual(events, [{ kind: 'error', code: 'outcome_unknown' }])
+})
+
+test('retry precedence, zero delay, terminal override, null cache and observer isolation', async () => {
+  let now = 10000, calls = 0
+  const b = new MemoryBackend({ clock: () => now })
+  const app = new JobLoom({ backend: b, observe: async () => { throw new Error('observer failure') } })
+  app.registerJob('retry', j => {
+    if (j.attempts === 1) throw new RetryAfter(0)
+    if (j.attempts <= 3) throw new Error('PRIVATE_FAILURE')
+    throw new PermanentFailure()
+  }, { retry: { maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 35, jitterMs: 0 } })
+  assert.throws(() => app.registerJob('retry', () => {}), { code: 'already_exists' })
+  const { job } = await app.enqueue('retry', {}, { maxAttempts: 5 })
+  assert.equal(job.maxAttempts, 5)
+  assert.equal(await app.runOnce({ limit: 10 }), 2)
+  assert.equal((await b.getJob(job.id)).runAt, now + 20)
+  now += 20
+  assert.equal(await app.runOnce(), 1)
+  assert.equal((await b.getJob(job.id)).runAt, now + 35)
+  now += 35
+  assert.equal(await app.runOnce(), 1)
+  const row = await b.getJob(job.id)
+  assert.equal(row.status, 'dead')
+  assert.equal(row.attempts, 4)
+  assert.doesNotMatch(JSON.stringify(row), /PRIVATE_FAILURE/)
+  app.registerJob('cached', () => { calls++; return null }, { cache: { ttlMs: 50 } })
+  const add = async () => {
+    const { job } = await app.enqueue('cached', null, { cacheKey: 'v1:null' })
+    assert.equal(await app.runOnce(), 1)
+    assert.equal((await b.getJob(job.id)).result, null)
+  }
+  await add()
+  assert.equal(await b.cacheGet('v1:null'), null)
+  now += 49
+  await add()
+  assert.equal(calls, 1)
+  now++
+  await add()
+  assert.equal(calls, 2)
+})
+
+test('shutdown stops admission, drains an acknowledged callback and can restart cleanly', { timeout: 4000 }, async () => {
+  const started = deferred(), finish = deferred(), ctrl = new AbortController()
+  const app = new JobLoom({ pollIntervalMs: 10 })
+  app.registerJob('fetch', async () => { started.resolve(); await finish.promise })
+  const first = (await app.enqueue('fetch', {}, { priority: 1 })).job
+  const next = (await app.enqueue('fetch')).job
+  const loop = app.start(ctrl.signal)
+  await started.promise
+  await assert.rejects(app.start(), { code: 'already_exists' })
+  ctrl.abort()
+  finish.resolve()
+  await loop
+  assert.equal((await app.backend.getJob(first.id)).status, 'completed')
+  assert.equal((await app.backend.getJob(next.id)).status, 'pending')
+  const again = app.start()
+  await eventually(async () => (await app.backend.getJob(next.id)).status === 'completed', 'restart failed')
+  await app.stop()
+  await again
+})
+
+test('shutdown timeout signals an uncooperative callback and prohibits a late write', { timeout: 4000 }, async () => {
+  const started = deferred(), finish = deferred()
+  const app = new JobLoom({ shutdownTimeoutMs: 40, leaseMs: 300 })
+  app.registerJob('fetch', async (_, { signal }) => { started.resolve(signal); await finish.promise; return 1 })
+  const { job } = await app.enqueue('fetch')
+  const loop = app.start()
+  const signal = await started.promise
+  const results = await Promise.allSettled([loop, app.stop()])
+  assert.deepEqual(results.map(r => r.reason?.code), ['backend_unavailable', 'backend_unavailable'])
+  assert.ok(signal.aborted)
+  finish.resolve()
+  await sleep(20)
+  const state = await app.backend.getJob(job.id)
+  assert.equal(state.status, 'running')
+  assert.equal(state.result, undefined)
+})
+
+test('schedule leases renew, preserve active history and allow only the live owner to settle', async () => {
+  let now = 0
+  const b = new MemoryBackend({ clock: () => now, historyLimit: 1 })
+  const first = { id: 'every', intervalSeconds: 60, allowConcurrent: true }
+  await b.upsertSchedule(first, 60000)
+  const manual = () => b.claimScheduleRun({ scheduleId: 'every', instanceId: 'owner', triggerSource: 'manual', leaseMs: 100 })
+  const run = await manual()
+  for (let i = 0; i < 3; i++) {
+    now += 5
+    const other = await manual()
+    await b.finishScheduleRun(scheduleOwner(other), { status: 'completed' })
+  }
+  assert.equal((await b.listScheduleRuns(first.id)).length, 2)
+  await b.pauseSchedule(first.id)
+  const edited = await b.upsertSchedule({ ...first, allowConcurrent: false }, 100000)
+  assert.equal(edited.revision, 2)
+  assert.equal(edited.paused, true)
+  await assert.rejects(manual(), { code: 'schedule_already_running' })
+  await b.heartbeatScheduleRun(scheduleOwner(run), 1000)
+  await b.heartbeatScheduleRun(scheduleOwner(run), 10)
+  now = 1014
+  assert.deepEqual(await b.rescueScheduleLeases(), [])
+  now++
+  assert.deepEqual(await b.rescueScheduleLeases(), [run.id])
+  await assert.rejects(b.finishScheduleRun(scheduleOwner(run), { status: 'completed' }), { code: 'fencing_mismatch' })
+  assert.equal((await b.getSchedule(first.id)).consecutiveFailures, 1)
+  const accepted = await manual()
+  assert.equal((await b.getSchedule(first.id)).nextRunAt, 100000)
+  assert.equal((await b.getSchedule(first.id)).runningRunId, accepted.id)
+  await b.finishScheduleRun(scheduleOwner(accepted), { status: 'completed' })
+  assert.equal((await b.listScheduleRuns(first.id)).length, 1)
+})
+
+test('leader generations do not reset; stale release and dispatch cannot affect the successor', async () => {
+  let now = 10000
+  const b = new MemoryBackend({ clock: () => now })
+  const s = await b.upsertSchedule({ id: 'leader', intervalSeconds: 10, mode: 'leader' }, now)
+  const a = await b.tryAcquire('scheduler', 'same', 50)
+  assert.equal(await b.tryAcquire('scheduler', 'same', 50), undefined)
+  now += 50
+  const current = await b.tryAcquire('scheduler', 'same', 50)
+  assert.equal(a.lost.aborted, true)
+  assert.equal(current.generation, '2')
+  assert.equal(await b.renew(a, 60), undefined)
+  assert.equal(await b.release(a), false)
+  const claim = {
+    instanceId: 'same', triggerSource: 'schedule', expectedRevision: s.revision,
+    scheduleId: s.id, scheduledFor: s.nextRunAt, nextRunAt: now + 10000,
+  }
+  await assert.rejects(b.claimScheduleRun({ ...claim, leader: a }), { code: 'fencing_mismatch' })
+  assert.equal((await b.claimScheduleRun({ ...claim, leader: current })).scheduledFor, s.nextRunAt)
+  assert.equal(await b.release(current), true)
+  assert.equal(current.lost.aborted, true)
+  assert.equal((await b.tryAcquire('scheduler', 'same', 50)).generation, '3')
+})
+
+test('scheduler loop and reconciler recover a crashed execution before leader dispatch', { timeout: 4000 }, async () => {
+  const b = new MemoryBackend()
+  const app = new JobLoom({ backend: b, schedulerOnly: true, schedulerIntervalMs: 20, rescueIntervalMs: 20, leaseMs: 240 })
+  const def = { id: 'daily', intervalSeconds: 3600, mode: 'leader' }
+  const due = await b.now()
+  await b.upsertSchedule(def, due)
+  const crash = await b.claimScheduleRun({ scheduleId: def.id, instanceId: 'old', triggerSource: 'manual', leaseMs: 40 })
+  const entered = deferred(), finish = deferred()
+  await app.registerSchedule(def, async ({ run }) => { entered.resolve(run); await finish.promise; return 'done' })
+  const loop = app.start()
+  try {
+    const active = await entered.promise
+    assert.equal(active.scheduledFor, due)
+    assert.equal(app.health().leadership, 'leader')
+    await eventually(async () => (await b.listScheduleRuns(def.id)).find(r => r.id === active.id).lockedUntil > active.lockedUntil,
+      'schedule lease was not renewed')
+    finish.resolve()
+    await eventually(async () => (await b.listScheduleRuns(def.id)).some(r => r.status === 'completed'), 'not completed')
+  } finally {
+    finish.resolve()
+    await app.stop()
+    await loop
+  }
+  const history = await b.listScheduleRuns(def.id)
+  assert.equal(history.length, 2)
+  assert.equal(history.find(r => r.id === crash.id).errorMessage, 'lease_expired')
+  assert.equal((await b.getSchedule(def.id)).consecutiveFailures, 0)
+  assert.ok(await b.tryAcquire('scheduler', 'successor', 20))
+})
+
+test('numeric cron validation, Sunday, DOM/DOW OR, leap centuries and non-hour DST gaps', () => {
+  const next = (cronExpr, after, timezone = 'UTC') =>
+    new Date(nextAfter({ id: 's', cronExpr, timezone }, Date.parse(after))).toISOString()
+  assert.equal(next('0 0 1 * 0', '2026-01-01T00:00:00Z'), '2026-01-04T00:00:00.000Z')
+  assert.equal(next('5,20-40/5 12 * * 1-5', '2026-01-02T12:20:30Z'), '2026-01-02T12:25:00.000Z')
+  assert.equal(next('0 0 29 2 *', '2096-02-29T00:00:00Z'), '2104-02-29T00:00:00.000Z')
+  assert.equal(next('15 2 * * *', '2026-10-03T14:00:00Z', 'Australia/Lord_Howe'), '2026-10-04T15:15:00.000Z')
+  for (const invalid of ['@daily', '* * *', '0 0 * * 7', '0 0 * * MON', '*/0 * * * *', '0 0 30 2 *',
+    '0 99 * * *', '0 0 20-1 * *', '* * * * ?', '0,,1 * * * *']) {
+    assert.throws(() => next(invalid, '2026-01-01T00:00:00Z'), { code: 'invalid_argument' })
+  }
+  assert.throws(() => next('* * * * *', '2026-01-01T00:00:00Z', 'Invalid/Place'), { code: 'invalid_argument' })
+  assert.equal(nextAfter({ id: 's', intervalSeconds: 10 }, 0, 33500), 40000)
+})

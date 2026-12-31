@@ -1,0 +1,488 @@
+import { errorCodes } from '../types.js'
+import type { ErrorCode, HealthSnapshot, JobStatus, LeadershipState } from '../types.js'
+import { JobLoomError } from './domain.js'
+import type {
+  Backend, ClaimedJob, EnqueueOptions, EnqueueRequest, Job, JsonValue, ScheduleDef,
+  ScheduleOutcome, ScheduleRun, SubmitRunRequest,
+} from './domain.js'
+import { leased } from './lease.js'
+import { MemoryBackend } from './memory.js'
+import { registry } from './monitor.js'
+import type { Monitor } from './monitor.js'
+import { abortable, CacheFills, normalizeRetry, PermanentFailure, ResourceGate, retryDelay, wait } from './policy.js'
+import type { Awaitable, JobHandler, JobOptions, RetryPolicy, ScheduleHandler } from './policy.js'
+import { Scheduler, scheduleAvailable } from './scheduler.js'
+import { check, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
+
+/** Best-effort postcommit notifications. No application identifiers or error text. */
+export type Observation =
+  | { kind: 'job_settled'; status: JobStatus; cacheHit: boolean; waitMs: number; durationMs: number }
+  | { kind: 'schedule_settled'; status: ScheduleOutcome }
+  | { kind: 'rescued'; jobs: number; schedules: number }
+  | { kind: 'leadership'; leadership: LeadershipState }
+  | { kind: 'error'; code: ErrorCode }
+
+export interface JobLoomOptions {
+  backend?: Backend
+  serviceName?: string
+  instanceId?: string
+  queue?: string
+  /** Opt in to rotating 1–64 distinct queues instead of a single queue. */
+  fairQueues?: readonly string[]
+  concurrency?: number
+  schedulerOnly?: boolean
+  leaseMs?: number
+  leaderTtlMs?: number
+  pollIntervalMs?: number
+  schedulerIntervalMs?: number
+  rescueIntervalMs?: number
+  shutdownTimeoutMs?: number
+  observe?: (event: Observation) => Awaitable<void>
+}
+
+export interface RunOnceOptions {
+  limit?: number
+  queue?: string
+  signal?: AbortSignal
+}
+
+export interface ChunkOptions {
+  /** 1–1024 standalone requests per independently acknowledged atomic batch. */
+  chunkSize: number
+  signal?: AbortSignal
+}
+
+interface Registration {
+  handler: JobHandler
+  retry: Required<RetryPolicy>
+  gate?: ResourceGate
+  ttlMs?: number
+  coalesce?: boolean
+}
+
+class Group {
+  readonly admission = new AbortController()
+  readonly work = new AbortController()
+  readonly tasks = new Set<Promise<unknown>>()
+  done!: Promise<void>
+
+  track<T>(task: Promise<T>, onError?: (error: unknown) => void): Promise<T> {
+    this.tasks.add(task)
+    void task.then(
+      () => this.tasks.delete(task),
+      error => { this.tasks.delete(task); onError?.(error) },
+    )
+    return task
+  }
+
+  async drain() {
+    // An in-flight admission may publish another task during the join.
+    while (this.tasks.size) await Promise.allSettled([...this.tasks])
+  }
+}
+
+function bounded(ms: number) { return integer(ms, 1, 86400000) }
+
+async function* requests(source: AsyncIterable<EnqueueRequest> | Iterable<EnqueueRequest>, signal?: AbortSignal) {
+  if (!signal || !(Symbol.asyncIterator in source)) { yield* source; return }
+  const producer = source[Symbol.asyncIterator]()
+  let ended = false
+  try {
+    for (;;) {
+      const item = await abortable(signal, () => producer.next())
+      if (item.done) { ended = true; return }
+      yield item.value
+    }
+  } finally {
+    if (!ended && producer.return) {
+      // A generator's return() may queue behind its blocked next(). Signal
+      // cancellation must not wait indefinitely for that host-owned read.
+      const closing = Promise.resolve().then(() => producer.return!())
+      if (signal.aborted) void closing.catch(() => {})
+      else await closing
+    }
+  }
+}
+
+/** An embedded producer, worker and scheduler. Construction is inert: the
+ * caller chooses when to register, start, shut down and close its backend. */
+export class JobLoom {
+  readonly backend: Backend
+  readonly serviceName: string
+  readonly instanceId: string
+  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue'>>
+  readonly #observer: JobLoomOptions['observe']
+  readonly #handlers = new Map<string, Registration>()
+  readonly #gates = new Map<string, ResourceGate>()
+  readonly #fills = new CacheFills()
+  readonly #queues: readonly string[]
+  #cursor = 0
+  #turn = 0
+  readonly #scheduler: Scheduler
+  #registry?: ReturnType<typeof registry>
+  #group?: Group
+  #ticking = false
+
+  constructor(options: JobLoomOptions = {}) {
+    this.backend = options.backend ?? new MemoryBackend()
+    this.serviceName = text(options.serviceName ?? 'default')
+    this.instanceId = text(options.instanceId ?? newId('inst'))
+    this.#observer = options.observe
+    if (options.fairQueues === undefined) this.#queues = [text(options.queue ?? 'default')]
+    else {
+      check(options.queue === undefined && Array.isArray(options.fairQueues))
+      integer(options.fairQueues.length, 1, 64)
+      this.#queues = Array.from(options.fairQueues, text)
+      check(new Set(this.#queues).size === this.#queues.length)
+    }
+    this.#options = {
+      concurrency: integer(options.concurrency ?? 1, 1, 4096),
+      schedulerOnly: options.schedulerOnly ?? false, leaseMs: bounded(options.leaseMs ?? DEFAULT_LEASE),
+      pollIntervalMs: bounded(options.pollIntervalMs ?? 250),
+      leaderTtlMs: bounded(options.leaderTtlMs ?? 15000),
+      schedulerIntervalMs: bounded(options.schedulerIntervalMs ?? 1000),
+      rescueIntervalMs: bounded(options.rescueIntervalMs ?? 5000),
+      shutdownTimeoutMs: bounded(options.shutdownTimeoutMs ?? 30000),
+    }
+    const { leaseMs, leaderTtlMs, schedulerIntervalMs, schedulerOnly } = this.#options
+    check(typeof schedulerOnly === 'boolean' && leaseMs >= 3 && leaderTtlMs >= schedulerIntervalMs * 3)
+    this.#scheduler = new Scheduler(this.backend, this.instanceId, leaseMs, leaderTtlMs,
+      leadership => this.#emit({ kind: 'leadership', leadership }),
+      run => {
+        if (run.status !== 'running') this.#emit({ kind: 'schedule_settled', status: run.status })
+      },
+      this.#error)
+  }
+
+  #emit(event: Observation) {
+    // A monitor failure must not turn a committed acknowledgement into an error.
+    try { this.#registry?.observe(event) } catch { /* best-effort telemetry */ }
+    const observer = this.#observer
+    if (observer) void Promise.resolve().then(() => observer(event)).catch(() => {})
+  }
+
+  /** Enable local collection from now on. Repeated calls share the same
+   * counters, subscriber capacity and optional Webhook supervisor. */
+  monitor(): Monitor {
+    this.#registry ??= registry(this)
+    return this.#registry.monitor
+  }
+
+  readonly #error = (error: unknown) => {
+    const code = error instanceof JobLoomError && errorCodes.includes(error.code) ? error.code : 'internal_error'
+    this.#emit({ kind: 'error', code })
+  }
+
+  /** No network I/O or business registry is needed for local health. */
+  health(): HealthSnapshot {
+    const mode = this.backend.mode, fallback = mode === 'redis_memory_fallback'
+    const degraded = fallback || this.backend.degraded
+    return {
+      service_name: this.serviceName, instance_id: this.instanceId, backend_mode: mode, degraded,
+      degraded_reason: degraded ? (fallback ? 'local memory fallback' : 'backend degraded') : undefined,
+      leadership: this.#scheduler.leadership, spec_version: 'v1', timestamp: new Date().toISOString(),
+    }
+  }
+
+  /** Register before starting. Identical resource names share one capacity and pacing gate. */
+  registerJob(jobType: string, handler: JobHandler, options: JobOptions = {}): void {
+    check(!this.#group, 'invalid_state_transition')
+    check(!this.#handlers.has(text(jobType)), 'already_exists')
+    check(typeof handler === 'function')
+    const registration: Registration = { handler, retry: normalizeRetry(options.retry) }
+    if (options.cache) {
+      check(this.backend.cache || this.backend.jobCache)
+      registration.ttlMs = integer(options.cache.ttlMs, 1, Number.MAX_SAFE_INTEGER)
+      check(options.cache.coalesce === undefined || typeof options.cache.coalesce === 'boolean')
+      registration.coalesce = options.cache.coalesce
+    }
+    if (options.rateLimit) {
+      const gate = new ResourceGate(options.rateLimit), current = this.#gates.get(gate.resource)
+      check(!current || current.capacity === gate.capacity && current.interval === gate.interval)
+      registration.gate = current ?? gate
+      this.#gates.set(gate.resource, registration.gate)
+    }
+    this.#handlers.set(jobType, registration)
+  }
+
+  /** Persist one definition, retaining the cursor when it is unchanged. */
+  async registerSchedule(definition: ScheduleDef, handler: ScheduleHandler) {
+    check(!this.#group, 'invalid_state_transition')
+    return this.#scheduler.register(definition, handler)
+  }
+
+  #budget(type: string, override?: number) {
+    return override ?? this.#handlers.get(type)?.retry.maxAttempts ?? 3
+  }
+
+  /** Admit a standalone job, applying submission overrides before registered defaults. */
+  async enqueue(jobType: string, payload: JsonValue = {}, options: EnqueueOptions = {}) {
+    return this.backend.enqueue({ ...options, jobType, payload, maxAttempts: this.#budget(jobType, options.maxAttempts) })
+  }
+
+  /** Strict atomic admission, never a sequence of network submissions. */
+  async enqueueBatch(items: readonly EnqueueRequest[]) {
+    check(this.backend.enqueueBatch, 'backend_unavailable')
+    check(Array.isArray(items) && items.length)
+    return this.backend.enqueueBatch(items.map(r => ({ ...r, maxAttempts: this.#budget(r.jobType, r.maxAttempts) })))
+  }
+
+  /** Yield one confirmed chunk at a time. A failure or early consumer return
+   * stops input consumption; no failed or ambiguous chunk is retried. */
+  async *enqueueChunks(source: AsyncIterable<EnqueueRequest> | Iterable<EnqueueRequest>,
+    options: ChunkOptions): AsyncGenerator<Job[]> {
+    const chunkSize = integer(options?.chunkSize, 1, 1024), signal = options.signal
+    check(this.backend.enqueueBatch, 'backend_unavailable')
+    signal?.throwIfAborted()
+    let items: EnqueueRequest[] = []
+    for await (const item of requests(source, signal)) {
+      signal?.throwIfAborted()
+      // Snapshot before pulling another value: producers may reuse a buffer.
+      check(item && typeof item === 'object')
+      items.push(normalizeEnqueue({ ...item, maxAttempts: this.#budget(item.jobType, item.maxAttempts) }))
+      if (items.length === chunkSize) {
+        yield await this.backend.enqueueBatch(items)
+        items = []
+        signal?.throwIfAborted()
+      }
+    }
+    signal?.throwIfAborted()
+    if (items.length) yield await this.backend.enqueueBatch(items)
+  }
+
+  /** Submit a nonempty homogeneous Run. */
+  async submitRun(request: SubmitRunRequest) {
+    return this.backend.submitRun({ ...request, maxAttempts: this.#budget(request.taskType, request.maxAttempts) })
+  }
+
+  /** Create a new Run from failed members without changing the parent. */
+  async rerunFailed(id: string, reason?: string) { return this.backend.rerunFailed(id, reason) }
+
+  #jobNow(id: string) {
+    return this.backend.jobNow ? this.backend.jobNow(id) : this.backend.now()
+  }
+
+  async #execute(claim: ClaimedJob, registration: Registration, parent: AbortSignal) {
+    const { job, owner, attempt } = claim
+    const { retry, gate, ttlMs, handler } = registration
+    // The handler may freely change its copy. Capture identity, timing, key
+    // and budget before any host code runs, including the optional cache.
+    const { id, attempts, cacheKey, runAt } = job
+    const cache = ttlMs && cacheKey
+      ? (this.backend.jobCache ? this.backend.jobCache(id) : this.backend.cache)
+      : undefined
+    let release: (() => void) | undefined, releaseFill: (() => void) | undefined, hit = false
+    let result: JsonValue | undefined, failure: { error: unknown } | undefined
+    const leaseMs = this.#options.leaseMs
+    try {
+      await leased(parent, leaseMs, phase => this.backend.heartbeat(owner, leaseMs, phase), async context => {
+        if (cache && cacheKey && registration.coalesce) {
+          releaseFill = await this.#fills.enter(cache, cacheKey, context.signal)
+        }
+        if (gate) release = await gate.enter(context.signal)
+        context.signal.throwIfAborted()
+        if (cache && cacheKey) {
+          result = await cache.cacheGet(cacheKey)
+          if (result !== undefined) { hit = true; return }
+        }
+        context.signal.throwIfAborted()
+        try {
+          const run = () => handler(job, context)
+          const value = await (gate ? gate.invoke(context.signal, run) : run())
+          if (value !== undefined) {
+            try { result = json(value) } catch { throw new PermanentFailure('invalid result') }
+          }
+        } catch (error) {
+          failure = { error }
+        }
+      })
+      parent.throwIfAborted()
+      // Never catch an acknowledgement failure as a handler failure: the
+      // write may already have committed on its original authority.
+      let settled: Job
+      if (failure) {
+        const delay = retryDelay(retry, attempts, failure.error)
+        const retryAt = delay === undefined ? undefined : instant(await this.#jobNow(id) + delay)
+        parent.throwIfAborted()
+        settled = await this.backend.failOrRetry(owner, { code: 'handler_error', message: 'handler failed', retryAt })
+      } else {
+        settled = await this.backend.complete(owner, result)
+      }
+      this.#emit({
+        kind: 'job_settled', status: settled.status, cacheHit: hit,
+        waitMs: Math.max(0, attempt.startedAt - runAt), durationMs: Math.max(0, settled.updatedAt - attempt.startedAt),
+      })
+      if (!hit && cache && cacheKey && ttlMs && settled.status === 'completed' && settled.result !== undefined) {
+        try {
+          const expires = instant(await this.#jobNow(id) + ttlMs)
+          if (!parent.aborted) await cache.cacheSet(cacheKey, settled.result, expires)
+        } catch (error) { this.#error(error) }
+      }
+    } finally {
+      release?.()
+      releaseFill?.()
+    }
+  }
+
+  async #claim(queue: string | undefined, acceptedJobTypes: string[], admission: AbortSignal) {
+    const queues = queue === undefined ? this.#queues : [queue]
+    const start = queues.length > 1 ? this.#cursor : 0
+    // Reserve the starting position synchronously before another slot claims.
+    const turn = queues.length > 1 ? ++this.#turn : 0
+    if (turn) this.#cursor = (start + 1) % queues.length
+    for (let i = 0; i < queues.length; i++) {
+      admission.throwIfAborted()
+      const index = (start + i) % queues.length
+      const [claim] = await this.backend.claim({
+        queue: queues[index], workerId: this.instanceId, limit: 1, leaseMs: this.#options.leaseMs, acceptedJobTypes,
+      })
+      if (!claim) continue
+      // Skip empty prefixes, but never rewind a newer slot's rotation.
+      if (turn && turn === this.#turn) this.#cursor = (index + 1) % queues.length
+      return claim
+    }
+  }
+
+  async #pass(queue: string | undefined, limit: number, admission: AbortSignal, work: AbortSignal): Promise<number> {
+    const acceptedJobTypes = [...this.#handlers.keys()]
+    check(acceptedJobTypes.length, 'registry_not_configured')
+    for (let n = 0; n < limit; n++) {
+      const claim = await this.#claim(queue, acceptedJobTypes, admission)
+      if (!claim) return n
+      this.#registry?.claimed(claim.attempt.startedAt - claim.job.runAt)
+      const handler = this.#handlers.get(claim.job.jobType)
+      check(handler, 'registry_not_configured')
+      await this.#execute(claim, handler, work)
+    }
+    return limit
+  }
+
+  /** One execution slot. Count acknowledged attempts, including retries, not
+   * ambiguous commits. A missing registry can never claim another type. */
+  async runOnce(options: RunOnceOptions = {}): Promise<number> {
+    const signal = options.signal ?? new AbortController().signal
+    try {
+      const queue = options.queue === undefined ? undefined : text(options.queue)
+      return await this.#pass(queue, integer(options.limit ?? 1), signal, signal)
+    } catch (error) {
+      if (!signal.aborted) this.#error(error)
+      throw error
+    }
+  }
+
+  #manual(id: string, accepted: boolean) {
+    const group = this.#group
+    check(!group?.admission.signal.aborted, 'backend_unavailable')
+    const admission = this.#scheduler.manual(id)
+    const completion = admission.then(async ({ run, handler }) => {
+      // Let a Fetch host send the initial running snapshot independently.
+      if (accepted) await wait(0)
+      return this.#scheduler.execute(run, handler, group?.work.signal ?? new AbortController().signal)
+    })
+    if (group) group.track(completion, this.#error)
+    else void completion.catch(this.#error)
+    return accepted ? admission.then(({ run }) => structuredClone(run)) : completion
+  }
+
+  /** Await a manual execution's terminal state. Does not advance the automatic cursor. */
+  async triggerScheduleNow(id: string): Promise<ScheduleRun> { return this.#manual(id, false) }
+
+  /** Return the running row after admission. A host must keep the event loop alive. */
+  async acceptScheduleNow(id: string): Promise<ScheduleRun> { return this.#manual(id, true) }
+
+  /** Execute a single scheduler pass outside the background loop. */
+  async tick(signal = new AbortController().signal): Promise<number> {
+    check(!this.#group && !this.#ticking, 'invalid_state_transition')
+    this.#ticking = true
+    const tasks: Promise<ScheduleRun>[] = []
+    try {
+      const count = await this.#scheduler.tick(signal, signal, task => {
+        void task.catch(this.#error)
+        tasks.push(task)
+      })
+      await Promise.all(tasks)
+      return count
+    } finally {
+      await this.#scheduler.release()
+      this.#ticking = false
+    }
+  }
+
+  async #rescue() {
+    const jobs = await this.backend.rescueExpiredLeases()
+    let schedules = 0
+    try {
+      if (scheduleAvailable(this.backend)) schedules = (await this.backend.rescueScheduleLeases()).length
+    } finally {
+      if (jobs.length || schedules) this.#emit({ kind: 'rescued', jobs: jobs.length, schedules })
+    }
+  }
+
+  async #loop(group: Group, interval: number, step: () => Promise<boolean>) {
+    const signal = group.admission.signal
+    let busy = 0
+    while (!signal.aborted) {
+      let more = false
+      try { more = await step() } catch (error) { if (!signal.aborted) this.#error(error) }
+      // Yield to timers even with an always-ready in-memory queue.
+      if (more && ++busy < 32) continue
+      busy = 0
+      await wait(more ? 0 : interval, signal)
+    }
+  }
+
+  async #serve(group: Group, signal?: AbortSignal) {
+    const stop = () => group.admission.abort()
+    signal?.addEventListener('abort', stop, { once: true })
+    if (signal?.aborted) stop()
+    const { concurrency, schedulerOnly, pollIntervalMs, schedulerIntervalMs,
+      rescueIntervalMs, shutdownTimeoutMs } = this.#options
+    const admission = group.admission.signal, work = group.work.signal
+    if (!schedulerOnly && this.#handlers.size) {
+      for (let i = 0; i < concurrency; i++) group.track(this.#loop(group, pollIntervalMs, async () =>
+        await this.#pass(undefined, 1, admission, work) > 0))
+    }
+    group.track(this.#loop(group, schedulerIntervalMs, async () => {
+      await this.#scheduler.tick(admission, work, task => group.track(task, this.#error))
+      return false
+    }).finally(() => this.#scheduler.release()))
+    group.track(this.#loop(group, rescueIntervalMs, async () => { await this.#rescue(); return false }))
+    if (!admission.aborted) await new Promise<void>(resolve => {
+      admission.addEventListener('abort', () => resolve(), { once: true })
+    })
+    signal?.removeEventListener('abort', stop)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new JobLoomError('backend_unavailable')), shutdownTimeoutMs)
+      })
+      await Promise.race([group.drain(), timedOut])
+    } finally {
+      clearTimeout(timer)
+      group.work.abort()
+      // Do not let a previous scheduler release the next loop's guard if
+      // a slow store call returns after our grace deadline has elapsed.
+      if (group.tasks.size) {
+        void group.drain().then(() => { if (this.#group === group) this.#group = undefined })
+      } else this.#group = undefined
+    }
+  }
+
+  /** Supervise workers, scheduler and lease recovery until signal or stop().
+   * The host owns cancellation; no process-global signal handlers are installed. */
+  async start(signal?: AbortSignal): Promise<void> {
+    check(!this.#group && !this.#ticking, 'already_exists')
+    const group = this.#group = new Group()
+    group.done = this.#serve(group, signal)
+    return group.done
+  }
+
+  /** Stop admission, then wait for callbacks until the configured grace deadline. */
+  async stop(): Promise<void> {
+    const group = this.#group
+    if (group) {
+      group.admission.abort()
+      return group.done
+    }
+  }
+}

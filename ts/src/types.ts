@@ -1,0 +1,135 @@
+/** Public Ops projections only. Never send storage rows to a browser. */
+export type BackendMode = 'memory' | 'sqlite' | 'postgres' | 'redis' | 'redis_memory_fallback'
+export type LeadershipState = 'single' | 'leader' | 'standby' | 'unavailable'
+export type JobStatus = 'pending' | 'running' | 'retry_wait' | 'completed' | 'dead' | 'cancelled'
+export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'partial_failed' | 'cancelled'
+
+/** A stable machine code; the HTTP status alone does not establish write safety. */
+export const errorCodes = [
+  'not_found', 'already_exists', 'fencing_mismatch', 'schedule_already_running',
+  'invalid_state_transition', 'rate_limited', 'backend_unavailable',
+  'registry_not_configured', 'invalid_argument', 'outcome_unknown',
+  'unauthorized', 'forbidden', 'internal_error',
+] as const
+export type ErrorCode = typeof errorCodes[number]
+
+export interface HealthSnapshot {
+  service_name: string
+  instance_id: string
+  backend_mode: BackendMode
+  degraded: boolean
+  degraded_reason?: string | null
+  leadership: LeadershipState
+  spec_version: 'v1'
+  timestamp: string
+}
+
+export interface ScheduleView {
+  id: string
+  name: string
+  cron_expr?: string | null
+  interval_seconds?: number | null
+  timezone: string
+  mode: 'cas' | 'leader'
+  allow_concurrent: boolean
+  enabled: boolean
+  paused: boolean
+  running_run_id?: string | null
+  next_run_at?: string | null
+  last_run_at?: string | null
+  last_status?: 'completed' | 'failed' | 'skipped' | null
+  last_duration_ms?: number | null
+  consecutive_failures: number
+}
+
+export interface ScheduleRunView {
+  id: string
+  schedule_id: string
+  trigger_source: 'schedule' | 'manual' | 'event'
+  instance_id: string
+  status: 'running' | 'completed' | 'failed' | 'skipped'
+  scheduled_for?: string | null
+  started_at: string
+  finished_at?: string | null
+  duration_ms?: number | null
+}
+
+export interface RunView {
+  id: string
+  task_type: string
+  queue: string
+  status: RunStatus
+  control_status: 'active' | 'paused' | 'cancelled'
+  parent_run_id?: string | null
+  rerun_kind?: 'failed' | 'clone' | null
+  run_concurrency: number
+  total_items: number
+  completed_items: number
+  failed_items: number
+  cancelled_items: number
+  running_items: number
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface JobView {
+  id: string
+  run_id?: string | null
+  queue: string
+  job_type: string
+  priority: number
+  status: JobStatus
+  phase?: string | null
+  attempts: number
+  max_attempts: number
+  /** Exact signed-64-bit magnitude; never round through a JS number. */
+  fencing_token: string
+  last_error_code?: string | null
+  created_at: string
+  run_at: string
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface AttemptView {
+  id: string
+  job_id: string
+  attempt_no: string
+  fencing_token: string
+  status: 'running' | 'completed' | 'retry' | 'failed' | 'lost'
+  phase?: string | null
+  error_code?: string | null
+  started_at: string
+  finished_at?: string | null
+}
+
+export interface QueueStatsView {
+  queue: string
+  pending: number
+  running: number
+  retry_wait: number
+  completed: number
+  dead: number
+  cancelled: number
+}
+
+export type BatchRetryItem =
+  | { id: string; ok: true }
+  | { id: string; ok: false; error: { code: ErrorCode; message: string } }
+
+/** Reuse a cursor only with the same filters and service. */
+export interface PageQuery {
+  limit?: number
+  cursor?: string
+}
+export interface RunQuery extends PageQuery {
+  status?: RunStatus
+}
+export interface JobQuery extends PageQuery {
+  queue?: string
+  status?: JobStatus
+  run_id?: string
+  job_type?: string
+}
+export type Page<K extends string, T> = Record<K, T[]> & { next_cursor?: string }

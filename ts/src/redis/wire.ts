@@ -1,0 +1,183 @@
+import type {
+  Attempt, ClaimedJob, EnqueueOutcome, Job, JobOwner, JsonValue, LeaderGuard, QueueStats,
+  Run, ScheduleOwner, ScheduleRun, ScheduleState, StorePage,
+} from '../worker/domain.js'
+import type { CleanupReport } from '../worker/retention.js'
+import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, TOKEN_MAX } from '../worker/validation.js'
+import type { Input } from '../worker/validation.js'
+
+const ordinals = new Set(['fencing_token', 'attempt_no', 'generation'])
+const numbers = new Set([
+  'attempts', 'max_attempts', 'running_items', 'total_items', 'completed_items', 'failed_items',
+  'cancelled_items', 'run_concurrency', 'interval_seconds', 'revision', 'last_duration_ms',
+  'consecutive_failures', 'duration_ms',
+])
+const flags = new Set(['allow_concurrent', 'paused', 'enabled'])
+
+function object(value: unknown) {
+  check(value && typeof value === 'object' && !Array.isArray(value))
+  return value as Record<string, unknown>
+}
+
+function ordinal(value: unknown) {
+  check(typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= TOKEN_MAX)
+  return value
+}
+
+export function jsonText(value?: JsonValue) {
+  return value === undefined ? undefined : JSON.stringify(value)
+}
+
+function readJson(raw: unknown): JsonValue {
+  check(typeof raw === 'string')
+  return JSON.parse(raw)
+}
+
+export function cached(raw: unknown) { return raw === null ? undefined : readJson(raw) }
+
+/** Decode only flat contract columns. Redis never re-encodes the nested
+ * business JSON. Missing optional columns differ from a JSON null value. */
+function record<T>(value: unknown, required: string, optional = ''): T {
+  const row = object(value), out: Record<string, unknown> = {}
+  for (const key of required.split(' ')) check(row[key] !== undefined && row[key] !== null)
+  for (const key of (required + ' ' + optional).split(' ')) {
+    const raw = row[key]
+    if (!key || raw === undefined || raw === null) continue
+    const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase())
+    if (ordinals.has(key)) out[field] = ordinal(raw)
+    else if (key.endsWith('_json')) out[field] = readJson(raw)
+    else if (key.endsWith('_at') || key === 'locked_until' || key === 'scheduled_for') {
+      check(typeof raw === 'number')
+      out[field] = instant(raw)
+    } else if (numbers.has(key) || key === 'priority') {
+      check(typeof raw === 'number')
+      out[field] = key === 'priority' ? integer(raw, -2147483648) : integer(raw, 0, Number.MAX_SAFE_INTEGER)
+    } else if (flags.has(key)) {
+      check(typeof raw === 'boolean')
+      out[field] = raw
+    } else {
+      check(typeof raw === 'string')
+      out[field] = raw
+    }
+  }
+  return out as T
+}
+
+export function job(value: unknown) {
+  const j = record<Job>(value,
+    'id queue job_type priority status payload_json attempts max_attempts fencing_token run_at created_at updated_at',
+    'run_id item_key dedup_key submission_id trace_parent cache_key result_json phase active_attempt_id ' +
+    'locked_by locked_until last_error_code last_error_message started_at finished_at')
+  check(j.id && jobStatuses.includes(j.status) && j.maxAttempts > 0 && j.attempts <= j.maxAttempts)
+  if (j.status === 'running') check(j.activeAttemptId && j.lockedBy && j.lockedUntil !== undefined)
+  return j
+}
+
+export function attempt(value: unknown) {
+  const a = record<Attempt>(value, 'id job_id attempt_no fencing_token worker_id status started_at',
+    'phase error_code error_message result_json finished_at')
+  check(a.id && a.jobId && a.attemptNo !== '0' && a.fencingToken !== '0' &&
+    ['running', 'completed', 'failed', 'lost', 'retry'].includes(a.status))
+  return a
+}
+
+export function run(value: unknown) {
+  const r = record<Run>(value,
+    'id task_type queue status control_status run_concurrency running_items total_items completed_items failed_items ' +
+    'cancelled_items created_at updated_at', 'parent_run_id rerun_kind rerun_reason metadata_json started_at finished_at')
+  check(r.id && runStatuses.includes(r.status) && r.totalItems > 0 && r.runningItems <= r.runConcurrency)
+  return r
+}
+
+export function schedule(value: unknown) {
+  const s = record<ScheduleState>(value,
+    'id name mode timezone allow_concurrent enabled paused revision consecutive_failures updated_at',
+    'description cron_expr interval_seconds running_run_id next_run_at last_run_at last_duration_ms last_status last_summary last_error')
+  check(s.id && s.revision > 0 && (s.mode === 'cas' || s.mode === 'leader'))
+  return s
+}
+
+export function execution(value: unknown) {
+  const r = record<ScheduleRun>(value, 'id schedule_id instance_id status trigger_source started_at',
+    'summary error_message scheduled_for locked_until finished_at duration_ms')
+  check(r.id && r.scheduleId && ['running', 'completed', 'failed', 'skipped'].includes(r.status))
+  return r
+}
+
+export function guard(value: unknown) {
+  if (value === null) return undefined
+  const g = record<Omit<LeaderGuard, 'lost'>>(value, 'lock_name holder_id generation expires_at')
+  check(g.generation !== '0' && g.lockName && g.holderId)
+  return g
+}
+
+export function stats(value: unknown) {
+  const row = object(value)
+  check(typeof row.queue === 'string')
+  const counts: QueueStats = { queue: row.queue, pending: 0, running: 0, retry_wait: 0, completed: 0, dead: 0, cancelled: 0 }
+  for (const name of jobStatuses) {
+    const n = row[name]
+    check(typeof n === 'number')
+    counts[name] = integer(n, 0, Number.MAX_SAFE_INTEGER)
+  }
+  return counts
+}
+
+export function cleanup(value: unknown): CleanupReport {
+  const row = object(value)
+  const count = (n: unknown, max: number) => {
+    check(typeof n === 'number')
+    return integer(n, 0, max)
+  }
+  return { jobs: count(row.jobs, 1024 + 64), runs: count(row.runs, 64), scheduleRuns: count(row.schedule_runs, 64) }
+}
+
+export function outcome(value: unknown): EnqueueOutcome {
+  const row = object(value)
+  check(typeof row.deduplicated === 'boolean' && typeof row.priority_bumped === 'boolean')
+  return { job: job(row.job), deduplicated: row.deduplicated, priorityBumped: row.priority_bumped }
+}
+
+export function claimed(value: unknown): ClaimedJob {
+  const row = object(value), j = job(row.job), a = attempt(row.attempt)
+  check(j.status === 'running' && a.status === 'running' && j.activeAttemptId === a.id &&
+    j.id === a.jobId && j.fencingToken === a.fencingToken)
+  return { job: j, attempt: a, owner: { jobId: j.id, attemptId: a.id, fencingToken: j.fencingToken } }
+}
+
+export function list<T>(item: (row: unknown) => T) {
+  return (value: unknown) => {
+    check(Array.isArray(value))
+    return value.map(item)
+  }
+}
+
+export function boolean(value: unknown) {
+  check(typeof value === 'boolean')
+  return value
+}
+export function ack(value: unknown) { check(value === true) }
+export function id(value: unknown) { check(typeof value === 'string'); return text(value) }
+
+export function item(r: Input) {
+  return {
+    item_key: r.itemKey, dedup_key: r.dedupKey, trace_parent: r.traceParent, cache_key: r.cacheKey,
+    priority: r.priority, payload_json: jsonText(r.payload),
+  }
+}
+export function input(r: Input) {
+  return {
+    ...item(r), id: newId('job'), queue: r.queue, job_type: r.jobType, run_at: r.runAt,
+    submission_id: r.submissionId, max_attempts: r.maxAttempts,
+  }
+}
+export function owner(o: JobOwner) {
+  return { job_id: o.jobId, attempt_id: o.attemptId, fencing_token: ordinal(o.fencingToken) }
+}
+export function scheduleOwner(o: ScheduleOwner) {
+  return { schedule_id: o.scheduleId, run_id: o.runId, instance_id: o.instanceId }
+}
+export function cursor(p: StorePage) {
+  const { limit, before } = page(p)
+  return { limit, before_ms: before?.ms, before_id: before?.id }
+}
