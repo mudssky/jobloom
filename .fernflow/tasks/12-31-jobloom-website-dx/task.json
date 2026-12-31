@@ -1,0 +1,54 @@
+{
+  "id": "jobloom-website-dx",
+  "name": "jobloom-website-dx",
+  "title": "JobLoom 官网与开发者首次接入体验",
+  "description": "给第一次接触 JobLoom 的开发者提供中英双语官网，实测从源码到首个任务的过程，让四种语言的接入、存储选型和控制台预览可验证。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "website",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "website/**",
+        "README.md",
+        "README.zh-CN.md",
+        "go/examples/**",
+        "python/examples/**",
+        "ts/examples/**",
+        "rust/examples/basic.rs",
+        "rust/examples/reading_*.rs",
+        "rust/examples/publish.rs",
+        "rust/examples/index_article.rs",
+        "rust/Cargo.toml",
+        "go/README.md",
+        "python/README.md",
+        "ts/README.md",
+        "rust/README.md",
+        ".github/workflows/ci.yml",
+        ".gitignore"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
