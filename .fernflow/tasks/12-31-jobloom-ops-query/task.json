@@ -1,0 +1,59 @@
+{
+  "id": "jobloom-ops-query",
+  "name": "jobloom-ops-query",
+  "title": "Ops v1 非分页读取接口的查询参数策略",
+  "description": "明确 GET /api/v1/schedules?limit=5 的跨语言响应；先确认适用范围及兼容性，再对齐规范、四种 HTTP 适配器和 Go 联邦网关。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "ops",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/ops.md",
+        "spec/v1/openapi.yaml",
+        "spec/v1/conformance/scenarios.yaml",
+        "spec/v1/conformance/README.md",
+        "go/httpapi.go",
+        "go/httpapi_test.go",
+        "go/internal/cli/relay/**",
+        "go/internal/conformance/ops.go",
+        "rust/src/ops/mod.rs",
+        "rust/src/ops/request.rs",
+        "rust/tests/ops.rs",
+        "rust/tests/ops/**",
+        "python/src/jobloom/ops.py",
+        "python/tests/test_ops.py",
+        "python/tests/test_scenarios.py",
+        "ts/src/worker/fetch.ts",
+        "ts/test/fetch.test.mjs",
+        "ts/test/conformance.mjs",
+        "webui/src/api/ops.generated.d.ts",
+        "go/webui/assets/**",
+        "rust/webui/**"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
