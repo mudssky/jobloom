@@ -85,3 +85,27 @@ All SDKs and HTTP endpoints MUST emit stable machine-readable error codes:
 - `backend_unavailable`
 - `registry_not_configured`
 - `invalid_argument`
+
+## 5. Polyglot API Vocabulary (Mandatory Verb Parity)
+
+All SDKs MUST share the exact same domain verbs, mapped strictly to each language's idiomatic casing and parameter style (Rust builder, Go functional options, Python kwargs + optional decorator sugar, TS options object):
+
+| Operation | Rust (`snake_case`) | Go (`PascalCase`) | Python (`snake_case`) | TypeScript (`camelCase`) |
+| --- | --- | --- | --- | --- |
+| Register job handler | `register_job` | `RegisterJob` | `register_job` (+ `@app.task`) | `registerJob` |
+| Register schedule | `register_schedule` | `RegisterSchedule` | `register_schedule` (+ `@app.schedule`) | `registerSchedule` |
+| Enqueue / dedup bump | `enqueue` | `Enqueue` | `enqueue` | `enqueue` |
+| Submit batch run | `submit_run` | `SubmitRun` | `submit_run` | `submitRun` |
+| Manual schedule run | `trigger_schedule_now` | `TriggerScheduleNow` | `trigger_schedule_now` | `triggerScheduleNow` |
+| Rerun failed items | `rerun_failed` | `RerunFailed` | `rerun_failed` | `rerunFailed` |
+| Process one batch / loop | `run_once` / `start` | `RunOnce` / `Start` | `run_once` / `start` | `runOnce` / `start` |
+| Health snapshot | `health` | `Health` | `health` | `health` |
+
+## 6. Zero Web-Framework Lock-In
+
+Core SDK crates/packages MUST NOT depend on any opinionated Web framework:
+- **Go**: expose standard library `net/http` (`http.Handler`) — works with stdlib, Chi, Gin, Echo, Fiber.
+- **Rust**: implement framework-agnostic `OpsService` and standard `http` / `tower::Service` adapter; framework glue (e.g. `axum`) MUST remain a thin, optional feature flag.
+- **Python**: expose a standard **ASGI 3.0** callable — works with FastAPI, Starlette, Litestar, Uvicorn with zero framework dependency.
+- **TypeScript**: expose a Web-standard Fetch API handler `(req: Request) => Promise<Response>` — works with Hono, Bun, Deno, Next.js, Node 20+.
+

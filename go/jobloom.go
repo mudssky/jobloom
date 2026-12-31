@@ -76,13 +76,13 @@ func (l *Loom) Health() HealthSnapshot {
 	}
 }
 
-func (l *Loom) HandleJob(jobType string, fn JobHandler) {
+func (l *Loom) RegisterJob(jobType string, fn JobHandler) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.jobHandlers[jobType] = fn
 }
 
-func (l *Loom) HandleSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler) (ScheduleState, error) {
+func (l *Loom) RegisterSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler) (ScheduleState, error) {
 	l.mu.Lock()
 	l.scheduleHandlers[def.ID] = fn
 	l.mu.Unlock()

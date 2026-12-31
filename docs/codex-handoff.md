@@ -24,8 +24,9 @@ This document is the structured blueprint for implementing the concrete backends
    - Implement `FallbackPolicy`: default `FailClosed`; opt-in `FallbackMemory` wraps `MemoryBackend::as_redis_fallback(...)` with background reconnect probe.
 5. **Background Runtime (`Worker` + `Scheduler` + `Reconciler`)**:
    - `croner`-powered Cron expression calculation (with timezone support), CAS & Leader scheduling modes, worker concurrency + `RateLimitPolicy` (concurrency + pacing) + `CachePolicy` + heartbeat renewal + graceful shutdown (`CancellationToken`).
-6. **Axum Ops Router (`--features axum`, optional `--features webui`)**:
-   - Expose all endpoints from `spec/v1/openapi.yaml` and optional static WebUI assets.
+6. **Framework-Agnostic Ops Service & Optional Axum Glue (`--features http-service` / `--features axum`)**:
+   - Implement framework-agnostic `OpsService` and a standard `http` / `tower::Service` adapter serving all endpoints in `spec/v1/openapi.yaml`.
+   - Keep `--features axum` (and optional `--features webui`) as a thin forwarding wrapper (~50 LOC) with zero core coupling to Axum.
 
 ### Acceptance Gate
 - `cd rust && cargo test --all-targets --features sqlite,axum` passes all 16 conformance tests (plus PG/Redis tests gated by `JOBLOOM_TEST_PG_DSN` / `JOBLOOM_TEST_REDIS_URL`).

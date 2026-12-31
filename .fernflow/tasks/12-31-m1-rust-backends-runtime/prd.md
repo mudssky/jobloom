@@ -20,13 +20,14 @@
 5. **后台运行时（Worker + Scheduler + Reconciler）**：
    - 集成 `croner` 计算 Cron 下次触发时间（支持时区）；支持 `CAS` 与 `Leader` 两种调度模式。
    - 支持并发上限、`RateLimitPolicy`（并发 + pacing 错峰）、`CachePolicy`、心跳续租、租约回收协程与优雅停机。
-6. **Axum Ops 路由（`--features axum`）**：
-   - 暴露 `spec/v1/openapi.yaml` 全部只读与控制端点（`/api/v1/health`、`schedules`、`runs`、`jobs`、`queues/stats`）。
+6. **框架无关 Ops 服务层与可选薄 Axum 胶水（`OpsService` + `http`/`tower` + `--features axum`）**：
+   - 先实现完全不依赖具体 Web 框架的 `OpsService` 与标准 `http`/`tower::Service` 适配器，完整覆盖 `spec/v1/openapi.yaml`。
+   - `--features axum` 仅作为约 50 行转发胶水层，默认不开启时不拉入 Axum 依赖。
 
 ## Acceptance Criteria
 
 - [ ] `Memory` 与 `SQLite` 后端完整通过 `C01`–`C15` 一致性测试。
 - [ ] `PostgreSQL` 与 `Redis` 后端实现完备，提供环境变量门控集成测试（`JOBLOOM_TEST_PG_DSN` / `JOBLOOM_TEST_REDIS_URL`），且 `C16`（`FailClosed` vs `FallbackMemory` 健康降级上报）有确定性单测覆盖。
 - [ ] `RateLimitPolicy`（并发 + pacing）、`CachePolicy` 与 `croner` 调度、优雅停机均有单测通过。
-- [ ] Axum Ops 路由返回结构与错误码严格对齐 `spec/v1/openapi.yaml`。
+- [ ] 框架无关 `OpsService` 与可选 Axum 胶水路由严格对齐 `spec/v1/openapi.yaml` 及 `spec/v1/README.md` §5 动词规范。
 - [ ] `cd rust && RUSTFLAGS="-D warnings" cargo test --all-targets --features sqlite,axum` 全绿无警告。

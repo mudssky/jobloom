@@ -91,7 +91,7 @@ func TestConformance_BatchRunRerunFailedAndHTTPAPI(t *testing.T) {
 		t.Fatalf("submit run failed: %v", err)
 	}
 
-	loom.HandleJob("sync.items", func(_ context.Context, j *jobloom.Job) error {
+	loom.RegisterJob("sync.items", func(_ context.Context, j *jobloom.Job) error {
 		var p struct{ OK bool }
 		_ = json.Unmarshal(j.Payload, &p)
 		if !p.OK {
@@ -110,7 +110,7 @@ func TestConformance_BatchRunRerunFailedAndHTTPAPI(t *testing.T) {
 		t.Fatalf("unexpected run state: %+v", after)
 	}
 
-	_, err = loom.HandleSchedule(ctx, jobloom.Every("daily.check", time.Hour), func(_ context.Context) (string, error) {
+	_, err = loom.RegisterSchedule(ctx, jobloom.Every("daily.check", time.Hour), func(_ context.Context) (string, error) {
 		return "checked 42 records", nil
 	})
 	if err != nil {

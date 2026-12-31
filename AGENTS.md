@@ -28,6 +28,7 @@ When adding or changing any public behavior, **update `spec/v1/` first**, then a
 3. **Explicit Fallback Policy for Redis**: Default is `FailClosed`. Only when the caller explicitly opts into `FallbackMemory` may Redis connectivity failures degrade to local in-memory execution, and `/api/v1/health` MUST report `backend_mode: "redis_memory_fallback"` and `degraded: true`.
 4. **Host Database Isolation**: SQL backends MUST honor `DatabaseNamingConfig` (`schema` for Postgres, `table_prefix` for SQLite & Postgres) without hardcoding table names.
 5. **Read-Only Ops API Decoupling**: Listing runs, jobs, schedules, health, and history MUST work without registering business handlers.
+6. **Cross-Language Verb Parity & Zero Web-Framework Lock-In**: Follow the canonical method vocabulary in `spec/v1/README.md` §5. Core libraries MUST remain Web-framework agnostic (Go `net/http`, Rust `OpsService` + `http`/`tower` with optional thin `axum` glue, Python ASGI 3.0, TS Fetch API).
 
 ## Verification Commands
 

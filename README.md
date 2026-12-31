@@ -67,12 +67,11 @@ loom.enqueue("scrape.song", ScrapeReq { song_id: 42 })
 ```go
 loom := jobloom.New(jobloom.WithMemory()) // or WithSQLite / WithPostgres / WithRedis
 
-loom.HandleJob("download.video", func(ctx context.Context, j *jobloom.Job) error {
-    jobloom.ReportPhase(ctx, "downloading")
+loom.RegisterJob("download.video", func(ctx context.Context, j *jobloom.Job) error {
     return download(ctx, j.Payload)
 })
 
-loom.HandleSchedule(jobloom.Every("live.check", 5*time.Minute), func(ctx context.Context) error {
+_, _ = loom.RegisterSchedule(ctx, jobloom.Every("live.check", 5*time.Minute), func(ctx context.Context) (string, error) {
     return checkLiveRooms(ctx)
 })
 
@@ -81,9 +80,19 @@ _, _ = loom.Enqueue(ctx, "download.video", payload,
     jobloom.WithPriority(jobloom.PriorityHigh),
 )
 
-// Mount standard Ops API (+ WebUI) on any net/http mux
+// Mount standard Ops API (+ WebUI) on any net/http mux (zero framework lock-in)
 mux.Handle("/_jobloom/", http.StripPrefix("/_jobloom", loom.HTTPHandler()))
 ```
+
+## Design Lineage & Scope Boundaries
+
+JobLoom synthesizes battle-tested patterns while staying intentionally small:
+- **SQL-first durability & transactional enqueue** inspired by **River (Go)** and **Oban (Elixir)**.
+- **Standalone Redis atomic ZSET/Lua queues** inspired by **BullMQ** and **Asynq**, extended with explicit `FallbackMemory` resilience.
+- **First-class schedule control plane** (Run Now, pause/resume, run history, CAS/Leader safety) inspired by **Hangfire** and **Jellyfin Scheduled Tasks**.
+- **Batch `Run → Job → Attempt` (`pause`, `cancel`, `rerun-failed`, `clone`) + Lease/Fencing Token** for crawlers, scrapers, and data pipelines.
+- **Zero Web-Framework Lock-In**: Go `net/http`, Rust framework-agnostic `OpsService` + `http`/`tower` (thin optional `axum` glue), Python ASGI 3.0, TS Web Fetch API.
+- **Non-goals (v1)**: No DAG workflow engine, no arbitrary script sandbox, no mandatory central broker daemon.
 
 ## Repository Layout
 
