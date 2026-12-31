@@ -15,6 +15,7 @@ paths:
     get:
       operationId: health
       summary: Service, leadership and degradation snapshot
+      description: No query parameters. A nonempty query string is invalid.
       x-permission: ops:read
       responses:
         "200":
@@ -22,6 +23,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/HealthResponse" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -32,6 +34,7 @@ paths:
     get:
       operationId: listSchedules
       summary: List schedules by ID, ascending
+      description: Complete inventory, not paged. A nonempty query string is invalid.
       x-permission: ops:read
       responses:
         "200":
@@ -39,6 +42,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ScheduleList" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -397,6 +401,7 @@ paths:
     get:
       operationId: queueStats
       summary: List retained counts by queue, ascending
+      description: Complete inventory, not paged. A nonempty query string is invalid.
       x-permission: ops:read
       responses:
         "200":
@@ -404,6 +409,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/QueueStatsResponse" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }

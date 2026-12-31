@@ -156,6 +156,37 @@ test('Fetch: selection is bounded, unique and validated in full before mutation'
   assert.deepEqual((await ok.json()).results.map(item => item.ok), [false, true])
 })
 
+test('Fetch: unpaged reads reject nonempty queries after authorization and before the reader', async () => {
+  const app = new JobLoom()
+  const serve = createFetchHandler(app, options)
+  const get = (handler, path) => handler(new Request(api + path))
+  assert.deepEqual(await (await get(serve, 'schedules')).json(), { schedules: [] })
+  for (const id of 'cfadbe') await app.backend.upsertSchedule({ id, intervalSeconds: 60 })
+  const inventory = await (await get(serve, 'schedules?')).json()
+  assert.deepEqual(inventory.schedules.map(s => s.id), [...'abcdef'])
+  assert.ok(!('next_cursor' in inventory))
+  assert.equal((await get(serve, 'schedules/a/runs?limit=5')).status, 200)
+
+  let reads = 0
+  const unexpected = () => { reads++; throw new Error('unexpected read') }
+  const guarded = createReadOnlyHandler({ queueStats: unexpected, listSchedules: unexpected }, unexpected, { mount })
+  const unauthorized = createFetchHandler(app, { mount, authorize: () => 'unauthorized' })
+  const forbidden = createFetchHandler(app, { mount, authorize: () => false })
+  for (const route of ['health', 'queues/stats', 'schedules']) {
+    assert.equal((await get(serve, route + '?')).status, 200)
+    assert.equal((await get(unauthorized, route + '?limit=5')).status, 401)
+    assert.equal((await get(forbidden, route + '?limit=5')).status, 403)
+    for (const query of ['limit=5', 'limit=', 'cursor=x', 'limit=1&limit=2', 'other=PRIVATE', '&']) {
+      const response = await get(guarded, route + '?' + query)
+      assert.equal(response.status, 400)
+      const problem = await response.json()
+      assert.equal(problem.code, 'invalid_argument')
+      assert.doesNotMatch(problem.message, /PRIVATE/)
+    }
+  }
+  assert.equal(reads, 0)
+})
+
 test('Fetch: preserve the mount, decode each ID once and reject malformed filters and cursors', async () => {
   const b = new MemoryBackend({ clock: () => 1767225600000 }), app = new JobLoom({ backend: b })
   await b.upsertSchedule({ id: '%2F', intervalSeconds: 60 })

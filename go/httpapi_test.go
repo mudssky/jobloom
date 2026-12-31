@@ -93,6 +93,54 @@ func TestOpsCapabilitiesAndSafeErrors(t *testing.T) {
 	}
 }
 
+func TestOpsUnpagedReads(t *testing.T) {
+	l := New()
+	h := l.HTTPHandler()
+	if body := opsRequest(t, h, "GET", "schedules", "", 200); strings.TrimSpace(string(body)) != `{"schedules":[]}` {
+		t.Fatal("expected an empty schedule inventory")
+	}
+	for _, id := range []string{"c", "f", "a", "d", "b", "e"} {
+		if _, err := l.Backend().UpsertSchedule(t.Context(), Every(id, time.Minute), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var inventory struct{ Schedules []scheduleView }
+	body := opsRequest(t, h, "GET", "schedules?", "", 200)
+	if err := json.Unmarshal(body, &inventory); err != nil || len(inventory.Schedules) != 6 || strings.Contains(string(body), "next_cursor") {
+		t.Fatal("expected a complete schedule inventory without a cursor")
+	}
+	for i, row := range inventory.Schedules {
+		if row.ID != string("abcdef"[i]) {
+			t.Fatal("schedule order changed")
+		}
+	}
+	opsRequest(t, h, "GET", "schedules/a/runs?limit=5", "", 200)
+
+	// Invalid queries must be rejected before any reader or health callback.
+	guarded := NewMemoryBackendWithClock(func() time.Time {
+		t.Fatal("unexpected store read")
+		return time.Time{}
+	})
+	noReads := ReadOnlyHTTPHandler(guarded, func() HealthSnapshot {
+		t.Fatal("unexpected health callback")
+		return HealthSnapshot{}
+	})
+	unauthorized := l.HTTPHandler(WithOpsAuthorizer(func(*http.Request, Permission) error { return ErrUnauthorized }))
+	forbidden := l.HTTPHandler(WithOpsAuthorizer(func(*http.Request, Permission) error { return ErrForbidden }))
+	for _, path := range []string{"health", "queues/stats", "schedules"} {
+		opsRequest(t, h, "GET", path+"?", "", 200)
+		opsRequest(t, unauthorized, "GET", path+"?limit=5", "", 401)
+		opsRequest(t, forbidden, "GET", path+"?limit=5", "", 403)
+		for _, query := range []string{"limit=5", "limit=", "cursor=x", "limit=1&limit=2", "other=PRIVATE", "&"} {
+			body := opsRequest(t, noReads, "GET", path+"?"+query, "", 400)
+			var problem CodedError
+			if err := json.Unmarshal(body, &problem); err != nil || problem.Code != ErrInvalidArgument.Code {
+				t.Fatal("wrong query rejection")
+			}
+		}
+	}
+}
+
 func TestOpsPaginationAndPrecision(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

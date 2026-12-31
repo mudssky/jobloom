@@ -2,7 +2,6 @@ package conformance
 
 import (
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -23,13 +22,16 @@ func RunHTTPConformance(t *testing.T, factory Factory) {
 		s.check(err)
 		h := jl.New(jl.WithBackend(s.Store)).HTTPHandler()
 		for _, test := range []struct {
-			method, path, key string
-			status            int
+			method, path, key, code string
+			status                  int
 		}{
-			{"GET", "health", "", 200},
-			{"GET", "jobs?limit=1", "jobs", 200},
-			{"GET", "jobs/" + j.ID + "/attempts", "attempts", 200},
-			{"POST", "jobs/" + j.ID + "/cancel", "", 403},
+			{"GET", "health", "", "", 200},
+			{"GET", "jobs?limit=1", "jobs", "", 200},
+			{"GET", "jobs/" + j.ID + "/attempts", "attempts", "", 200},
+			{"POST", "jobs/" + j.ID + "/cancel", "", "forbidden", 403},
+			{"GET", "schedules?limit=5", "", "invalid_argument", 400},
+			{"GET", "queues/stats?cursor=x", "", "invalid_argument", 400},
+			{"GET", "health?extra=", "", "invalid_argument", 400},
 		} {
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest(test.method, "/api/v1/"+test.path, nil))
@@ -47,8 +49,10 @@ func RunHTTPConformance(t *testing.T, factory Factory) {
 				s.check(json.Unmarshal(body[test.key], &rows))
 				s.want(len(rows) == 1 && rows[0].Token == "1", "wrong row count or wire token")
 			}
-			if test.status == http.StatusForbidden {
-				s.want(string(body["code"]) == `"forbidden"`, "wrong denial")
+			if test.code != "" {
+				var code string
+				s.check(json.Unmarshal(body["code"], &code))
+				s.want(code == test.code, "wrong error code for "+test.path)
 			}
 		}
 		s.want(s.job(j.ID).Status == jl.JobStatusCompleted, "read-only mount modified job")

@@ -748,22 +748,28 @@ async def test_C29_ops_read_only_redaction(case: Case):
     await case.at(1)
     await case.store.complete(*first.owner, {"text": "RESULT_SENTINEL"})
     handler = JobLoom(case.store).asgi()
-    for offset, path, key in [
-        (2, "health", None),
-        (3, "jobs?limit=1", "jobs"),
-        (4, f"jobs/{j.id}/attempts", "attempts"),
-        (5, f"jobs/{j.id}/cancel", None),
-    ]:
+    for offset, (method, path, expected, key) in enumerate(
+        [
+            ("GET", "health", 200, None),
+            ("GET", "jobs?limit=1", 200, "jobs"),
+            ("GET", f"jobs/{j.id}/attempts", 200, "attempts"),
+            ("POST", f"jobs/{j.id}/cancel", 403, None),
+            ("GET", "schedules?limit=5", 400, None),
+            ("GET", "queues/stats?cursor=x", 400, None),
+            ("GET", "health?extra=", 400, None),
+        ],
+        start=2,
+    ):
         await case.at(offset)
-        status, data, _ = await http(
-            handler, "/api/v1/" + path, method="POST" if offset == 5 else "GET"
-        )
-        assert status == (403 if offset == 5 else 200)
+        status, data, _ = await http(handler, "/api/v1/" + path, method=method)
+        assert status == expected
         if key:
             (row,) = data[key]
             assert row["fencing_token"] == "1"
         if status == 403:
             assert data["code"] == "forbidden"
+        if status == 400:
+            assert data["code"] == "invalid_argument"
         raw = json.dumps(data)
         for private in (
             "INPUT_SENTINEL",

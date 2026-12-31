@@ -201,6 +201,45 @@ async def test_independent_grants_before_resource_access():
     await check(app.asgi(authorize=broken), "GET", "health", 403)
 
 
+async def test_unpaged_reads_reject_queries_after_authorization():
+    app = JobLoom()
+    handler = app.asgi()
+    path = "/api/v1/schedules"
+    assert (await http(handler, path))[:2] == (200, {"schedules": []})
+    for name in "cfadbe":
+        await app.backend.upsert_schedule(ScheduleDef.every(name, 60), None)
+    status, data, _ = await http(handler, path + "?")
+    assert status == 200 and "next_cursor" not in data
+    assert [row["id"] for row in data["schedules"]] == list("abcdef")
+    assert (await http(handler, path + "/a/runs?limit=5"))[0] == 200
+
+    def unexpected():
+        pytest.fail("invalid query reached the reader")
+
+    class Reader:
+        queue_stats = list_schedules = staticmethod(unexpected)
+
+    guarded = ASGIApp(Reader(), health=unexpected)
+    unauthorized = app.asgi(authorize=bearer_auth(secrets.token_urlsafe()))
+    forbidden = app.asgi(authorize=lambda *_: False)
+    for route in ("health", "queues/stats", "schedules"):
+        url = f"/api/v1/{route}?"
+        assert (await http(handler, url))[0] == 200
+        assert (await http(unauthorized, url + "limit=5"))[0] == 401
+        assert (await http(forbidden, url + "limit=5"))[0] == 403
+        for query in (
+            "limit=5",
+            "limit=",
+            "cursor=x",
+            "limit=1&limit=2",
+            "other=PRIVATE",
+            "&",
+        ):
+            status, data, _ = await http(guarded, url + query)
+            assert status == 400 and data["code"] == "invalid_argument"
+            assert "PRIVATE" not in str(data)
+
+
 async def test_query_pages_mount_boundaries_and_safe_wire_values():
     db = MemoryBackend(clock=lambda: T0)
     app = JobLoom(db)
@@ -250,7 +289,6 @@ async def test_query_pages_mount_boundaries_and_safe_wire_values():
         "jobs?cursor=%%%",
         "runs?queue=x",
         "runs?status=dead",
-        "schedules?limit=5",
         "jobs?queue=&limit=2",
         "health?access_token=PRIVATE",
     ]:

@@ -11,7 +11,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Service, leadership and degradation snapshot */
+        /**
+         * Service, leadership and degradation snapshot
+         * @description No query parameters. A nonempty query string is invalid.
+         */
         get: operations["health"];
         put?: never;
         post?: never;
@@ -28,7 +31,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List schedules by ID, ascending */
+        /**
+         * List schedules by ID, ascending
+         * @description Complete inventory, not paged. A nonempty query string is invalid.
+         */
         get: operations["listSchedules"];
         put?: never;
         post?: never;
@@ -300,7 +306,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List retained counts by queue, ascending */
+        /**
+         * List retained counts by queue, ascending
+         * @description Complete inventory, not paged. A nonempty query string is invalid.
+         */
         get: operations["queueStats"];
         put?: never;
         post?: never;
@@ -617,6 +626,7 @@ export interface operations {
                     "application/json": components["schemas"]["HealthResponse"];
                 };
             };
+            400: components["responses"]["InvalidArgument"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
@@ -642,6 +652,7 @@ export interface operations {
                     "application/json": components["schemas"]["ScheduleList"];
                 };
             };
+            400: components["responses"]["InvalidArgument"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];
@@ -1148,6 +1159,7 @@ export interface operations {
                     "application/json": components["schemas"]["QueueStatsResponse"];
                 };
             };
+            400: components["responses"]["InvalidArgument"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             429: components["responses"]["RateLimited"];

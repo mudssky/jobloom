@@ -158,6 +158,52 @@ async fn fallback_health_and_unregistered_dispatch_are_sanitized() {
 }
 
 #[tokio::test]
+async fn unpaged_reads_require_an_empty_query_after_authorization() {
+    let loom = JobLoom::memory();
+    let service = OpsService::new(loom.clone());
+    for id in ["c", "f", "a", "d", "b", "e"] {
+        loom.backend()
+            .upsert_schedule(ScheduleDef::every(id, 60), None)
+            .await
+            .unwrap();
+    }
+    let inventory = get(&service, "schedules?", 200).await;
+    let ids: Vec<_> = inventory["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["a", "b", "c", "d", "e", "f"]);
+    assert!(inventory.get("next_cursor").is_none());
+    get(&service, "schedules/a/runs?limit=5", 200).await;
+
+    let unauthorized = service
+        .clone()
+        .with_authorizer(|_, _| Err(JobLoomError::Unauthorized));
+    let forbidden = service
+        .clone()
+        .with_authorizer(|_, _| Err(JobLoomError::Forbidden));
+    let guarded = OpsService::read_only(loom.backend().clone(), || panic!("health was read"));
+    for path in ["health", "queues/stats", "schedules"] {
+        get(&service, &format!("{path}?"), 200).await;
+        get(&unauthorized, &format!("{path}?limit=5"), 401).await;
+        get(&forbidden, &format!("{path}?limit=5"), 403).await;
+        for query in [
+            "limit=5",
+            "limit=",
+            "cursor=x",
+            "limit=1&limit=2",
+            "other=PRIVATE",
+            "&",
+        ] {
+            let problem = get(&guarded, &format!("{path}?{query}"), 400).await;
+            assert_eq!(problem["code"], "invalid_argument");
+        }
+    }
+}
+
+#[tokio::test]
 async fn exact_filters_and_tied_keyset_pages() {
     let start = DateTime::<Utc>::from_timestamp_millis(1_767_225_600_000).unwrap();
     let loom = JobLoom::with_backend("test", Arc::new(MemoryBackend::with_clock(move || start)));

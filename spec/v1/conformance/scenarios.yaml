@@ -638,6 +638,9 @@ scenarios:
       - {at_ms: 3, actor: reader, op: http, method: GET, path: "/api/v1/jobs?limit=1", expect: {status: 200, count: 1}}
       - {at_ms: 4, actor: reader, op: http, method: GET, path: "/api/v1/jobs/{j}/attempts", expect: {status: 200, count: 1}}
       - {at_ms: 5, actor: reader, op: http, method: POST, path: "/api/v1/jobs/{j}/cancel", expect: {status: 403, error: forbidden}}
+      - {at_ms: 6, actor: reader, op: http, method: GET, path: "/api/v1/schedules?limit=5", expect: {status: 400, error: invalid_argument}}
+      - {at_ms: 7, actor: reader, op: http, method: GET, path: "/api/v1/queues/stats?cursor=x", expect: {status: 400, error: invalid_argument}}
+      - {at_ms: 8, actor: reader, op: http, method: GET, path: "/api/v1/health?extra=", expect: {status: 400, error: invalid_argument}}
     expected:
       responses_without: [INPUT_SENTINEL, RESULT_SENTINEL, DEDUP_SENTINEL, payload_json, result_json, active_attempt_id]
       jobs: {j: {status: completed}}

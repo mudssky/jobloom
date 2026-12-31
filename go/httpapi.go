@@ -166,7 +166,17 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 			writeJSON(w, status, v)
 		})
 	}
-	mount("GET /api/v1/health", OpsRead, 200, func(*http.Request) (any, error) {
+	// Check the raw query after authorization: parsing can discard empty
+	// segments, and these snapshots never accept even a pagination hint.
+	snapshot := func(pattern string, read action) {
+		mount(pattern, OpsRead, http.StatusOK, func(r *http.Request) (any, error) {
+			if r.URL.RawQuery != "" {
+				return nil, ErrInvalidArgument
+			}
+			return read(r)
+		})
+	}
+	snapshot("GET /api/v1/health", func(*http.Request) (any, error) {
 		s := o.health()
 		// Even a directly provided snapshot may include a private reason.
 		if s.BackendMode == BackendModeRedisMemoryFallback {
@@ -179,14 +189,14 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 		s.Timestamp = instant(s.Timestamp)
 		return s, nil
 	})
-	mount("GET /api/v1/queues/stats", OpsRead, 200, func(r *http.Request) (any, error) {
+	snapshot("GET /api/v1/queues/stats", func(r *http.Request) (any, error) {
 		stats, err := o.reader.QueueStats(r.Context())
 		if stats == nil {
 			stats = []QueueStats{}
 		}
 		return map[string]any{"queues": stats}, err
 	})
-	mount("GET /api/v1/schedules", OpsRead, 200, func(r *http.Request) (any, error) {
+	snapshot("GET /api/v1/schedules", func(r *http.Request) (any, error) {
 		items, err := o.reader.ListSchedules(r.Context())
 		return map[string]any{"schedules": project(items, scheduleDTO)}, err
 	})

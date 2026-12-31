@@ -51,6 +51,33 @@ func request(t *testing.T, h http.Handler, method, path, token, body string, wan
 	return data
 }
 
+func TestUnpagedQueriesNeverReachReaders(t *testing.T) {
+	var calls atomic.Int32
+	reader := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	upstream := httptest.NewServer(reader)
+	defer upstream.Close()
+	config := env{"JOBLOOM_UI_TOKEN": "PRIVATE_UI"}
+	local, err := NewDirect(reader, config.get)
+	must(t, err)
+	remote, err := NewFederation("alpha="+upstream.URL, false, config.get)
+	must(t, err)
+	for prefix, handler := range map[string]http.Handler{"": local, "/services/alpha": remote} {
+		for _, route := range []string{"health", "queues/stats", "schedules"} {
+			path := prefix + "/api/v1/" + route + "?"
+			request(t, handler, "GET", path+"limit=5", "", "", 401)
+			for _, query := range []string{"limit=5", "limit=", "cursor=x", "limit=1&limit=2", "other=PRIVATE", "&"} {
+				body := request(t, handler, "GET", path+query, "PRIVATE_UI", "", 400)
+				if !strings.Contains(body, `"code":"invalid_argument"`) {
+					t.Fatal("wrong query rejection")
+				}
+			}
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("forwarded an invalid inventory query")
+	}
+}
+
 func TestFederationIsolation(t *testing.T) {
 	var calls atomic.Int32
 	up := func(label, token string) string {

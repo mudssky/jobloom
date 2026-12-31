@@ -114,6 +114,13 @@ pub async fn check(loom: JobLoom) {
         post(&service, &format!("jobs/{}/cancel", job.id), 403).await["code"],
         "forbidden"
     );
+    for path in [
+        "schedules?limit=5",
+        "queues/stats?cursor=x",
+        "health?extra=",
+    ] {
+        assert_eq!(get(&service, path, 400).await["code"], "invalid_argument");
+    }
     assert_eq!(
         loom.backend().get_job(&job.id).await.unwrap().status,
         JobStatus::Completed

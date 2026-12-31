@@ -68,8 +68,15 @@ elapsed time; show unknown until there is usable progress.
 
 ## Lists and cursors
 
-Schedules and queue stats are small inventories, ordered by ID and queue
-name respectively (ascending byte order). The following lists are paged:
+Schedules and queue stats are complete inventories, ordered by ID and queue
+name respectively (ascending byte order). Neither returns a cursor.
+GET `/schedules`, `/queues/stats` and `/health` accept **no query parameters**.
+After authorization, reject any nonempty query string (including `limit=5`,
+empty values or just separators) with 400 `invalid_argument` before reading
+or forwarding. A trailing `?` alone is equivalent to no query. Clients
+that used to rely on ignored parameters must remove them.
+
+The following lists are paged:
 
 | List | Exact, conjunctive filters | Order (both keys descending) |
 | --- | --- | --- |

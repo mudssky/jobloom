@@ -222,6 +222,11 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 			return failure(jl.ErrForbidden)
 		}
 	}
+	// ParseQuery drops bare separators. Reject them before a non-paged GET
+	// can be forwarded as a request with no query.
+	if op.permission == jl.OpsRead && !op.paged && r.URL.RawQuery != "" {
+		return failure(jl.ErrInvalidArgument)
+	}
 	query, parseErr := url.ParseQuery(r.URL.RawQuery)
 	if parseErr != nil {
 		return failure(jl.ErrInvalidArgument)

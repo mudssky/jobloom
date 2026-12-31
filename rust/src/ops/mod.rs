@@ -173,6 +173,11 @@ impl OpsService {
         let uri = &parts.uri;
         let route = Route::parse(&parts.method, uri)?;
         self.check(&parts, route.permission())?;
+        if matches!(route, Route::Health | Route::Stats | Route::Schedules)
+            && uri.query().is_some_and(|query| !query.is_empty())
+        {
+            return Err(invalid("unexpected query"));
+        }
         let value = match route {
             Route::Health => view::health((self.health)()),
             Route::Stats => {
