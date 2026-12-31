@@ -1,0 +1,190 @@
+import { expect, type Locator, type Page, test } from '@playwright/test'
+
+// Only scripts/check-webui.py starts these servers. No requests to the SDK,
+// gateway, bootstrap, WebUI assets, or data sources are mocked in this suite.
+function mount(key: string) {
+  const url = process.env[`JOBLOOM_BROWSER_${key}`]
+  if (!url || !/^http:\/\/127\.0\.0\.1:\d+\/(?:_jobloom\/)?$/.test(url))
+    throw Error('Use scripts/check-webui.py')
+  return url
+}
+
+function monitor(page: Page, url: string) {
+  const events: { method: string; path: string; status: number }[] = []
+  const problems: string[] = []
+  page.on('pageerror', () => problems.push('pageerror'))
+  page.on('console', (msg) => {
+    if (/violates.*Content Security Policy/i.test(msg.text())) problems.push('content security policy')
+  })
+  page.on('request', (req) => {
+    if (new URL(req.url()).origin !== new URL(url).origin) problems.push('external request')
+    const token = process.env.JOBLOOM_BROWSER_CALLER
+    if (token && req.url().includes(token)) problems.push('token in URL')
+  })
+  page.on('response', (response) =>
+    events.push({
+      method: response.request().method(),
+      path: new URL(response.url()).pathname,
+      status: response.status(),
+    }),
+  )
+  return { events, problems }
+}
+
+for (const host of ['GO', 'AXUM']) {
+  test(`${host}: embedded real Ops in a same-origin frame; language and theme remain local`, async ({
+    page,
+  }) => {
+    const url = mount(host)
+    const { events, problems } = monitor(page, url)
+    const shell = new URL('/host', url).toString()
+    await page.route(shell, (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        body: `<!doctype html>
+      <html lang="en"><body><aside>Host menu</aside>
+      <iframe title="Ops" style="width:100%;height:780px;border:0;color-scheme:dark"
+        src="${url}?layout=embed&amp;lang=zh-CN&amp;theme=auto"></iframe></body></html>`,
+      }),
+    )
+    await page.goto(shell)
+    const child = page.frameLocator('iframe')
+    await expect(child.getByRole('heading', { name: '运行概览' })).toBeVisible()
+    await expect(child.locator('html')).toHaveAttribute('lang', 'zh-CN')
+    await expect(child.locator('html')).toHaveAttribute('data-tone', 'dark')
+    await page.locator('iframe').evaluate((node) => {
+      node.style.colorScheme = 'light'
+    })
+    await expect(child.locator('html')).toHaveAttribute('data-tone', 'light')
+    await child.getByRole('navigation').getByText('定时调度').click()
+    await expect(child.getByText('library.scan', { exact: true })).toBeVisible()
+    await child.getByRole('button', { name: '外观与设置' }).click()
+    await child.getByRole('combobox', { name: '语言', exact: true }).selectOption('en')
+    await child.getByRole('button', { name: 'Done', exact: true }).click()
+    await child.getByRole('button', { name: 'Run now', exact: true }).click()
+    await child.getByRole('button', { name: 'Confirm: Run now' }).click()
+    await expect(child.getByText('unauthorized', { exact: true })).toBeVisible()
+    expect(events.filter((e) => e.method === 'POST')).toEqual([
+      { method: 'POST', path: '/_jobloom/api/v1/schedules/library.scan/run', status: 401 },
+    ])
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+    expect(problems).toEqual([])
+  })
+}
+
+test('direct SQLite viewer reads without migrations or service credentials in the browser', async ({
+  page,
+}) => {
+  const url = mount('DIRECT')
+  const { events, problems } = monitor(page, url)
+  await page.goto(url)
+  await expect(page.getByText('SQLite', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Access: Read only' })).toBeVisible()
+  await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
+  await expect(page.getByText('No records in this scope')).toBeVisible()
+  expect(events.some((e) => e.path === '/api/v1/jobs' && e.status === 200)).toBe(true)
+  expect(events.filter((e) => e.method !== 'GET')).toHaveLength(0)
+  expect(problems).toEqual([])
+})
+
+function action(root: Page | Locator, name: string) {
+  return root.getByRole('button', { name, exact: true })
+}
+
+test('Cobra federation: authenticate once, then route all eleven mutations to their original authority', async ({
+  page,
+}) => {
+  const url = mount('FEDERATED')
+  const { events, problems } = monitor(page, url)
+  await page.goto(url)
+  const token = process.env.JOBLOOM_BROWSER_CALLER
+  if (!token) throw Error('No temporary caller credential')
+  await page.getByLabel(/Bearer/i).fill(token)
+  await action(page, 'Connect').click()
+  await expect(page.getByText('2 / 2 healthy')).toBeVisible()
+  await expect(action(page, 'Access: Mixed')).toBeVisible()
+  const modal = page.getByRole('dialog')
+  const nav = page.getByRole('navigation')
+  const go = page.getByRole('region', { name: 'go', exact: true })
+  const rust = page.getByRole('region', { name: 'rust', exact: true })
+  const dismiss = async () => {
+    await page.keyboard.press('Escape')
+    await expect(modal).toHaveCount(0)
+  }
+  const confirm = async (label: string, service = 'go') => {
+    await expect(modal.getByText(service, { exact: true })).toBeVisible()
+    await action(modal, `Confirm: ${label}`).click()
+    await expect(page.getByRole('heading', { name: 'Action failed' })).toHaveCount(0)
+  }
+  await nav.getByText('Schedules', { exact: true }).click()
+  await action(rust, 'Run now').click()
+  await confirm('Run now', 'rust')
+  await expect(modal.getByText(/Manual execution found.*Completed/)).toBeVisible()
+  await action(modal, 'Pause schedule').click()
+  await confirm('Pause schedule', 'rust')
+  await expect(action(modal, 'Resume schedule')).toBeVisible()
+  await expect(go.getByText('Enabled')).toBeVisible()
+  await action(modal, 'Resume schedule').click()
+  await confirm('Resume schedule', 'rust')
+  await expect(action(modal, 'Pause schedule')).toBeVisible()
+  await dismiss()
+
+  await nav.getByText('Batch runs').click()
+  await expect(action(rust, 'Pause')).toBeEnabled()
+  await action(go, 'Rerun failed').click()
+  await confirm('Rerun failed')
+  await expect(modal.getByText('Source run')).toBeVisible()
+  await action(modal, 'Pause run').click()
+  await confirm('Pause run')
+  await action(modal, 'Resume run').click()
+  await confirm('Resume run')
+  await action(modal, 'Cancel run').click()
+  await confirm('Cancel run')
+  await expect(modal.getByText('Cancelled', { exact: true }).first()).toBeVisible()
+  await action(modal, 'Clone run').click()
+  await confirm('Clone run')
+  await expect(action(modal, 'Pause run')).toBeVisible()
+  await dismiss()
+
+  await nav.getByText('Jobs', { exact: true }).click()
+  await go.getByText('catalog.refresh', { exact: true }).click()
+  await action(modal, 'Cancel job').click()
+  await confirm('Cancel job')
+  await expect(modal.getByText('Cancelled', { exact: true })).toBeVisible()
+  await dismiss()
+
+  await nav.getByText('Dead letters', { exact: true }).click()
+  await go.getByText('media.inspect', { exact: true }).first().click()
+  await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
+  await action(modal, 'Retry job').click()
+  await confirm('Retry job')
+  await expect(modal.getByText('Pending', { exact: true })).toBeVisible()
+  await dismiss()
+  await expect(go.getByRole('checkbox')).toHaveCount(1)
+  await go.getByRole('checkbox').check()
+  await action(page, 'Retry selection (1)').click()
+  await confirm('Retry selection')
+  await expect(modal.getByText('Requeued: 1 · Failed: 0')).toBeVisible()
+  await dismiss()
+
+  const posts = events.filter((e) => e.method === 'POST')
+  expect(posts.map((e) => [e.path.split('/')[2], e.path.split('/').at(-1), e.status])).toEqual([
+    ['rust', 'run', 202],
+    ['rust', 'pause', 200],
+    ['rust', 'resume', 200],
+    ['go', 'rerun-failed', 201],
+    ['go', 'pause', 200],
+    ['go', 'resume', 200],
+    ['go', 'cancel', 200],
+    ['go', 'clone', 201],
+    ['go', 'cancel', 200],
+    ['go', 'retry', 200],
+    ['go', 'retry-batch', 200],
+  ])
+  expect(events.some((e) => e.status === 401 && e.path === '/services')).toBe(true)
+  expect(events.filter((e) => e.status >= 400 && e.path !== '/services')).toEqual([])
+  expect(await page.evaluate(() => [localStorage.length, sessionStorage.length])).toEqual([0, 0])
+  expect(problems).toEqual([])
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Authentication required' })).toBeVisible()
+})
