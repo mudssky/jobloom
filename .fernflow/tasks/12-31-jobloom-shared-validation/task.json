@@ -1,0 +1,68 @@
+{
+  "id": "jobloom-shared-validation",
+  "name": "jobloom-shared-validation",
+  "title": "B2–B4：复用游标、精确整数和 SQL 表名校验规则",
+  "description": "在各 SDK 内收敛稳定的解析与白名单规则，同时保留每个适配器自己的权限、失败映射与打包边界。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-31-jobloom-refinement",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/httpapi.go",
+        "go/httpviews.go",
+        "go/validation.go",
+        "go/httpapi_test.go",
+        "go/internal/opswire/**",
+        "go/internal/cli/relay/request.go",
+        "go/internal/cli/relay/view.go",
+        "go/internal/cli/relay/*_test.go",
+        "ts/src/index.ts",
+        "ts/src/ordinal.ts",
+        "ts/src/worker/validation.ts",
+        "ts/src/worker/views.ts",
+        "ts/src/sql/records.ts",
+        "ts/src/redis/wire.ts",
+        "ts/test/ops.test.mjs",
+        "ts/test/fetch.test.mjs",
+        "ts/test/redis.test.mjs",
+        "ts/test/sql-checks.mjs",
+        "rust/src/backend/names.rs",
+        "rust/src/backend/sql/migrations.rs",
+        "rust/tests/sqlite.rs",
+        "rust/tests/sql_postgres.rs",
+        "python/src/jobloom/contracts.py",
+        "python/src/jobloom/_sql/layout.py",
+        "python/tests/test_contracts.py",
+        "python/tests/test_sql.py",
+        "go/webui/assets/**",
+        "rust/webui/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-jobloom-safe-cleanup"
+      ]
+    }
+  }
+}

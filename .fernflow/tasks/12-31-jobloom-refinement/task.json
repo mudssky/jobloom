@@ -1,0 +1,41 @@
+{
+  "id": "jobloom-refinement",
+  "name": "jobloom-refinement",
+  "title": "JobLoom v1 代码简化与重复规则收敛",
+  "description": "按审查编号分批整理四套 SDK、Go CLI 和 WebUI，减少同一规则多处维护，单独评估旧安装入口，不混入 Ops 行为变更。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-31-jobloom-safe-cleanup",
+    "12-31-jobloom-run-transitions",
+    "12-31-jobloom-shared-validation",
+    "12-31-jobloom-overview-errors",
+    "12-31-jobloom-package-guide"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}

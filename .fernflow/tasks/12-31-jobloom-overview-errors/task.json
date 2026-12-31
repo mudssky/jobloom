@@ -1,0 +1,46 @@
+{
+  "id": "jobloom-overview-errors",
+  "name": "jobloom-overview-errors",
+  "title": "B5：控制台概览的分服务错误展示与重试",
+  "description": "复用队列活动、活跃批次、即将触发三个面板的错误展示，验证部分服务失败时重试目标仍然正确。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-31-jobloom-refinement",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/src/Overview.tsx",
+        "webui/test/session.test.tsx",
+        "webui/test/overview.test.tsx",
+        "webui/test/fixtures.ts",
+        "go/webui/assets/**",
+        "rust/webui/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-jobloom-safe-cleanup"
+      ]
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "id": "jobloom-safe-cleanup",
+  "name": "jobloom-safe-cleanup",
+  "title": "A1–A7：四语言 SDK、Go CLI 与控制台局部整理",
+  "description": "在原文件内消除重复初始化、字符串拆分、类型断言和嵌套条件，不改变 API、错误映射、输出或存储行为。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-31-jobloom-refinement",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/validation.go",
+        "go/internal/cli/output.go",
+        "rust/src/types.rs",
+        "rust/src/monitor/metrics.rs",
+        "python/src/jobloom/views.py",
+        "ts/src/worker/fetch.ts",
+        "webui/src/commands.ts",
+        "go/webui/assets/**",
+        "rust/webui/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}

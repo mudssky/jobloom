@@ -1,0 +1,52 @@
+{
+  "id": "jobloom-run-transitions",
+  "name": "jobloom-run-transitions",
+  "title": "B1：Go 与 TypeScript 的 Run 状态计算各保留一份",
+  "description": "在每种语言内让 Memory 和 SQL 复用成员计数与 Run 生命周期计算，不挪动存储各自的事务、锁、索引和持久化步骤。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-31-jobloom-refinement",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/memory_runs.go",
+        "go/internal/sqlstore/runs.go",
+        "go/internal/runstate/**",
+        "go/memory_test.go",
+        "go/internal/conformance/runs.go",
+        "ts/src/worker/memory.ts",
+        "ts/src/worker/run-state.ts",
+        "ts/src/sql/runs.ts",
+        "ts/test/memory.test.mjs",
+        "ts/test/sql-checks.mjs",
+        "ts/test/conformance.mjs"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-jobloom-safe-cleanup"
+      ]
+    }
+  }
+}

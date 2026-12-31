@@ -1,0 +1,43 @@
+{
+  "id": "jobloom-package-guide",
+  "name": "jobloom-package-guide",
+  "title": "C1、C3：核对 Python 安装选项与贡献指南入口",
+  "description": "核实 Python cli extra 的兼容性及旧交接文档状态，按确认结论清理失效入口，保留 Rich 进度支持与独立 Go CLI。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "maintenance",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2026-12-31",
+  "completedAt": "2026-12-31",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "12-31-jobloom-refinement",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "python/pyproject.toml",
+        "AGENTS.md"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "12-31-jobloom-safe-cleanup"
+      ]
+    }
+  }
+}
