@@ -24,6 +24,13 @@ Go 运行时先行，两类 SQL 和 Redis 随后独立验收，CLI 后接入，M
 
 按成本和负载验证流式大批次、公平策略、留存、低基数指标、SSE/Webhook 与故障演练。原始业务载荷保护、所有权、租约与恢复正确性从第一版执行。
 
+## v0-6-worker-ecosystem
+
+面向「多语言独立 Worker 共享同一后端」场景的加性扩展（不引入 DAG 编排、不破坏 revision 0001 兼容性）：
+- M6-A 先冻结 `spec/v1` revision `0002`（`workers` 在线注册与能力发现表、跨进程 `concurrency_key` 共享并发/间隔限流、只读 `GET /api/v1/workers` 与 Handler `phase`/结构化错误码契约）并同步分发资产；
+- M6-B / M6-C / M6-D 按语言独立并行落地 Go、Python、TypeScript 与 Rust 实现；
+- M6-E 交付 WebUI 只读 Workers 视图、跨语言（Go + Python/TS）真实数据库互操作回归测试与文档更新。
+
 ## 后端与界面分轨
 
 后端与界面独立推进。M4/M5 的后端批次使用 `task plan --scope backend --next`，以已验收的 M2 为依赖；版本号与发布次序不变。第二版原型已确认，M3 的 React 控制台、嵌入与集成按 frontend 范围推进；后端任务不修改 webui/，Rust 与 CI 共享文件按顺序处理。

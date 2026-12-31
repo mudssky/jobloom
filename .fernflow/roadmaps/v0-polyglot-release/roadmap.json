@@ -101,6 +101,21 @@
         "12-31-m5-python-hardening",
         "12-31-m5-ts-hardening"
       ]
+    },
+    {
+      "id": "v0-6-worker-ecosystem",
+      "title": "M6 · 跨语言 Worker 发现、共享并发配额与 Handler 易用性",
+      "target_version": "v0.6.0",
+      "acceptance": "spec/v1 revision 0002 与四语言 SDK 全部通过一致性验证；Go 调度端与 Python/TS Worker 共享 PostgreSQL/SQLite 跑通在线能力发现、跨进程 concurrency_key 限流互斥、phase 进度上报与结构化错误码，WebUI 只读展示 Workers",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "12-31-m6-spec-contracts",
+        "12-31-m6-go-worker-limits",
+        "12-31-m6-python-worker-limits",
+        "12-31-m6-ts-rust-worker-limits",
+        "12-31-m6-interop-webui"
+      ]
     }
   ]
 }
