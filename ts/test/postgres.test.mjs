@@ -10,6 +10,22 @@ if (postgresEnabled) {
   runConformance('postgres', pgFixture)
   runSqlChecks('postgres', pgFixture)
 
+  test('postgres validates the eventual Job JSONB before persisting a dispatch or finish policy', async t => {
+    const { store, peer } = await pgFixture(t)
+    const target = { queue: 'bulk', jobType: 'fetch', payloadJson: '{"private":"VALUE\\u0000"}' }
+    const bad = { id: 's', intervalSeconds: 5, expectedRevision: 0, target }
+    const invalid = error => error.code === 'invalid_argument' && !String(error).includes('VALUE')
+    await assert.rejects(store.declareSchedule(bad), invalid)
+    assert.deepEqual(await peer.listScheduleDefinitions(), [])
+    const created = await store.declareSchedule({ ...bad, target: { ...target, payloadJson: '{}' } })
+    await assert.rejects(store.declareSchedule({ ...bad, expectedRevision: 1 }), invalid)
+    assert.deepEqual(await peer.listScheduleDefinitions(), [created])
+    assert.equal((await peer.getDispatchState('s')).target.payload_json, '{}')
+    await assert.rejects(store.submitRun({ taskType: 'x', items: [{}], onFinish: target }), invalid)
+    assert.deepEqual(await peer.listRuns(), [])
+    assert.deepEqual(await peer.listJobs(), [])
+  })
+
   test('postgres config commits notify listeners even when the Node worker polls', async t => {
     const { store, schema, pool } = await pgFixture(t)
     const listener = await pool.connect()
@@ -144,7 +160,7 @@ if (postgresEnabled) {
     const naming = { tablePrefix: 'concurrent_' }
     await Promise.all([open({ autoMigrate: true, naming }), open({ autoMigrate: true, naming })])
     const ledger = (await pool.query('SELECT version,checksum FROM ' + schema + '.concurrent_schema_migrations ORDER BY version')).rows
-    const expected = ['0001', '0002', '0003', '0004'].map(version => {
+    const expected = ['0001', '0002', '0003', '0004', '0005'].map(version => {
       const suffix = version === '0001' ? '' : '_' + version
       const ddl = readFileSync(new URL('../contracts/postgres' + suffix + '.sql', import.meta.url))
       return { version, checksum: createHash('sha256').update(ddl).digest('hex') }
@@ -159,9 +175,9 @@ if (postgresEnabled) {
     }
     await pool.query('CREATE TABLE ' + schema + '.old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
-    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0005','future')")
+    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0006','future')")
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })
-    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0005'")
+    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0006'")
     await pool.query("UPDATE " + schema + ".concurrent_schema_migrations SET checksum='drift' WHERE version='0002'")
     await assert.rejects(open({ readOnly: true, naming }), { code: 'invalid_state_transition' })
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })

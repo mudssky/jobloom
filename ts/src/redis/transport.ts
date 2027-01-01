@@ -28,6 +28,7 @@ type Decode<T> = (value: unknown) => T
 
 const reads = new Set([
   'time', 'get_job', 'list_jobs', 'list_attempts', 'queue_stats', 'get_run', 'list_runs',
+  'list_schedule_definitions', 'list_due_schedules', 'list_schedule_deliveries', 'list_run_finishes',
   'get_schedule', 'list_schedules', 'list_schedule_runs', 'cache_get',
   'get_job_by_dedup_key', 'list_queue_pauses', 'preview_dead_jobs', 'list_workers',
   'get_resource_limit', 'list_resource_limits', 'get_config', 'list_configs', 'get_config_schema', 'list_config_schemas',
@@ -142,9 +143,10 @@ export class Remote {
     const remote = await Remote.#create(options)
     try {
       await remote.#connect(true)
-      return await remote.call('upgrade_storage', { from_version: '0001', to_version: '0002', limit }, raw => {
+      return await remote.call('upgrade_storage', { from_version: '0001', to_version: '0003', limit }, raw => {
         const result = raw as { version: string; done: boolean; inspected: number }
-        check(typeof result.done === 'boolean' && result.version === (result.done ? '0002' : '0001'))
+        check(typeof result.done === 'boolean' && (result.done ? result.version === '0003' :
+          result.version === '0001' || result.version === '0002'))
         integer(result.inspected, 0, limit)
         return result
       })
@@ -163,6 +165,7 @@ export class Remote {
     return remote
   }
 
+  get namespace() { return this.#prefix }
   get epoch() { return this.#epoch }
   get closed() { return this.#state === 'closed' }
   get online() { return this.#state === 'online' && !!this.#connection?.isReady }

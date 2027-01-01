@@ -1,5 +1,7 @@
 /** Async SDK for Node and Bun. The package root remains a browser-only Ops client. */
 export * from './worker/domain.js'
+export type * from './worker/dispatch.js'
+export type { QueuePolicy } from './worker/queue-policy.js'
 export type { BackendMode, ConfigScopeType, ErrorCode, HealthSnapshot, JobStatus, LeadershipState, RunStatus, WorkerStatus } from './types.js'
 export { BUILTIN_RUNTIME_SCHEMA, builtinRuntimeConfigSchema } from './worker/config.js'
 export { nextAfter } from './worker/calendar.js'

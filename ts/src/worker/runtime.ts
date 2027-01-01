@@ -10,8 +10,12 @@ import type {
   Backend, ClaimedJob, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore, EffectiveConfig,
   DeadJobFilter, GovernanceStore, LeaderGuard, PauseFilter, ReplayRequest, TimeBounds,
   EnqueueOptions, EnqueueRequest, Job, JsonObject, JsonValue, ResourceLimit, ResourceLimitInput,
-  ScheduleDef, ScheduleOutcome, ScheduleRun, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter,
+  ScheduleDef, ScheduleOutcome, ScheduleRun, StorePage, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter,
 } from './domain.js'
+import { Dispatcher } from './dispatcher.js'
+import type { DispatchOptions, ScheduleDeclaration } from './dispatch.js'
+import { QueueSelector } from './queue-policy.js'
+import type { QueuePolicy } from './queue-policy.js'
 import { leased } from './lease.js'
 import { MemoryBackend } from './memory.js'
 import { registry } from './monitor.js'
@@ -32,13 +36,15 @@ export type Observation =
   | { kind: 'leadership'; leadership: LeadershipState }
   | { kind: 'error'; code: ErrorCode }
 
-export interface JobLoomOptions {
+export interface JobLoomOptions extends DispatchOptions {
   backend?: Backend
   serviceName?: string
   instanceId?: string
   queue?: string
   /** Opt in to rotating 1–64 distinct queues instead of a single queue. */
   fairQueues?: readonly string[]
+  /** Explicit local selection policy; exclusive with queue and fairQueues. */
+  queuePolicy?: QueuePolicy
   concurrency?: number
   schedulerOnly?: boolean
   leaseMs?: number
@@ -141,7 +147,7 @@ export class JobLoom {
   readonly backend: Backend
   readonly serviceName: string
   readonly instanceId: string
-  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue' | 'workerMetadata' | 'maintenance'>>
+  readonly #options: Required<Omit<JobLoomOptions, keyof DispatchOptions | 'queuePolicy' | 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue' | 'workerMetadata' | 'maintenance'>>
   readonly #maintenance?: Required<MaintenanceOptions>
   readonly #workerMetadata?: JsonValue
   readonly #observer: JobLoomOptions['observe']
@@ -149,12 +155,13 @@ export class JobLoom {
   readonly #gates = new Map<string, ResourceGate>()
   readonly #fills = new CacheFills()
   readonly #queues: readonly string[]
-  #cursor = 0
-  #turn = 0
+  readonly #selector: QueueSelector
+  readonly #explicitPolicy: boolean
+  readonly #dispatcher: Dispatcher
   readonly #scheduler: Scheduler
   #registry?: ReturnType<typeof registry>
   #group?: Group
-  #ticking = false
+  #ticking?: AbortController
   readonly #configSubscribers = new Map<string, Array<(effective: EffectiveConfig) => Awaitable<void>>>()
   #localLimit: number
   #inFlight = 0
@@ -176,13 +183,15 @@ export class JobLoom {
       const ttlMs = integer(options.maintenance.ttlMs ?? Math.max(intervalMs * 3, 30000), intervalMs * 3)
       this.#maintenance = { intervalMs, policy: retention(options.maintenance.policy), ttlMs }
     }
-    if (options.fairQueues === undefined) this.#queues = [text(options.queue ?? 'default')]
-    else {
-      check(options.queue === undefined && Array.isArray(options.fairQueues))
-      integer(options.fairQueues.length, 1, 64)
-      this.#queues = Array.from(options.fairQueues, text)
-      check(new Set(this.#queues).size === this.#queues.length)
-    }
+    this.#explicitPolicy = options.queuePolicy !== undefined
+    if (this.#explicitPolicy) check(options.queue === undefined && options.fairQueues === undefined && options.queuePolicy)
+    if (options.fairQueues !== undefined) check(options.queue === undefined && Array.isArray(options.fairQueues))
+    this.#selector = new QueueSelector(options.queuePolicy ?? {
+      strategy: options.fairQueues ? 'round_robin' : 'strict',
+      queues: options.fairQueues ?? [text(options.queue ?? 'default')],
+    })
+    this.#queues = this.#selector.queues
+    this.#dispatcher = new Dispatcher(this.backend, this.serviceName, this.instanceId, options)
     const defaults = backendDefaultIntervals(this.backend)
     this.#options = {
       concurrency: integer(options.concurrency ?? 1, 1, 4096),
@@ -203,11 +212,9 @@ export class JobLoom {
       error.message += `: leaderTtlMs must be at least ${3 * schedulerIntervalMs} (3 × schedulerIntervalMs ${schedulerIntervalMs})`
       throw error
     }
-    this.#scheduler = new Scheduler(this.backend, this.instanceId, leaseMs, leaderTtlMs,
+    this.#scheduler = new Scheduler(this.backend, this.instanceId, leaseMs, leaderTtlMs, this.#dispatcher,
       leadership => this.#emit({ kind: 'leadership', leadership }),
-      run => {
-        if (run.status !== 'running') this.#emit({ kind: 'schedule_settled', status: run.status })
-      },
+      status => this.#emit({ kind: 'schedule_settled', status }),
       this.#error)
   }
 
@@ -263,9 +270,51 @@ export class JobLoom {
   }
 
   /** Persist one definition, retaining the cursor when it is unchanged. */
-  async registerSchedule(definition: ScheduleDef, handler: ScheduleHandler) {
+  async registerSchedule(definition: ScheduleDef, handler: ScheduleHandler, options: { expectedRevision?: number } = {}) {
     check(!this.#group, 'invalid_state_transition')
-    return this.#scheduler.register(definition, handler)
+    return this.#scheduler.register(definition, handler, options.expectedRevision)
+  }
+
+  /** Authorize a new Enqueue definition or an exact full replacement. */
+  async declareSchedule(input: ScheduleDeclaration, options: { fromOps?: boolean } = {}) {
+    return this.#dispatcher.declare(input, options.fromOps === true)
+  }
+
+  /** Change one observed Enqueue revision without moving its automatic cursor. */
+  async setSchedulePaused(id: string, expectedRevision: number, paused: boolean) {
+    return this.#dispatcher.pause(id, expectedRevision, paused)
+  }
+
+  /** Retire a drained definition without cancelling Jobs or deleting receipts. */
+  async unregisterSchedule(id: string, expectedRevision: number, options: { enqueueOnly?: boolean } = {}) {
+    const row = await this.#dispatcher.unregister(id, expectedRevision, options.enqueueOnly === true)
+    await this.#scheduler.unbind(id, expectedRevision)
+    return row
+  }
+
+  /** Submit one manual Enqueue intent. This confirms admission, not execution. */
+  async dispatchScheduleNow(id: string, expectedRevision: number, requestId: string) {
+    const receipt = await this.#dispatcher.manual(id, expectedRevision, requestId)
+    this.#emit({ kind: 'schedule_settled', status: 'completed' })
+    return receipt
+  }
+
+  /** Look up live definitions, or one exact ID including a tombstone. */
+  async listScheduleDefinitions(id?: string) {
+    check(this.backend.listScheduleDefinitions, 'backend_unavailable')
+    return this.backend.listScheduleDefinitions(id)
+  }
+
+  /** Read retained delivery receipts and current independent Job status. */
+  async listScheduleDeliveries(id: string, page?: StorePage) {
+    check(this.backend.listScheduleDeliveries, 'backend_unavailable')
+    return this.backend.listScheduleDeliveries(id, page)
+  }
+
+  /** Read the newest 16 terminal generation snapshots. */
+  async listRunFinishes(id: string) {
+    check(this.backend.listRunFinishes, 'backend_unavailable')
+    return this.backend.listRunFinishes(id)
   }
 
   #budget(type: string, override?: number) {
@@ -322,7 +371,8 @@ export class JobLoom {
   async submitRun(request: SubmitRunRequest) {
     check(request && Array.isArray(request.items))
     for (const item of request.items) this.#checkBounds(item)
-    return this.backend.submitRun({ ...request, maxAttempts: this.#budget(request.taskType, request.maxAttempts) })
+    const input = { ...request, maxAttempts: this.#budget(request.taskType, request.maxAttempts) }
+    return input.onFinish === undefined ? this.backend.submitRun(input) : this.#dispatcher.submit(input)
   }
 
   /** Create a new Run from failed members without changing the parent. */
@@ -462,20 +512,18 @@ export class JobLoom {
   }
 
   async #claim(queue: string | undefined, acceptedJobTypes: string[], admission: AbortSignal) {
-    const queues = queue === undefined ? this.#queues : [queue]
-    const start = queues.length > 1 ? this.#cursor : 0
-    // Reserve the starting position synchronously before another slot claims.
-    const turn = queues.length > 1 ? ++this.#turn : 0
-    if (turn) this.#cursor = (start + 1) % queues.length
+    admission.throwIfAborted()
+    if (this.#draining || (this.#explicitPolicy && this.#inFlight > this.#localLimit)) return
+    const { queues, start, won } = this.#selector.reserve(queue)
     for (let i = 0; i < queues.length; i++) {
       admission.throwIfAborted()
+      if (this.#draining || (this.#explicitPolicy && this.#inFlight > this.#localLimit)) return
       const index = (start + i) % queues.length
       const [claim] = await this.backend.claim({
         queue: queues[index], workerId: this.instanceId, limit: 1, leaseMs: this.#options.leaseMs, acceptedJobTypes,
       })
       if (!claim) continue
-      // Skip empty prefixes, but never rewind a newer slot's rotation.
-      if (turn && turn === this.#turn) this.#cursor = (index + 1) % queues.length
+      won(index)
       return claim
     }
   }
@@ -500,7 +548,18 @@ export class JobLoom {
     const signal = options.signal ?? new AbortController().signal
     try {
       const queue = options.queue === undefined ? undefined : text(options.queue)
-      return await this.#pass(queue, integer(options.limit ?? 1), signal, signal)
+      const limit = integer(options.limit ?? 1)
+      if (!this.#explicitPolicy) return await this.#pass(queue, limit, signal, signal)
+      const group = this.#group
+      if (this.#inFlight >= this.#localLimit || this.#draining || group?.admission.signal.aborted) return 0
+      this.#inFlight++
+      try {
+        if (!group) return await this.#pass(queue, limit, signal, signal)
+        // A manual slot shares the running Worker's admission stop and drain.
+        const admission = AbortSignal.any([signal, group.admission.signal])
+        const work = AbortSignal.any([signal, group.work.signal])
+        return await group.track(this.#pass(queue, limit, admission, work))
+      } finally { this.#inFlight--; group?.slotAvailable?.notify() }
     } catch (error) {
       if (!signal.aborted) this.#error(error)
       throw error
@@ -530,18 +589,22 @@ export class JobLoom {
   /** Execute a single scheduler pass outside the background loop. */
   async tick(signal = new AbortController().signal): Promise<number> {
     check(!this.#group && !this.#ticking, 'invalid_state_transition')
-    this.#ticking = true
+    this.#ticking = new AbortController()
+    // stop() ends this pass without revoking callbacks already admitted.
+    const admission = AbortSignal.any([signal, this.#ticking.signal])
     const tasks: Promise<ScheduleRun>[] = []
+    const stopRenewal = this.#scheduler.keepAlive(admission, () => this.#dynSchedMs)
     try {
-      const count = await this.#scheduler.tick(signal, signal, task => {
+      const count = await this.#scheduler.tick(admission, signal, task => {
         void task.catch(this.#error)
         tasks.push(task)
       })
       await Promise.all(tasks)
       return count
     } finally {
-      await this.#scheduler.release()
-      this.#ticking = false
+      await stopRenewal()
+      if (admission.aborted) await this.#scheduler.release()
+      this.#ticking = undefined
     }
   }
 
@@ -843,9 +906,14 @@ export class JobLoom {
       }
     })())
     if (workersEnabled) this.#ensureWorkers(group)
+    this.#scheduler.resetSweep()
+    const stopRenewal = this.#scheduler.keepAlive(admission, () => this.#dynSchedMs)
     group.track(this.#loop(group, () => this.#dynSchedMs, async () => {
       await this.#scheduler.tick(admission, work, task => group.track(task, this.#error))
-    }, group.scheduleChanged).finally(() => this.#scheduler.release()))
+    }, group.scheduleChanged).finally(async () => {
+      await stopRenewal()
+      await this.#scheduler.release()
+    }))
     group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue()))
     if (this.#maintenance) group.track(this.#maintain(group, this.#maintenance), this.#error)
     if (!admission.aborted) await new Promise<void>(resolve => {
@@ -881,7 +949,8 @@ export class JobLoom {
    * The host owns cancellation; no process-global signal handlers are installed. */
   async start(signal?: AbortSignal): Promise<void> {
     check(!this.backend.readOnly, 'forbidden')
-    check(!this.#group && !this.#ticking, 'already_exists')
+    // Starting a new group must not reset outstanding manual reservations.
+    check(!this.#group && !this.#ticking && (!this.#explicitPolicy || !this.#inFlight), 'already_exists')
     const group = this.#group = new Group()
     group.done = this.#serve(group, signal)
     return group.done
@@ -894,5 +963,8 @@ export class JobLoom {
       group.admission.abort()
       return group.done
     }
+    this.#ticking?.abort()
+    await this.#scheduler.release()
+    this.#scheduler.resetSweep()
   }
 }

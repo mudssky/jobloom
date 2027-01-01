@@ -5,6 +5,7 @@ import type {
   ResourceLimit, ResourceLimitInput, UpsertConfigInput, Worker, WorkerHeartbeat, WorkerRegistration,
 } from '../worker/domain.js'
 import { expired, lostAttempt, replay, validateProof } from '../worker/governance.js'
+import type { DispatchStore } from '../worker/dispatch.js'
 import { retention } from '../worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from '../worker/retention.js'
 import {
@@ -113,7 +114,7 @@ async function settle(q: Session, { job, parent }: Pair, now: number, outcome: O
   return job
 }
 
-export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueuer, RetentionStore, GovernanceStore {
+export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueuer, RetentionStore, GovernanceStore, DispatchStore {
   /** Explicit terminal maintenance; report only confirmed transaction results. */
   async cleanup(policy: RetentionPolicy = {}, guard?: LeaderGuard) {
     const plan = retention(policy)

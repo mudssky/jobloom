@@ -15,6 +15,8 @@ export async function proxy(t, options, online = true) {
     dropCleanup: false,
     cooldowns: 0,
     dropCooldown: false,
+    dropDelivery: false,
+    dropSettlement: false,
     readScript: false,
     writeScript: false,
     setOnline(enabled) {
@@ -60,6 +62,16 @@ export async function proxy(t, options, online = true) {
             if (end > incoming.length) return
             let reply
             try { reply = JSON.parse(incoming.toString('utf8', from, from + length)) } catch { /* not a dispatcher reply */ }
+            if (state.dropDelivery && reply?.data?.outcome === 'enqueued' && reply.data.schedule_id) {
+              state.dropDelivery = false
+              stop()
+              return
+            }
+            if (state.dropSettlement && reply?.data?.status === 'completed' && reply.data.run_id) {
+              state.dropSettlement = false
+              stop()
+              return
+            }
             // The armed cooldown is the only operation returning a future
             // instant. Never drop a monitor's ordinary TIME response.
             if (state.dropCooldown && typeof reply?.data === 'number' && reply.data > Date.now() + 1000) {

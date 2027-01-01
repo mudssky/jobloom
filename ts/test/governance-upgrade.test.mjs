@@ -3,12 +3,10 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { RedisBackend } from 'jobloom/redis'
-import { Layout, Session, verifyLedger } from '../dist/sql/driver.js'
-import { PGConnection } from '../dist/sql/pg-driver.js'
-import { nativeConnection } from '../dist/sql/sqlite-native.js'
+import { legacySql } from './legacy-sql.mjs'
 import { changed, controls } from './governance-fixture.mjs'
 import { config, fixtureClient, open, redisEnabled } from './redis-fixture.mjs'
-import { pgFixture, postgresEnabled, sqliteFixture } from './sql-fixture.mjs'
+import { postgresEnabled } from './sql-fixture.mjs'
 
 const initial = '9007199254740993'
 const receipt = { jobType: 'fetch', submissionId: 'kept' }
@@ -35,39 +33,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
 for (const name of postgresEnabled ? ['sqlite', 'postgres'] : ['sqlite']) {
   test(name + ' C56 upgrade 0003, fence a fresh legacy writer and preserve a large receipt', async t => {
-    const f = name === 'sqlite' ? await sqliteFixture(t) : await pgFixture(t)
-    const naming = { schema: f.schema, tablePrefix: 'legacy_' }
-    const layout = new Layout(name, { naming })
-    const catalog = ['0001', '0002', '0003'].map(version => {
-      const suffix = version === '0001' ? '' : '_' + version
-      const bytes = readFileSync(new URL('../contracts/' + name + suffix + '.sql', import.meta.url))
-      return { version, checksum: digest(bytes), sql: layout.render(bytes.toString()) }
-    })
-    const withConnection = async run => {
-      if (name === 'postgres') {
-        const client = await f.pool.connect()
-        try { return await run(new Session(layout, new PGConnection(client))) }
-        finally { client.release(true) }
-      }
-      const { DatabaseSync } = await import('node:sqlite')
-      const db = new DatabaseSync(f.path)
-      try { return await run(new Session(layout, nativeConnection(db))) }
-      finally { db.close() }
-    }
-    const ledger = q => q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
-    // Exercise the real SDK ledger verifier with the pre-governance catalog,
-    // on a fresh connection both before admission and after cutover.
-    const legacy = fn => withConnection(async q => {
-      verifyLedger(await ledger(q), catalog)
-      return fn(q)
-    })
-    await withConnection(async q => {
-      for (const revision of catalog) {
-        for (const statement of revision.sql.split(';')) if (statement.trim()) await q.exec(statement)
-        await q.change('INSERT INTO ' + q.t.schema_migrations + ' (version,checksum,applied_at) VALUES (?,?,?)',
-          [revision.version, revision.checksum, q.stamp(await q.now())])
-      }
-    })
+    const { f, naming, withConnection, ledger, legacy, migrate } = await legacySql(t, name, 3)
     await legacy(async q => {
       const now = q.stamp(await q.now())
       await q.change('INSERT INTO ' + q.t.jobs +
@@ -80,9 +46,14 @@ for (const name of postgresEnabled ? ['sqlite', 'postgres'] : ['sqlite']) {
     await assert.rejects(f.open({ naming, readOnly: true }), changed)
     await assert.rejects(f.open({ naming }), changed)
     assert.equal((await withConnection(ledger)).at(-1).version, '0003')
+    // Exercise the historical 0004 barrier independently of the new 0005 gate.
+    await migrate('0004')
+    assert.equal((await withConnection(ledger)).at(-1).version, '0004')
+    await assert.rejects(legacy(q => q.rows('SELECT id FROM ' + q.t.jobs)), changed)
+    await assert.rejects(f.open({ naming, readOnly: true }), changed)
     const operator = await f.open({ naming, autoMigrate: true })
     const worker = await f.open({ naming })
-    assert.equal((await withConnection(ledger)).at(-1).version, '0004')
+    assert.equal((await withConnection(ledger)).at(-1).version, '0005')
     assert.equal((await worker.getResourceLimit('resource')).nextAllowedAt, undefined)
     await afterCutover(operator, worker, 'legacy_j', () =>
       assert.rejects(legacy(q => q.rows('SELECT id FROM ' + q.t.jobs +
@@ -151,10 +122,17 @@ if (redisEnabled) {
     await assert.rejects(RedisBackend.open({ ...opts, fallback: 'fallback_memory' }), changed)
     await assert.rejects(RedisBackend.upgradeStorage({ ...opts, readOnly: true }), { code: 'forbidden' })
     assert.equal(await marker(), '0001')
-    for (let n = 1; n <= 3; n++) {
+    for (let n = 1; n <= 4; n++) {
       const result = await RedisBackend.upgradeStorage(opts, 1)
-      assert.equal(result.done, n === 3)
-      assert.equal(result.version, n === 3 ? '0002' : '0001')
+      assert.equal(result.done, n === 4)
+      assert.equal(result.version, n === 4 ? '0003' : n === 3 ? '0002' : '0001')
+      if (n === 3) {
+        const legacy = await fixtureClient(t, opts)
+        const old = await legacy.eval(dispatch || markerProbe, {
+          keys: [opts.keyPrefix], arguments: ['claim', JSON.stringify({ worker_id: 'legacy' })],
+        })
+        assert.deepEqual(JSON.parse(old), { error: 'invalid_state_transition' })
+      }
       assert.equal(await marker(), result.version)
       if (!result.done) await assert.rejects(RedisBackend.open(opts), changed)
     }

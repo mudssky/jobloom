@@ -5,6 +5,8 @@ import {
 } from './config.js'
 import { JobLoomError } from './domain.js'
 import type { ConfigStore, GovernanceReader, OpsReader, StorePage } from './domain.js'
+import type { DispatchReader } from './dispatch.js'
+import * as dispatch from './dispatch-fetch.js'
 import { deadFilter, selection as replaySelection } from './governance.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
@@ -14,7 +16,7 @@ import {
   statsView, workerView,
 } from './views.js'
 
-export type Permission = 'ops:read' | 'ops:control' | 'ops:replay' | 'ops:maintenance'
+export type Permission = 'ops:read' | 'ops:control' | 'ops:replay' | 'ops:maintenance' | 'ops:dispatch'
 export type FetchHandler = (request: Request) => Promise<Response>
 export interface FetchOptions {
   /** Host prefix only, without /api/v1. Matched exactly once at a segment boundary. */
@@ -36,6 +38,7 @@ const status: Record<ErrorCode, number> = {
 
 const routes = new Map<string, Permission>()
 for (const path of ['health', 'jobs', 'jobs/dead', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs',
+  'schedules/definitions', 'schedules/:id/deliveries', 'runs/:id/finishes',
   'queues/stats', 'queues/pauses', 'workers', 'configs', 'config-schemas']) {
   routes.set('GET ' + path, 'ops:read')
 }
@@ -48,6 +51,9 @@ for (const path of ['jobs/:id/retry', 'jobs/retry-batch', 'jobs/replay', 'runs/:
   routes.set('POST ' + path, 'ops:replay')
 }
 routes.set('POST maintenance/expire', 'ops:maintenance')
+for (const command of ['declare', 'set-paused', 'unregister', 'dispatch']) {
+  routes.set('POST schedules/' + command, 'ops:dispatch')
+}
 
 function problem(error: unknown) {
   const code = error instanceof JobLoomError && errorCodes.includes(error.code) ? error.code : 'internal_error'
@@ -156,7 +162,7 @@ function projectPage<T extends {id: string}>(
   }
 }
 
-async function jsonBody(request: Request) {
+async function jsonBody(request: Request, original?: { text: string }) {
   check(!request.headers.has('content-encoding'))
   const type = request.headers.get('content-type')
   check(!type || type.split(';')[0]!.trim().toLowerCase() === 'application/json')
@@ -190,6 +196,7 @@ async function jsonBody(request: Request) {
       else if (!quoted && raw[i] === ':') separators++
     }
     check(configObject(body) && separators === fields)
+    if (original) original.text = raw
     return body
   } catch {
     throw new JobLoomError('invalid_argument')
@@ -212,7 +219,9 @@ function configName(value: unknown): string {
   return value
 }
 
-function mount(reader: OpsReader & Partial<GovernanceReader>, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
+type Reader = OpsReader & Partial<GovernanceReader & DispatchReader>
+
+function mount(reader: Reader, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
   app?: JobLoom): FetchHandler {
   const { authorize } = options
   const writes = options.writes === true
@@ -232,6 +241,24 @@ function mount(reader: OpsReader & Partial<GovernanceReader>, health: () => Awai
       const id = parts.length === 3 ? resource(decode(parts[1]!)) : ''
       if (permission === 'ops:read') {
         switch (path) {
+          case 'schedules/definitions': {
+            const value = filterQuery(url, ['id']).get('id')
+            const selected = value === null ? undefined : resource(value)
+            check(reader.listScheduleDefinitions, 'not_found')
+            return respond(dispatch.definitions(await reader.listScheduleDefinitions(selected), selected))
+          }
+          case 'schedules/:id/deliveries': {
+            const { page, limit } = query(url)
+            check(reader.listScheduleDeliveries, 'not_found')
+            const rows = await reader.listScheduleDeliveries(id, page)
+            const views = dispatch.deliveries(rows, id, limit + 1)
+            return respond(projectPage('deliveries', views, limit, row => row, row => Date.parse(row.started_at)))
+          }
+          case 'runs/:id/finishes': {
+            check(!url.search)
+            check(reader.listRunFinishes, 'not_found')
+            return respond(dispatch.finishes(await reader.listRunFinishes(id), id))
+          }
           case 'queues/pauses': {
             const { page, limit, args } = query(url, ['queue'])
             check(reader.listQueuePauses, 'not_found')
@@ -317,6 +344,11 @@ function mount(reader: OpsReader & Partial<GovernanceReader>, health: () => Awai
       check(!url.search)
       const store = app.backend
       check(!store.readOnly, 'forbidden')
+      if (permission === 'ops:dispatch') {
+        const raw = { text: '' }
+        const body = await jsonBody(request, raw)
+        return respond(await dispatch.write(app, parts[1]!, body, raw.text))
+      }
       if (path === 'queues/pause' || path === 'queues/resume') {
         const body = await jsonBody(request)
         const { queue, job_type: type } = body
@@ -418,7 +450,7 @@ export function createFetchHandler(app: JobLoom, options: FetchOptions = {}): Fe
 }
 
 /** Mount an inspection-only source. An authorizer cannot turn this into a controller. */
-export function createReadOnlyHandler(reader: OpsReader & Partial<GovernanceReader>, health: () => Awaitable<HealthSnapshot>,
+export function createReadOnlyHandler(reader: Reader, health: () => Awaitable<HealthSnapshot>,
   options: Omit<FetchOptions, 'writes'> = {}): FetchHandler {
   return mount(reader, health, options)
 }

@@ -60,7 +60,7 @@ export function runView(r: Run): RunView {
   }
 }
 
-export function scheduleView(s: ScheduleState): ScheduleView {
+export function scheduleView(s: Omit<ScheduleState, 'updatedAt'>): ScheduleView {
   return {
     id: s.id, name: s.name, timezone: s.timezone, mode: s.mode, cron_expr: s.cronExpr, interval_seconds: s.intervalSeconds,
     allow_concurrent: s.allowConcurrent, enabled: s.enabled, paused: s.paused, running_run_id: s.runningRunId,

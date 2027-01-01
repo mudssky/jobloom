@@ -1,4 +1,5 @@
 import type { BackendMode, BatchRetryItem, ConfigScopeType, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
+import type { DispatchStore, FinishTarget } from './dispatch.js'
 
 /** Values accepted by the durable JSON boundary. Use strings for large identifiers. */
 export type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string]: JsonValue }
@@ -146,6 +147,8 @@ export interface SubmitRunRequest {
   runConcurrency?: number
   maxAttempts?: number
   metadata?: JsonValue
+  /** Optional independent Job on each selected terminal generation. */
+  onFinish?: FinishTarget
 }
 
 export interface Run {
@@ -164,6 +167,8 @@ export interface Run {
   completedItems: number
   failedItems: number
   cancelledItems: number
+  /** Exact generation, starting at "0" for configured Runs. */
+  terminalGeneration?: Ordinal
   createdAt: Instant
   updatedAt: Instant
   startedAt?: Instant
@@ -184,6 +189,11 @@ export interface ScheduleDef {
 
 export type ScheduleOutcome = 'completed' | 'failed' | 'skipped'
 export interface ScheduleState extends ScheduleDef {
+  /** Legacy store adapters may omit these dispatch-specific fields. */
+  targetKind?: 'callback' | 'enqueue'
+  deleted?: boolean
+  retiredOnce?: boolean
+  lastScheduledFor?: Instant
   name: string
   timezone: string
   mode: 'cas' | 'leader'
@@ -502,7 +512,7 @@ export interface RunStore {
 }
 
 export interface ScheduleStore {
-  upsertSchedule(definition: ScheduleDef, initialNext?: Instant): Promise<ScheduleState>
+  upsertSchedule(definition: ScheduleDef, initialNext?: Instant, expectedRevision?: number): Promise<ScheduleState>
   getSchedule(id: string): Promise<ScheduleState>
   pauseSchedule(id: string): Promise<ScheduleState>
   resumeSchedule(id: string): Promise<ScheduleState>
@@ -533,6 +543,8 @@ export interface CacheStore {
 }
 
 export interface BackendInfo {
+  /** Non-sensitive namespace identity supplied only to host policy code. */
+  readonly dispatchNamespace?: string
   readonly mode: BackendMode
   readonly degraded: boolean
   /** Inspection handles cannot supervise a Worker or maintenance loop. */
@@ -548,7 +560,8 @@ export interface BackendInfo {
 }
 
 /** Required storage capabilities. A host owns its adapter's lifetime. */
-export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore, Partial<GovernanceStore> {
+export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore,
+  Partial<GovernanceStore>, Partial<DispatchStore> {
   enqueueBatch?: BatchEnqueuer['enqueueBatch']
   cache?: CacheStore
   leader?: LeaderLock

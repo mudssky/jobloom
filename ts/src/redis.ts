@@ -11,6 +11,8 @@ import type {
   Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './worker/domain.js'
 import { deadFilter, death, pauseFilter, replay, validateProof } from './worker/governance.js'
+import type { DispatchStore } from './worker/dispatch.js'
+import { finishHistory } from './worker/dispatch.js'
 import { retention } from './worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from './worker/retention.js'
 import {
@@ -28,7 +30,7 @@ export type { FallbackPolicy, RedisOptions } from './redis/transport.js'
 
 /** A Redis connection and optional explicitly non-durable local delegate.
  * Remote writes always use the shared versioned Lua dispatcher. */
-export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore, GovernanceStore {
+export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore, GovernanceStore, DispatchStore {
   readonly #local?: Local
 
   private constructor(remote: Remote, fallback: boolean) {
@@ -43,7 +45,7 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return new RedisBackend(await Remote.open(config), config.fallback === 'fallback_memory')
   }
 
-  /** Advance one bounded page of a fenced, offline 0001 namespace. Keep all
+  /** Advance one bounded page of a fenced, offline 0001/0002 namespace to 0003. Keep all
    * writers stopped until done; reconcile unknown outcomes before resuming. */
   static upgradeStorage(options: RedisOptions, limit = 16) {
     return Remote.upgrade({ ...options }, limit)
@@ -68,8 +70,12 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return this.#local && (this.remote.offline || this.localBacklog > 0) ? 'redis_memory_fallback' : 'redis'
   }
   get degraded() { return this.mode === 'redis_memory_fallback' || !this.remote.online }
+  /** Namespace identity only; never expose a connection URL to host policy. */
+  get dispatchNamespace() { return this.remote.namespace }
   /** An isolated disposable fallback namespace cannot offer governance. */
   get governanceEnabled() { return !this.#local }
+  /** Finish Jobs always belong to one durable, fail-closed authority. */
+  get supportsRunFinish() { return !this.#local }
   /** Inspection handles never start distributed background work. */
   get readOnly() { return this.remote.readOnly }
 
@@ -278,11 +284,18 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
   async submitRun(request: SubmitRunRequest) {
     check(request && Array.isArray(request.items) && request.items.length <= 1024)
     const req = normalizeRun(request)
+    if (req.onFinish) this.#governed()
     for (const item of req.items) this.#bounds(item)
     return this.remote.call('submit_run', {
       id: newId('run'), task_type: req.taskType, queue: req.queue, max_attempts: req.maxAttempts,
-      run_concurrency: req.runConcurrency, metadata_json: wire.jsonText(req.metadata), items: req.items.map(wire.item),
+      on_finish: req.onFinish, run_concurrency: req.runConcurrency, metadata_json: wire.jsonText(req.metadata), items: req.items.map(wire.item),
     }, wire.run)
+  }
+
+  /** Read frozen generations with current Job status in a single script. */
+  async listRunFinishes(id: string) {
+    const rows = await this.remote.call('list_run_finishes', { run_id: text(id) }, wire.list(wire.finish))
+    return finishHistory(rows)
   }
 
   getRun(id: string) { return this.remote.call('get_run', { run_id: id }, wire.run) }

@@ -11,6 +11,9 @@ import type {
   StorePage, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 import { MemorySchedules } from './memory-schedules.js'
+import { MemoryFinishes } from './memory-finishes.js'
+import { finishHistory } from './dispatch.js'
+import type { DispatchStore, ScheduleDelivery, StoredTarget } from './dispatch.js'
 import {
   deadFilter, death, executionDeadline, expired, lostAttempt, pauseFilter, replay, validateProof, validStart,
 } from './governance.js'
@@ -36,10 +39,13 @@ const scoped = (queue: string, key: string) => queue + '\0' + key
 
 /** Isolated volatile store. Each transition is one synchronous event-loop
  * turn: no awaits, handlers or observers between preflight and publication. */
-export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore, ConfigStore, GovernanceStore {
+export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore,
+  ConfigStore, GovernanceStore, DispatchStore {
   readonly mode = 'memory' as const
+  readonly dispatchNamespace = newId('memory')
   readonly degraded = false
   readonly governanceEnabled = true
+  readonly supportsRunFinish = true
   readonly cache: CacheStore = this
   readonly #values = new Map<string, { value: JsonValue; expiresAt?: number }>()
   readonly #jobs = new Map<string, Job>()
@@ -48,6 +54,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   readonly #receipts = new Map<string, Job>()
   readonly #active = new Map<string, Job>()
   readonly #runs = new Map<string, Run>()
+  readonly #finishes = new Map<string, MemoryFinishes>()
   readonly #members = new Map<string, Job[]>()
   readonly #ready = new ReadyQueues()
   readonly #pauses = new Map<string, QueuePause>()
@@ -81,10 +88,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     return run
   }
 
-  #insert(input: Input, now: number, runId?: string): Job {
+  #insert(input: Input, now: number, runId?: string, id = newId('job')): Job {
     const { disposable: _, ...fields } = input
     const j: Job = {
-      ...fields, id: newId('job'), status: 'pending', attempts: 0, fencingToken: '0',
+      ...fields, id, status: 'pending', attempts: 0, fencingToken: '0',
       runId, runAt: input.runAt ?? now, createdAt: now, updatedAt: now,
     }
     this.#jobs.set(j.id, j)
@@ -95,6 +102,25 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     if (j.expiresAt !== undefined) this.#expiry.add(j)
     this.#ready.push(j, now)
     return j
+  }
+
+  protected jobStatus(id: string) { return this.#jobs.get(id)?.status ?? null }
+
+  #targetJob(t: StoredTarget, now: number, payload = t.payload_json, id?: string) {
+    const input = normalizeEnqueue({
+      queue: t.queue, jobType: t.job_type, concurrencyKey: t.concurrency_key, dedupKey: t.dedup_key,
+    })
+    input.payload = JSON.parse(payload)
+    return this.#insert(input, now, undefined, id)
+  }
+
+  protected admitDelivery(target: StoredTarget, now: number): Pick<ScheduleDelivery, 'jobId' | 'outcome'> {
+    const bound = target.dedup_key && this.#active.get(scoped(target.queue, target.dedup_key))
+    if (bound) {
+      check(!bound.runId && bound.jobType === target.job_type && !expired(bound, now), 'already_exists')
+      return { jobId: bound.id, outcome: 'deduplicated' }
+    }
+    return { jobId: this.#targetJob(target, now).id, outcome: 'enqueued' }
   }
 
   async enqueue(request: EnqueueRequest): Promise<EnqueueOutcome> {
@@ -166,11 +192,18 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
       if (job.dedupKey) this.#active.delete(scoped(job.queue, job.dedupKey))
     }
     if (!job.runId) return
-    const run = this.#run(job.runId)
+    const run = this.#run(job.runId), wasTerminal = run.finishedAt !== undefined
     applyRunTransition(run, previous, state, now)
     run.updatedAt = now
     if (run.finishedAt === undefined) this.#finishedRuns.delete(run)
-    else this.#finishedRuns.add(run)
+    else {
+      this.#finishedRuns.add(run)
+      const history = this.#finishes.get(run.id)
+      if (!wasTerminal && history) {
+        const { id, payload } = history.seal(run)
+        if (id) this.#targetJob(history.target, now, payload, id)
+      }
+    }
   }
 
   async claim(request: ClaimRequest): Promise<ClaimedJob[]> {
@@ -309,6 +342,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const now = this.time(), j = this.#job(id)
     check(!expired(j, now) && (expected === undefined || (!j.runId && j.fencingToken === expected)), 'invalid_state_transition')
     check(j.status === 'dead' && (!j.runId || this.#run(j.runId).controlStatus !== 'cancelled'), 'invalid_state_transition')
+    if (j.runId) check(BigInt(this.#run(j.runId).terminalGeneration ?? '0') < TOKEN_MAX, 'invalid_state_transition')
     if (j.dedupKey) {
       const key = scoped(j.queue, j.dedupKey)
       check(!this.#active.has(key), 'already_exists')
@@ -426,6 +460,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
       status: 'pending', controlStatus: 'active', totalItems: input.items.length,
       runningItems: 0, completedItems: 0, failedItems: 0, cancelledItems: 0, createdAt: now, updatedAt: now,
     }
+    if (input.onFinish) {
+      run.terminalGeneration = '0'
+      this.#finishes.set(run.id, new MemoryFinishes(input.onFinish))
+    }
     this.#runs.set(run.id, run)
     this.#members.set(run.id, [])
     for (const job of input.items) this.#insert(job, now, run.id)
@@ -437,6 +475,14 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   }
 
   async getRun(id: string) { return structuredClone(this.#run(id)) }
+
+  /** Frozen snapshots outlive replay and do not own their independent Jobs. */
+  async listRunFinishes(id: string) {
+    this.#run(id)
+    const history = this.#finishes.get(id)
+    return finishHistory((history?.rows ?? []).map(row => row.jobId
+      ? { ...row, jobStatus: this.jobStatus(row.jobId) } : { ...row }))
+  }
 
   async listRuns(filter: RunFilter = {}) {
     const f = runsFilter(filter)
@@ -513,6 +559,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
         for (const job of jobs) this.#forget(job)
         this.#members.delete(run.id)
         this.#runs.delete(run.id)
+        this.#finishes.delete(run.id)
         this.#finishedRuns.delete(run)
         report.jobs += jobs.length
         budget -= jobs.length

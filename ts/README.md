@@ -99,6 +99,15 @@ result. A later death invalidates the previous token. `expireJobs({ limit: 16 })
 settles waiting work; it never deletes history. An older service may return
 404. Never fall back to an ID-only retry.
 
+Dispatch-aware services also expose `listScheduleDefinitions({ id })`,
+`listScheduleDeliveries(id, { limit: 20 })` and `listRunFinishes(runId)`.
+The last two separate the immutable admission decision from the current
+`job_status`: a receipt can say `enqueued` while its Job is `dead`, or
+retain its `job_id` with a null status after cleanup. A `skipped` finish
+has no associated Job. Keep `terminal_generation` as a decimal string.
+On older services continue using `listSchedules()` and `listScheduleRuns(id)`;
+missing extensions are not empty histories or permission to retry a write.
+
 ## Async runtime — `jobloom/worker`
 
 Use Node 22+ or Bun with Web Crypto, Fetch, AbortSignal and IANA time zone
@@ -156,6 +165,77 @@ const batch = await app.submitRun({
   exact decimal-string fencing tokens. A selected Job already at the signed
   64-bit maximum rejects the whole claim. Cancellation still revokes ownership
   and marks the active Attempt lost, without wrapping that token.
+
+### Declarative schedules and independent finish Jobs
+
+Keep `registerSchedule` for a local callback. To admit a Job without
+running application code on the scheduler, use a **different ID** and
+provide an explicit, fail-closed host policy. A dispatcher needs no local
+Job handlers. For example, given one trusted backend:
+
+```ts
+const dispatcher = new JobLoom({
+  backend, schedulerOnly: true, dispatchNamespace: 'catalog',
+  authorizeDispatch: ({ namespace, id, mode, intervalSeconds, target }) =>
+    namespace === 'catalog' && id === 'refresh-bulk' && mode === 'cas' && intervalSeconds === 60 &&
+    target.queue === 'bulk' && target.jobType === 'fetch' && target.payloadJson === '{"page":1}' &&
+    !target.dedupKey && !target.concurrencyKey,
+  authorizeFinish: ({ namespace, queue, taskType, target }) =>
+    namespace === 'catalog' && queue === 'default' && taskType === 'fetch' &&
+    target.queue === 'reports' && target.jobType === 'summarize' && target.payloadJson === '{}' &&
+    !target.concurrencyKey && !target.when,
+})
+
+// Explicit administrative create, not something to replay on every startup.
+const def = await dispatcher.declareSchedule({
+  id: 'refresh-bulk', expectedRevision: 0, intervalSeconds: 60,
+  target: { queue: 'bulk', jobType: 'fetch', payload: { page: 1 } },
+})
+const requestId = crypto.randomUUID().replaceAll('-', '')
+const receipt = await dispatcher.dispatchScheduleNow(def.id, def.revision, requestId)
+const run = await dispatcher.submitRun({
+  taskType: 'fetch', items: [{ itemKey: 'chapter-1' }],
+  onFinish: { queue: 'reports', jobType: 'summarize' },
+})
+// Other Workers claim from bulk, default and reports. These are independent reads.
+console.log(receipt.outcome, await dispatcher.listRunFinishes(run.id))
+```
+
+- Check the policy's `action`, `subject`, namespace and exact target for
+  each permission your application grants. Replacement checks both current
+  and proposed definitions. Use `payload` or the original `payloadJson`
+  (at most 16 KiB UTF-8); represent large application IDs as strings.
+  Targets start at priority 0 with a budget of 3. A Schedule's optional
+  `dedupKey` may reuse a compatible active Job without promoting it.
+  Otherwise Jobs may overlap; use a shared `concurrencyKey` and a resource
+  limit of one to serialize their starts.
+- `setSchedulePaused(id, revision, true)` preserves the cursor. Manual
+  dispatch can bypass that pause and never advances the cursor. Use one
+  fresh 32-character lowercase hex request ID per intent. A repeated ID
+  for the same live revision returns its retained receipt. On uncertainty,
+  inspect the original store before any retry: history cleanup ends this
+  protection. `unregisterSchedule(id, revision)` preserves a tombstone,
+  Jobs and retained history. Recreate only with the tombstone revision
+  from `listScheduleDefinitions(id)`. Kind cannot change. For a previously
+  retired callback use `registerSchedule(def, handler, { expectedRevision })`
+  even when rebinding. Drain any active callback before retirement.
+- `tick()` inspects one due page (`schedulePageSize` 1–64, default 64).
+  A full page continues next tick at the same cutoff, even after zero
+  admissions. Use `start(signal)` for ongoing dispatch or call `tick()`
+  regularly and `stop()` to release leadership. Use CAS for different
+  callback sets. Set `dispatchLeader: true` to contest leader-mode Enqueue;
+  all contenders must cover the same targets and leader callbacks.
+- A configured Run seals one snapshot per terminal generation. A matching
+  finish enqueues an independent Job carrying `{ input, run }`; it is not
+  a member. Optional `when: ['completed', 'partial_failed']` selects outcomes;
+  omission selects all. No dedup keys for finishes. Admission is authorized
+  once at submission. In-place member retry can reopen the Run and yield
+  another generation; clones and failed-only reruns do not inherit the policy.
+  Only the latest 16 snapshots are retained with the source Run. Cleanup
+  does not cancel the follow-up Job. Make external effects idempotent.
+  Custom backends must explicitly advertise `supportsRunFinish: true` only
+  if submission and **every** settlement path honor the atomic policy.
+  Providing a read-only history method is not sufficient.
 
 ### Shared claim controls and time bounds
 
@@ -222,6 +302,15 @@ async function ingest(source: AsyncIterable<EnqueueRequest>, signal: AbortSignal
   inside each queue. No cluster quota or fairness within one queue is implied.
   Set the destination queue explicitly on submissions; `runOnce({ queue })`
   can override rotation for one pass.
+- Alternatively use `queuePolicy: { strategy: 'weighted', queues: ['a', 'b', 'c'], weights: [3, 2, 1] }`
+  instead of `queue` or `fairQueues`. With continuous eligible backlog,
+  slots start at a, a, a, b, b, c in ticket order. Use one integer weight
+  (1–64) per queue. Omit weights with `round_robin` or `strict`; strict
+  always starts at the first queue and may starve later ones. Each free
+  slot probes distinct queues once at most, skips ineligible queues and
+  stops on the first reservation, cancellation or storage error. An
+  explicit one-shot queue does not spend a ticket. This is local claim
+  selection, not a completion order or CPU-time guarantee.
 - `enqueueChunks` consumes a sync or async iterable of standalone requests.
   Each 1–1024-item chunk is atomic, not the stream. It does not prefetch the
   next chunk before your loop advances. Cancel the producer with the same
@@ -290,12 +379,20 @@ reads at the host. Return `true` for a verified grant, `'unauthorized'` for
 missing/invalid credentials, or `false` for insufficient scope.
 
 POST additionally requires `writes: true` and an explicit authorizer. Check
-`ops:read`, `ops:control`, `ops:replay` and `ops:maintenance` independently; cookie-authenticated
+`ops:read`, `ops:control`, `ops:replay`, `ops:maintenance` and `ops:dispatch` independently; cookie-authenticated
 hosts must enforce CSRF protection. Phase and error labels are omitted unless
 explicitly reviewed and included in `publicLabels`. Run Now accepts a manual
 execution (HTTP 202); keep the host event loop alive and poll the schedule
 history for its terminal result. A successful batch retry response contains
 one outcome **per ID**, not a promise that every job succeeded.
+
+Enqueue writes require **both** `ops:dispatch` and the application's
+`authorizeDispatch` policy. The Ops client sends snake_case requests with
+`expected_revision` to `declareSchedule`, `setSchedulePaused`,
+`unregisterSchedule` and `dispatchScheduleNow`. Supply a full non-sensitive
+`input` object for declaration; only the trusted SDK may set business keys.
+On conflict reload and confirm before replacing. Manual dispatch returns
+HTTP 200 for a receipt, not a callback or a completed Job.
 
 ### Optional authenticated monitoring
 
@@ -349,8 +446,8 @@ the v1 tables, exact decimal-string ordinals, migration checksums and UTC
 timestamps with the other SDKs. Always await `close()` **after** draining
 workers. Opening without `autoMigrate` verifies an existing namespace.
 Setting `autoMigrate: true` permits initialization or an additive upgrade
-through SQL 0004; unversioned tables, unknown revisions and checksum drift
-are not adopted. This is a [namespace cutover](../spec/v1/README.md#governance-cutover),
+through SQL 0005; unversioned tables, unknown revisions and checksum drift
+are not adopted. This is a [namespace cutover](../spec/v1/README.md#dispatch-cutover-m9-review),
 not a rolling upgrade. Drain and stop **all** old writers, fence their
 connections, reconcile uncertain operations and back up before upgrading.
 An opening-time check cannot evict an already connected legacy worker.
@@ -457,11 +554,11 @@ try {
 }
 ```
 
-- Governed prefixes require `fail_closed` on **every** client. Use a fresh
-  prefix or follow the [offline barrier](../spec/v1/redis-model.md#governance-layout-0002-m8)
-  for layout 0001: with writers fenced, call
+- Governed and dispatch prefixes require `fail_closed` on **every** client. Use a fresh
+  prefix or follow the [offline barrier](../spec/v1/redis-model.md#dispatch-layout-0003-m9-review)
+  for layout 0001 or 0002: with writers fenced, call
   `await RedisBackend.upgradeStorage(options, 16)` for one bounded page.
-  Repeat confirmed pages until `done` is true and `version` is `0002`;
+  Repeat confirmed pages until `done` is true and `version` is `0003`;
   zero inspected is not completion. Reconcile a lost reply before resuming.
   A normal open, including read-only, never upgrades a legacy prefix.
 - Remote operations use the packaged Lua dispatcher. An atomic Run or batch
@@ -475,8 +572,9 @@ try {
   Inspect the **original** authority and reconcile using the original
   `submissionId`; do not submit another copy elsewhere.
 - Explicit `fallback: 'fallback_memory'` is for **disposable work only**
-  on a separate authority. It cannot offer governance, time bounds or
-  automatic maintenance. Never point it at a governed prefix.
+  on a separate authority. It cannot offer governance, time bounds,
+  declarative dispatch, Run finishes or automatic maintenance. Never point
+  it at a governed or dispatch-enabled prefix.
   Only unsent standalone jobs with `{ disposable: true }` and no receipt may
   enter Memory after a detected connection outage. Local work can be lost
   on process exit. Neither deduplication nor the cache spans authorities.
@@ -506,7 +604,8 @@ Run the complete matrix from the repository root using
 The isolated C42 Redis probe counts per-namespace Lua operations without
 retaining command frames. To additionally exercise the original 0001
 dispatcher in C56, set `JOBLOOM_TEST_REDIS_0001_SCRIPT` to the local
-pre-governance file. The test checks its digest before use.
+pre-governance file. Likewise set `JOBLOOM_TEST_REDIS_0002_SCRIPT` to
+the pre-dispatch file for C76. Tests check both digests before use.
 
 To check real monitoring wire samples, set `JOBLOOM_MONITOR_EVIDENCE` to a
 new empty directory for one test run. The suite stores only `metrics.txt`,

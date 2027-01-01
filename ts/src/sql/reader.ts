@@ -3,6 +3,7 @@ import type {
   RunFilter, StorePage, Worker, WorkerFilter,
 } from '../worker/domain.js'
 import { deadFilter, pauseFilter } from '../worker/governance.js'
+import { publicState } from '../worker/dispatch.js'
 import { isOrdinal } from '../ordinal.js'
 import { check, jobsFilter, jobStatuses, json, page, runsFilter, text, workersFilter } from '../worker/validation.js'
 import type { Driver, Session, Value } from './driver.js'
@@ -46,6 +47,12 @@ export abstract class SqlReader implements OpsReader, CacheStore, GovernanceRead
   readonly #driver: Driver
   protected constructor(driver: Driver) { this.#driver = driver }
   protected get driver() { return this.#driver }
+
+  /** PG channel identifies the resolved physical schema/prefix; no DSN or file path. */
+  get dispatchNamespace() {
+    const layout = this.driver.layout
+    return layout.dialect === 'postgres' ? layout.channel : layout.prefix
+  }
 
   get mode() { return this.driver.layout.dialect }
   /** Layout verification guarantees support for governed admissions. */
@@ -108,7 +115,7 @@ export abstract class SqlReader implements OpsReader, CacheStore, GovernanceRead
 
   getSchedule(id: string) {
     return this.driver.run(false, async q =>
-      records.schedule(await q.one('SELECT ' + records.schedules + ' FROM ' + q.t.schedules + ' WHERE id=?', [id])))
+      publicState(records.schedule(await q.one('SELECT ' + records.schedules + ' FROM ' + q.t.schedules + ' WHERE id=?', [id]))))
   }
 
   async listJobs(filter: JobFilter = {}) {
@@ -133,7 +140,8 @@ export abstract class SqlReader implements OpsReader, CacheStore, GovernanceRead
 
   listSchedules() {
     return this.driver.run(false, async q =>
-      (await q.rows('SELECT ' + records.schedules + ' FROM ' + q.t.schedules + ' ORDER BY id' + q.collation)).map(records.schedule))
+      (await q.rows('SELECT ' + records.schedules + ' FROM ' + q.t.schedules + ' WHERE NOT deleted ORDER BY id' + q.collation))
+        .map(row => publicState(records.schedule(row))))
   }
 
   listScheduleRuns(id: string, p: StorePage = {}) {

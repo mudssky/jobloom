@@ -1,11 +1,17 @@
-import { normalizeSchedule } from './calendar.js'
+import { nextAfter, normalizeSchedule } from './calendar.js'
 import type {
   LeaderGuard, LeaderLock, ScheduleClaim, ScheduleDef, ScheduleOwner, ScheduleResult, ScheduleRun,
-  ScheduleState, ScheduleStore, StorePage,
+  ScheduleStore, StorePage,
 } from './domain.js'
+import { declaration, definitionOf, dispatchRequest, observed, publicState } from './dispatch.js'
+import type {
+  DispatchRequest, DueQuery, ScheduleDeclaration, ScheduleDelivery, StoredSchedule, StoredTarget,
+} from './dispatch.js'
+import { DueIndex } from './due-index.js'
+import type { JobStatus } from '../types.js'
 import { elapsed, TerminalIndex } from './retention.js'
 import type { Plan } from './retention.js'
-import { check, compare, deadline, instant, integer, INT_MAX, newId, paginate, text, TOKEN_MAX } from './validation.js'
+import { check, compare, deadline, instant, integer, INT_MAX, newId, paginate, resource, text, TOKEN_MAX } from './validation.js'
 
 interface Term {
   guard: LeaderGuard
@@ -16,7 +22,10 @@ interface Term {
 
 export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
   readonly leader: LeaderLock = this
-  readonly #schedules = new Map<string, ScheduleState>()
+  readonly #schedules = new Map<string, StoredSchedule>()
+  readonly #due = new DueIndex()
+  readonly #known = new Set<string>()
+  readonly #deliveries = new Map<string, ScheduleDelivery>()
   readonly #live = new Map<string, ScheduleRun>()
   readonly #history = new Map<string, ScheduleRun[]>()
   readonly #finished = new TerminalIndex<ScheduleRun>()
@@ -32,53 +41,187 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
 
   async now() { return this.time() }
 
-  #definition(id: string): ScheduleState {
+  #definition(id: string): StoredSchedule {
     const state = this.#schedules.get(id)
     check(state, 'not_found')
     return state
   }
 
-  async upsertSchedule(input: ScheduleDef, initialNext?: number): Promise<ScheduleState> {
+  #save(s: StoredSchedule) {
+    if (!this.#schedules.has(s.id)) {
+      this.#ticks.set(s.id, new Set())
+      this.#history.set(s.id, [])
+    }
+    this.#schedules.set(s.id, s)
+    this.#due.update(s)
+  }
+
+  async upsertSchedule(input: ScheduleDef, initialNext?: number, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     if (initialNext !== undefined) instant(initialNext)
     const now = this.time(), prev = this.#schedules.get(def.id)
+    check(!prev || prev.targetKind === 'callback', 'invalid_state_transition')
+    if (expectedRevision !== undefined) integer(expectedRevision, 0)
+    if (prev?.retiredOnce || expectedRevision !== undefined) {
+      check(expectedRevision === (prev?.revision ?? 0), 'invalid_state_transition')
+    }
     const keys = Object.keys(def) as (keyof typeof def)[]
-    if (prev && keys.every(key => def[key] === prev[key])) return structuredClone(prev)
+    if (prev && !prev.deleted && keys.every(key => def[key] === prev[key])) return structuredClone(publicState(prev))
     check(prev?.revision !== INT_MAX, 'invalid_state_transition')
-    const row: ScheduleState = {
-      enabled: true, paused: false, consecutiveFailures: 0, ...prev, ...def,
+    const row: StoredSchedule = {
+      consecutiveFailures: 0, ...prev, ...def, targetKind: 'callback', deleted: false,
+      retiredOnce: prev?.retiredOnce ?? false, enabled: !prev || prev.deleted || prev.enabled,
+      paused: !!prev && !prev.deleted && prev.paused,
       revision: (prev?.revision ?? 0) + 1, nextRunAt: initialNext, updatedAt: now,
     }
-    if (!prev) {
-      this.#ticks.set(row.id, new Set())
-      this.#history.set(row.id, [])
-    }
-    this.#schedules.set(row.id, row)
-    return structuredClone(row)
+    this.#save(row)
+    return structuredClone(publicState(row))
   }
 
-  async getSchedule(id: string) { return structuredClone(this.#definition(id)) }
+  async getSchedule(id: string) { return structuredClone(publicState(this.#definition(id))) }
 
   async listSchedules() {
-    return structuredClone([...this.#schedules.values()].sort((a, b) => compare(a.id, b.id)))
+    return [...this.#schedules.values()].filter(s => !s.deleted).sort((a, b) => compare(a.id, b.id)).map(publicState)
+  }
+
+  /** Private detached state for host authorization. */
+  async getDispatchState(id: string) { return structuredClone(this.#schedules.get(resource(id))) }
+
+  /** Seek a single bounded page of private records. */
+  async listDueSchedules(query: DueQuery) {
+    return this.#due.page(query, this.time()).map(id => structuredClone(this.#definition(id)))
+  }
+
+  /** Tombstones appear only on an exact lookup. */
+  async listScheduleDefinitions(id?: string) {
+    const rows = id === undefined ? [...this.#schedules.values()].filter(s => !s.deleted) :
+      [this.#schedules.get(resource(id))].filter((s): s is StoredSchedule => !!s)
+    return rows.sort((a, b) => compare(a.id, b.id)).map(definitionOf)
+  }
+
+  /** Full revision-guarded replacement, never a startup upsert. */
+  async declareSchedule(input: ScheduleDeclaration, initialNext?: number) {
+    const { calendar, expectedRevision, target } = declaration(input)
+    const prev = this.#schedules.get(calendar.id), now = this.time()
+    check((!prev || prev.targetKind === 'enqueue') && (prev?.revision ?? 0) === expectedRevision &&
+      expectedRevision < INT_MAX, 'invalid_state_transition')
+    const boundary = Math.max(now, prev?.lastScheduledFor ?? 0)
+    const next = initialNext === undefined ? nextAfter(calendar, boundary) : instant(initialNext)
+    check(next > boundary, 'invalid_state_transition')
+    const row: StoredSchedule = {
+      consecutiveFailures: 0, ...prev, ...calendar, targetKind: 'enqueue', target, allowConcurrent: false,
+      deleted: false, retiredOnce: prev?.retiredOnce ?? false,
+      enabled: !prev || prev.deleted || prev.enabled, paused: !!prev && !prev.deleted && prev.paused,
+      revision: expectedRevision + 1, nextRunAt: next, updatedAt: now,
+    }
+    this.#save(row)
+    return definitionOf(row)
   }
 
   #pause(id: string, paused: boolean) {
     const now = this.time(), s = this.#definition(id)
+    check(!s.deleted && s.targetKind === 'callback', 'invalid_state_transition')
     s.updatedAt = now
     s.paused = paused
-    return structuredClone(s)
+    this.#save(s)
+    return structuredClone(publicState(s))
   }
 
   async pauseSchedule(id: string) { return this.#pause(id, true) }
-
   async resumeSchedule(id: string) { return this.#pause(id, false) }
+
+  /** Change an Enqueue pause only at the requested revision. */
+  async setSchedulePaused(id: string, expectedRevision: number, paused: boolean) {
+    check(typeof paused === 'boolean')
+    const row = this.#definition(resource(id))
+    observed(row, integer(expectedRevision), 'enqueue')
+    if (row.paused !== paused) {
+      check(row.revision < INT_MAX, 'invalid_state_transition')
+      this.#save({ ...row, paused, revision: row.revision + 1, updatedAt: this.time() })
+    }
+    return definitionOf(this.#definition(id))
+  }
+
+  /** Retire without cancelling an existing Job or losing history. */
+  async unregisterSchedule(id: string, expectedRevision: number) {
+    const row = this.#definition(resource(id))
+    observed(row, integer(expectedRevision))
+    check(row.revision < INT_MAX, 'invalid_state_transition')
+    for (const active of this.#live.values()) check(active.scheduleId !== id, 'schedule_already_running')
+    const tombstone = {
+      ...row, deleted: true, retiredOnce: true, enabled: false, paused: false, target: undefined,
+      revision: row.revision + 1, updatedAt: this.time(), nextRunAt: undefined, runningRunId: undefined,
+    }
+    this.#save(tombstone)
+    return definitionOf(tombstone)
+  }
+
+  protected abstract admitDelivery(target: StoredTarget, now: number): Pick<ScheduleDelivery, 'jobId' | 'outcome'>
+  protected abstract jobStatus(id: string): JobStatus | null
+
+  #delivery(receipt: ScheduleDelivery) {
+    return { ...receipt, jobStatus: this.jobStatus(receipt.jobId) }
+  }
+
+  /** A retained intent and the admitted Job are published in one synchronous turn. */
+  async dispatchSchedule(request: DispatchRequest): Promise<ScheduleDelivery> {
+    const r = dispatchRequest(request), row = this.#definition(r.scheduleId), now = this.time()
+    observed(row, r.expectedRevision, 'enqueue')
+    check(row.enabled && row.target, 'invalid_state_transition')
+    const manual = r.triggerSource === 'manual'
+    const id = manual ? 'srun_' + r.requestId : newId('srun')
+    if (!manual) {
+      check(!row.paused && row.nextRunAt === r.scheduledFor && r.scheduledFor! <= now && r.nextRunAt! > now &&
+        (row.lastScheduledFor === undefined || row.lastScheduledFor < r.scheduledFor!), 'invalid_state_transition')
+      if (row.mode === 'leader') {
+        const proof = r.leader
+        check(proof && proof.lockName === 'scheduler' && proof.holderId === r.instanceId &&
+          !proof.lost.aborted && this.#owns(proof, now), 'fencing_mismatch')
+      }
+    }
+    if (this.#known.has(id)) {
+      const old = this.#deliveries.get(id)
+      check(manual && old && old.triggerSource === 'manual' && old.scheduleId === row.id &&
+        old.revision === row.revision, 'already_exists')
+      return this.#delivery(old)
+    }
+    const decision = this.admitDelivery(row.target, now)
+    const receipt: ScheduleDelivery = {
+      ...decision, id, scheduleId: row.id, revision: row.revision, startedAt: now, jobStatus: null,
+      triggerSource: r.triggerSource, scheduledFor: r.scheduledFor,
+    }
+    const run: ScheduleRun = {
+      id, scheduleId: row.id, instanceId: r.instanceId, status: 'running', triggerSource: r.triggerSource,
+      startedAt: now, scheduledFor: r.scheduledFor,
+    }
+    if (!manual) {
+      row.lastScheduledFor = r.scheduledFor
+      row.nextRunAt = r.nextRunAt
+      this.#due.update(row)
+    }
+    this.#known.add(id)
+    this.#deliveries.set(id, receipt)
+    this.#history.get(row.id)!.push(run)
+    this.#finish(run, { status: 'completed' }, now)
+    return this.#delivery(receipt)
+  }
+
+  /** Page only Enqueue receipts, projecting current Job status. */
+  async listScheduleDeliveries(id: string, p: StorePage = {}) {
+    this.#definition(id)
+    const rows = this.#history.get(id)!.flatMap(r => {
+      const receipt = this.#deliveries.get(r.id)
+      return receipt ? [receipt] : []
+    })
+    return paginate(rows, p, r => r.startedAt).map(r => this.#delivery(r))
+  }
 
   async claimScheduleRun(req: ScheduleClaim): Promise<ScheduleRun> {
     const now = this.time(), s = this.#definition(req.scheduleId)
     const until = deadline(now, req.leaseMs)
     text(req.instanceId)
-    check(s.enabled, 'invalid_state_transition')
+    check(s.enabled && !s.deleted && s.targetKind === 'callback', 'invalid_state_transition')
+    if (s.retiredOnce || req.expectedRevision !== undefined) observed(s, req.expectedRevision!)
     const ticks = this.#ticks.get(s.id)!
     if (req.triggerSource === 'schedule') {
       check(req.scheduledFor !== undefined && req.nextRunAt !== undefined && req.expectedRevision !== undefined)
@@ -106,9 +249,11 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
     if (req.scheduledFor !== undefined) {
       ticks.add(req.scheduledFor)
       s.nextRunAt = req.nextRunAt
+      this.#due.update(s)
     }
     if (!s.allowConcurrent) s.runningRunId = run.id
     this.#history.get(s.id)!.push(run)
+    this.#known.add(run.id)
     this.#live.set(run.id, run)
     s.updatedAt = now
     return structuredClone(run)
@@ -151,9 +296,15 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
     if (rows.length > this.historyLimit) {
       const finished = rows.filter(row => row.status !== 'running')
         .sort((a, b) => b.startedAt - a.startedAt || compare(b.id, a.id))
-      for (const old of finished.slice(this.historyLimit)) this.#finished.delete(old)
+      for (const old of finished.slice(this.historyLimit)) this.#forgetExecution(old)
       this.#history.set(s.id, [...rows.filter(row => row.status === 'running'), ...finished.slice(0, this.historyLimit)])
     }
+  }
+
+  #forgetExecution(run: ScheduleRun) {
+    this.#finished.delete(run)
+    this.#deliveries.delete(run.id)
+    this.#known.delete(run.id)
   }
 
   protected pruneHistory(now: number, plan: Plan) {
@@ -164,7 +315,7 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
         this.#live.has(run.id) || this.#definition(run.scheduleId).runningRunId === run.id) continue
       const history = this.#history.get(run.scheduleId)!
       history.splice(history.indexOf(run), 1)
-      this.#finished.delete(run)
+      this.#forgetExecution(run)
       if (++removed === plan.limit) break
     }
     return removed

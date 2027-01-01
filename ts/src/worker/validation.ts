@@ -1,5 +1,6 @@
 import type { ErrorCode, JobStatus, RunStatus, WorkerStatus } from '../types.js'
 import { JobLoomError } from './domain.js'
+import { targetFields } from './dispatch.js'
 import type {
   ClaimRequest, EnqueueRequest, JobFilter, JsonValue, ResourceLimitInput, RunFilter, StorePage,
   SubmitRunRequest, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
@@ -152,6 +153,7 @@ export function normalizeRun(r: SubmitRunRequest) {
   return {
     taskType, queue, maxAttempts, runConcurrency, items,
     metadata: r.metadata === undefined ? undefined : json(r.metadata),
+    onFinish: r.onFinish === undefined ? undefined : targetFields(r.onFinish, true),
   }
 }
 

@@ -4,13 +4,10 @@ import type {
 } from '../worker/domain.js'
 import { check, deadline, instant, integer, INT_MAX, newId, optional, text } from '../worker/validation.js'
 import type { Session, Value } from './driver.js'
-import { lockLeader, SqlLeader } from './leader.js'
+import { lockLeader } from './leader.js'
+import { definition, SqlDispatch, trimHistory } from './dispatch.js'
+import { publicState } from '../worker/dispatch.js'
 import * as records from './records.js'
-
-async function definition(q: Session, id: string) {
-  return records.schedule(await q.one('SELECT ' + records.schedules + ' FROM ' + q.t.schedules +
-    ' WHERE id=?' + q.lock(), [id]))
-}
 
 async function live(q: Session, owner: ScheduleOwner) {
   await definition(q, owner.scheduleId)
@@ -37,37 +34,45 @@ async function settle(q: Session, run: ScheduleRun, result: ScheduleResult, now:
     'last_run_at=?,last_duration_ms=?,last_status=?,last_summary=?,last_error=?,updated_at=?,consecutive_failures=' +
     failures + ' WHERE id=?',
   [run.id, q.stamp(now), duration, result.status, summary, message, q.stamp(now), run.scheduleId])
+  await trimHistory(q, run.scheduleId)
   return { ...run, ...result, finishedAt: now, durationMs: duration, lockedUntil: undefined }
 }
 
-export abstract class SqlSchedules extends SqlLeader implements ScheduleStore {
-  async upsertSchedule(input: ScheduleDef, initialNext?: number) {
+export abstract class SqlSchedules extends SqlDispatch implements ScheduleStore {
+  async upsertSchedule(input: ScheduleDef, initialNext?: number, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     if (initialNext !== undefined) instant(initialNext)
+    if (expectedRevision !== undefined) integer(expectedRevision, 0)
     return this.driver.run(true, async q => {
       const values: Value[] = [def.name, def.description ?? null, def.cronExpr ?? null, def.intervalSeconds ?? null,
         def.timezone, def.mode, def.allowConcurrent, q.stamp(initialNext)]
-      await q.exec('INSERT INTO ' + q.t.schedules +
+      const inserted = await q.exec('INSERT INTO ' + q.t.schedules +
         ' (id,name,description,cron_expr,interval_seconds,timezone,mode,allow_concurrent,next_run_at,updated_at)' +
         ' VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING', [def.id, ...values, q.stamp(await q.now())])
       const state = await definition(q, def.id)
+      check(state.targetKind === 'callback', 'invalid_state_transition')
+      if (state.retiredOnce || expectedRevision !== undefined) {
+        check(expectedRevision === (inserted ? 0 : state.revision), 'invalid_state_transition')
+      }
       const keys = Object.keys(def) as (keyof typeof def)[]
-      if (keys.every(k => state[k] === def[k])) return state
+      if (!state.deleted && keys.every(k => state[k] === def[k])) return publicState(state)
       check(state.revision < INT_MAX, 'invalid_state_transition')
       const updatedAt = await q.now()
       await q.change('UPDATE ' + q.t.schedules +
         ' SET name=?,description=?,cron_expr=?,interval_seconds=?,timezone=?,mode=?,allow_concurrent=?,next_run_at=?,' +
-        'revision=revision+1,updated_at=? WHERE id=? AND revision=?', [...values, q.stamp(updatedAt), def.id, state.revision])
-      return { ...state, ...def, revision: state.revision + 1, nextRunAt: initialNext, updatedAt }
+        'enabled=?,paused=?,deleted=FALSE,revision=revision+1,updated_at=? WHERE id=? AND revision=?',
+      [...values, state.deleted || state.enabled, !state.deleted && state.paused, q.stamp(updatedAt), def.id, state.revision])
+      return publicState(await definition(q, def.id))
     })
   }
 
   #pause(id: string, paused: boolean) {
     return this.driver.run(true, async q => {
       const row = await definition(q, id)
+      check(row.targetKind === 'callback' && !row.deleted, 'invalid_state_transition')
       const updatedAt = await q.now()
       await q.change('UPDATE ' + q.t.schedules + ' SET paused=?,updated_at=? WHERE id=?', [paused, q.stamp(updatedAt), id])
-      return { ...row, paused, updatedAt }
+      return { ...publicState(row), paused, updatedAt }
     })
   }
 
@@ -89,7 +94,8 @@ export abstract class SqlSchedules extends SqlLeader implements ScheduleStore {
     }
     return this.driver.run(true, async q => {
       const s = await definition(q, req.scheduleId)
-      check(s.enabled, 'invalid_state_transition')
+      check(s.enabled && !s.deleted && s.targetKind === 'callback', 'invalid_state_transition')
+      if (s.retiredOnce || req.expectedRevision !== undefined) check(s.revision === req.expectedRevision, 'invalid_state_transition')
       const leader = automatic && s.mode === 'leader' ? await lockLeader(q, req.leader, req.instanceId) : undefined
       const now = await q.now(), until = deadline(now, req.leaseMs)
       if (automatic) {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { ErrorCode } from '../types.js'
 import { JobLoomError } from '../worker/domain.js'
-import { check, instant } from '../worker/validation.js'
+import { check, instant, integer } from '../worker/validation.js'
 
 export type Dialect = 'sqlite' | 'postgres'
 export type Value = string | number | boolean | null
@@ -23,6 +23,8 @@ export interface SqlOptions {
   /** Opt in to initializing an empty namespace. Never adopts an existing unversioned store. */
   autoMigrate?: boolean
   readOnly?: boolean
+  /** Finished ScheduleRuns retained per Schedule, default 100. */
+  historyLimit?: number
 }
 
 // The namespace allowlist and ledger checks must advance together.
@@ -33,6 +35,7 @@ const revisions = [
   { version: '0002', tables: ['workers', 'resource_limits'] },
   { version: '0003', tables: ['configs', 'config_schemas'] },
   { version: '0004', tables: ['queue_pauses'] },
+  { version: '0005', tables: ['run_finishes'] },
 ] as const
 const suffixes = revisions.map(r => r.tables).flat()
 type Logical = typeof suffixes[number]
@@ -49,6 +52,7 @@ export class Layout {
   readonly tables: Readonly<Tables>
   readonly autoMigrate: boolean
   readonly readOnly: boolean
+  readonly historyLimit: number
   channel: string
 
   constructor(readonly dialect: Dialect, options: SqlOptions) {
@@ -59,6 +63,7 @@ export class Layout {
     this.channel = notificationChannel(this.schema, this.prefix)
     this.autoMigrate = options.autoMigrate ?? false
     this.readOnly = options.readOnly ?? false
+    this.historyLimit = integer(options.historyLimit ?? 100, 1, 1000)
     check(typeof this.autoMigrate === 'boolean' && typeof this.readOnly === 'boolean' && !(this.readOnly && this.autoMigrate))
     quote(this.prefix)
     quote('idx_' + this.prefix + 'schedule_runs_sched')

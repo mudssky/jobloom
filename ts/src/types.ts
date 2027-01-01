@@ -264,3 +264,87 @@ export interface ReplayDeadJobsRequest {
 export interface ExpireJobsRequest {
   limit?: number
 }
+
+/** Full replacement of a public Enqueue definition. Input is write-only. */
+export interface DeclareScheduleRequest {
+  id: string
+  expected_revision: number
+  queue: string
+  job_type: string
+  input: Record<string, unknown>
+  name?: string
+  interval_seconds?: number
+  cron_expr?: string
+  timezone?: string
+  mode?: 'cas' | 'leader'
+}
+
+/** An exact positive revision; never rebase a stale request automatically. */
+export interface UnregisterScheduleRequest {
+  id: string
+  expected_revision: number
+}
+
+/** Conditional pause or resumption of an Enqueue schedule only. */
+export interface SetSchedulePausedRequest extends UnregisterScheduleRequest {
+  paused: boolean
+}
+
+/** The caller supplies one opaque 32-lowercase-hex manual intent. */
+export interface DispatchScheduleRequest extends UnregisterScheduleRequest {
+  request_id: string
+}
+
+/** Exact lookup can include a tombstone; the live inventory never does. */
+export interface ScheduleDefinitionQuery { id?: string }
+
+/** The inner calendar retains the original ScheduleView wire shape. */
+export interface ScheduleDefinition {
+  id: string
+  kind: 'callback' | 'enqueue'
+  revision: number
+  deleted: boolean
+  schedule?: ScheduleView
+  queue?: string
+  job_type?: string
+}
+
+/** Confirmed admission, independent of later Job outcome or retention. */
+export interface ScheduleDelivery {
+  id: string
+  schedule_id: string
+  revision: number
+  trigger_source: 'manual' | 'schedule'
+  scheduled_for: string | null
+  started_at: string
+  outcome: 'enqueued' | 'deduplicated'
+  job_id: string
+  job_status: JobStatus | null
+}
+
+/** An immutable generation with an optional live target status. */
+export interface RunFinish {
+  run_id: string
+  terminal_generation: string
+  status: Exclude<RunStatus, 'pending' | 'running'>
+  total_items: number
+  completed_items: number
+  failed_items: number
+  cancelled_items: number
+  finished_at: string
+  outcome: 'enqueued' | 'skipped'
+  job_id?: string
+  job_status?: JobStatus | null
+}
+
+/** Newest 16 generations, ordered numerically without Number conversion. */
+export interface RunFinishHistory {
+  finishes: RunFinish[]
+  truncated: boolean
+}
+
+export type ScheduleDefinitions = { definitions: ScheduleDefinition[] }
+export type ScheduleDeliveryPage = Page<'deliveries', ScheduleDelivery>
+export type ScheduleDefinitionView = ScheduleDefinition
+export type ScheduleDeliveryView = ScheduleDelivery
+export type RunFinishView = RunFinish

@@ -6,17 +6,19 @@ import type {
   JsonValue, LeaderGuard, QueueStats, ResourceLimit, Run, ScheduleOwner, ScheduleRun, ScheduleState,
   PauseState, QueuePause, StorePage, Worker,
 } from '../worker/domain.js'
+import { definitionOf, publicState } from '../worker/dispatch.js'
+import type { RunFinish, ScheduleDefinition, ScheduleDelivery, StoredSchedule, StoredTarget } from '../worker/dispatch.js'
 import type { CleanupReport } from '../worker/retention.js'
 import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, workerStatuses } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 
-const ordinals = new Set(['fencing_token', 'attempt_no', 'generation'])
+const ordinals = new Set(['fencing_token', 'attempt_no', 'generation', 'terminal_generation'])
 const numbers = new Set([
   'attempts', 'max_attempts', 'running_items', 'total_items', 'completed_items', 'failed_items',
   'cancelled_items', 'run_concurrency', 'interval_seconds', 'revision', 'last_duration_ms',
   'consecutive_failures', 'duration_ms', 'concurrency', 'max_concurrency', 'min_interval_ms', 'execution_timeout_ms',
 ])
-const flags = new Set(['allow_concurrent', 'paused', 'enabled'])
+const flags = new Set(['allow_concurrent', 'paused', 'enabled', 'deleted', 'retired_once'])
 
 function object(value: unknown) {
   check(value && typeof value === 'object' && !Array.isArray(value))
@@ -50,7 +52,7 @@ function record<T>(value: unknown, required: string, optional = ''): T {
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase())
     if (ordinals.has(key)) out[field] = ordinal(raw)
     else if (key.endsWith('_json')) out[field] = readJson(raw)
-    else if (key.endsWith('_at') || key.endsWith('_until') || key === 'execution_deadline' || key === 'scheduled_for') {
+    else if (key.endsWith('_at') || key.endsWith('_until') || key === 'execution_deadline' || key.endsWith('scheduled_for')) {
       check(typeof raw === 'number')
       out[field] = instant(raw)
     } else if (numbers.has(key) || key === 'priority') {
@@ -88,17 +90,61 @@ export function attempt(value: unknown) {
 export function run(value: unknown) {
   const r = record<Run>(value,
     'id task_type queue status control_status run_concurrency running_items total_items completed_items failed_items ' +
-    'cancelled_items created_at updated_at', 'parent_run_id rerun_kind rerun_reason metadata_json started_at finished_at')
+    'cancelled_items created_at updated_at', 'parent_run_id rerun_kind rerun_reason metadata_json started_at finished_at terminal_generation')
   check(r.id && runStatuses.includes(r.status) && r.totalItems > 0 && r.runningItems <= r.runConcurrency)
   return r
 }
 
-export function schedule(value: unknown) {
-  const s = record<ScheduleState>(value,
-    'id name mode timezone allow_concurrent enabled paused revision consecutive_failures updated_at',
-    'description cron_expr interval_seconds running_run_id next_run_at last_run_at last_duration_ms last_status last_summary last_error')
+export function privateSchedule(value: unknown) {
+  const s = record<StoredSchedule>(value,
+    'id name mode timezone allow_concurrent enabled paused revision consecutive_failures updated_at target_kind deleted retired_once',
+    'description cron_expr interval_seconds running_run_id next_run_at last_run_at last_status last_duration_ms last_summary last_error last_scheduled_for')
   check(s.id && s.revision > 0 && (s.mode === 'cas' || s.mode === 'leader'))
+  check(s.targetKind === 'callback' || s.targetKind === 'enqueue')
+  if (s.targetKind === 'enqueue' && !s.deleted) {
+    const target = object(object(value).target)
+    check(typeof target.queue === 'string' && typeof target.job_type === 'string' && typeof target.payload_json === 'string')
+    s.target = target as unknown as StoredTarget
+  }
   return s
+}
+
+export function schedule(value: unknown): ScheduleState { return publicState(privateSchedule(value)) }
+export function updatedDefinition(value: unknown) { return definitionOf(privateSchedule(value)) }
+
+export function definition(value: unknown): ScheduleDefinition {
+  const r = record<ScheduleDefinition>(value, 'id revision kind deleted', 'queue job_type')
+  check(r.revision > 0 && (r.kind === 'callback' || r.kind === 'enqueue'))
+  if (!r.deleted) {
+    const nested = record<ScheduleState>(object(value).schedule,
+      'id name mode timezone allow_concurrent enabled paused consecutive_failures',
+      'cron_expr interval_seconds running_run_id next_run_at last_run_at last_status last_duration_ms')
+    check(nested.id === r.id)
+    r.schedule = { ...nested, revision: r.revision }
+  }
+  return r
+}
+
+function status(value: unknown) {
+  if (value === null) return null
+  const result = jobStatuses.find(s => s === value)
+  check(result)
+  return result
+}
+
+export function delivery(value: unknown) {
+  const r = record<ScheduleDelivery>(value, 'id schedule_id revision trigger_source started_at outcome job_id', 'scheduled_for')
+  check(r.outcome === 'enqueued' || r.outcome === 'deduplicated')
+  r.jobStatus = status(object(value).job_status)
+  return r
+}
+
+export function finish(value: unknown) {
+  const r = record<RunFinish>(value,
+    'run_id terminal_generation status total_items completed_items failed_items cancelled_items finished_at outcome', 'job_id')
+  check(r.terminalGeneration !== '0' && (r.outcome === 'enqueued' ? !!r.jobId : r.outcome === 'skipped' && !r.jobId))
+  if (r.jobId) r.jobStatus = status(object(value).job_status)
+  return r
 }
 
 export function execution(value: unknown) {

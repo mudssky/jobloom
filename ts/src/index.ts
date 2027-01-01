@@ -1,6 +1,12 @@
+import {
+  exact, matchesDefinition, matchesIntent, name, time, validDefinitions, validDeliveries, validFinishes, validWrite,
+} from './dispatch-wire.js'
+import type { DispatchWrite } from './dispatch-wire.js'
 import { isOrdinal } from './ordinal.js'
 import { errorCodes } from './types.js'
 import type {
+  DeclareScheduleRequest, DispatchScheduleRequest, RunFinishHistory, ScheduleDefinition, ScheduleDefinitionQuery,
+  ScheduleDefinitions, ScheduleDelivery, ScheduleDeliveryPage, SetSchedulePausedRequest, UnregisterScheduleRequest,
   AttemptView, BatchRetryItem, ConfigList, ConfigQuery, ConfigSchemaList, ConfigView,
   DeadJobQuery, DeadJobView, ExpireJobsRequest, QueuePauseQuery, QueuePauseState, QueuePauseTarget,
   QueuePauseView, ReplayDeadJobsRequest,
@@ -70,17 +76,17 @@ function knownCode(value: unknown): value is ErrorCode {
   return errorCodes.some(code => code === value)
 }
 
-function exact(row: object, keys: string[]) {
-  return !!row && typeof row === 'object' && !Array.isArray(row) && Object.keys(row).every(k => keys.includes(k))
-}
-
-function name(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Cs}]/u.test(value)
-}
-
-function time(value: string) {
-  const ms = Date.parse(value)
-  return Number.isSafeInteger(ms) && ms >= 0 && ms <= 99_999_999_999_999 && new Date(ms).toISOString() === value
+function dispatchBody(path: string, input: DispatchWrite) {
+  if (!validWrite(path, input)) throw new TypeError('Invalid schedule request')
+  if ('input' in input) {
+    const raw = JSON.stringify(input.input, (_key, value: unknown) => {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('Invalid JSON number')
+      if (['function', 'symbol', 'undefined'].includes(typeof value)) throw new TypeError('Expected JSON data')
+      return value
+    })
+    if (new TextEncoder().encode(raw).length > 16384) throw new RangeError('Input exceeds 16 KiB')
+  }
+  return boundedBody(input)
 }
 
 function validScope(target: QueuePauseTarget) {
@@ -196,6 +202,57 @@ export class JobLoomOpsClient {
   /** Page through retained executions, newest first. */
   listScheduleRuns(id: string, query: PageQuery = {}): Promise<Page<'runs', ScheduleRunView>> {
     return this.#request(`/schedules/${segment(id)}/runs` + search(query))
+  }
+
+  /** Live definitions, or one exact identity including its tombstone. */
+  listScheduleDefinitions(query: ScheduleDefinitionQuery = {}): Promise<ScheduleDefinitions> {
+    if (!exact(query, ['id'])) throw new TypeError('Unexpected schedule filter')
+    const { id } = query
+    if (id !== undefined) segment(id)
+    return this.#request<ScheduleDefinitions>('/schedules/definitions' + queryString(query, ['id']), 'GET',
+      undefined, value => validDefinitions(value, id))
+  }
+
+  /** Send a full approved Enqueue definition. Never resubmit a stale revision. */
+  declareSchedule(input: DeclareScheduleRequest): Promise<ScheduleDefinition> {
+    return this.#definition('declare', input)
+  }
+
+  /** Pause or resume only the observed Enqueue revision. */
+  setSchedulePaused(input: SetSchedulePausedRequest): Promise<ScheduleDefinition> {
+    return this.#definition('set-paused', input)
+  }
+
+  /** Retire one revision without cancelling its previously admitted Jobs. */
+  unregisterSchedule(input: UnregisterScheduleRequest): Promise<ScheduleDefinition> {
+    return this.#definition('unregister', input)
+  }
+
+  #definition(path: string, input: DispatchWrite) {
+    const body = dispatchBody(path, input)
+    const sent = JSON.parse(body) as DispatchWrite
+    return this.#request<ScheduleDefinition>('/schedules/' + path, 'POST', body,
+      row => matchesDefinition(row, sent))
+  }
+
+  /** Confirm just this manual intent. A lost response never generates a new ID. */
+  dispatchScheduleNow(input: DispatchScheduleRequest): Promise<ScheduleDelivery> {
+    const body = dispatchBody('dispatch', input)
+    const sent = JSON.parse(body) as DispatchScheduleRequest
+    return this.#request<ScheduleDelivery>('/schedules/dispatch', 'POST', body, row => matchesIntent(row, sent))
+  }
+
+  /** Page retained Enqueue deliveries, not callback executions. */
+  listScheduleDeliveries(id: string, query: PageQuery = {}): Promise<ScheduleDeliveryPage> {
+    const limit = query.limit ?? 50
+    return this.#request<ScheduleDeliveryPage>('/schedules/' + segment(id) + '/deliveries' + search(query),
+      'GET', undefined, value => validPage(value, 'deliveries') && validDeliveries(value.deliveries, id, limit))
+  }
+
+  /** The last 16 terminal decisions of this source Run, newest generation first. */
+  listRunFinishes(id: string): Promise<RunFinishHistory> {
+    return this.#request<RunFinishHistory>('/runs/' + segment(id) + '/finishes', 'GET', undefined,
+      value => validFinishes(value, id))
   }
 
   /** Page through batch runs. */

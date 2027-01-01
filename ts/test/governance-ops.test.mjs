@@ -213,7 +213,7 @@ governance('C52', async (_t, f) => {
   const start = old.expiresAt - 30 * scale
   const upsert = (id, ttl) => peer.upsertWorker({ workerId: id, ttlMs: ttl * scale })
   await upsert('graceful', 100)
-  await upsert('vanished', 10)
+  const vanished = await upsert('vanished', 10)
   await upsert('replaced', 5)
   if (controlled) await at(start + 1)
   await peer.deregisterWorker('graceful')
@@ -235,7 +235,9 @@ governance('C52', async (_t, f) => {
   await assert.rejects(store.cleanup(plan, { ...old, lost: new AbortController().signal }), stale)
   await assert.rejects(store.cleanup(plan, scheduler), stale)
   await assert.rejects(store.cleanup(plan), stale)
-  if (controlled) await at(start + 33)
+  // A durable registration may commit well after the maintenance lease
+  // started. Its own expiry, not the old lease, anchors the retention window.
+  await at(Math.max(start + 33 * scale, vanished.expiresAt + window))
   for (const n of [1, 1, 0]) assert.equal((await peer.cleanup(plan, current)).workers, n)
   await assert.rejects(peer.heartbeatWorker({ workerId: 'vanished' }), missing)
   const heartbeat = patch => store.heartbeatWorker({ workerId: 'replaced', ttlMs: 30000, ...patch })

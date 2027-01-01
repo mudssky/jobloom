@@ -1,7 +1,8 @@
 import { JobLoomError } from '../worker/domain.js'
 import type { EnqueueOutcome, Job, Run } from '../worker/domain.js'
+import type { StoredTarget } from '../worker/dispatch.js'
 import { expired, validStart } from '../worker/governance.js'
-import { check, newId } from '../worker/validation.js'
+import { check, newId, normalizeEnqueue } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 import { marks } from './driver.js'
 import type { Session, Value } from './driver.js'
@@ -68,6 +69,29 @@ export async function insertJobs(q: Session, jobs: Job[], ignore = false, raw?: 
   }
   if (total > 0) await q.wake()
   return total
+}
+
+/** Policy columns store text, but the eventual Job uses JSONB in PostgreSQL.
+ * Reject unsupported escapes (e.g. U+0000) now, not at final settlement. */
+export async function validateTarget(q: Session, target: StoredTarget) {
+  if (q.pg) await q.one('SELECT ?::jsonb IS NOT NULL AS valid', [target.payload_json])
+}
+
+/** Dispatch never promotes a dedup hit. Finish targets have no dedup key
+ * at all, so a conflicting insert aborts the entire source transition. */
+export async function admitTarget(q: Session, target: StoredTarget, now: number, payload = target.payload_json) {
+  const job = pending(normalizeEnqueue({
+    jobType: target.job_type, queue: target.queue, dedupKey: target.dedup_key, concurrencyKey: target.concurrency_key,
+  }), now)
+  if (await insertJobs(q, [job], !!target.dedup_key, [payload])) {
+    return { jobId: job.id, jobStatus: job.status, outcome: 'enqueued' as const }
+  }
+  // Never lock a Run member out of order. It cannot satisfy this binding.
+  const owner = await q.one('SELECT id,status,expires_at FROM ' + q.t.jobs +
+    " WHERE queue=? AND dedup_key=? AND run_id IS NULL AND job_type=? AND status IN ('pending','retry_wait','running')" +
+    q.lock(), [target.queue, target.dedup_key!, target.job_type], 'already_exists')
+  check(owner.expires_at === null || records.time(owner.expires_at) > await q.now(), 'already_exists')
+  return { jobId: String(owner.id), jobStatus: owner.status as Job['status'], outcome: 'deduplicated' as const }
 }
 
 /** This operation is safe to borrow: ON CONFLICT avoids poisoning a caller's

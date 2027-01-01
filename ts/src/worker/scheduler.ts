@@ -1,10 +1,12 @@
 import type { LeadershipState } from '../types.js'
 import { nextAfter, normalizeSchedule } from './calendar.js'
 import { JobLoomError, scheduleOwner } from './domain.js'
-import type { Backend, LeaderGuard, ScheduleDef, ScheduleResult, ScheduleRun } from './domain.js'
+import type { Backend, LeaderGuard, ScheduleDef, ScheduleOutcome, ScheduleResult, ScheduleRun } from './domain.js'
+import type { Dispatcher } from './dispatcher.js'
+import type { StoredSchedule } from './dispatch.js'
 import { leased } from './lease.js'
 import type { ScheduleHandler } from './policy.js'
-import { check } from './validation.js'
+import { check, integer } from './validation.js'
 
 /** Routing only: every occurrence and leader proof is checked in the store. */
 export function scheduleAvailable(backend: Backend) {
@@ -12,7 +14,10 @@ export function scheduleAvailable(backend: Backend) {
 }
 
 export class Scheduler {
-  readonly #handlers = new Map<string, ScheduleHandler>()
+  readonly #handlers = new Map<string, { handler: ScheduleHandler; revision: number; leader: boolean }>()
+  #cutoff?: number
+  #after?: { ms: number; id: string }
+  #electing?: Promise<void>
   #registration = Promise.resolve()
   #guard?: LeaderGuard
   #role: LeadershipState = 'single'
@@ -22,8 +27,9 @@ export class Scheduler {
     private readonly instanceId: string,
     private readonly leaseMs: number,
     private readonly ttlMs: number,
+    private readonly dispatcher: Dispatcher,
     private readonly onRole: (role: LeadershipState) => void,
-    private readonly onSettled: (run: ScheduleRun) => void,
+    private readonly onSettled: (status: ScheduleOutcome) => void,
     private readonly onError: (error: unknown) => void,
   ) {}
 
@@ -39,27 +45,46 @@ export class Scheduler {
   }
 
   /** Serialize definition + callback publication, never handler execution. */
-  async register(input: ScheduleDef, handler: ScheduleHandler) {
+  async register(input: ScheduleDef, handler: ScheduleHandler, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     check(typeof handler === 'function')
+    if (expectedRevision !== undefined) {
+      check(this.backend.unregisterSchedule, 'backend_unavailable')
+      integer(expectedRevision, 0)
+    }
     const pending = this.#registration.then(async () => {
       const now = await this.backend.now()
-      const state = await this.backend.upsertSchedule(def, nextAfter(def, now))
-      this.#handlers.set(def.id, handler)
+      const state = await this.backend.upsertSchedule(def, nextAfter(def, now), expectedRevision)
+      this.#handlers.set(def.id, { handler, revision: state.revision, leader: state.mode === 'leader' })
       return state
     })
     this.#registration = pending.then(() => {}, () => {})
     return pending
   }
 
+  #participates() {
+    return this.dispatcher.leader || [...this.#handlers.values()].some(binding => binding.leader)
+  }
+
+  async unbind(id: string, revision: number) {
+    if (this.#handlers.get(id)?.revision !== revision) return
+    this.#handlers.delete(id)
+    // Do not renew a departed callback's term forever on an idle runtime.
+    if (!this.#participates()) await this.release()
+  }
+
   async manual(id: string) {
-    const handler = this.#handlers.get(id)
-    check(handler, 'registry_not_configured')
+    const binding = this.#handlers.get(id)
     check(scheduleAvailable(this.backend), 'backend_unavailable')
+    if (!binding && this.backend.getDispatchState) {
+      const row = await this.backend.getDispatchState(id)
+      check(!row || (!row.deleted && row.targetKind === 'callback'), 'invalid_state_transition')
+    }
+    check(binding, 'registry_not_configured')
     const run = await this.backend.claimScheduleRun({
-      scheduleId: id, triggerSource: 'manual', instanceId: this.instanceId, leaseMs: this.leaseMs,
+      scheduleId: id, expectedRevision: binding.revision, triggerSource: 'manual', instanceId: this.instanceId, leaseMs: this.leaseMs,
     })
-    return { run, handler }
+    return { run, handler: binding.handler }
   }
 
   async execute(run: ScheduleRun, handler: ScheduleHandler, parent: AbortSignal): Promise<ScheduleRun> {
@@ -77,11 +102,12 @@ export class Scheduler {
       })
     parent.throwIfAborted()
     const settled = await this.backend.finishScheduleRun(owner, result)
-    this.onSettled(settled)
+    if (settled.status !== 'running') this.onSettled(settled.status)
     return settled
   }
 
   async release() {
+    await this.#electing?.catch(() => {})
     const proof = this.#guard
     this.#guard = undefined
     this.#setRole('single')
@@ -91,6 +117,12 @@ export class Scheduler {
   }
 
   async #elect() {
+    if (this.#electing) return this.#electing
+    this.#electing = this.#refresh().finally(() => { this.#electing = undefined })
+    return this.#electing
+  }
+
+  async #refresh() {
     const leader = this.backend.leader
     try {
       check(leader, 'backend_unavailable')
@@ -102,48 +134,98 @@ export class Scheduler {
     } catch (error) {
       this.#guard = undefined
       this.#setRole('unavailable')
-      this.onError(error)
+      throw error
+    }
+  }
+
+  /** Renewal runs independently while the page or a callback is waiting.
+   * Keep explicit ticks inert between calls: the host owns the cadence. */
+  keepAlive(signal: AbortSignal, cadence: () => number) {
+    let closed = false, timer: ReturnType<typeof setTimeout>
+    const arm = () => {
+      if (closed || signal.aborted) return
+      timer = setTimeout(async () => {
+        if (!closed && !signal.aborted && this.#guard && !this.#guard.lost.aborted) {
+          try { await this.#elect() } catch (error) { this.onError(error) }
+        }
+        arm()
+      }, cadence())
+    }
+    arm()
+    return async () => {
+      closed = true
+      clearTimeout(timer)
+      await this.#electing?.catch(() => {})
     }
   }
 
   async tick(admission: AbortSignal, work: AbortSignal, launch: (task: Promise<ScheduleRun>) => void) {
-    if (!this.#handlers.size || admission.aborted) return 0
+    if ((!this.#handlers.size && !this.dispatcher.enabled) || admission.aborted) return 0
     if (!scheduleAvailable(this.backend)) {
       this.#guard = undefined
       this.#setRole('unavailable')
       return 0
     }
-    const rows = await this.backend.listSchedules()
+    if (this.#participates()) await this.#elect()
+    else if (this.#guard) await this.release()
     if (admission.aborted) return 0
-    if (rows.some(s => s.mode === 'leader' && this.#handlers.has(s.id))) await this.#elect()
-    else await this.release()
-    const now = await this.backend.now()
+
+    const indexed = !!this.backend.listDueSchedules
+    this.#cutoff ??= await this.backend.now()
+    if (admission.aborted) return 0
+    const rows = indexed
+      ? await this.backend.listDueSchedules!({ cutoff: this.#cutoff, after: this.#after, limit: this.dispatcher.pageSize })
+      : await this.backend.listSchedules() // compatibility only: pre-dispatch callback stores
     let admitted = 0
     for (const s of rows) {
-      if (admission.aborted || !scheduleAvailable(this.backend)) break
-      const handler = this.#handlers.get(s.id)
-      if (!handler || !s.enabled || s.paused || s.nextRunAt === undefined || s.nextRunAt > now) continue
+      if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
+      if (!s.enabled || s.deleted || s.paused || s.nextRunAt === undefined || s.nextRunAt > this.#cutoff) continue
+      // An error/stop after inspection must not skip the rest of an unread page.
+      if (indexed) this.#after = { ms: s.nextRunAt, id: s.id }
+      const binding = this.#handlers.get(s.id), enqueue = s.targetKind === 'enqueue'
+      if (enqueue) {
+        if (!this.dispatcher.enabled || (s.mode === 'leader' && !this.dispatcher.leader) ||
+          !await this.dispatcher.approve(s as StoredSchedule, 'schedule')) continue
+      } else if (!binding || binding.revision !== s.revision || (!s.allowConcurrent && s.runningRunId)) continue
+      if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
       const leader = s.mode === 'leader' ? this.#guard : undefined
       if (s.mode === 'leader' && (!leader || leader.lost.aborted)) continue
+      const now = await this.backend.now()
+      if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
+      if (now < s.nextRunAt || leader?.lost.aborted) continue
+      const request = {
+        scheduleId: s.id, triggerSource: 'schedule' as const, instanceId: this.instanceId,
+        expectedRevision: s.revision, scheduledFor: s.nextRunAt, nextRunAt: nextAfter(s, s.nextRunAt, now), leader,
+      }
       try {
-        const run = await this.backend.claimScheduleRun({
-          scheduleId: s.id, triggerSource: 'schedule', instanceId: this.instanceId,
-          expectedRevision: s.revision, scheduledFor: s.nextRunAt, nextRunAt: nextAfter(s, s.nextRunAt, now),
-          leaseMs: this.leaseMs, leader,
-        })
-        launch(this.execute(run, handler, work))
+        if (enqueue) {
+          check(this.backend.dispatchSchedule, 'backend_unavailable')
+          await this.backend.dispatchSchedule(request)
+          this.onSettled('completed')
+        } else {
+          const run = await this.backend.claimScheduleRun({ ...request, leaseMs: this.leaseMs })
+          launch(this.execute(run, binding!.handler, work))
+        }
         admitted++
       } catch (error) {
         if (error instanceof JobLoomError) {
-          if (error.code === 'invalid_state_transition' || error.code === 'schedule_already_running') continue
+          if (['invalid_state_transition', 'schedule_already_running', 'already_exists'].includes(error.code)) continue
           if (leader && error.code === 'fencing_mismatch') {
             this.#guard = undefined
             this.#setRole('unavailable')
+            this.onError(error)
+            continue
           }
         }
-        this.onError(error)
+        throw error
       }
     }
+    if (!indexed || rows.length < this.dispatcher.pageSize) this.resetSweep()
     return admitted
+  }
+
+  resetSweep() {
+    this.#cutoff = undefined
+    this.#after = undefined
   }
 }
