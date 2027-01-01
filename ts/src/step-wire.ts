@@ -15,18 +15,19 @@ export function validPhaseLabel(value: unknown): value is string {
 
 const fields = ['ordinal', 'size_bytes', 'label', 'committed_attempt', 'committed_at', 'reused_attempt', 'reused_at']
 const instant = (value: unknown) => typeof value === 'string' && time(value)
+const closed = (row: object, keys: string[]) => exact(row, keys) && Object.keys(row).length === keys.length
 
 /** Validate a closed, unpaged Ops timeline against the exact requested Job.
  * Attempt order uses decimal int64 strings, never wall-clock ordering. */
 export function validJobSteps(value: unknown, id: string): value is JobSteps {
   const timeline = value as JobSteps
   if (!name(id) || id === '.' || id === '..' || /[\\/]/.test(id) ||
-    !exact(timeline, ['job_id', 'present', 'steps']) || Object.keys(timeline).length !== 3 || timeline.job_id !== id ||
+    !closed(timeline, ['job_id', 'present', 'steps']) || timeline.job_id !== id ||
     typeof timeline.present !== 'boolean' || !Array.isArray(timeline.steps) ||
     timeline.steps.length > (timeline.present ? MAX_STEPS : 0)) return false
   let bytes = 0
   for (const [index, row] of timeline.steps.entries()) {
-    if (!exact(row, fields) || Object.keys(row).length !== fields.length || row.ordinal !== index + 1 ||
+    if (!closed(row, fields) || row.ordinal !== index + 1 ||
       !Number.isInteger(row.size_bytes) || row.size_bytes < 1 || row.size_bytes > MAX_STEP_BYTES ||
       (row.label !== null && !validPhaseLabel(row.label)) || !instant(row.committed_at) ||
       !isOrdinal(row.committed_attempt) || row.committed_attempt === '0') return false
