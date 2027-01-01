@@ -277,7 +277,11 @@ use flat UTC ms fields and string ordinals, including expected tokens.
   do not return `again` repeatedly for an unchanged blocked head.
   A cached prefix in `blocked` is valid only while its single gate remains
   closed. Recheck it before seeking, invalidate it on any change to order
-  or membership, and never skip an unproven inner stream.
+  or membership, and never skip an unproven inner stream. If the budget
+  ends among interleaved Run heads, keep the first unproven member of each
+  skipped Run in the outer stream's `frontier` ZSET. Merge it with the
+  unvisited heads in normal priority order next time. Opening the gate
+  reconsiders the original heads; the frontier grants no ownership.
 - Maintain a standalone dead index over finish time and ID. Apply filters
   before limits. The SDK validates the entire [replay selection](ops.md#governance-operations-m8)
   and paces one guarded `retry_dead_job` invocation per ID. Never sleep

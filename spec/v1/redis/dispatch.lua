@@ -197,9 +197,16 @@ local function ready(queue, job_type)
     return qkey(queue) .. ':ready:' .. part(job_type)
 end
 
+-- At most one deferred inner head per skipped Run and outer stream.
+local function frontier(key)
+    return p .. 'frontier:' .. key
+end
+
 local function publish_head(queue, job_type, entry, score)
     local all, typed = ready(queue), ready(queue, job_type)
-    call('HDEL', p .. 'blocked', all, typed)
+    if call('HDEL', p .. 'blocked', all, typed) > 0 then
+        call('UNLINK', frontier(all), frontier(typed))
+    end
     if score then
         call('ZADD', all, score, entry)
         call('ZADD', typed, score, entry)
@@ -260,7 +267,6 @@ local function add_waiting(j)
     if j.run_at > now then
         call('ZADD', qkey(j.queue) .. ':delayed', j.run_at, j.id)
     elseif j.run_id then
-        call('HDEL', p .. 'blocked', run_ready(j.run_id))
         call('ZADD', run_ready(j.run_id), -j.priority, member(j.run_at, j.id))
     else
         publish_head(j.queue, j.job_type, member(j.run_at, j.id), -j.priority)
@@ -271,7 +277,6 @@ local function remove_waiting(j)
     if j.expires_at then call('ZREM', p .. 'expiry', j.id) end
     call('ZREM', qkey(j.queue) .. ':delayed', j.id)
     if j.run_id then
-        call('HDEL', p .. 'blocked', run_ready(j.run_id))
         call('ZREM', run_ready(j.run_id), member(j.run_at, j.id))
     else
         publish_head(j.queue, j.job_type, member(j.run_at, j.id))
@@ -502,8 +507,9 @@ local function select_jobs(queue, accepted, limit)
     end
 
     -- Only a contiguous prefix with one still-closed gate can be skipped.
-    -- Every change to stream membership or order drops its proof. A Run's
-    -- head cannot stand for the rest of the Run until its tail is proven too.
+    -- Every change to stream membership or order drops its proof. A skipped
+    -- Run head is NOT proof of a blocked tail: merge its first unproven
+    -- member with the remaining outer heads on the next call.
     local function advance(s)
         local first = call('ZRANGE', s.key, s.offset, s.offset, 'WITHSCORES')
         s.entry = first[1]
@@ -512,35 +518,38 @@ local function select_jobs(queue, accepted, limit)
             streams[#streams + 1] = s
         end
     end
-    local function open(key, inner)
+    local function open(key)
         local old = fetch('blocked', key)
-        local s = {key=key, inner=inner, offset=inner and 1 or 0}
+        local s = {key=key, offset=0, moves={}}
         if old and ((old.kind and type_paused(old.kind)) or (old.resource and key_blocked(old.resource))
                     or (old.elapsed and old.elapsed <= now)) then
             s.offset, s.resource, s.kind, s.elapsed = old.offset, old.resource, old.kind, old.elapsed
+            s.continuing = true
+            advance({key=frontier(key), root=s, offset=0})
         end
         s.proven, s.start = s.offset, s.offset
         prefixes[#prefixes + 1] = s
         advance(s)
-        return s
     end
     local function prove(s, j, by_type, by_key, tail)
-        if s.proven ~= s.offset then return end
-        if by_type and not s.resource and not s.elapsed and (not s.kind or s.kind == j.job_type) then
-            s.kind = j.job_type
-        elseif by_key and not s.kind and not s.elapsed and
-               (not s.resource or s.resource == j.concurrency_key) then
-            s.resource = j.concurrency_key
-        elseif j.expires_at and j.expires_at <= now and not s.kind and not s.resource then
-            s.elapsed = math.max(s.elapsed or 0, j.expires_at)
+        local root = s.root or s
+        if (not s.root or s.inner) and s.proven ~= s.offset then return end
+        if by_type then
+            if root.resource or root.elapsed or (root.kind and root.kind ~= j.job_type) then return end
+            root.kind = j.job_type
+        elseif by_key and not root.kind and not root.elapsed and
+               (not root.resource or root.resource == j.concurrency_key) then
+            root.resource = j.concurrency_key
+        elseif j.expires_at and j.expires_at <= now and not root.kind and not root.resource then
+            root.elapsed = math.max(root.elapsed or 0, j.expires_at)
         else
             return
         end
-        if tail then
-            s.tails = s.tails or {}
-            s.tails[#s.tails + 1] = {stream=tail, offset=s.offset}
+        if not s.root or s.inner then s.proven = s.offset + 1 end
+        if not s.inner and (s.root or tail) then
+            if tail then tail.proven = tail.offset end
+            root.moves[#root.moves + 1] = {drop=s.root and s.entry, tail=tail}
         end
-        s.proven = s.offset + 1
     end
     if accepted then
         for kind in pairs(accepted) do
@@ -576,7 +585,14 @@ local function select_jobs(queue, accepted, limit)
             local free = run.run_concurrency - run.running_items
             check(free > 0 and run.control_status == 'active', 'invalid_state_transition')
             run_free[j.run_id] = free
-            tail = open(run_ready(j.run_id), true)
+            local key = run_ready(j.run_id)
+            local rank = 0
+            if best.root then
+                rank = call('ZRANK', key, best.entry)
+                check(rank, 'invalid_state_transition')
+            end
+            tail = {key=key, inner=true, root=best.root or best, offset=rank + 1}
+            advance(tail)
         end
         if by_type or by_key or (j.expires_at and j.expires_at <= now) then
             prove(best, j, by_type, by_key, tail)
@@ -601,19 +617,22 @@ local function select_jobs(queue, accepted, limit)
     end
     -- Delay even optimization writes until all selected tokens and deadline
     -- arithmetic have passed. Do not use 'again' to spin on a blocked prefix.
-    if scanned == scan_cap then
+    if scanned == scan_cap and #chosen == 0 then
         for _, s in ipairs(prefixes) do
-            for _, tail in ipairs(s.tails or {}) do
-                local t = tail.stream
-                if t.entry or t.proven ~= t.offset or (t.offset > 1 and
-                   (t.resource ~= s.resource or t.kind ~= s.kind)) then
-                    s.proven = tail.offset
-                    break
-                end
-                if t.elapsed then s.elapsed = math.max(s.elapsed or 0, t.elapsed) end
-            end
-            if s.proven > s.start then
+            if s.proven > s.start or #s.moves > 0 then
                 begin_write()
+                local index = frontier(s.key)
+                -- Publish the proof last; an incomplete frontier is never trusted.
+                call('HDEL', p .. 'blocked', s.key)
+                if not s.continuing then call('UNLINK', index) end
+                for _, move in ipairs(s.moves) do
+                    if move.drop then call('ZREM', index, move.drop) end
+                    local t = move.tail
+                    if t then
+                        local first = call('ZRANGE', t.key, t.proven, t.proven, 'WITHSCORES')
+                        if first[1] then call('ZADD', index, first[2], first[1]) end
+                    end
+                end
                 call('HSET', p .. 'blocked', s.key, encode({offset=s.proven, resource=s.resource,
                                                             kind=s.kind, elapsed=s.elapsed}))
             end
@@ -1525,7 +1544,6 @@ function handlers.cleanup()
     for _, r in ipairs(plan.runs) do
         call('ZREM', p .. 'runs:all', r.entry)
         call('ZREM', p .. 'runs:' .. r.status, r.entry)
-        call('HDEL', p .. 'blocked', run_ready(r.id))
         call('UNLINK', run_jobs(r.id), run_ready(r.id))
         call('HDEL', p .. 'runs', r.id)
     end

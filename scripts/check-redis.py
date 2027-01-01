@@ -632,6 +632,37 @@ class Governance(RedisFixture):
                         self.assertEqual((high["job"]["concurrency_key"], high["job"]["attempts"]), (name, 1))
                         self.clock(1000, fixture["candidate_budget"])
 
+    def test_interleaved_run_heads_keep_a_bounded_ordered_frontier(self):
+        self.clock(100, 256)
+        self.call("upsert_resource_limit", resource_key="A", max_concurrency=1)
+        self.call("cooldown_resource", resource_key="A", delay_ms=100)
+        for queue in ("inner", "outer"):
+            claim = {"queue": queue, "worker_id": "w"}
+            if queue == "inner":
+                claim["accepted_job_types"] = ["t"]
+            for i in range(256):
+                # All published heads outrank every second member. Reopening
+                # these same 256 Runs each time would leave every tail hidden.
+                second = {"priority": 10, "concurrency_key": "A"}
+                if queue == "inner" and i == 245:
+                    second = {"priority": 5, "concurrency_key": "B"}
+                self.call("submit_run", id=f"{queue}{i:03}", task_type="t", queue=queue,
+                          items=[{"priority": 20, "concurrency_key": "A"}, second])
+            self.call("enqueue", id=queue, queue=queue, job_type="t", concurrency_key="C")
+            self.assertEqual(self.call("claim", **claim), [])
+            for _ in range(8):
+                if jobs := self.call("claim", **claim):
+                    break
+            winner, = jobs
+            self.assertEqual(winner["job"]["concurrency_key"], "B" if queue == "inner" else "C")
+            self.call("complete", **owner(winner))
+            self.assertEqual(self.call("claim", **claim), [])
+            self.clock(200, 256)
+            high, = self.call("claim", **claim)
+            self.assertEqual(high["job"]["priority"], 20)
+            self.call("complete", **owner(high))
+            self.clock(100, 256)
+
     def test_skip_proof_expires_on_gate_open_arrival_and_reorder(self):
         self.clock(100, 256)
         self.call("upsert_resource_limit", resource_key="A", min_interval_ms=0)
