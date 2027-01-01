@@ -23,7 +23,8 @@ tx.commit().await?;
 
 ## 运行与运维
 
-- 当前源码要求 SQL 0005 / Redis 0003。[先排空旧版本再升级](best-practices.md#6-启用队列治理与回滚)。旧 Redis 前缀使用 `RedisBackend::upgrade_storage(&config, 16).await?` 逐页升级，直至 `done` 且版本为 0003。
+- 当前源码要求 SQL 0006 / Redis 0004。[先排空旧版本再升级](best-practices.md#6-启用队列治理与回滚)。旧 Redis 前缀使用 `RedisBackend::upgrade_storage(&config, 16).await?` 逐页升级，直至 `done` 且版本为 0004。
+- 处理器可用 [`ctx.step("parse@v1", parse).await`](../rust/README.md#reuse-a-step-on-retry) 复用同一 Job 先前提交的小型 JSON 结果。传入惰性闭包，结果类型变化就换版本键。外部副作用须另做幂等。启用本机回退的 Redis 句柄不支持步骤。
 - 队列与类型暂停只影响新领取，执行超时从预占开始，过期时间只禁止新开始。独立死信用 `ReplayTarget` 保留原 ID 与令牌。自动清理通过 `RuntimeOptions::maintenance` 单独配置，依赖独立维护租约。示例与 API 见 [Rust SDK](../rust/README.md)。
 - `register_job_with_options` 的资源门限由同一个 JobLoom 的处理器共享，不是集群总额度。启用结果缓存时传正 TTL 和入队 `cache_key`；只有完成写入已确认才填充缓存。
 - `register_schedule` 支持五字段和六字段 Cron，默认 UTC。手动执行用 `trigger_schedule_now` 等结果，或 `accept_schedule_now` 只等待受理；后者依赖宿主 Tokio 运行时继续存活。

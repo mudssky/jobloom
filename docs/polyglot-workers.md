@@ -1,4 +1,4 @@
-# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0005)
+# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0006)
 
 JobLoom revision `0002` adds three additive capabilities designed for services
 where a host scheduler/API process coordinates independent Workers written in
@@ -99,8 +99,9 @@ startup interval.
 
 ## 5. Upgrading the shared store
 
-This checkout implements M9. Check the actual SDK and CLI artifacts:
-the protocol label `v1` is not a storage version or a release guarantee.
+This checkout implements M10. Check the actual storage contract of each
+SDK and CLI. Neither a package version nor the protocol label `v1` proves
+compatibility. Normal operations do not negotiate older layouts.
 Use one **offline cutover per namespace**:
 
 1. Stop producers, schedule dispatch, new claims, controllers and background
@@ -111,30 +112,31 @@ Use one **offline cutover per namespace**:
    Snapshot the database and exercise restore before changing the ledger.
 2. For SQLite/PostgreSQL, run the matching CLI's `jobloom db upgrade` with
    the correct prefix/schema or one authorized auto-migrating writer. Check
-   the full ledger through `0005`; older checksums stay unchanged. Allow
-   time, locks and space for index builds, including the due-time/ID seek
-   index. A read-only handle cannot initialize or migrate.
-3. For an existing Redis `0001` or `0002` prefix, choose **one** operator below.
-   Each call advances a single page of at most 16 entries in these examples.
-   Keep all clients stopped until completion and verify marker `0003`.
-   From `0001`, reaching `0002` is only an intermediate step.
+   the full ledger through `0006`; older checksums stay unchanged. Allow
+   time, locks and space for index builds. A read-only handle cannot
+   initialize or migrate.
+3. For a Redis `0001`, `0002` or `0003` prefix, choose **one** operator below.
+   Pass a page size (1–64), not a source or target version. Keep clients
+   stopped until completion and verify marker `0004`. The script advances
+   `0001` via `0002`; an existing `0003` only needs the final marker.
    A zero count is not completion. If a reply is lost, reconcile the original
-   marker and cursor before continuing the [offline upgrade](../spec/v1/redis-model.md#dispatch-layout-0003-m9).
+   marker and cursor before continuing the [offline upgrade](../spec/v1/redis-model.md#step-layout-0004-m10).
    Do not reset the cursor or edit the version. For a fresh prefix initialize
    with a controlled write. Use FailClosed for every governed client; isolate
    disposable fallback traffic on a different prefix.
 4. Check retained IDs, receipts, Attempt history, callback cursors, revisions
-   and pause state. Earlier Runs have no synthetic finish history. In a disposable rehearsal
+   and pause state. No steps are backfilled for existing Jobs. Earlier
+   Runs have no synthetic finish history. In a disposable rehearsal
    confirm a fresh legacy writer rejects the upgrade. Bring back only matched
    clients, verify a paused queue does not consume a retry and that an
    independent queue progresses, then resume admission and dispatch.
 
 | Operator | One Redis page | Completion |
 | --- | --- | --- |
-| Go | `redis.UpgradeStorage(ctx, cfg, 16)` | `Done`, `Version == "0003"` |
-| Rust | `RedisBackend::upgrade_storage(&cfg, 16).await?` | `done`, `version == "0003"` |
+| Go | `redis.UpgradeStorage(ctx, cfg, 16)` | `Done`, `Version == "0004"` |
+| Rust | `RedisBackend::upgrade_storage(&cfg, 16).await?` | `done`, `version == "0004"` |
 | Python | `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)` | `True` |
-| TypeScript | `await RedisBackend.upgradeStorage(options, 16)` | `done`, `version === '0003'` |
+| TypeScript | `await RedisBackend.upgradeStorage(options, 16)` | `done`, `version === '0004'` |
 
 **Rollback:** stop writes again. Prefer fixing forward on the same revision.
 For a downgrade restore the matched pre-cutover backup and clients together,
@@ -232,3 +234,49 @@ tries the first queue first and can starve later queues. The ratios are
 local to one runtime, not global throughput guarantees. A blocked queue
 is skipped; an infrastructure error stops the sweep. Every probe still
 uses ordinary claim and slot checks.
+
+## 8. Resume a Job with steps
+
+Suppose parsing an immutable article costs much more than storing a short
+summary. A Go handler commits `parse@v1`, then dies before updating the
+index. When a Python worker rescues **that Job**, its handler starts at
+the top. It asks for `parse@v1`, decodes the saved summary without calling
+its parser, then runs `save@v1`. This is not a continuation or a dependency
+between Jobs. Both handlers must agree on the inputs and the JSON format.
+
+| Handler | Lazy call (follow the link for a complete example) |
+| --- | --- |
+| [Go](../go/README.md#reuse-completed-steps-checkout) | `jl.Step(ctx, "parse@v1", parse)` |
+| [Rust](../rust/README.md#reuse-a-step-on-retry) | `ctx.step("parse@v1", parse).await` |
+| [Python](../python/README.md#reuse-work-after-a-retry) | `await current_context().step("parse@v1", parse)` |
+| [TypeScript](../ts/README.md#checkpoint-one-job-across-attempts) | `await context.step('parse@v1', parse)` |
+
+1. **Choose a stable key.** Pass a function, not work already in progress.
+   Bump to `parse@v2` when the input, meaning or result type changes.
+   Both versions use capacity. A stored `null` is a hit; an incompatible
+   value is an error, never permission to overwrite it.
+2. **Keep results small.** Use [portable JSON](../spec/v1/README.md#110-job-step-checkpoints-m10):
+   depth ≤16, no credentials, strings for decimals and integers outside
+   ±9007199254740991. Store at most 32 results, 4096 UTF-8 bytes each and
+   16384 total, including JSON quotes. Keep large objects elsewhere. An
+   overflow can be detected after work runs; no older result is evicted.
+3. **Protect effects separately.** The worker checks ownership on both
+   lookup and commit, not during the external call. A crash after an
+   index update but before commit can repeat that update. Use a stable
+   downstream idempotency key, e.g. the article revision and operation.
+   After `outcome_unknown` let a valid attempt look up the key on the same
+   authority; don't blindly repeat the effect or write. An expired owner
+   cannot publish a late result. Redis local-fallback handles reject steps
+   even while online. Memory does not survive a process exit.
+4. **Check the timeline** with `jobloom job steps "$JOB_ID" --json` or
+   [read-only Ops](../spec/v1/ops.md#step-timeline-m10). Attempt numbers
+   are decimal strings. The latest reuse means the store served a result,
+   not that the consumer finished. No step key or result is public.
+   `present:false` means the Job is missing, not that an existing Job
+   executed without checkpoints.
+
+Ordinary Jobs do no checkpoint I/O. A first success costs a fenced load
+and commit; a later hit can update reuse metadata. Use this only when
+avoiding repeated work justifies those calls. In-place retries preserve
+the archive, clones and failed-item reruns start empty, and [retention](../spec/v1/retention.md#step-lifetime-m10)
+deletes the archive with the Job, not on an independent timer.

@@ -8,8 +8,8 @@
 
 JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run`）、定时调度与轻量动态配置框架。直接复用你已有的 **PostgreSQL**、**SQLite** 或独立 **Redis**（单测用 **Memory**），就能让不同语言的进程共享同一条持久化队列——比如 **Go 控制面 + Python 爬虫/AI Worker + TypeScript 服务**——无需额外部署 RabbitMQ、Kafka、Temporal 或独立配置中心。
 
-> **源码与发布版有区别**：当前源码包括队列治理和 M9 定时入队，需要配套 SDK、CLI 及 SQL `0005` 或 Redis `0003`。
-> [先排空、停用旧写入端，再升级](./docs/best-practices.md#6-启用队列治理与回滚)。下方安装示例不代表已发布 M9。
+> **源码与发布版有区别**：当前源码支持单个 Job 内的步骤存档（M10），需要支持 SQL `0006` 或 Redis `0004` 的 SDK 和 CLI，不协商旧布局。
+> [先排空、停用旧写入端，再升级](./docs/best-practices.md#6-启用队列治理与回滚)。下方安装示例不代表已发布 M10。
 
 ## 为什么选择 JobLoom？
 
@@ -21,6 +21,7 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 - **队列治理与共享限流**：暂停整条队列或其中一个类型，不打断在途任务。按 `concurrency_key` 限制并发与启动间隔，收到 429 后可显式延长共享冷却。同一受限资源的稳定积压[不会永久挡住后面的任务](./docs/polyglot-workers.md#2-cross-process-shared-concurrency-and-pacing-concurrency_key)。
 - **[定时入队与批次收尾](./docs/best-practices.md#7-从本地回调切换到定时入队)**：调度器不必注册本地回调，可将任务投递给另一种语言的 Worker。派发回执与执行状态分开查看。批次每次进入符合条件的终态，可独立入队一个收尾任务。
 - **多队列领取**：一个 Worker 可选严格优先、轮转或加权策略。每次领取仍受暂停、类型和资源配额约束。
+- **[跨语言断点续跑](./docs/best-practices.md#同一任务内的步骤存档)**：在同一 Job 内按版本键保存小型 JSON 结果。另一种语言接管后可跳过已提交的计算。控制台只展示提交和复用记录，不展示步骤键或结果。
 - **超时与恢复**：单次执行超时和最晚开始时间分别设置。独立死信先预览，按原令牌限速重放。外部副作用仍需宿主保证幂等。
 - **轻量 DB 驱动动态配置 + Schema 注册校验**：内置 `global < service < queue < worker` 四层继承（RFC 7396 合并），支持非敏感业务默认配置热重载；写入时框架强制拦截疑似 `password` / `secret` / `cookie` / `token` / `api_key` 等凭据键，并按已注册 JSON Schema 自动校验 + 驱动 WebUI 自动渲染表单。
 - **按存储后端区分的合理默认频率**：PostgreSQL 开启 `LISTEN/NOTIFY` 时兜底轮询自动放宽至 `2s`；SQLite 采用同进程提交即唤醒 + `750ms` 温和兜底轮询避免写锁竞争；用户显式传参始终优先。
@@ -44,7 +45,7 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 
 Go 控制面先设置 `default` 队列的并发上限，再入队。Python Worker 监听同一个 PostgreSQL 命名空间。`global_limit` 写在 `global/default` 时限制整个命名空间，写在 `queue/<名称>` 时只限制该队列；两者同时生效。
 
-动态配置从 SQL `0003` 引入，但当前源码运行此示例也需升级到 `0005`。两端请使用同一版源码；下方安装命令仅用于 SQLite 入门。
+当前源码运行此示例需升级到 SQL `0006`。两端请使用相同存储契约；下方安装命令仅用于 SQLite 入门。
 
 ```text
 Go 控制面 ── 写配置、入队 ──► PostgreSQL ◄── 领取任务、心跳 ── Python Worker
@@ -180,7 +181,7 @@ JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 
 ## 延伸文档
 
-- [Spec v1 规范](./spec/v1/README.md) — 领域模型、Fencing Token、增量迁移（`0001`–`0005`）、动态配置与多语言动词表
+- [Spec v1 规范](./spec/v1/README.md) — 领域模型、Fencing Token、增量迁移（`0001`–`0006`）、动态配置与多语言动词表
 - [跨语言 Worker 与共享限流](./docs/polyglot-workers.md) — Worker 自动发现、`concurrency_key`、`set_phase` 与自定义永久错误码
 - [吞吐优化与差异化留存清理](./spec/v1/retention.md) — 按类分窗口清理、多队列领取策略、按块原子入队与缓存合并
 - [监控扩展](./spec/v1/observability.md) — Prometheus 指标、SSE 事件流与异常 Webhook

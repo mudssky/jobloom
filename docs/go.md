@@ -73,12 +73,13 @@ PostgreSQL 对应 `store.Pool().Begin(ctx)`、`store.EnqueueInTx(ctx, tx, req)`�
 - `WithSubmissionID` 在同一队列的回执保留期间识别同一提交，`WithDedupKey` 只合并活跃任务。独立任务的严格原子批量入队用 `EnqueueBatch`，需要统一暂停、并发上限和进度时用 `SubmitRun`。提交回执不替代外部副作用的幂等性。
 - 先注册再 `Start(ctx)`；默认处理 `default` 队列、并发 1、租期 30 秒，约每 10 秒续租。取消启动上下文后停止领取，默认最多等待 30 秒。失租或超时会取消处理器上下文，Go 不会强杀宿主 goroutine。遇到 `jl.ErrFencingMismatch` 不可用旧凭证重写结果。
 - 处理器通过 `job.Payload` 读取 JSON，可设置 `job.Result`；返回普通错误按策略重试，默认总计 3 次。用 `jl.RetryAfter(delay, err)` 覆盖退避，`jl.Permanent(err)` 直接进入死信。不要在错误中写入敏感数据。用 `jl.IsCode` 或 `errors.Is` 判断错误，不匹配提示文本。
+- 对重复开销高的计算，在处理器内调用 [`jl.Step(ctx, "parse@v1", parse)`](../go/README.md#reuse-completed-steps-checkout)。传入函数，不要提前启动计算。业务语义变化就换版本，外部写入仍须幂等。存储错误原样返回或用 `%w` 包装。
 - `WithRateLimit` 按同一 Loom 的资源名共享额度，不是集群配额。`WithCache` 需要正 TTL 和显式版本化 `WithCacheKey`。`Observe()` 是有界、可能丢事件的摘要流，不是审计日志。
 - `RegisterSchedule` 接受 `jl.Every` 或 `jl.Cron`，默认 UTC 和 CAS；可指定 IANA 时区与 `jl.ScheduleModeLeader`。`TriggerScheduleNow` 等待结果，`AcceptScheduleNow` 仅等待受理，后者需要宿主保持运行。
 
 ## Redis 断连与恢复
 
-启用队列治理的前缀必须全程使用默认 `jl.FallbackFailClosed`。从 0001 或 0002 升级时，先隔离旧写入端，再用 `redis.UpgradeStorage(ctx, cfg, 16)` 逐页处理到 0003，不能用 SQL 的 `db upgrade` 替代。见[切换与回滚](best-practices.md#6-启用队列治理与回滚)。下面的可丢弃任务回退仅适用于另设的非治理前缀。
+启用队列治理或步骤存档须使用默认 `jl.FallbackFailClosed`。从 0001–0003 升级时，先隔离旧写入端，再用 `redis.UpgradeStorage(ctx, cfg, 16)` 逐页处理，直到 `Done` 为真且 `Version` 为 0004，不能用 SQL 的 `db upgrade` 替代。见[切换与回滚](best-practices.md#6-启用队列治理与回滚)。下面的可丢弃任务回退仅适用于另设的非治理前缀。
 
 默认 `jl.FallbackFailClosed`。使用 `redis.Config{URL: dsn, Fallback: jl.FallbackMemory}` 后，还须在入队时显式传入 `jl.WithDisposable()`。只有已确认断连、尚未发送且没有提交回执的新独立任务才能进入本进程 Memory。进程退出可能丢失这些任务；不同进程、Redis 和 Memory 不共享去重与 fencing。已发请求丢失响应时不要转投本地；不能接受丢失的业务应维持默认策略并使用持久化 outbox。
 
@@ -99,6 +100,8 @@ export JOBLOOM_DSN=sqlite:queue.db
 ./jobloom run list --json
 ./jobloom db upgrade-sql --driver postgres --schema ops --prefix catalog_
 ```
+
+从列表选定任务后，用 `./jobloom job steps "$JOB_ID" --json` 查看[提交和最近复用的尝试号](../spec/v1/ops.md#step-timeline-m10)。不返回步骤键或结果。`present:false` 表示任务不存在，和存在但还没有存档不同。
 
 - 直连用 `--dsn` 或 `JOBLOOM_DSN`，支持 SQLite 的 `sqlite:`、`file:` 和 PostgreSQL、Redis URL。查询默认只读，不启动 Worker；SQL 仅 `db upgrade` 可初始化或验证，`db upgrade-sql` 不连接，只生成**空命名空间**的初始化 SQL。用 `--prefix`、`--schema` 对齐宿主；Redis 只用 `--prefix`。
 - 远端使用 `--endpoint`，仅支持 HTTPS 或字面回环 IP 的 HTTP 地址。写操作必须注入 `JOBLOOM_TOKEN`，由上游授权。`ops:read`、`ops:control`、`ops:replay`、`ops:dispatch` 和仅限量作废的 `ops:maintenance` 相互独立。以下命令会变更目标服务，请先确认资源 ID：
