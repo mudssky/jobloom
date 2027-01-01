@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS jobloom_run_finishes (
 
 CREATE INDEX IF NOT EXISTS idx_jobloom_schedules_seek
     ON jobloom_schedules (next_run_at, id COLLATE "C")
-    WHERE enabled AND NOT paused AND NOT deleted AND next_run_at IS NOT NULL;
+    WHERE enabled IS TRUE AND paused IS FALSE AND NOT deleted AND next_run_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobloom_deliveries
     ON jobloom_schedule_runs (schedule_id, started_at DESC, id COLLATE "C" DESC)
     WHERE delivery_outcome IS NOT NULL;

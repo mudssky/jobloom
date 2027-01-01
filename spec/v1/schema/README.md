@@ -37,8 +37,12 @@ and kind through retirement; clear the private input and due cursor. Retain
 the existing calendar columns for the row constraints, never project them
 on a tombstone or reuse them as new inputs.
 
-For indexed discovery, filter on `enabled AND NOT paused AND NOT deleted
+For indexed discovery, filter on `enabled IS TRUE AND paused IS FALSE AND NOT deleted
 AND next_run_at IS NOT NULL` before the cutoff and exclusive tuple seek.
+Match the partial-index expression literally. Rewriting the booleans to
+`enabled AND NOT paused` can make PostgreSQL choose the legacy time-only
+index and sort a whole group of ties before applying the limit. It can
+also prevent SQLite from recognizing the new partial index.
 Order by next_run_at then bytewise ID (`id COLLATE "C"` on PostgreSQL, also
 in the seek), LIMIT 1–64. Do not use a nullable cursor OR on the first page.
 For deliveries use the existing history retention and the partial index

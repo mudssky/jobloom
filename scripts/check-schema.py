@@ -279,7 +279,7 @@ class Governance:
             FROM jobloom_schedules WHERE id='s2000'""").fetchone(), ("callback", None, 7, True, False, t(4000)))
         c = self.collation
         due = f"""SELECT next_run_at,id FROM jobloom_schedules
-            WHERE enabled AND NOT paused AND NOT deleted AND next_run_at IS NOT NULL
+            WHERE enabled IS TRUE AND paused IS FALSE AND NOT deleted AND next_run_at IS NOT NULL
             AND next_run_at<=? AND (next_run_at,id{c})>(?,?)
             ORDER BY next_run_at,id{c} LIMIT 64"""
         page = self.query(due, t(20), t(0), "").fetchall()
@@ -473,6 +473,28 @@ class PostgresProbes(Governance):
 
     def stamp(self, ms):
         return dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(milliseconds=ms)
+
+    def test_sparse_deep_seek(self):
+        # Sparse due rows with one very hot instant and many *distinct*
+        # future times can fool the planner into sorting the entire hot
+        # group using 0001's shorter, time-only index, even with LIMIT 64.
+        self.upgrade("0004", "0005")
+        self.query("""INSERT INTO jobloom_schedules(id,name,interval_seconds,next_run_at,updated_at)
+            SELECT 's'||CAST(i+100000 AS TEXT),'name',10,
+                CASE WHEN i<17000 THEN to_timestamp(20) ELSE to_timestamp(4000+i) END,to_timestamp(0)
+            FROM generate_series(0,99999) AS g(i)""")
+        self.query("ANALYZE jobloom_schedules")
+        explain = self.query("""EXPLAIN (ANALYZE, FORMAT JSON)
+            SELECT * FROM jobloom_schedules
+            WHERE enabled IS TRUE AND paused IS FALSE AND NOT deleted AND next_run_at IS NOT NULL
+                AND next_run_at<=? AND next_run_at<=statement_timestamp()
+                AND (next_run_at,id COLLATE "C")>(?,?)
+            ORDER BY next_run_at,id COLLATE "C" LIMIT 64""",
+            self.stamp(20000), self.stamp(20000), "s116996").fetchone()[0][0]["Plan"]
+        self.assertEqual(explain["Actual Rows"], 3)
+        seek, = explain["Plans"]
+        self.assertEqual(seek.get("Index Name"), "idx_" + PREFIX + "schedules_seek")
+        self.assertEqual(seek.get("Rows Removed by Filter", 0), 0)
 
     def test_first_pause_serializes_with_claim(self):
         self.upgrade("0004")
