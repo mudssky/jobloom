@@ -386,8 +386,17 @@ class QueueStats:
     cancelled: int = 0
 
 
+class _StoredCalendar(ScheduleDef):
+    """An unknown zone may be inspected and repaired, never executed."""
+
+    __slots__ = ()
+
+    def __post_init__(self) -> None:
+        self._validate_calendar(stored=True)
+
+
 @dataclass(slots=True, kw_only=True)
-class ScheduleState(ScheduleDef):
+class ScheduleState(_StoredCalendar):
     """Definition with durable cursor, reentry guard and last outcome."""
 
     updated_at: int
@@ -407,6 +416,13 @@ class ScheduleState(ScheduleDef):
     retired_once: bool = False
     last_scheduled_for: int | None = None
     deleted: bool = False
+
+    def _policy_calendar(self) -> ScheduleDef:
+        # The host needs the spelling it is replacing, not the private
+        # storage fields or a silently corrected new declaration.
+        return _StoredCalendar(
+            **{f.name: getattr(self, f.name) for f in fields(ScheduleDef)}
+        )
 
 
 @dataclass(frozen=True, slots=True)

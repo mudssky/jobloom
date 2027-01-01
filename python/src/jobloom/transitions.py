@@ -6,7 +6,7 @@ import json
 from dataclasses import fields, replace
 from typing import Any
 
-from .calendar import instant
+from .calendar import instant, normalize_timezone
 from .contracts import ScheduleDef
 from .dispatch import RunFinish, admission, target_fields
 from .errors import fail, require
@@ -300,6 +300,7 @@ def definition_values(definition: ScheduleDef) -> dict[str, Any]:
         and (validated.description is None or isinstance(validated.description, str))
     )
     values["name"] = validated.name
+    values["timezone"] = validated.timezone
     return values
 
 
@@ -400,6 +401,7 @@ def validate_tick(
     require(
         state.enabled
         and not state.deleted
+        and normalize_timezone(state.timezone) is not None
         and state.target_kind == ("enqueue" if enqueue else "callback"),
         INVALID,
     )

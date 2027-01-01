@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -104,6 +104,41 @@ def check_maintenance(guard: LeaderGuard | None) -> None:
         )
 
 
+async def paced_targets(
+    targets: Sequence[ReplayTarget],
+    rate: int,
+    disconnected: asyncio.Future | None = None,
+) -> AsyncIterator[ReplayTarget]:
+    """Validate the whole batch first, then interrupt only between writes."""
+    check_int(rate, maximum=100)
+    require(isinstance(targets, (list, tuple)) and 1 <= len(targets) <= 100)
+    selection = tuple(targets)
+    require(all(isinstance(t, ReplayTarget) for t in selection))
+    require(len({t.id for t in selection}) == len(selection))
+    interval = ((1000 + rate - 1) // rate) / 1000
+    clock = asyncio.get_running_loop().time
+    next_start = clock()
+    for target in selection:
+        if disconnected is not None:
+            # Also give an already queued disconnect a turn before the first ID.
+            await asyncio.sleep(0)
+        while (delay := next_start - clock()) > 0:
+            if disconnected is None:
+                await asyncio.sleep(delay)
+            elif await _disconnected_during(disconnected, delay):
+                return
+        if disconnected is not None and disconnected.done():
+            return
+        next_start = clock() + interval
+        yield target
+
+
+async def _disconnected_during(signal: asyncio.Future, delay: float) -> bool:
+    # wait_for would cancel the shared listener on the first timeout.
+    await asyncio.wait({signal}, timeout=delay)
+    return signal.done()
+
+
 class Governance:
     """Common validation and pacing for built-in stores, separate from legacy Backend."""
 
@@ -167,19 +202,8 @@ class Governance:
         self, targets: Sequence[ReplayTarget], *, max_per_second: int = 10
     ) -> list[ReplayResult]:
         """Pace independent conditional writes. Never repeat a lost acknowledgement."""
-        check_int(max_per_second, maximum=100)
-        require(isinstance(targets, (list, tuple)) and 1 <= len(targets) <= 100)
-        selection = tuple(targets)
-        require(all(isinstance(t, ReplayTarget) for t in selection))
-        require(len({t.id for t in selection}) == len(selection))
-        interval = ((1000 + max_per_second - 1) // max_per_second) / 1000
-        clock = asyncio.get_running_loop().time
-        next_start = clock()
         results = []
-        for target in selection:
-            while (delay := next_start - clock()) > 0:
-                await asyncio.sleep(delay)
-            next_start = clock() + interval
+        async for target in paced_targets(targets, max_per_second):
             try:
                 await self.retry_dead_job(
                     target.id, expected_fencing_token=target.fencing_token

@@ -15,7 +15,7 @@ from jobloom import (
 )
 from jobloom.models import MAX_TOKEN
 
-from .dispatch_support import FINISH, TARGET, dispatcher, edit_number, reopened
+from .dispatch_support import FINISH, TARGET, dispatcher, edit_stored, reopened
 from .support import Case, error
 
 pytestmark = pytest.mark.asyncio
@@ -252,7 +252,7 @@ async def test_C69_finish_retention_and_large_generation(case: Case):
             await case.peer.retry_dead_job(member.job.id)
     rows = (await case.peer.list_run_finishes(r.id)).finishes
     assert [x.terminal_generation for x in rows] == list(range(17, 1, -1))
-    await edit_number(case, "runs", r.id, "terminal_generation", MAX_TOKEN)
+    await edit_stored(case, "runs", r.id, "terminal_generation", MAX_TOKEN)
     with pytest.raises(JobLoomError, match="invalid_state_transition"):
         await case.store.retry_dead_job(member.job.id)
     assert (await case.peer.get_job(member.job.id)).status == "dead"

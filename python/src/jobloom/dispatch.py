@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, fields
 from typing import Any, Protocol
 
-from .calendar import instant
+from .calendar import instant, normalize_timezone
 from .contracts import ScheduleDef
 from .errors import fail, require
 from .models import (
@@ -99,16 +99,16 @@ class ScheduleDefinition:
     def project(cls, state: ScheduleState) -> ScheduleDefinition:
         """Project a detached live definition or the exact retired identity."""
         target = json.loads(state.target_json) if state.target_json else {}
+        fields_by_name = {f.name: getattr(state, f.name) for f in fields(ScheduleView)}
+        fields_by_name["timezone"] = (
+            normalize_timezone(state.timezone) or state.timezone
+        )
         return cls(
             state.id,
             state.revision,
             state.target_kind,
             state.deleted,
-            None
-            if state.deleted
-            else ScheduleView(
-                **{f.name: getattr(state, f.name) for f in fields(ScheduleView)}
-            ),
+            None if state.deleted else ScheduleView(**fields_by_name),
             target.get("queue"),
             target.get("job_type"),
         )

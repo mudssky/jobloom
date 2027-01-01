@@ -22,6 +22,46 @@ from .support import Case
 pytestmark = pytest.mark.asyncio
 
 
+async def test_release_during_alternate_reservation_yields_to_head(
+    tmp_path, monkeypatch
+):
+    from jobloom._sql.session import Session
+
+    async with (
+        namespace("postgres", tmp_path) as db,
+        await db.open(auto_migrate=True) as left,
+        await db.open() as right,
+    ):
+        await left.set_resource_limit("A", max_concurrency=1)
+        await left.enqueue(EnqueueRequest("t", queue="hold", concurrency_key="A"))
+        (owner,) = await right.claim("holder", queue="hold")
+        rows = await left.enqueue_batch(
+            [
+                *[
+                    EnqueueRequest("t", priority=1, concurrency_key="A")
+                    for _ in range(128)
+                ],
+                EnqueueRequest("t"),
+            ]
+        )
+        alternate = rows[-1].id
+        update = Session.update
+        released = False
+
+        async def release_before_claim(q, record, *args, **kwargs):
+            nonlocal released
+            if record.id == alternate and not released:
+                released = True
+                await asyncio.wait_for(right.complete(*owner.owner), 3)
+            return await update(q, record, *args, **kwargs)
+
+        monkeypatch.setattr(Session, "update", release_before_claim)
+        assert await left.claim("worker") == []
+        assert released and not await right.list_attempts(alternate)
+        (first,) = await left.claim("worker")
+        assert first.job.concurrency_key == "A"
+
+
 @pytest.mark.parametrize("driver", ["postgres"])
 async def test_C53_reverse_key_order(driver, tmp_path, monkeypatch):
     from jobloom._sql import jobs

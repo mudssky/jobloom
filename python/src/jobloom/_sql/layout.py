@@ -33,9 +33,6 @@ class Layout:
         self.namespace = f"{self.schema or ''}:{self.prefix}"
         self.migration_key = "jobloom:migrate:" + self.namespace
         self.resolve_channel(self.schema or "")
-        # Per-handle hints, never authorization. Only useful for a stable
-        # blocked prefix when even enumerating alternate keys would be costly.
-        self.claim_hints: dict[tuple[str, tuple[str, ...]], tuple[tuple, tuple]] = {}
         assets = files("jobloom").joinpath("assets")
         revisions: list[tuple[str, str, str]] = []
         for version in _SQL_REVISIONS:

@@ -806,3 +806,107 @@ async def test_guarded_replay_stops_on_cancellation_and_rejects_duplicate_ids():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert started == ["0"]
+
+
+async def test_mixed_closed_gates_and_fresh_priority(case: Case):
+    store, peer = case.store, case.peer
+    mixed = WINDOWS["mixed"]
+    for key in mixed["keys"]:
+        await store.set_resource_limit(key, max_concurrency=1)
+        await store.cooldown_resource(key, 60000)
+    for n in mixed["per_key"]:
+        for shape in WINDOWS["shapes"]:
+            queue = f"{shape}-{n}"
+            items = [
+                {
+                    "concurrency_key": key,
+                    "priority": (n - i) * 2 - index if shape == "run" else 40 - index,
+                }
+                for i in range(n)
+                for index, key in enumerate(mixed["keys"])
+            ]
+            items += [{"concurrency_key": mixed["winner"], "priority": 0}]
+            if shape == "run":
+                await case.batch(items, queue=queue)
+            else:
+                await store.enqueue_batch(
+                    [EnqueueRequest("fetch", queue=queue, **v) for v in items]
+                )
+            for _ in range(mixed["max_calls"]):
+                if winners := await peer.claim("w", queue=queue):
+                    break
+            assert [c.job.concurrency_key for c in winners] == [mixed["winner"]]
+            await peer.complete(*winners[0].owner)
+
+    # A previously paused job becomes eligible behind the same first 128
+    # rows. A cached priority cursor must never skip it on the next pass.
+    spec = WINDOWS["reopen"]
+    head, urgent, tail, low = spec["priorities"]
+    await store.pause_job_type("default", "urgent")
+    await store.enqueue_batch(
+        [
+            *[
+                EnqueueRequest("fetch", priority=head, concurrency_key="A")
+                for _ in range(spec["head"])
+            ],
+            *[
+                EnqueueRequest("fetch", priority=tail, concurrency_key="A")
+                for _ in range(spec["tail"])
+            ],
+            EnqueueRequest("urgent", priority=urgent, concurrency_key="X"),
+            EnqueueRequest("fetch", priority=low),
+            *[
+                EnqueueRequest("fetch", concurrency_key=f"other{i}")
+                for i in range(spec["other_keys"])
+            ],
+        ]
+    )
+    if before := await peer.claim("w"):
+        assert before[0].job.priority == low
+        await peer.complete(*before[0].owner)
+        await case.enqueue(priority=low)
+    await store.resume_job_type("default", "urgent")
+    for _ in range(mixed["max_calls"]):
+        if claims := await peer.claim("w"):
+            break
+    assert [c.job.priority for c in claims] == [urgent]
+
+
+async def test_asgi_disconnect_stops_replay_between_writes(case: Case, monkeypatch):
+    rows = [await _die(case) for _ in range(3)]
+    app = JobLoom(case.peer).asgi(
+        writes=True, authorize=lambda _, grant: grant == "ops:replay"
+    )
+    body = json.dumps(
+        {
+            "targets": [
+                {"id": row.id, "fencing_token": str(row.fencing_token)} for row in rows
+            ],
+            "max_per_second": 1,
+        }
+    ).encode()
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": body})
+    retry = case.peer.retry_dead_job
+
+    async def in_flight(job_id, *, expected_fencing_token):
+        assert job_id == rows[0].id
+        incoming.put_nowait({"type": "http.disconnect"})
+        await asyncio.sleep(0)
+        return await retry(job_id, expected_fencing_token=expected_fencing_token)
+
+    monkeypatch.setattr(case.peer, "retry_dead_job", in_flight)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/jobs/replay",
+        "headers": [],
+    }
+    sent = asyncio.Queue()
+    await asyncio.wait_for(app(scope, incoming.get, sent.put), 2)
+    assert incoming.empty() and sent.empty()
+    assert [(await case.store.get_job(row.id)).status for row in rows] == [
+        "pending",
+        "dead",
+        "dead",
+    ]

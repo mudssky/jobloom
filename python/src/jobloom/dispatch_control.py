@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from . import transitions as tx
+from .calendar import normalize_timezone
 from .contracts import ScheduleDef
 from .dispatch import (
     DispatchPolicy,
@@ -33,6 +34,12 @@ from .progress import Observation
 
 if TYPE_CHECKING:
     from .runtime import JobLoom
+
+
+def _policy_fields(fields: dict) -> tuple[dict, str]:
+    """Keep the original JSON for policy alongside its detached decoded value."""
+    raw = fields["payload_json"]
+    return {**fields, "payload_json": json.loads(raw)}, raw
 
 
 class Dispatcher:
@@ -92,9 +99,7 @@ class Dispatcher:
             "backend_unavailable",
         )
         self.app._capability("list_run_finishes")
-        fields = target_fields(policy, finish=True)
-        raw = fields["payload_json"]
-        fields["payload_json"] = json.loads(raw)
+        fields, raw = _policy_fields(target_fields(policy, finish=True))
         saved = FinishPolicy(**fields)
         await self._approve(
             "on_finish",
@@ -109,14 +114,14 @@ class Dispatcher:
     async def approve_current(self, action: str, state: ScheduleState) -> EnqueueTarget:
         require(not state.deleted and state.target_kind == "enqueue", tx.INVALID)
         require(state.target_json is not None, tx.INVALID)
-        fields = json.loads(state.target_json)
-        raw = fields["payload_json"]
-        fields["payload_json"] = json.loads(raw)
+        if action in ("automatic", "manual"):
+            require(normalize_timezone(state.timezone) is not None, tx.INVALID)
+        fields, raw = _policy_fields(json.loads(state.target_json))
         target = EnqueueTarget(**fields)
         await self._approve(
             action,
             target,
-            schedule=ScheduleDef(**tx.definition_values(state)),
+            schedule=state._policy_calendar(),
             revision=state.revision,
             payload_text=raw,
         )
@@ -142,9 +147,7 @@ class Dispatcher:
         check_int(expected, 0)
         definition = ScheduleDef(**tx.definition_values(definition))
         require(not definition.allow_concurrent)
-        fields = target_fields(target)
-        raw = fields["payload_json"]
-        fields["payload_json"] = json.loads(raw)
+        fields, raw = _policy_fields(target_fields(target))
         target = EnqueueTarget(**fields)
         await self._approve(
             "declare",

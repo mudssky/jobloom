@@ -47,26 +47,27 @@ async def manual(app, name="s", revision=1, request=INTENT):
     )
 
 
-async def edit_number(case: Case, table: str, key: str, field: str, number: int):
-    """Test-only seed of an unreachable-by-repetition signed boundary."""
+async def edit_stored(case: Case, table: str, key: str, field: str, value: int | str):
+    """Seed old rows and otherwise unreachable signed boundaries in isolated tests."""
     assert (table, field) in {
         ("runs", "terminal_generation"),
         ("schedules", "revision"),
+        ("schedules", "timezone"),
     }
     db = case.database
     if db is None:
-        setattr(getattr(case.store, "_" + table)[key], field, number)
+        setattr(getattr(case.store, "_" + table)[key], field, value)
     elif isinstance(db, RedisDatabase):
         async with db.native() as client:
             name = db.prefix + ":v1/" + table
             record = json.loads(await client.hget(name, key))
-            record[field] = str(number) if table == "runs" else number
+            record[field] = str(value) if table == "runs" else value
             assert await client.hset(name, key, json.dumps(record)) == 0
     else:
         async with db.native() as conn:
             sql = f"UPDATE {db.table(table)} SET {field}=? WHERE id=?"
             cur = await conn.execute(
-                sql.replace("?", "%s") if db.pg else sql, (number, key)
+                sql.replace("?", "%s") if db.pg else sql, (value, key)
             )
             assert cur.rowcount == 1
             await cur.close()
@@ -77,7 +78,7 @@ async def reopened(case: Case):
     from jobloom import RetentionPolicy
 
     run = await dispatcher(case.store).submit_run("fetch", [{}], on_finish=FINISH)
-    await edit_number(case, "runs", run.id, "terminal_generation", 2**53 - 16)
+    await edit_stored(case, "runs", run.id, "terminal_generation", 2**53 - 16)
     for _ in range(16):
         (member,) = await case.store.claim("worker")
         await case.peer.fail_or_retry(*member.owner, error_message="failed")

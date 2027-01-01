@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from .calendar import normalize_timezone
 from .contracts import BackendMode, ExecutionResult, ScheduleDef
 from .dispatch import confirm_delivery
 from .errors import JobLoomError, fail, require
@@ -296,6 +297,9 @@ class Scheduler:
             # Resume after what was actually inspected, not the last row
             # returned by a driver or the last successfully dispatched row.
             self._after = state.next_run_at, state.id
+            if normalize_timezone(state.timezone) is None:
+                self.app._emit(Observation("error", code="invalid_state_transition"))
+                continue
             try:
                 dispatched += await self._inspect(state, epoch)
             except JobLoomError as exc:

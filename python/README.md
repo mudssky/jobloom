@@ -20,8 +20,9 @@ Save the [SQLite example](examples/reading_sqlite.py) as `reading.py` and run
 ## Work from a checkout
 
 From the `python/` directory install locally with `python -m pip install .`.
-Install the `progress` extra for Rich terminal rendering, and `tzdata` on
-systems without an IANA time-zone database. Install the `sqlite`, `postgres` or
+Install the `progress` extra for Rich terminal rendering. The SDK bundles the
+same IANA schedule data as the other languages; the machine's default zone
+is never consulted. Use `Asia/Shanghai`, not `CST`. Install the `sqlite`, `postgres` or
 `redis` extra only when selecting that backend.
 
 ## Run one job

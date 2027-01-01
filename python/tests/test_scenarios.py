@@ -5,6 +5,7 @@ import json
 import time
 from datetime import datetime
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 
@@ -702,18 +703,22 @@ async def test_C23_crashed_schedule_recovery(case: Case):
 
 
 async def test_C28_clock_dst_and_misfire(case: Case):
-    ny = "America/New_York"
-    for zone, expr, after, expected in (
-        (ny, "30 2 * * *", "2026-03-08T05:00:00", "2026-03-09T06:30:00.000Z"),
-        (ny, "30 1 * * *", "2026-11-01T04:00:00", "2026-11-01T05:30:00.000Z"),
-        (ny, "30 1 * * *", "2026-11-01T05:30:00", "2026-11-02T06:30:00.000Z"),
-        ("UTC", "5 * * * * *", "2026-01-01T00:00:00", "2026-01-01T00:00:05.000Z"),
-    ):
-        now = instant(datetime.fromisoformat(after + "+00:00"))
+    data = json.loads(
+        (Path(__file__).parents[2] / "spec/v1/conformance/timezones.json").read_text()
+    )
+    for name, expected in data["names"].items():
+        assert ScheduleDef.every("s", 1, timezone=name).timezone == expected
+    for name in data["invalid"]:
+        with pytest.raises(ValueError):
+            ScheduleDef.every("s", 1, timezone=name)
+    for zone, expr, after, expected in data["cron"]:
+        now = instant(datetime.fromisoformat(after.replace("Z", "+00:00")))
         assert (
             stamp(ScheduleDef.cron("dst", expr, timezone=zone).next_after(now, now))
             == expected
         )
+    now = 1_767_225_600_000
+    assert ScheduleDef.cron("utc", "5 * * * * *").next_after(now, now) == now + 5000
     db = case.store
     app = JobLoom(db)
     calls = []

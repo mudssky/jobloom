@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
-from zoneinfo import ZoneInfo
+from functools import cache, lru_cache
+from importlib.resources import files
 
 from .errors import fail, require
 
@@ -14,6 +16,53 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MAX_MS = 99_999_999_999_999
 _FIELDS = ((0, 59), (0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
 _TERM = re.compile(r"(\*|[0-9]+)(?:-([0-9]+))?(?:/([0-9]+))?")
+
+
+@cache
+def _zones() -> dict[str, str]:
+    return json.loads(
+        files("jobloom").joinpath("assets/timezone-names.json").read_bytes()
+    )
+
+
+def normalize_timezone(name: str) -> str | None:
+    """Resolve only names in the shared catalog, never machine-local aliases."""
+    if name == "UTC":
+        return name
+    return _zones().get(name.lower()) if name.isascii() else None
+
+
+@cache
+def _rules() -> dict:
+    data = json.loads(
+        files("jobloom").joinpath("assets/timezone-rules.json").read_bytes()
+    )
+    data["tables"] = [(row[1::2], row[::2]) for row in data["tables"]]
+    return data
+
+
+def _offset(zone: str, second: int) -> int:
+    if zone == "UTC":
+        return 0
+    rules = _rules()
+    cycle = rules["cycle"]
+    future = second >= cycle
+    if future:
+        second = cycle + (second - cycle) % rules["period"]
+    times, offsets = rules["tables"][rules["zones"][zone][future]]
+    return offsets[bisect_right(times, second)]
+
+
+def _earliest(zone: str, wall: int) -> int | None:
+    # The shared compiler verifies at most one transition within this
+    # window. The old offset gives the first fold; a gap never round-trips.
+    before = _offset(zone, wall - 86400)
+    candidate = wall - before
+    if _offset(zone, candidate) == before:
+        return candidate
+    after = _offset(zone, wall + 86400)
+    candidate = wall - after
+    return candidate if _offset(zone, candidate) == after else None
 
 
 def wall_ms() -> int:
@@ -78,8 +127,11 @@ def next_cron(expression: str, zone: str, now: int) -> int:
 
     parts = expression.split()
     restricted = not wildcard(parts[-3]) and not wildcard(parts[-1])
-    tz = timezone.utc if zone == "UTC" else ZoneInfo(zone)
-    local = (EPOCH + timedelta(milliseconds=instant(now))).astimezone(tz)
+    canonical = normalize_timezone(zone)
+    require(canonical is not None)
+    local = EPOCH + timedelta(
+        seconds=instant(now) // 1000 + _offset(canonical, now // 1000)
+    )
     day = local.date()
     # This also covers the eight-year leap-day gap around a non-leap century.
     for offset in range(9 * 366):
@@ -106,13 +158,8 @@ def next_cron(expression: str, zone: str, now: int) -> int:
                         local.second,
                     ):
                         continue
-                    # PEP 495: fold=0 selects the earlier instant. Missing local
-                    # times cannot survive a round trip through real UTC.
-                    wall = datetime(date.year, date.month, date.day, h, m, s)
-                    candidate = wall.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
-                    if candidate.astimezone(tz).replace(tzinfo=None) != wall:
-                        continue
-                    ms = instant(candidate)
-                    if ms > now:
-                        return ms
+                    wall = (date - EPOCH.date()).days * 86400 + h * 3600 + m * 60 + s
+                    candidate = _earliest(canonical, wall)
+                    if candidate is not None and candidate * 1000 > now:
+                        return instant(candidate * 1000)
     fail("invalid_argument")

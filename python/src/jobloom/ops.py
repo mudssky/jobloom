@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -24,7 +25,7 @@ from .config import (
 from .contracts import ScheduleDef
 from .dispatch import MAX_INPUT, StoredPayload
 from .errors import JobLoomError, fail, require, safe_label, validate_error_code
-from .governance import ReplayTarget
+from .governance import ReplayTarget, paced_targets
 from .models import (
     JOB_STATES,
     RUN_STATES,
@@ -358,19 +359,21 @@ async def _json_object_body(
     return data
 
 
-def _check_dispatch_input(value: Any) -> None:
+def _check_dispatch_input(value: Any, depth: int = 1) -> None:
     """A valid grant must not turn a vetted target into a general-purpose sink."""
+    require(depth <= 8)
     if isinstance(value, dict):
+        require(len(value) <= 128)
         for key, child in value.items():
             name = key.replace("-", "").replace("_", "")
             require(
                 not is_sensitive_key(key)
                 and (not name.isascii() or name.lower() not in _RESERVED_INPUT)
             )
-            _check_dispatch_input(child)
+            _check_dispatch_input(child, depth + 1)
     elif isinstance(value, list):
         for child in value:
-            _check_dispatch_input(child)
+            _check_dispatch_input(child, depth + 1)
     elif isinstance(value, str):
         require("://" not in value)
         reject_sensitive_config(value)
@@ -403,6 +406,10 @@ async def _body(scope: Scope, receive: Receive, batch: bool) -> list[str]:
     require(all(valid_id(i) and len(i.encode()) <= 255 for i in ids))
     require(len(set(ids)) == len(ids))
     return ids
+
+
+class _Disconnected(Exception):
+    """The client has left; neither start another write nor send a partial reply."""
 
 
 class ASGIApp:
@@ -652,9 +659,23 @@ class ASGIApp:
             return status, {"expired": await self.controller.expire_jobs(limit)}
         if operation == "replay_dead_jobs":
             targets, rate = _selection(await _json_object_body(scope, receive))
-            outcomes = await self.controller.replay_dead_jobs(
-                targets, max_per_second=rate
-            )
+            # After the last body chunk the next ASGI event is disconnect.
+            # Own the listener for exactly this request. An in-flight write
+            # must settle on its original authority even if the peer leaves.
+            disconnect = asyncio.ensure_future(receive())
+            outcomes = []
+            try:
+                async for target in paced_targets(targets, rate, disconnect):
+                    outcomes.extend(
+                        await self.controller.replay_dead_jobs(
+                            [target], max_per_second=rate
+                        )
+                    )
+                if disconnect.done():
+                    raise _Disconnected
+            finally:
+                disconnect.cancel()
+                await asyncio.gather(disconnect, return_exceptions=True)
             results = []
             for outcome in outcomes:
                 item = {"id": outcome.id, "ok": outcome.ok}
@@ -712,6 +733,8 @@ class ASGIApp:
             body = json.dumps(
                 payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
             ).encode()
+        except _Disconnected:
+            return
         except Exception as exc:  # noqa: BLE001 - never expose a host traceback
             status, payload = views.problem(exc)
             body = json.dumps(payload).encode()

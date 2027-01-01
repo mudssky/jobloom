@@ -8,7 +8,7 @@ from collections.abc import Callable
 from functools import cache as memoize
 from typing import Any, TypeVar, get_type_hints
 
-from ..calendar import MAX_MS, instant
+from ..calendar import MAX_MS, instant, normalize_timezone
 from ..config import ConfigEntry, ConfigSchema, valid_config_namespace, valid_scope_type
 from ..dispatch import (
     RunFinish,
@@ -207,6 +207,8 @@ def row(model: type[T], data: dict) -> T:
         require(data["status"] in JOB_STATES and "fencing_token" in data)
     elif model is Run:
         require(data["status"] in RUN_STATES)
+    elif model is ScheduleView:
+        data["timezone"] = normalize_timezone(data["timezone"]) or data["timezone"]
     elif model is ScheduleState:
         check_int(data["revision"])
     elif model is ScheduleRun:

@@ -730,7 +730,13 @@ class MemoryBackend(Governance, WorkerPresence):
     ) -> ScheduleState:
         async with self._lock:
             current = self._schedules.get(values["id"])
-            state = tx.upsert(current, values, initial, self._clock(), expected)
+            state = tx.upsert(
+                replace(current) if current else None,
+                values,
+                initial,
+                self._clock(),
+                expected,
+            )
             self._schedules[state.id] = state
             self._index_schedule(state)
             return deepcopy(state)
@@ -738,13 +744,13 @@ class MemoryBackend(Governance, WorkerPresence):
     async def get_schedule(self, schedule_id: str) -> ScheduleState:
         """Read the latest definition and cursor."""
         async with self._lock:
-            return deepcopy(self._schedule(schedule_id))
+            return replace(self._schedule(schedule_id))
 
     async def list_schedules(self) -> list[ScheduleState]:
         """List registered definitions in identifier order."""
         async with self._lock:
             return [
-                deepcopy(self._schedules[k])
+                replace(self._schedules[k])
                 for k in sorted(self._schedules)
                 if not self._schedules[k].deleted
             ]

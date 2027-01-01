@@ -108,6 +108,8 @@ async def http(
     parts = [body[:chunk], body[chunk:]] if chunk else [body]
 
     async def receive():
+        if not parts:
+            await asyncio.Future()  # connected client, no more request chunks
         return {"type": "http.request", "body": parts.pop(0), "more_body": bool(parts)}
 
     async def send(message):

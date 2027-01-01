@@ -165,7 +165,6 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "rich" },
     { name = "ruff" },
-    { name = "tzdata" },
 ]
 postgres = [
     { name = "psycopg", extra = ["binary"] },
@@ -197,7 +196,6 @@ requires-dist = [
     { name = "rich", marker = "extra == 'dev'", specifier = ">=13.9" },
     { name = "rich", marker = "extra == 'progress'", specifier = ">=13.9" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9" },
-    { name = "tzdata", marker = "extra == 'dev'", specifier = ">=2025.1" },
 ]
 provides-extras = ["sqlite", "postgres", "redis", "progress", "webhook", "dev"]
 

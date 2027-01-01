@@ -5,9 +5,8 @@ import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
-from .calendar import MAX_MS, cron_plan, instant, next_cron
+from .calendar import MAX_MS, cron_plan, instant, next_cron, normalize_timezone
 
 
 class Priority(int, Enum):
@@ -218,6 +217,9 @@ class ScheduleDef:
     description: str | None = None
 
     def __post_init__(self) -> None:
+        self._validate_calendar(stored=False)
+
+    def _validate_calendar(self, *, stored: bool) -> None:
         if (
             not isinstance(self.id, str)
             or not self.id.strip()
@@ -243,11 +245,11 @@ class ScheduleDef:
             if not isinstance(self.cron_expr, str):
                 raise ValueError("invalid_argument: invalid cron expression")
             cron_plan(self.cron_expr)
-        if self.timezone != "UTC":
-            try:
-                ZoneInfo(self.timezone)
-            except (KeyError, ValueError) as exc:
-                raise ValueError("invalid_argument: unknown time zone") from exc
+        zone = normalize_timezone(self.timezone)
+        if zone is not None:
+            self.timezone = zone
+        elif not stored:
+            raise ValueError("invalid_argument: unknown time zone")
 
     @classmethod
     def every(cls, schedule_id: str, seconds: int, **options: Any) -> ScheduleDef:

@@ -336,3 +336,24 @@ async def test_read_only_handle_rejects_dispatch_before_body_or_lookup(case: Cas
     else:
         case.store.read_only = True
         await check(case.store)
+
+
+async def test_declaration_shape_bounds_and_timezone(case: Case):
+    decisions = []
+    app = dispatcher(
+        case.store, lambda req: decisions.append(req.schedule.timezone) or True
+    )
+    width = INPUTS["limits"]["max_object_members"]
+    obj = {f"n{i}": 1 for i in range(width)}
+    deep = 1
+    for _ in range(INPUTS["limits"]["max_depth"] - 2):
+        deep = [deep]
+    for value in (dict(obj, extra=1), {"v": [deep]}, {"nested": [dict(obj, extra=1)]}):
+        await write(app, "declare", dict(REQUEST, input=value), 400)
+    await write(app, "declare", dict(REQUEST, timezone="CST"), 400)
+    assert not decisions
+    for index, value in enumerate((obj, {"v": deep})):
+        body = dict(REQUEST, id=str(index), timezone="asia/shanghai", input=value)
+        result = await write(app, "declare", body)
+        assert result["schedule"]["timezone"] == "Asia/Shanghai"
+    assert decisions == ["Asia/Shanghai", "Asia/Shanghai"]

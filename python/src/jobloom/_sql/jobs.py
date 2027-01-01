@@ -25,7 +25,7 @@ from ..models import (
     snapshot_json,
     valid_text,
 )
-from . import configs, workers
+from . import configs
 from .session import Session
 
 _ACTIVE_SQL = "status IN ('pending','retry_wait','running')"
@@ -290,7 +290,7 @@ async def _candidates(
     size: int,
     *,
     stream: str | None = None,
-    after: tuple | None = None,
+    exclude: set[str] | None = None,
 ) -> list[tuple]:
     """One ordered discovery window. An empty stream name denotes unkeyed Jobs."""
     stmt = f"""SELECT j.id,j.run_id,j.concurrency_key,j.priority,j.run_at FROM {q.jobs} j
@@ -308,11 +308,13 @@ async def _candidates(
     elif stream is not None:
         stmt += f" AND j.concurrency_key{q.collation}=?"
         args.append(stream)
-    if after:
-        identifier, _, _, priority, due = after
-        stmt += f""" AND (j.priority<? OR (j.priority=? AND
-                  (j.run_at>? OR (j.run_at=? AND j.id{q.collation}>?))))"""
-        args.extend((priority, priority, due, due, identifier))
+    if exclude:
+        marks = ",".join("?" for _ in exclude)
+        stmt += (
+            f" AND (j.concurrency_key IS NULL OR "
+            f"j.concurrency_key{q.collation} NOT IN ({marks}))"
+        )
+        args.extend(sorted(exclude))
     return await q.rows(
         stmt + f" ORDER BY j.priority DESC,j.run_at,j.id{q.collation} LIMIT ?",
         *args,
@@ -321,14 +323,18 @@ async def _candidates(
 
 
 async def _other_heads(
-    q: Session, queue: str, types: list[str] | None, cutoff: int, blocked: str
-) -> list[tuple] | None:
-    """Seek once per distinct resource, never through every waiting Job on A.
-
-    Merge one head per alternative, then take at most one extra reservation:
-    another member of that stream could precede a different key's head.
-    """
+    q: Session, queue: str, types: list[str] | None, cutoff: int, blocked: set[str]
+) -> list[tuple]:
+    """Discover only. Re-prove every excluded stream under the resource locks."""
+    marks = ",".join("?" for _ in blocked)
+    configured = await q.scalar(
+        f"SELECT count(*) FROM {q.resource_limits} WHERE resource_key IN ({marks})",
+        *sorted(blocked),
+    )
+    if configured != len(blocked):
+        return []
     streams = [""]
+    heads = []
     for _ in range(24):
         keys = await q.rows(
             f"""SELECT concurrency_key FROM {q.jobs} WHERE queue=?
@@ -338,15 +344,28 @@ async def _other_heads(
             streams[-1],
         )
         if not keys:
-            heads = []
+            # Complete inventory: one indexed seek per alternative stream.
             for key in streams:
-                if key != blocked:
+                if key not in blocked:
                     heads.extend(
                         await _candidates(q, queue, types, cutoff, 1, stream=key)
                     )
             return sorted(heads, key=lambda r: (-r[3], r[4], r[0]))
         streams.append(keys[0][0])
-    return None  # incomplete inventory, use the ordered stream instead
+    # Many keys: re-seek the live ordered index. A remembered position
+    # could skip a newly due or resumed job even with an unchanged head.
+    # A second seek covers a long A block followed by a long B block.
+    exclude = set(blocked)
+    for _ in range(2):
+        rows = await _candidates(q, queue, types, cutoff, 1, exclude=exclude)
+        if not rows:
+            break
+        heads.append(rows[0])
+        key = rows[0][2]
+        if not key:
+            break
+        exclude.add(key)
+    return heads
 
 
 async def _lock_limits(
@@ -383,6 +402,19 @@ async def _lock_limits(
     return {rl.resource_key: (rl, counts.get(rl.resource_key, 0)) for rl in limits}
 
 
+def _closed_guard(q: Session, excluded: set[str]) -> str:
+    # An owner completing on another PG connection does not take the
+    # resource lock. Recheck capacity and both deadlines in the very
+    # statement that would reserve an alternate, without acquiring locks.
+    marks = ",".join("?" for _ in excluded)
+    return f""" AND (SELECT count(*) FROM {q.resource_limits} g
+        WHERE g.resource_key IN ({marks}) AND
+          (g.cooldown_until>{q.live} OR g.next_allowed_at>{q.live}
+           OR (g.max_concurrency IS NOT NULL AND g.max_concurrency<=(
+                SELECT count(*) FROM {q.jobs} live
+                WHERE live.status='running' AND live.concurrency_key=g.resource_key))))=?"""
+
+
 async def claim(
     q: Session,
     worker: str,
@@ -410,46 +442,36 @@ async def claim(
     if not rows:
         return []
     prefix = len(rows)
-    key = rows[0][2]
-    hints = q.layout.claim_hints
-    source = queue, tuple(sorted(types or ()))
-    old = hints.pop(source, None)
-    continuing = False
-    if (
-        prefix == size
-        and key
-        and all(r[2] == key for r in rows)
-        and await workers.find_resource_limit(q, key) is not None
-    ):
-        heads = await _other_heads(q, queue, types, cutoff, key)
-        if heads is None:
-            # High cardinality: inspect at most the other half of the budget.
-            # Every call re-reads the priority front; a changed head starts over.
-            continuing = True
-            after = old[1] if old and old[0] == rows[0] else rows[-1]
-            rows += await _candidates(
-                q, queue, types, cutoff, budget - size, after=after
-            )
-        else:
-            rows += heads
+    excluded = {r[2] for r in rows}
+    if prefix == size and None not in excluded and len(excluded) <= 16:
+        rows += await _other_heads(q, queue, types, cutoff, excluded)
     limits = await _lock_limits(q, rows)
     out: list[ClaimedJob] = []
     checked_at = await q.now()
+
+    def still_closed(now: int) -> bool:
+        return all(
+            k in limits and not limits[k][0].allows_start(now, limits[k][1])
+            for k in excluded
+        )
+
     tried_head = False
-    for i, (identifier, parent, ck, _, _) in enumerate(rows):
-        # We know only one alternate head per key. If its row was locked
-        # or changed, a better eligible sibling may precede the next key.
+    for i, (identifier, parent, ck, priority, run_at) in enumerate(rows):
         if tried_head:
             break
-        if i == prefix:
+        alternate = i >= prefix
+        if alternate:
             checked_at = await q.now()
-            gate, active = limits.get(key, (None, 0))
-            if not gate or gate.allows_start(checked_at, active):
-                break  # lock contention is not a closed resource gate
+            if out or not still_closed(checked_at):
+                break
         rl, count = limits.get(ck, (None, 0))
         if rl and not rl.allows_start(checked_at, count):
+            if alternate:
+                excluded.add(ck)
             continue
-        tried_head = i >= prefix and not continuing
+        # We only know one head of each alternate stream. A raced or
+        # locked row can have an unseen higher-priority successor.
+        tried_head = alternate
         pair = await _pair(q, identifier, parent, skip=True)
         if pair is None:
             continue
@@ -457,6 +479,8 @@ async def claim(
         if (
             job.concurrency_key != ck
             or job.queue != queue
+            or job.priority != priority
+            or q.stamp(job.run_at) != run_at
             or (types and job.job_type not in types)
         ):
             continue
@@ -465,6 +489,8 @@ async def claim(
         ):
             continue
         now = await q.now()
+        if alternate and not still_closed(now):
+            break
         if rl and not rl.allows_start(now, count):
             continue
         previous = job.status
@@ -475,11 +501,16 @@ async def claim(
         ):
             continue
         attempt = tx.assign(job, worker, tx.deadline(now, lease_ms), now)
+        guard = f" AND status=? AND run_at<={q.live} AND (expires_at IS NULL OR expires_at>{q.live})"
+        params = [previous]
+        if alternate:
+            guard += _closed_guard(q, excluded)
+            params.extend((*sorted(excluded), len(excluded)))
         if not await q.update(
             job,
             "status attempts fencing_token active_attempt_id locked_by locked_until phase started_at updated_at",
-            f" AND status=? AND run_at<={q.live} AND (expires_at IS NULL OR expires_at>{q.live})",
-            previous,
+            guard,
+            *params,
             mismatch=None,
         ):
             # Time passed between sampling and writing. Do not publish the
@@ -500,17 +531,6 @@ async def claim(
         out.append(ClaimedJob(job, attempt))
         if len(out) == limit or i >= prefix:
             break
-    if (
-        continuing
-        and not out
-        and len(rows) == budget
-        and all(r[2] == key for r in rows[prefix:])
-    ):
-        gate, active = limits.get(key, (None, 0))
-        if gate and not gate.allows_start(checked_at, active):
-            if len(hints) >= 256:
-                hints.pop(next(iter(hints)))
-            hints[source] = rows[0], rows[-1]
     return out
 
 
