@@ -258,3 +258,13 @@ dialog .history-time { align-items:center }
   :lang(en) .metrics button span { font-size:10px }
   .panel-title .link { font-size:12px }
 }
+.config-panel { display:grid; gap:14px; padding:16px }
+.config-list { display:grid; gap:6px }
+.config-row { display:grid; grid-template-columns:180px minmax(0,1fr) 64px 110px auto; gap:12px; align-items:center }
+.config-json { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px }
+.config-actions { display:flex; gap:6px; justify-content:flex-end }
+.config-form { display:grid; gap:12px; padding-top:12px; border-top:1px solid var(--line) }
+.config-form-meta, .config-schema-fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px }
+.config-field { display:grid; gap:4px; font-size:13px }
+.config-field input, .config-field select, .config-field textarea { padding:7px 9px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--ink) }
+.config-form-foot { display:flex; align-items:center; justify-content:space-between; gap:12px }

@@ -41,7 +41,7 @@ const states = {
   workers: ['online', 'draining', 'offline'],
 } as const satisfies Record<string, readonly Status[]>
 
-type Inventory = Exclude<Page, 'overview'>
+type Inventory = Exclude<Page, 'overview' | 'configs'>
 
 function FilterBar({ page }: { page: Inventory }) {
   const {

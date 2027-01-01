@@ -142,7 +142,7 @@ describe('OpenAPI projections and receipts', () => {
     expect(result.attempts[0]?.attempt_no).toBe('9007199254740993')
     expect(workers.workers[0]?.worker_id).toBe('worker-py-1')
     expect(send).toHaveBeenCalledTimes(8)
-    expect(Object.keys(operations)).toHaveLength(19)
+    expect(Object.keys(operations)).toHaveLength(23)
   })
   it('rejects health, schedule, list and history violations before exposing data', async () => {
     const send = vi.fn<typeof fetch>()

@@ -19,6 +19,7 @@ export const pages = {
   jobs: 'list',
   dlq: 'inbox',
   workers: 'server',
+  configs: 'sliders',
 } as const satisfies Record<string, IconName>
 
 export type Page = keyof typeof pages

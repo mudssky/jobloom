@@ -12,6 +12,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
 import { Chrome, Credentials } from './Chrome'
+import { ConfigsPage } from './Configs'
 import { authority, type Change, commit } from './commands'
 import { ConsoleContext, type ConsoleState, type Overlay, useConsole } from './context'
 import { connect, type Mount, problem, type Theme } from './data'
@@ -36,6 +37,7 @@ const paths = {
   runs: '/runs',
   schedules: '/schedules',
   workers: '/workers',
+  configs: '/configs',
 } as const
 const initial: Route = { page: 'overview', filters: {}, scope: null }
 
@@ -186,14 +188,14 @@ function Workspace() {
   )
 }
 
-function InventoryPage({ page }: { page: Exclude<Page, 'overview'> }) {
+function InventoryPage({ page }: { page: Exclude<Page, 'overview' | 'configs'> }) {
   const { revision, route } = useConsole()
   if (route.page !== page) return null
   return <Lists page={page} key={revision} />
 }
 
 const rootRoute = createRootRouteWithContext<Identity>()({ component: Workspace })
-function listing(page: Exclude<Page, 'overview'>) {
+function listing(page: Exclude<Page, 'overview' | 'configs'>) {
   return createRoute({
     getParentRoute: () => rootRoute,
     path: paths[page],
@@ -207,6 +209,7 @@ const routeTree = rootRoute.addChildren([
   listing('jobs'),
   listing('dlq'),
   listing('workers'),
+  createRoute({ getParentRoute: () => rootRoute, path: paths.configs, component: ConfigsPage }),
 ])
 function RenderError() {
   const { t } = useLocale()
