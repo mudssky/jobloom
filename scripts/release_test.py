@@ -32,6 +32,19 @@ class ReleaseGate(unittest.TestCase):
             with patch.object(release, "fetch", side_effect=responses), self.assertRaises(HTTPError):
                 release.registry("ts", "0.1.0", {})
 
+    def test_archive_requires_exact_contracts_for_every_revision(self):
+        for sdk in ("rust", "ts"):
+            files = {f"contracts/{p.name}": p.read_bytes() for p in (release.ROOT / sdk / "contracts").iterdir()
+                     if p.is_file()}
+            release.check_contracts(files)
+            for name in files:
+                with self.subTest(sdk=sdk, missing=name), self.assertRaises(SystemExit):
+                    release.check_contracts({k: v for k, v in files.items() if k != name})
+                with self.subTest(sdk=sdk, stale=name), self.assertRaises(SystemExit):
+                    release.check_contracts({**files, name: b"stale"})
+            with self.assertRaises(SystemExit):
+                release.check_contracts({**files, "contracts/extra.sql": b"unexpected"})
+
     def test_archive_rejects_conflicting_names_and_paths(self):
         for names in (["package/a", "package/a"], ["package/../b"], ["other/a"]):
             out = io.BytesIO()
