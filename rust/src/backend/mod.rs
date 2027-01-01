@@ -49,6 +49,18 @@ pub trait OpsReader: Send + Sync {
     async fn list_schedule_runs(&self, schedule_id: &str, page: Page) -> Result<Vec<ScheduleRun>>;
     /// List registered workers in ascending worker_id order, projecting expired rows as offline.
     async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>>;
+    /// List dynamic config entries ordered by (namespace, scope_type, scope_id) ascending.
+    async fn list_configs(&self, _filter: crate::ConfigFilter) -> Result<Vec<crate::ConfigEntry>> {
+        Err(crate::JobLoomError::BackendUnavailable(
+            "dynamic config not supported".into(),
+        ))
+    }
+    /// List registered custom config schemas ordered by namespace ascending.
+    async fn list_config_schemas(&self) -> Result<Vec<crate::ConfigSchema>> {
+        Err(crate::JobLoomError::BackendUnavailable(
+            "dynamic config not supported".into(),
+        ))
+    }
 }
 
 /// Durable worker registration and heartbeat lifecycle (revision 0002).
@@ -191,10 +203,35 @@ pub trait LeaderLock: Send + Sync {
     async fn release(&self, guard: &LeaderGuard) -> Result<bool>;
 }
 
+/// Optional dynamic configuration store (revision 0003).
+#[async_trait]
+pub trait ConfigStore: Send + Sync {
+    async fn upsert_config(&self, req: crate::UpsertConfigRequest) -> Result<crate::ConfigEntry>;
+    async fn delete_config(
+        &self,
+        scope_type: crate::ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<bool>;
+    async fn get_config(
+        &self,
+        scope_type: crate::ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<Option<crate::ConfigEntry>>;
+    async fn upsert_config_schema(
+        &self,
+        namespace: &str,
+        schema: Value,
+        description: Option<String>,
+    ) -> Result<crate::ConfigSchema>;
+    async fn get_config_schema(&self, namespace: &str) -> Result<Option<crate::ConfigSchema>>;
+}
+
 /// Pluggable storage facade for the worker and control plane.
 #[async_trait]
 pub trait Backend:
-    QueueStore + RunStore + ScheduleStore + OpsReader + WorkerStore + ResourceLimitStore
+    QueueStore + RunStore + ScheduleStore + OpsReader + WorkerStore + ResourceLimitStore + ConfigStore
 {
     /// Current local operating mode, including fallback/drain.
     fn mode(&self) -> BackendMode;

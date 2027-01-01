@@ -1,8 +1,13 @@
-import type { JobStatus } from '../types.js'
+import type { ConfigScopeType, JobStatus } from '../types.js'
+import {
+  extractRuntimeGlobalLimit, GLOBAL_SCOPE_ID, normalizeConfigObject, normalizeScope,
+  RUNTIME_NAMESPACE, validConfigNamespace, validScopeType, validateConfigSchema,
+} from './config.js'
 import type {
-  Attempt, Backend, BatchEnqueuer, CacheStore, ClaimedJob, ClaimRequest, EnqueueOutcome, EnqueueRequest,
-  Failure, Job, JobFilter, JobOwner, JsonValue, QueueStats, ResourceLimit, ResourceLimitInput, Run, RunFilter,
-  StorePage, SubmitRunRequest, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
+  Attempt, Backend, BatchEnqueuer, CacheStore, ClaimedJob, ClaimRequest, ConfigEntry, ConfigFilter,
+  ConfigSchema, ConfigStore, EnqueueOutcome, EnqueueRequest, Failure, Job, JobFilter, JobOwner,
+  JsonObject, JsonValue, QueueStats, ResourceLimit, ResourceLimitInput, Run, RunFilter,
+  StorePage, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 import { MemorySchedules } from './memory-schedules.js'
 import { ReadyQueues } from './ready.js'
@@ -27,7 +32,7 @@ const scoped = (queue: string, key: string) => queue + '\0' + key
 
 /** Isolated volatile store. Each transition is one synchronous event-loop
  * turn: no awaits, handlers or observers between preflight and publication. */
-export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore {
+export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore, ConfigStore {
   readonly mode = 'memory' as const
   readonly degraded = false
   readonly cache: CacheStore = this
@@ -45,6 +50,8 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   readonly #workers = new Map<string, Worker>()
   readonly #resourceLimits = new Map<string, ResourceLimit>()
   readonly #concRunning = new Map<string, number>()
+  readonly #configs = new Map<string, ConfigEntry>()
+  readonly #configSchemas = new Map<string, ConfigSchema>()
 
   constructor(options: MemoryOptions = {}) {
     super(options.clock ?? Date.now, integer(options.historyLimit ?? 100, 1, 1000))
@@ -150,8 +157,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async claim(request: ClaimRequest): Promise<ClaimedJob[]> {
     const r = normalizeClaim(request), now = this.time(), until = deadline(now, r.leaseMs)
+    const limit = this.#clampGlobalLimit(r.queue, r.limit)
+    if (limit <= 0) return []
     const { chosen: rows, keyNext } = this.#ready.take(
-      r.queue, r.limit, r.acceptedJobTypes, now, this.#runs, this.#resourceLimits, this.#concRunning,
+      r.queue, limit, r.acceptedJobTypes, now, this.#runs, this.#resourceLimits, this.#concRunning,
     )
     const out = rows.map(job => {
       const token = (BigInt(job.fencingToken) + 1n).toString()
@@ -502,5 +511,91 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async listResourceLimits(): Promise<ResourceLimit[]> {
     return structuredClone([...this.#resourceLimits.values()].sort((a, b) => compare(a.resourceKey, b.resourceKey)))
+  }
+
+  #configKey(namespace: string, scopeType: ConfigScopeType, scopeId: string) {
+    return `${namespace}\0${scopeType}\0${scopeId}`
+  }
+
+  #clampGlobalLimit(queue: string, limit: number): number {
+    const qRow = this.#configs.get(this.#configKey(RUNTIME_NAMESPACE, 'queue', queue))
+    const qCap = qRow ? extractRuntimeGlobalLimit(qRow.config) : undefined
+    if (qCap !== undefined) {
+      let running = 0
+      for (const j of this.#running.values()) if (j.queue === queue) running++
+      const rem = qCap - running
+      if (rem <= 0) return 0
+      limit = Math.min(limit, rem)
+    }
+    const gRow = this.#configs.get(this.#configKey(RUNTIME_NAMESPACE, 'global', GLOBAL_SCOPE_ID))
+    const gCap = gRow ? extractRuntimeGlobalLimit(gRow.config) : undefined
+    if (gCap !== undefined) {
+      const rem = gCap - this.#running.size
+      if (rem <= 0) return 0
+      limit = Math.min(limit, rem)
+    }
+    return limit
+  }
+
+  async upsertConfig(input: UpsertConfigInput): Promise<ConfigEntry> {
+    const { scopeType, scopeId, namespace } = normalizeScope(input.scopeType, input.scopeId, input.namespace)
+    const updatedBy = optional(input.updatedBy)
+    if (input.expectedRevision !== undefined) integer(input.expectedRevision, 0, Number.MAX_SAFE_INTEGER)
+    const canonical = normalizeConfigObject(input.config)
+    const key = this.#configKey(namespace, scopeType, scopeId)
+    const prev = this.#configs.get(key)
+    const cur = prev?.revision ?? 0
+    if (input.expectedRevision !== undefined) check(cur === input.expectedRevision, 'invalid_state_transition')
+    const entry: ConfigEntry = {
+      scopeType, scopeId, namespace, config: canonical, revision: cur + 1, updatedBy, updatedAt: this.time(),
+    }
+    this.#configs.set(key, entry)
+    return structuredClone(entry)
+  }
+
+  async deleteConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<boolean> {
+    const s = normalizeScope(scopeType, scopeId, namespace)
+    return this.#configs.delete(this.#configKey(s.namespace, s.scopeType, s.scopeId))
+  }
+
+  async getConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<ConfigEntry | undefined> {
+    const s = normalizeScope(scopeType, scopeId, namespace)
+    const entry = this.#configs.get(this.#configKey(s.namespace, s.scopeType, s.scopeId))
+    return entry ? structuredClone(entry) : undefined
+  }
+
+  async listConfigs(filter: ConfigFilter = {}): Promise<ConfigEntry[]> {
+    if (filter.namespace !== undefined) check(validConfigNamespace(filter.namespace))
+    if (filter.scopeType !== undefined) check(validScopeType(filter.scopeType))
+    if (filter.scopeId !== undefined) text(filter.scopeId)
+    const out: ConfigEntry[] = []
+    for (const entry of this.#configs.values()) {
+      if (filter.namespace !== undefined && entry.namespace !== filter.namespace) continue
+      if (filter.scopeType !== undefined && entry.scopeType !== filter.scopeType) continue
+      if (filter.scopeId !== undefined && entry.scopeId !== filter.scopeId) continue
+      out.push(structuredClone(entry))
+    }
+    return out.sort((a, b) =>
+      compare(a.namespace, b.namespace) || compare(a.scopeType, b.scopeType) || compare(a.scopeId, b.scopeId),
+    )
+  }
+
+  async upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
+    check(validConfigNamespace(namespace))
+    const desc = optional(description)
+    const canonical = validateConfigSchema(schema)
+    const entry: ConfigSchema = { namespace, schema: canonical, description: desc, updatedAt: this.time() }
+    this.#configSchemas.set(namespace, entry)
+    return structuredClone(entry)
+  }
+
+  async getConfigSchema(namespace: string): Promise<ConfigSchema | undefined> {
+    check(validConfigNamespace(namespace))
+    const entry = this.#configSchemas.get(namespace)
+    return entry ? structuredClone(entry) : undefined
+  }
+
+  async listConfigSchemas(): Promise<ConfigSchema[]> {
+    return structuredClone([...this.#configSchemas.values()].sort((a, b) => compare(a.namespace, b.namespace)))
   }
 }

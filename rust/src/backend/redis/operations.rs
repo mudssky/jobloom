@@ -130,6 +130,29 @@ impl OpsReader for RedisBackend {
             )
             .await
     }
+
+    async fn list_configs(&self, filter: crate::ConfigFilter) -> Result<Vec<crate::ConfigEntry>> {
+        if let Some(ref ns) = filter.namespace {
+            crate::config::validate_config_namespace(ns)?;
+        }
+        if let Some(ref sid) = filter.scope_id {
+            crate::config::validate_text(sid)?;
+        }
+        self.remote
+            .read(
+                "list_configs",
+                json!({
+                    "namespace": filter.namespace,
+                    "scope_type": filter.scope_type.map(|s| s.as_str()),
+                    "scope_id": filter.scope_id,
+                }),
+            )
+            .await
+    }
+
+    async fn list_config_schemas(&self) -> Result<Vec<crate::ConfigSchema>> {
+        self.remote.read("list_config_schemas", json!({})).await
+    }
 }
 
 #[async_trait]
@@ -429,6 +452,86 @@ impl LeaderLock for RedisBackend {
                     "generation": guard.generation.to_string()
                 }),
             )
+            .await
+    }
+}
+
+#[async_trait]
+impl crate::ConfigStore for RedisBackend {
+    async fn upsert_config(&self, req: crate::UpsertConfigRequest) -> Result<crate::ConfigEntry> {
+        let req = req.normalized()?;
+        let mut args = json!({
+            "scope_type": req.scope_type.as_str(),
+            "scope_id": req.scope_id,
+            "namespace": req.namespace,
+            "config_json": req.config_json.to_string(),
+        });
+        if let Some(rev) = req.expected_revision {
+            args["expected_revision"] = json!(rev);
+        }
+        if let Some(by) = req.updated_by {
+            args["updated_by"] = json!(by);
+        }
+        self.remote.write("upsert_config", args).await
+    }
+
+    async fn delete_config(
+        &self,
+        scope_type: crate::ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        let (st, sid, ns) = crate::config::normalize_scope(scope_type, scope_id, namespace)?;
+        self.remote
+            .write(
+                "delete_config",
+                json!({ "scope_type": st.as_str(), "scope_id": sid, "namespace": ns }),
+            )
+            .await
+    }
+
+    async fn get_config(
+        &self,
+        scope_type: crate::ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<Option<crate::ConfigEntry>> {
+        let (st, sid, ns) = crate::config::normalize_scope(scope_type, scope_id, namespace)?;
+        self.remote
+            .read(
+                "get_config",
+                json!({ "scope_type": st.as_str(), "scope_id": sid, "namespace": ns }),
+            )
+            .await
+    }
+
+    async fn upsert_config_schema(
+        &self,
+        namespace: &str,
+        schema: Value,
+        description: Option<String>,
+    ) -> Result<crate::ConfigSchema> {
+        crate::config::validate_config_namespace(namespace)?;
+        if let Some(ref desc) = description {
+            crate::config::validate_text(desc)?;
+        }
+        crate::config::validate_config_schema(&schema)?;
+        self.remote
+            .write(
+                "upsert_config_schema",
+                json!({
+                    "namespace": namespace,
+                    "schema_json": schema.to_string(),
+                    "description": description,
+                }),
+            )
+            .await
+    }
+
+    async fn get_config_schema(&self, namespace: &str) -> Result<Option<crate::ConfigSchema>> {
+        crate::config::validate_config_namespace(namespace)?;
+        self.remote
+            .read("get_config_schema", json!({ "namespace": namespace }))
             .await
     }
 }

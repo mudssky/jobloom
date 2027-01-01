@@ -8,13 +8,20 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use super::Permission;
 use crate::backend::invalid;
-use crate::{Cursor, JobFilter, JobLoomError, Page, Result, RunFilter, WorkerFilter};
+use crate::{
+    ConfigFilter, ConfigScopeType, Cursor, JobFilter, JobLoomError, Page, Result, RunFilter,
+    UpsertConfigRequest, WorkerFilter,
+};
 
 pub(super) enum Route<'a> {
     Health,
     Stats,
     Schedules,
     Workers,
+    Configs,
+    ConfigSchemas,
+    UpsertConfig,
+    DeleteConfig,
     History(&'a str),
     Jobs,
     Attempts(&'a str),
@@ -47,6 +54,10 @@ impl<'a> Route<'a> {
             (&Method::GET, "queues", Some("stats"), None) => Self::Stats,
             (&Method::GET, "schedules", None, None) => Self::Schedules,
             (&Method::GET, "workers", None, None) => Self::Workers,
+            (&Method::GET, "configs", None, None) => Self::Configs,
+            (&Method::GET, "config-schemas", None, None) => Self::ConfigSchemas,
+            (&Method::POST, "configs", None, None) => Self::UpsertConfig,
+            (&Method::POST, "configs", Some("delete"), None) => Self::DeleteConfig,
             (&Method::GET, "schedules", Some(id), Some("runs")) => Self::History(id),
             (&Method::GET, "jobs", None, None) => Self::Jobs,
             (&Method::GET, "jobs", Some(id), Some("attempts")) => Self::Attempts(id),
@@ -72,6 +83,8 @@ impl<'a> Route<'a> {
             | Self::Stats
             | Self::Schedules
             | Self::Workers
+            | Self::Configs
+            | Self::ConfigSchemas
             | Self::History(_)
             | Self::Jobs
             | Self::Attempts(_)
@@ -85,7 +98,9 @@ impl<'a> Route<'a> {
             | Self::PauseRun(_)
             | Self::ResumeRun(_)
             | Self::CancelRun(_)
-            | Self::CancelJob(_) => Permission::Control,
+            | Self::CancelJob(_)
+            | Self::UpsertConfig
+            | Self::DeleteConfig => Permission::Control,
         }
     }
 }
@@ -234,6 +249,84 @@ pub(super) fn workers(uri: &Uri) -> Result<WorkerFilter> {
         queue: fields.remove("queue"),
         job_type: fields.remove("job_type"),
     })
+}
+
+pub(super) fn configs(uri: &Uri) -> Result<ConfigFilter> {
+    let raw = uri.query().unwrap_or_default();
+    validate_escapes(raw)?;
+    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
+        return Err(invalid("invalid query"));
+    }
+    let mut fields = HashMap::new();
+    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
+        if !matches!(name.as_ref(), "namespace" | "scope_type" | "scope_id")
+            || !valid_value(&value)
+            || fields
+                .insert(name.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(invalid("invalid or duplicate query field"));
+        }
+    }
+    let scope_type = fields
+        .remove("scope_type")
+        .map(|v| ConfigScopeType::parse(&v))
+        .transpose()?;
+    if let Some(ref ns) = fields.get("namespace") {
+        crate::config::validate_config_namespace(ns)?;
+    }
+    Ok(ConfigFilter {
+        namespace: fields.remove("namespace"),
+        scope_type,
+        scope_id: fields.remove("scope_id"),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertConfigBody {
+    scope_type: ConfigScopeType,
+    scope_id: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    config: serde_json::Value,
+    #[serde(default)]
+    expected_revision: Option<i64>,
+    #[serde(default)]
+    updated_by: Option<String>,
+}
+
+pub(super) fn upsert_config(body: &[u8]) -> Result<UpsertConfigRequest> {
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(invalid("expected a JSON object"));
+    }
+    let parsed: UpsertConfigBody = serde_json::from_slice(body)?;
+    Ok(UpsertConfigRequest {
+        scope_type: parsed.scope_type,
+        scope_id: parsed.scope_id,
+        namespace: parsed
+            .namespace
+            .unwrap_or_else(|| crate::RUNTIME_NAMESPACE.to_owned()),
+        config_json: parsed.config,
+        expected_revision: parsed.expected_revision,
+        updated_by: parsed.updated_by,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteConfigBody {
+    pub(super) scope_type: ConfigScopeType,
+    pub(super) scope_id: String,
+    #[serde(default)]
+    pub(super) namespace: Option<String>,
+}
+
+pub(super) fn delete_config(body: &[u8]) -> Result<DeleteConfigBody> {
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(invalid("expected a JSON object"));
+    }
+    serde_json::from_slice(body).map_err(Into::into)
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 /** Async SDK for Node and Bun. The package root remains a browser-only Ops client. */
 export * from './worker/domain.js'
-export type { BackendMode, ErrorCode, HealthSnapshot, JobStatus, LeadershipState, RunStatus, WorkerStatus } from './types.js'
+export type { BackendMode, ConfigScopeType, ErrorCode, HealthSnapshot, JobStatus, LeadershipState, RunStatus, WorkerStatus } from './types.js'
+export { BUILTIN_RUNTIME_SCHEMA, builtinRuntimeConfigSchema } from './worker/config.js'
 export { nextAfter } from './worker/calendar.js'
 export { setPhase } from './worker/lease.js'
 export { MemoryBackend } from './worker/memory.js'

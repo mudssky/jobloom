@@ -1,6 +1,8 @@
+import type { ConfigScopeType } from '../types.js'
 import type {
-  Backend, BatchEnqueuer, ClaimRequest, EnqueueRequest, Failure, Job, JobOwner, JsonValue,
-  ResourceLimit, ResourceLimitInput, Worker, WorkerHeartbeat, WorkerRegistration,
+  Backend, BatchEnqueuer, ClaimRequest, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore,
+  EnqueueRequest, Failure, Job, JobOwner, JsonObject, JsonValue,
+  ResourceLimit, ResourceLimitInput, UpsertConfigInput, Worker, WorkerHeartbeat, WorkerRegistration,
 } from '../worker/domain.js'
 import { retention } from '../worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from '../worker/retention.js'
@@ -12,6 +14,7 @@ import { admit, insertJobs, lookup, pending } from './admission.js'
 import type { Pair } from './admission.js'
 import { claim } from './claim.js'
 import { cleanup } from './cleanup.js'
+import * as configs from './configs.js'
 import type { Session, Value } from './driver.js'
 import * as records from './records.js'
 import { jsonText } from './records.js'
@@ -272,4 +275,35 @@ export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueu
     return this.driver.run(true, async q =>
       (await q.exec('DELETE FROM ' + q.t.resource_limits + ' WHERE resource_key=?', [key])) > 0)
   }
+
+  async upsertConfig(input: UpsertConfigInput): Promise<ConfigEntry> {
+    return this.driver.run(true, q => configs.upsertConfig(q, input))
+  }
+
+  async deleteConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<boolean> {
+    return this.driver.run(true, q => configs.deleteConfig(q, scopeType, scopeId, namespace))
+  }
+
+  async getConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<ConfigEntry | undefined> {
+    return this.driver.run(false, q => configs.getConfig(q, scopeType, scopeId, namespace))
+  }
+
+  async listConfigs(filter: ConfigFilter = {}): Promise<ConfigEntry[]> {
+    return this.driver.run(false, q => configs.listConfigs(q, filter))
+  }
+
+  async upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
+    return this.driver.run(true, q => configs.upsertConfigSchema(q, namespace, schema, description))
+  }
+
+  async getConfigSchema(namespace: string): Promise<ConfigSchema | undefined> {
+    return this.driver.run(false, q => configs.getConfigSchema(q, namespace))
+  }
+
+  async listConfigSchemas(): Promise<ConfigSchema[]> {
+    return this.driver.run(false, q => configs.listConfigSchemas(q))
+  }
 }
+
+// Type assertion ensuring SqlBackend satisfies ConfigStore.
+export type _SqlConfigStoreCheck = ConfigStore

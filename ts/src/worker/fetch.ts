@@ -1,11 +1,17 @@
 import { errorCodes } from '../types.js'
-import type { BatchRetryItem, ErrorCode, HealthSnapshot } from '../types.js'
+import type { BatchRetryItem, ConfigScopeType, ErrorCode, HealthSnapshot } from '../types.js'
+import {
+  builtinRuntimeConfigSchema, CONFIG_SCOPE_TYPES, RUNTIME_NAMESPACE, validConfigNamespace, validScopeType,
+} from './config.js'
 import { JobLoomError } from './domain.js'
-import type { OpsReader, StorePage } from './domain.js'
+import type { ConfigStore, JsonObject, OpsReader, StorePage } from './domain.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
 import { check, instant, integer, jobStatuses, resource, runStatuses, text, workerStatuses } from './validation.js'
-import { attemptView, executionView, healthView, jobView, runView, scheduleView, statsView, workerView } from './views.js'
+import {
+  attemptView, configSchemaView, configView, executionView, healthView, jobView, runView, scheduleView,
+  statsView, workerView,
+} from './views.js'
 
 export type Permission = 'ops:read' | 'ops:control' | 'ops:replay'
 export type FetchHandler = (request: Request) => Promise<Response>
@@ -28,12 +34,13 @@ const status: Record<ErrorCode, number> = {
 }
 
 const routes = new Map<string, Permission>()
-for (const path of ['health', 'jobs', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs', 'queues/stats', 'workers']) {
+for (const path of ['health', 'jobs', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs', 'queues/stats', 'workers', 'configs', 'config-schemas']) {
   routes.set('GET ' + path, 'ops:read')
 }
 for (const path of [
   'jobs/:id/cancel', 'runs/:id/pause', 'runs/:id/resume', 'runs/:id/cancel',
   'schedules/:id/run', 'schedules/:id/pause', 'schedules/:id/resume',
+  'configs', 'configs/delete',
 ]) routes.set('POST ' + path, 'ops:control')
 for (const path of ['jobs/:id/retry', 'jobs/retry-batch', 'runs/:id/rerun-failed', 'runs/:id/clone']) {
   routes.set('POST ' + path, 'ops:replay')
@@ -238,17 +245,74 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
             })
             return respond({ workers: rows.map(workerView) })
           }
+          case 'configs': {
+            const args = filterQuery(url, ['namespace', 'scope_type', 'scope_id'])
+            const cfgReader = reader as Partial<ConfigStore>
+            check(typeof cfgReader.listConfigs === 'function', 'backend_unavailable')
+            const ns = args.get('namespace') ?? undefined
+            if (ns !== undefined) check(validConfigNamespace(ns))
+            const st = args.get('scope_type') ?? undefined
+            if (st !== undefined) check((CONFIG_SCOPE_TYPES as readonly string[]).includes(st))
+            const rows = await cfgReader.listConfigs!({
+              namespace: ns,
+              scopeType: st as ConfigScopeType | undefined,
+              scopeId: args.get('scope_id') ?? undefined,
+            })
+            return respond({ configs: rows.map(configView) })
+          }
         }
         check(!url.search)
         if (path === 'health') return respond(healthView(await health()))
         if (path === 'queues/stats') return respond({ queues: (await reader.queueStats()).map(statsView) })
         if (path === 'schedules') return respond({ schedules: (await reader.listSchedules()).map(scheduleView) })
+        if (path === 'config-schemas') {
+          const cfgReader = reader as Partial<ConfigStore>
+          check(typeof cfgReader.listConfigSchemas === 'function', 'backend_unavailable')
+          const stored = await cfgReader.listConfigSchemas!()
+          const byNs = new Map(stored.map(s => [s.namespace, s]))
+          byNs.set(RUNTIME_NAMESPACE, builtinRuntimeConfigSchema())
+          const schemas = [...byNs.values()].sort((a, b) => a.namespace.localeCompare(b.namespace))
+          return respond({ schemas: schemas.map(configSchemaView) })
+        }
         throw new JobLoomError('not_found')
       }
 
       check(app, 'forbidden')
       check(!url.search)
       const store = app.backend
+      if (path === 'configs' || path === 'configs/delete') {
+        const content = request.headers.get('content-type')
+        if (content) check(content.split(';', 1)[0]!.trim().toLowerCase() === 'application/json')
+        const bodyText = await request.text()
+        check(bodyText.length > 0 && new TextEncoder().encode(bodyText).length <= 65536)
+        let parsed: unknown
+        try { parsed = JSON.parse(bodyText) } catch { throw new JobLoomError('invalid_argument') }
+        check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed))
+        const obj = parsed as Record<string, unknown>
+        if (path === 'configs') {
+          const allowed = new Set(['scope_type', 'scope_id', 'namespace', 'config', 'expected_revision', 'updated_by'])
+          for (const k of Object.keys(obj)) check(allowed.has(k))
+          check(validScopeType(obj.scope_type) && typeof obj.scope_id === 'string' && obj.config !== undefined)
+          const entry = await app.upsertConfig({
+            scopeType: obj.scope_type,
+            scopeId: obj.scope_id,
+            namespace: typeof obj.namespace === 'string' ? obj.namespace : undefined,
+            config: obj.config as JsonObject,
+            expectedRevision: typeof obj.expected_revision === 'number' ? obj.expected_revision : undefined,
+            updatedBy: typeof obj.updated_by === 'string' ? obj.updated_by : undefined,
+          })
+          return respond(configView(entry))
+        }
+        const allowed = new Set(['scope_type', 'scope_id', 'namespace'])
+        for (const k of Object.keys(obj)) check(allowed.has(k))
+        check(validScopeType(obj.scope_type) && typeof obj.scope_id === 'string')
+        const deleted = await app.deleteConfig(
+          obj.scope_type,
+          obj.scope_id,
+          typeof obj.namespace === 'string' ? obj.namespace : undefined,
+        )
+        return respond({ deleted })
+      }
       if (path === 'jobs/retry-batch') {
         const ids = await selection(request)
         const results: BatchRetryItem[] = []

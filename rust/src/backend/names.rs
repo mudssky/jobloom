@@ -16,6 +16,8 @@ pub(super) const TABLES_0001: &[&str] = &[
 ];
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(super) const TABLES_0002: &[&str] = &["workers", "resource_limits"];
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) const TABLES_0003: &[&str] = &["configs", "config_schemas"];
 pub(super) const TABLES: &[&str] = &[
     "schema_migrations",
     "runs",
@@ -27,6 +29,8 @@ pub(super) const TABLES: &[&str] = &[
     "cache",
     "workers",
     "resource_limits",
+    "configs",
+    "config_schemas",
 ];
 const INDEXES: &[&str] = &[
     "idx_runs_status_created",
@@ -48,6 +52,7 @@ const INDEXES: &[&str] = &[
     "idx_schedule_gc",
     "idx_cache_expires",
     "idx_workers_exp",
+    "idx_configs_rev",
 ];
 
 /// Validated namespace for a single host database. Construct through

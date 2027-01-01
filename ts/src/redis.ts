@@ -1,8 +1,13 @@
 /** JobLoom's standalone Redis 7+ backend. Requires the optional @redis/client peer. */
+import type { ConfigScopeType } from './types.js'
+import {
+  normalizeConfigObject, normalizeScope, validConfigNamespace, validScopeType, validateConfigSchema,
+} from './worker/config.js'
 import type {
-  Backend, BatchEnqueuer, CacheStore, ClaimRequest, EnqueueRequest, Failure, JobFilter, JobOwner, JsonValue,
-  ResourceLimit, ResourceLimitInput, RunFilter, StorePage, SubmitRunRequest, Worker, WorkerFilter,
-  WorkerHeartbeat, WorkerRegistration,
+  Backend, BatchEnqueuer, CacheStore, ClaimRequest, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore,
+  EnqueueRequest, Failure, JobFilter, JobOwner, JsonObject, JsonValue,
+  ResourceLimit, ResourceLimitInput, RunFilter, StorePage, SubmitRunRequest, UpsertConfigInput,
+  Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './worker/domain.js'
 import { retention } from './worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from './worker/retention.js'
@@ -21,7 +26,7 @@ export type { FallbackPolicy, RedisOptions } from './redis/transport.js'
 
 /** A Redis connection and optional explicitly non-durable local delegate.
  * Remote writes always use the shared versioned Lua dispatcher. */
-export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore {
+export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore {
   readonly #local?: Local
 
   private constructor(remote: Remote, fallback: boolean) {
@@ -268,5 +273,64 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
 
   async listResourceLimits(): Promise<ResourceLimit[]> {
     return this.remote.call('list_resource_limits', {}, wire.list(wire.resourceLimit))
+  }
+
+  async upsertConfig(input: UpsertConfigInput): Promise<ConfigEntry> {
+    const s = normalizeScope(input.scopeType, input.scopeId, input.namespace)
+    const updatedBy = optional(input.updatedBy)
+    const canonical = normalizeConfigObject(input.config)
+    const args: Record<string, unknown> = {
+      scope_type: s.scopeType,
+      scope_id: s.scopeId,
+      namespace: s.namespace,
+      config_json: JSON.stringify(canonical),
+    }
+    if (input.expectedRevision !== undefined) args.expected_revision = input.expectedRevision
+    if (updatedBy !== undefined) args.updated_by = updatedBy
+    return this.remote.call('upsert_config', args, wire.configEntry)
+  }
+
+  async deleteConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<boolean> {
+    const s = normalizeScope(scopeType, scopeId, namespace)
+    return this.remote.call('delete_config', {
+      scope_type: s.scopeType, scope_id: s.scopeId, namespace: s.namespace,
+    }, wire.boolean)
+  }
+
+  async getConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<ConfigEntry | undefined> {
+    const s = normalizeScope(scopeType, scopeId, namespace)
+    return this.remote.call('get_config', {
+      scope_type: s.scopeType, scope_id: s.scopeId, namespace: s.namespace,
+    }, wire.optionalConfigEntry)
+  }
+
+  async listConfigs(filter: ConfigFilter = {}): Promise<ConfigEntry[]> {
+    if (filter.namespace !== undefined) check(validConfigNamespace(filter.namespace))
+    if (filter.scopeType !== undefined) check(validScopeType(filter.scopeType))
+    if (filter.scopeId !== undefined) text(filter.scopeId)
+    return this.remote.call('list_configs', {
+      namespace: filter.namespace, scope_type: filter.scopeType, scope_id: filter.scopeId,
+    }, wire.list(wire.configEntry))
+  }
+
+  async upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
+    check(validConfigNamespace(namespace))
+    const desc = optional(description)
+    const canonical = validateConfigSchema(schema)
+    const args: Record<string, unknown> = {
+      namespace,
+      schema_json: JSON.stringify(canonical),
+    }
+    if (desc !== undefined) args.description = desc
+    return this.remote.call('upsert_config_schema', args, wire.configSchema)
+  }
+
+  async getConfigSchema(namespace: string): Promise<ConfigSchema | undefined> {
+    check(validConfigNamespace(namespace))
+    return this.remote.call('get_config_schema', { namespace }, wire.optionalConfigSchema)
+  }
+
+  async listConfigSchemas(): Promise<ConfigSchema[]> {
+    return this.remote.call('list_config_schemas', {}, wire.list(wire.configSchema))
   }
 }

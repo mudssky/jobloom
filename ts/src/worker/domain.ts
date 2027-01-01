@@ -1,7 +1,8 @@
-import type { BackendMode, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
+import type { BackendMode, ConfigScopeType, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
 
 /** Values accepted by the durable JSON boundary. Use strings for large identifiers. */
 export type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string]: JsonValue }
+export type JsonObject = { [key: string]: JsonValue }
 
 /** All domain instants are integral UTC Unix milliseconds, not client-authorized write times. */
 export type Instant = number
@@ -303,6 +304,54 @@ export interface ResourceLimitInput {
   resourceKey: string
   maxConcurrency?: number
   minIntervalMs?: number
+}
+
+export interface ConfigEntry {
+  scopeType: ConfigScopeType
+  scopeId: string
+  namespace: string
+  config: JsonObject
+  revision: number
+  updatedBy?: string
+  updatedAt: Instant
+}
+
+export interface ConfigFilter {
+  namespace?: string
+  scopeType?: ConfigScopeType
+  scopeId?: string
+}
+
+export interface UpsertConfigInput {
+  scopeType: ConfigScopeType
+  scopeId?: string
+  namespace?: string
+  config: JsonObject
+  expectedRevision?: number
+  updatedBy?: string
+}
+
+export interface ConfigSchema {
+  namespace: string
+  schema: JsonObject
+  description?: string
+  updatedAt: Instant
+}
+
+export interface EffectiveConfig {
+  namespace: string
+  config: JsonObject
+  revision: number
+}
+
+export interface ConfigStore {
+  upsertConfig(input: UpsertConfigInput): Promise<ConfigEntry>
+  deleteConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<boolean>
+  getConfig(scopeType: ConfigScopeType, scopeId?: string, namespace?: string): Promise<ConfigEntry | undefined>
+  listConfigs(filter?: ConfigFilter): Promise<ConfigEntry[]>
+  upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema>
+  getConfigSchema(namespace: string): Promise<ConfigSchema | undefined>
+  listConfigSchemas(): Promise<ConfigSchema[]>
 }
 
 /** A read-only mount needs no claim API, business registry or driver-specific methods. */

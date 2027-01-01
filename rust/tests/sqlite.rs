@@ -215,6 +215,7 @@ async fn upgrades_existing_0001_database_to_0002_and_validates_both_checksums() 
         .unwrap();
     let ddl1 = include_str!("../contracts/sqlite.sql");
     let ddl2 = include_str!("../contracts/sqlite_0002.sql");
+    let ddl3 = include_str!("../contracts/sqlite_0003.sql");
     let hex = |bytes: &[u8]| -> String {
         use std::fmt::Write;
         let mut s = String::with_capacity(64);
@@ -225,6 +226,7 @@ async fn upgrades_existing_0001_database_to_0002_and_validates_both_checksums() 
     };
     let sum1 = hex(ddl1.as_bytes());
     let sum2 = hex(ddl2.as_bytes());
+    let sum3 = hex(ddl3.as_bytes());
     let legacy_ddl = ddl1.replace("jobloom_", "legacy_");
     for stmt in legacy_ddl
         .split(';')
@@ -276,10 +278,17 @@ async fn upgrades_existing_0001_database_to_0002_and_validates_both_checksums() 
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(rows, vec![("0001".into(), sum1), ("0002".into(), sum2)]);
+    assert_eq!(
+        rows,
+        vec![
+            ("0001".into(), sum1),
+            ("0002".into(), sum2),
+            ("0003".into(), sum3)
+        ]
+    );
 
-    // Unknown revision 0003 is rejected.
-    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0003','future',2000)")
+    // Unknown revision 0004 is rejected.
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0004','future',2000)")
         .execute(&pool)
         .await
         .unwrap();

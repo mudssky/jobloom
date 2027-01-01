@@ -256,6 +256,91 @@ impl Reply for bool {
         deserialize(data)
     }
 }
+impl Reply for crate::ConfigEntry {
+    fn decode(data: Value) -> Result<Self> {
+        let mut obj = match data {
+            Value::Object(m) => m,
+            _ => return Err(malformed()),
+        };
+        let scope_type = crate::ConfigScopeType::parse(
+            obj.remove("scope_type")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(malformed)?
+                .as_str(),
+        )
+        .map_err(|_| malformed())?;
+        let scope_id = obj
+            .remove("scope_id")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or_else(malformed)?;
+        let namespace = obj
+            .remove("namespace")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or_else(malformed)?;
+        let config_json = match obj.remove("config_json").ok_or_else(malformed)? {
+            Value::String(s) => serde_json::from_str(&s).map_err(|_| malformed())?,
+            v @ Value::Object(_) => v,
+            _ => return Err(malformed()),
+        };
+        let revision = obj
+            .remove("revision")
+            .and_then(|v| v.as_i64())
+            .filter(|r| *r >= 1)
+            .ok_or_else(malformed)?;
+        let updated_by = match obj.remove("updated_by") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            _ => return Err(malformed()),
+        };
+        let updated_at = parse_time(
+            obj.remove("updated_at")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(malformed)?,
+        )?;
+        Ok(Self {
+            scope_type,
+            scope_id,
+            namespace,
+            config_json,
+            revision,
+            updated_by,
+            updated_at,
+        })
+    }
+}
+impl Reply for crate::ConfigSchema {
+    fn decode(data: Value) -> Result<Self> {
+        let mut obj = match data {
+            Value::Object(m) => m,
+            _ => return Err(malformed()),
+        };
+        let namespace = obj
+            .remove("namespace")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or_else(malformed)?;
+        let schema_json = match obj.remove("schema_json").ok_or_else(malformed)? {
+            Value::String(s) => serde_json::from_str(&s).map_err(|_| malformed())?,
+            v @ Value::Object(_) => v,
+            _ => return Err(malformed()),
+        };
+        let description = match obj.remove("description") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            _ => return Err(malformed()),
+        };
+        let updated_at = parse_time(
+            obj.remove("updated_at")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(malformed)?,
+        )?;
+        Ok(Self {
+            namespace,
+            schema_json,
+            description,
+            updated_at,
+        })
+    }
+}
 impl Reply for () {
     fn decode(data: Value) -> Result<Self> {
         if data == Value::Bool(true) {

@@ -7,10 +7,10 @@ mod fills;
 mod policy;
 mod scheduler;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, OnceLock, RwLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -60,6 +60,30 @@ impl Default for RuntimeOptions {
 }
 
 impl RuntimeOptions {
+    /// Build backend-aware recommended runtime defaults (SQLite vs Postgres vs Redis vs Memory).
+    pub fn for_backend(mode: BackendMode) -> Self {
+        let mut opts = Self::default();
+        match mode {
+            BackendMode::Memory => {
+                opts.poll_interval = Duration::from_millis(250);
+                opts.scheduler_interval = Duration::from_secs(1);
+            }
+            BackendMode::Sqlite => {
+                opts.poll_interval = Duration::from_millis(750);
+                opts.scheduler_interval = Duration::from_secs(2);
+            }
+            BackendMode::Postgres => {
+                opts.poll_interval = Duration::from_secs(2);
+                opts.scheduler_interval = Duration::from_secs(2);
+            }
+            BackendMode::Redis | BackendMode::RedisMemoryFallback => {
+                opts.poll_interval = Duration::from_millis(500);
+                opts.scheduler_interval = Duration::from_secs(2);
+            }
+        }
+        opts
+    }
+
     fn validate(&self) -> Result<()> {
         if let Some(queues) = &self.fair_queues {
             if !(1..=64).contains(&queues.len())
@@ -107,6 +131,10 @@ pub(crate) struct State {
     fills: fills::CacheFills,
     leadership: RwLock<LeadershipState>,
     events: broadcast::Sender<Observation>,
+    dyn_local_limit: AtomicUsize,
+    dyn_in_flight: AtomicUsize,
+    dyn_draining: AtomicBool,
+    dyn_poll_ms: AtomicU64,
 }
 
 impl Default for State {
@@ -117,6 +145,10 @@ impl Default for State {
             fills: fills::CacheFills::default(),
             leadership: RwLock::new(LeadershipState::Single),
             events: broadcast::channel(256).0,
+            dyn_local_limit: AtomicUsize::new(1),
+            dyn_in_flight: AtomicUsize::new(0),
+            dyn_draining: AtomicBool::new(false),
+            dyn_poll_ms: AtomicU64::new(250),
         }
     }
 }
@@ -173,9 +205,9 @@ impl JobLoom {
         self.runtime.emit(Observation::Error { code: error.code() });
     }
 
-    /// Run the default queue, scheduler and reconciler until cancellation.
+    /// Run the default queue, scheduler and reconciler with backend-aware defaults until cancellation.
     pub async fn start(&self, stop: CancellationToken) -> Result<()> {
-        self.start_with(RuntimeOptions::default(), stop).await
+        self.start_with(self.default_runtime_options(), stop).await
     }
 
     /// Supervise a runtime. Set concurrency to zero for a scheduler-only node.
@@ -230,6 +262,46 @@ impl JobLoom {
             tasks.spawn(async move {
                 loom.worker_heartbeat_loop(reg, worker_registered, period, halt)
                     .await
+            });
+        }
+        self.runtime
+            .dyn_local_limit
+            .store(options.concurrency.max(1), Ordering::Relaxed);
+        self.runtime.dyn_in_flight.store(0, Ordering::Relaxed);
+        self.runtime.dyn_draining.store(false, Ordering::Relaxed);
+        self.runtime.dyn_poll_ms.store(
+            options.poll_interval.as_millis().max(1) as u64,
+            Ordering::Relaxed,
+        );
+        let initial_revs = Arc::new(tokio::sync::Mutex::new(HashMap::<String, i64>::new()));
+        let primary_queue = registered_queues
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default".to_owned());
+        self.sync_configs_once(&primary_queue, &options, &initial_revs)
+            .await;
+        {
+            let (loom, pq, opts, revs, halt) = (
+                self.clone(),
+                primary_queue.clone(),
+                options.clone(),
+                initial_revs.clone(),
+                child.clone(),
+            );
+            let lease_period = (self.lease_duration_ms as u64 / 3).clamp(50, 5000);
+            let poll_hint = (options.poll_interval.as_millis() as u64).saturating_mul(2).clamp(50, 5000);
+            let period = Duration::from_millis(lease_period.min(poll_hint));
+            tasks.spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = halt.cancelled() => return,
+                        () = sleep(period) => {}
+                    }
+                    if halt.is_cancelled() {
+                        return;
+                    }
+                    loom.sync_configs_once(&pq, &opts, &revs).await;
+                }
             });
         }
         if !registered_types.is_empty() {
@@ -308,7 +380,12 @@ impl JobLoom {
                 })
             } else {
                 let mut hb = WorkerHeartbeatRequest::new(&self.instance_id);
-                hb.status = Some(WorkerStatus::Online);
+                hb.status = Some(if self.runtime.dyn_draining.load(Ordering::Relaxed) {
+                    WorkerStatus::Draining
+                } else {
+                    WorkerStatus::Online
+                });
+                hb.concurrency = Some(self.runtime.dyn_local_limit.load(Ordering::Relaxed).max(1) as u32);
                 hb.ttl_ms = self.lease_duration_ms;
                 match self.backend.heartbeat_worker(hb).await {
                     Ok(_) => Ok(()),
@@ -327,6 +404,101 @@ impl JobLoom {
         }
     }
 
+    async fn sync_configs_once(
+        &self,
+        queue: &str,
+        options: &RuntimeOptions,
+        revs: &tokio::sync::Mutex<HashMap<String, i64>>,
+    ) {
+        let mut namespaces = vec![crate::RUNTIME_NAMESPACE.to_owned()];
+        {
+            let guard = self
+                .config_subscribers
+                .read()
+                .expect("config subscribers poisoned");
+            for ns in guard.keys() {
+                if ns != crate::RUNTIME_NAMESPACE {
+                    namespaces.push(ns.clone());
+                }
+            }
+        }
+        for ns in namespaces {
+            let eff = match self
+                .get_effective_config(
+                    &ns,
+                    Some(&self.service_name),
+                    Some(queue),
+                    Some(&self.instance_id),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            {
+                let mut map = revs.lock().await;
+                if map.get(&ns).copied() == Some(eff.revision) {
+                    continue;
+                }
+                map.insert(ns.clone(), eff.revision);
+            }
+            if ns == crate::RUNTIME_NAMESPACE {
+                let mut local_limit = options.concurrency.max(1);
+                if let Some(n) = eff.config.get("local_limit").and_then(|v| v.as_u64())
+                    && (1..=4096).contains(&n)
+                {
+                    local_limit = n as usize;
+                }
+                let draining = eff
+                    .config
+                    .get("draining")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut poll_ms = options.poll_interval.as_millis().max(1) as u64;
+                if let Some(n) = eff.config.get("poll_interval_ms").and_then(|v| v.as_u64())
+                    && (1..=86_400_000).contains(&n)
+                {
+                    poll_ms = n;
+                }
+                self.runtime
+                    .dyn_local_limit
+                    .store(local_limit, Ordering::Relaxed);
+                self.runtime
+                    .dyn_draining
+                    .store(draining, Ordering::Relaxed);
+                self.runtime.dyn_poll_ms.store(poll_ms, Ordering::Relaxed);
+            }
+            let cbs = {
+                let guard = self
+                    .config_subscribers
+                    .read()
+                    .expect("config subscribers poisoned");
+                guard.get(&ns).cloned().unwrap_or_default()
+            };
+            for cb in cbs {
+                cb(eff.clone());
+            }
+        }
+    }
+
+    fn try_acquire_local_slot(&self) -> bool {
+        loop {
+            let cur = self.runtime.dyn_in_flight.load(Ordering::Acquire);
+            let limit = self.runtime.dyn_local_limit.load(Ordering::Acquire).max(1);
+            if cur >= limit {
+                return false;
+            }
+            if self
+                .runtime
+                .dyn_in_flight
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     async fn worker(
         &self,
         queues: Arc<Vec<String>>,
@@ -334,13 +506,28 @@ impl JobLoom {
         poll: Duration,
         stop: CancellationToken,
     ) {
+        let _ = poll;
         while !stop.is_cancelled() {
+            let cur_poll = Duration::from_millis(
+                self.runtime
+                    .dyn_poll_ms
+                    .load(Ordering::Relaxed)
+                    .clamp(1, 86_400_000),
+            );
+            if self.runtime.dyn_draining.load(Ordering::Relaxed) || !self.try_acquire_local_slot() {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = sleep(cur_poll) => {}
+                }
+                continue;
+            }
             // Reserve only a starting position, never a second lease. No
             // process-wide lock is held over I/O or handler execution.
             let start = cursor.fetch_add(1, Ordering::Relaxed) % queues.len();
             let mut processed = false;
             for offset in 0..queues.len() {
                 if stop.is_cancelled() {
+                    self.runtime.dyn_in_flight.fetch_sub(1, Ordering::AcqRel);
                     return;
                 }
                 let name = &queues[(start + offset) % queues.len()];
@@ -351,13 +538,14 @@ impl JobLoom {
                 }
                 break;
             }
+            self.runtime.dyn_in_flight.fetch_sub(1, Ordering::AcqRel);
             if processed {
                 tokio::task::yield_now().await;
                 continue;
             }
             tokio::select! {
                 () = stop.cancelled() => return,
-                () = self.backend.wait_for_work(&queues[start], poll) => {}
+                () = self.backend.wait_for_work(&queues[start], cur_poll) => {}
             }
         }
     }

@@ -60,6 +60,7 @@ macro_rules! read {
     }};
 }
 
+mod configs;
 mod driver;
 mod migrations;
 mod queue;

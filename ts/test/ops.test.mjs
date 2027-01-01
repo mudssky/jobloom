@@ -17,17 +17,30 @@ test('every operationId reaches the declared method + path, preserving mount and
   for (const [path, methods] of Object.entries(spec.paths)) {
     for (const [method, op] of Object.entries(methods)) {
       const id = 's #房间'
-      const args = path.includes('{id}') ? [id] : op.requestBody ? [['j1', 'j2']] : []
+      let args = []
+      let expectedBody
+      if (path.includes('{id}')) {
+        args = [id]
+      } else if (op.operationId === 'retryJobs') {
+        args = [['j1', 'j2']]
+        expectedBody = { job_ids: ['j1', 'j2'] }
+      } else if (op.operationId === 'upsertConfig') {
+        expectedBody = { scope_type: 'global', scope_id: 'default', namespace: 'runtime', config: { global_limit: 2 } }
+        args = [expectedBody]
+      } else if (op.operationId === 'deleteConfig') {
+        expectedBody = { scope_type: 'global', scope_id: 'default', namespace: 'runtime' }
+        args = [expectedBody]
+      }
       await c[op.operationId](...args)
       const call = calls[n++]
       assert.equal(call.url, '/mount' + path.replace('{id}', encodeURIComponent(id)))
       assert.equal(call.method, method.toUpperCase())
       assert.equal(call.redirect, 'error')
       assert.equal(call.headers['Content-Type'], op.requestBody ? 'application/json' : undefined)
-      if (op.requestBody) assert.deepEqual(JSON.parse(call.body), {job_ids: ['j1', 'j2']})
+      if (op.requestBody) assert.deepEqual(JSON.parse(call.body), expectedBody)
     }
   }
-  assert.equal(n, 19)
+  assert.equal(n, 23)
   assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
 })
 

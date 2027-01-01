@@ -199,6 +199,41 @@ impl MemoryState {
         req: &ClaimRequest,
         now: Instant,
     ) -> Result<(Vec<String>, HashMap<String, Instant>)> {
+        let mut effective_limit = req.limit;
+        if let Some(q_cfg) = self.configs.get(&(
+            crate::config::RUNTIME_NAMESPACE.to_owned(),
+            crate::ConfigScopeType::Queue,
+            req.queue.clone(),
+        )) && let Some(cap) = crate::config::extract_runtime_global_limit(&q_cfg.config_json)
+        {
+            let running = self
+                .jobs
+                .values()
+                .filter(|j| j.status == JobStatus::Running && j.queue == req.queue)
+                .count();
+            let rem = cap.saturating_sub(running);
+            if rem == 0 {
+                return Ok((Vec::new(), HashMap::new()));
+            }
+            effective_limit = effective_limit.min(rem);
+        }
+        if let Some(g_cfg) = self.configs.get(&(
+            crate::config::RUNTIME_NAMESPACE.to_owned(),
+            crate::ConfigScopeType::Global,
+            crate::config::GLOBAL_SCOPE_ID.to_owned(),
+        )) && let Some(cap) = crate::config::extract_runtime_global_limit(&g_cfg.config_json)
+        {
+            let running = self
+                .jobs
+                .values()
+                .filter(|j| j.status == JobStatus::Running)
+                .count();
+            let rem = cap.saturating_sub(running);
+            if rem == 0 {
+                return Ok((Vec::new(), HashMap::new()));
+            }
+            effective_limit = effective_limit.min(rem);
+        }
         let mut selected = Vec::new();
         let mut remaining: HashMap<&str, u64> = HashMap::new();
         let mut key_picked: HashMap<&str, u32> = HashMap::new();
@@ -257,7 +292,7 @@ impl MemoryState {
                 }
             }
             selected.push(id.clone());
-            if selected.len() == req.limit {
+            if selected.len() == effective_limit {
                 break;
             }
         }

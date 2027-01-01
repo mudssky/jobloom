@@ -108,6 +108,31 @@ pub(super) fn execution(r: &ScheduleRun) -> Value {
 }
 
 // The lookahead row is evidence of a next page, never the boundary itself.
+pub(super) fn config(entry: &crate::ConfigEntry) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("scope_type".into(), json!(entry.scope_type));
+    map.insert("scope_id".into(), json!(entry.scope_id));
+    map.insert("namespace".into(), json!(entry.namespace));
+    map.insert("config".into(), entry.config_json.clone());
+    map.insert("revision".into(), json!(entry.revision));
+    if let Some(ref by) = entry.updated_by {
+        map.insert("updated_by".into(), json!(by));
+    }
+    map.insert("updated_at".into(), json!(stamp(entry.updated_at)));
+    Value::Object(map)
+}
+
+pub(super) fn config_schema(schema: &crate::ConfigSchema) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("namespace".into(), json!(schema.namespace));
+    map.insert("schema".into(), schema.schema_json.clone());
+    if let Some(ref desc) = schema.description {
+        map.insert("description".into(), json!(desc));
+    }
+    map.insert("updated_at".into(), json!(stamp(schema.updated_at)));
+    Value::Object(map)
+}
+
 pub(super) fn page<T>(
     name: &str,
     fetch: usize,

@@ -173,8 +173,10 @@ impl OpsService {
         let uri = &parts.uri;
         let route = Route::parse(&parts.method, uri)?;
         self.check(&parts, route.permission())?;
-        if matches!(route, Route::Health | Route::Stats | Route::Schedules)
-            && uri.query().is_some_and(|query| !query.is_empty())
+        if matches!(
+            route,
+            Route::Health | Route::Stats | Route::Schedules | Route::ConfigSchemas
+        ) && uri.query().is_some_and(|query| !query.is_empty())
         {
             return Err(invalid("unexpected query"));
         }
@@ -192,6 +194,26 @@ impl OpsService {
                 let filters = request::workers(uri)?;
                 let rows = self.reader.list_workers(filters).await?;
                 json!({"workers":rows.iter().map(view::worker).collect::<Vec<_>>()})
+            }
+            Route::Configs => {
+                let filters = request::configs(uri)?;
+                let rows = self.reader.list_configs(filters).await?;
+                json!({"configs":rows.iter().map(view::config).collect::<Vec<_>>()})
+            }
+            Route::ConfigSchemas => {
+                let mut by_ns: std::collections::BTreeMap<String, crate::ConfigSchema> = self
+                    .reader
+                    .list_config_schemas()
+                    .await?
+                    .into_iter()
+                    .map(|s| (s.namespace.clone(), s))
+                    .collect();
+                by_ns.insert(
+                    crate::RUNTIME_NAMESPACE.to_owned(),
+                    crate::builtin_runtime_config_schema(),
+                );
+                let schemas: Vec<_> = by_ns.values().map(view::config_schema).collect();
+                json!({"schemas": schemas})
             }
             Route::Jobs => {
                 let filters = request::jobs(uri)?;
@@ -240,8 +262,11 @@ impl OpsService {
             }
             route => {
                 let controller = self.controller.as_ref().ok_or(JobLoomError::Forbidden)?;
-                let batch = matches!(route, Route::RetryBatch);
-                if batch && let Some(ty) = parts.headers.get(header::CONTENT_TYPE) {
+                let has_json_body = matches!(
+                    route,
+                    Route::RetryBatch | Route::UpsertConfig | Route::DeleteConfig
+                );
+                if has_json_body && let Some(ty) = parts.headers.get(header::CONTENT_TYPE) {
                     let ty = ty.to_str().map_err(|_| invalid("invalid content type"))?;
                     if !ty
                         .split(';')
@@ -254,7 +279,7 @@ impl OpsService {
                     }
                 }
                 // Bound the entire stream rather than trusting Content-Length.
-                let raw = Limited::new(body, if batch { 64 * 1024 } else { 0 })
+                let raw = Limited::new(body, if has_json_body { 64 * 1024 } else { 0 })
                     .collect()
                     .await
                     .map_err(|_| invalid("invalid request body"))?
@@ -300,6 +325,22 @@ impl OpsService {
             }
             Route::RetryJob(id) => self.job(&store.retry_dead_job(&decode_id(id)?).await?),
             Route::CancelJob(id) => self.job(&store.cancel_job(&decode_id(id)?).await?),
+            Route::UpsertConfig => {
+                let req = request::upsert_config(body)?;
+                let entry = controller.upsert_config(req).await?;
+                view::config(&entry)
+            }
+            Route::DeleteConfig => {
+                let req = request::delete_config(body)?;
+                let deleted = controller
+                    .delete_config(
+                        req.scope_type,
+                        &req.scope_id,
+                        req.namespace.as_deref().unwrap_or(crate::RUNTIME_NAMESPACE),
+                    )
+                    .await?;
+                json!({"deleted": deleted})
+            }
             Route::RetryBatch => {
                 // Preflight the entire selection, then commit independently
                 // and return exactly one result per original ID in input order.

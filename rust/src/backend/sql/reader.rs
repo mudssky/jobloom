@@ -156,6 +156,12 @@ impl<D: Database> OpsReader for SqlBackend<D> {
     async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>> {
         read!(self, s, s.list_workers(filter).await)
     }
+    async fn list_configs(&self, filter: crate::ConfigFilter) -> Result<Vec<crate::ConfigEntry>> {
+        read!(self, s, s.list_configs(filter).await)
+    }
+    async fn list_config_schemas(&self) -> Result<Vec<crate::ConfigSchema>> {
+        read!(self, s, s.list_config_schemas().await)
+    }
 }
 
 #[derive(Deserialize)]

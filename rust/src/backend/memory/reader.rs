@@ -156,4 +156,38 @@ impl OpsReader for MemoryBackend {
         rows.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
         Ok(rows)
     }
+
+    async fn list_configs(&self, filter: crate::ConfigFilter) -> Result<Vec<crate::ConfigEntry>> {
+        if let Some(ref ns) = filter.namespace {
+            crate::config::validate_config_namespace(ns)?;
+        }
+        if let Some(ref sid) = filter.scope_id {
+            crate::config::validate_text(sid)?;
+        }
+        let state = self.lock()?;
+        let mut rows: Vec<_> = state
+            .configs
+            .values()
+            .filter(|e| {
+                filter.namespace.as_ref().is_none_or(|n| &e.namespace == n)
+                    && filter.scope_type.is_none_or(|st| e.scope_type == st)
+                    && filter.scope_id.as_ref().is_none_or(|s| &e.scope_id == s)
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.namespace
+                .cmp(&b.namespace)
+                .then_with(|| a.scope_type.as_str().cmp(b.scope_type.as_str()))
+                .then_with(|| a.scope_id.cmp(&b.scope_id))
+        });
+        Ok(rows)
+    }
+
+    async fn list_config_schemas(&self) -> Result<Vec<crate::ConfigSchema>> {
+        let state = self.lock()?;
+        let mut rows: Vec<_> = state.config_schemas.values().cloned().collect();
+        rows.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        Ok(rows)
+    }
 }

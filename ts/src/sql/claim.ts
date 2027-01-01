@@ -2,6 +2,7 @@ import type { Attempt, ClaimedJob, ResourceLimit, Run } from '../worker/domain.j
 import { check, deadline, instant, newId, normalizeClaim, TOKEN_MAX } from '../worker/validation.js'
 import { lockPair } from './admission.js'
 import type { Pair } from './admission.js'
+import { clampGlobalLimit } from './configs.js'
 import { marks } from './driver.js'
 import type { Row, Session, Value } from './driver.js'
 import * as records from './records.js'
@@ -82,6 +83,9 @@ async function assign(q: Session, pair: Pair, req: Request, now: number): Promis
 export async function claim(q: Session, req: Request) {
   const out: ClaimedJob[] = []
   if (req.acceptedJobTypes?.length === 0) return out
+  const cappedLimit = await clampGlobalLimit(q, req.queue, req.limit)
+  if (cappedLimit <= 0) return out
+  req = { ...req, limit: cappedLimit }
   const cutoff = await q.now()
   const chosen = new Map<string, Pair>(), saturated: string[] = []
   const blockedKeys: string[] = [], blockedKeySet = new Set<string>()

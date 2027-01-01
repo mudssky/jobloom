@@ -1,9 +1,10 @@
 import { isOrdinal } from './ordinal.js'
 import { errorCodes } from './types.js'
 import type {
-  AttemptView, BatchRetryItem, ErrorCode, HealthSnapshot, JobQuery, JobView,
+  AttemptView, BatchRetryItem, ConfigList, ConfigQuery, ConfigSchemaList, ConfigView,
+  DeleteConfigRequest, DeleteConfigResponse, ErrorCode, HealthSnapshot, JobQuery, JobView,
   Page, PageQuery, QueueStatsView, RunQuery, RunView, ScheduleRunView, ScheduleView,
-  WorkerList, WorkerQuery,
+  UpsertConfigRequest, WorkerList, WorkerQuery,
 } from './types.js'
 
 export * from './types.js'
@@ -217,5 +218,33 @@ export class JobLoomOpsClient {
       if (value !== undefined) params.set(key, String(value))
     }
     return this.#request('/workers' + (params.size ? '?' + params.toString() : ''))
+  }
+
+  /** List dynamic config entries ordered by (namespace, scope_type, scope_id) ascending. */
+  listConfigs(query: ConfigQuery = {}): Promise<ConfigList> {
+    const params = new URLSearchParams()
+    for (const key of ['namespace', 'scope_type', 'scope_id'] as const) {
+      const value = query[key]
+      if (value !== undefined) params.set(key, String(value))
+    }
+    return this.#request('/configs' + (params.size ? '?' + params.toString() : ''))
+  }
+
+  /** Create or update a dynamic config entry (requires ops:control permission). */
+  upsertConfig(req: UpsertConfigRequest): Promise<ConfigView> {
+    const body = JSON.stringify(req)
+    if (new TextEncoder().encode(body).length > 65536) throw new RangeError('Config body too large')
+    return this.#request('/configs', 'POST', body)
+  }
+
+  /** Delete a dynamic config entry (requires ops:control permission). */
+  deleteConfig(req: DeleteConfigRequest): Promise<DeleteConfigResponse> {
+    const body = JSON.stringify(req)
+    return this.#request('/configs/delete', 'POST', body)
+  }
+
+  /** List registered config schemas (including the built-in runtime schema). */
+  listConfigSchemas(): Promise<ConfigSchemaList> {
+    return this.#request('/config-schemas')
   }
 }

@@ -28,7 +28,8 @@ const suffixes0001 = [
   'schema_migrations', 'runs', 'jobs', 'attempts', 'schedules', 'schedule_runs', 'leader_leases', 'cache',
 ] as const
 const suffixes0002 = ['workers', 'resource_limits'] as const
-const suffixes = [...suffixes0001, ...suffixes0002] as const
+const suffixes0003 = ['configs', 'config_schemas'] as const
+const suffixes = [...suffixes0001, ...suffixes0002, ...suffixes0003] as const
 type Logical = typeof suffixes[number]
 type Tables = Record<Logical, string>
 
@@ -178,6 +179,7 @@ export abstract class Driver {
     }
     const rev1 = await loadRevision(dialect + '.sql')
     const rev2 = await loadRevision(dialect + '_0002.sql')
+    const rev3 = await loadRevision(dialect + '_0003.sql')
     await this.run(autoMigrate, async q => {
       if (q.pg && autoMigrate) {
         await q.rows('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ['jobloom:migrate:' + schema + ':' + prefix])
@@ -198,33 +200,47 @@ export abstract class Driver {
       const found = new Set((await q.rows(catalog, names)).map(row => String(row.name)))
       const c1 = suffixes0001.filter(s => found.has(prefix + s)).length
       const c2 = suffixes0002.filter(s => found.has(prefix + s)).length
+      const c3 = suffixes0003.filter(s => found.has(prefix + s)).length
       const applyDdl = async (version: string, checksum: string, ddl: string) => {
         for (const sql of ddl.split(';')) if (sql.trim()) await q.exec(sql)
         await q.change('INSERT INTO ' + q.t.schema_migrations + ' (version,checksum,applied_at) VALUES (?,?,?)',
           [version, checksum, q.stamp(await q.now())])
       }
-      if (c1 === 0 && c2 === 0) {
+      if (c1 === 0 && c2 === 0 && c3 === 0) {
         check(autoMigrate, 'invalid_state_transition')
-        // Revisions 0001 and 0002 contain only ordinary DDL; no procedural blocks
-        // or semicolons in literals. Do not accept collisions via IF NOT EXISTS.
         await applyDdl('0001', rev1.checksum, rev1.ddl)
         await applyDdl('0002', rev2.checksum, rev2.ddl)
+        await applyDdl('0003', rev3.checksum, rev3.ddl)
         return
       }
-      if (c1 === suffixes0001.length && c2 === 0) {
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 3')
+      if (c1 === suffixes0001.length && c2 === 0 && c3 === 0) {
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
         check(ledger.length === 1 && ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum,
           'invalid_state_transition')
         check(autoMigrate, 'invalid_state_transition')
         await applyDdl('0002', rev2.checksum, rev2.ddl)
+        await applyDdl('0003', rev3.checksum, rev3.ddl)
         return
       }
-      if (c1 === suffixes0001.length && c2 === suffixes0002.length) {
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 3')
+      if (c1 === suffixes0001.length && c2 === suffixes0002.length && c3 === 0) {
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
         check(
           ledger.length === 2 &&
           ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum &&
           ledger[1]?.version === '0002' && ledger[1].checksum === rev2.checksum,
+          'invalid_state_transition',
+        )
+        check(autoMigrate, 'invalid_state_transition')
+        await applyDdl('0003', rev3.checksum, rev3.ddl)
+        return
+      }
+      if (c1 === suffixes0001.length && c2 === suffixes0002.length && c3 === suffixes0003.length) {
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
+        check(
+          ledger.length === 3 &&
+          ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum &&
+          ledger[1]?.version === '0002' && ledger[1].checksum === rev2.checksum &&
+          ledger[2]?.version === '0003' && ledger[2].checksum === rev3.checksum,
           'invalid_state_transition',
         )
         return

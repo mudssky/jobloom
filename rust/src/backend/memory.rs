@@ -16,12 +16,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Backend, CacheStore, LeaderGuard, LeaderLock, ResourceLimitRequest, ResourceLimitStore,
-    WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest, deadline, invalid, millis,
+    Backend, CacheStore, ConfigStore, LeaderGuard, LeaderLock, ResourceLimitRequest,
+    ResourceLimitStore, WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest, deadline,
+    invalid, millis,
 };
 use crate::{
-    Attempt, BackendMode, Job, JobLoomError, Priority, ResourceLimit, Result, Run, ScheduleRun,
-    ScheduleState, Worker, WorkerStatus,
+    Attempt, BackendMode, ConfigEntry, ConfigSchema, ConfigScopeType, Job, JobLoomError, Priority,
+    ResourceLimit, Result, Run, ScheduleRun, ScheduleState, UpsertConfigRequest, Worker,
+    WorkerStatus,
 };
 
 type Instant = DateTime<Utc>;
@@ -47,6 +49,8 @@ struct MemoryState {
     workers: HashMap<String, Worker>,
     resource_limits: HashMap<String, ResourceLimit>,
     conc_running: HashMap<String, u32>,
+    configs: HashMap<(String, ConfigScopeType, String), ConfigEntry>,
+    config_schemas: HashMap<String, ConfigSchema>,
 }
 
 /// Process-local state. Dropping the instance discards all tasks and receipts.
@@ -307,5 +311,82 @@ impl ResourceLimitStore for MemoryBackend {
         let mut rows: Vec<_> = self.lock()?.resource_limits.values().cloned().collect();
         rows.sort_by(|a, b| a.resource_key.cmp(&b.resource_key));
         Ok(rows)
+    }
+}
+
+#[async_trait]
+impl ConfigStore for MemoryBackend {
+    async fn upsert_config(&self, req: UpsertConfigRequest) -> Result<ConfigEntry> {
+        let req = req.normalized()?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let key = (req.namespace.clone(), req.scope_type, req.scope_id.clone());
+        let cur = state.configs.get(&key).map(|e| e.revision).unwrap_or(0);
+        if let Some(exp) = req.expected_revision
+            && cur != exp
+        {
+            return Err(transition("expected_revision mismatch"));
+        }
+        let entry = ConfigEntry {
+            scope_type: req.scope_type,
+            scope_id: req.scope_id,
+            namespace: req.namespace,
+            config_json: req.config_json,
+            revision: cur + 1,
+            updated_by: req.updated_by,
+            updated_at: now,
+        };
+        state.configs.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    async fn delete_config(
+        &self,
+        scope_type: ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        let (st, sid, ns) = crate::config::normalize_scope(scope_type, scope_id, namespace)?;
+        Ok(self.lock()?.configs.remove(&(ns, st, sid)).is_some())
+    }
+
+    async fn get_config(
+        &self,
+        scope_type: ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<Option<ConfigEntry>> {
+        let (st, sid, ns) = crate::config::normalize_scope(scope_type, scope_id, namespace)?;
+        Ok(self.lock()?.configs.get(&(ns, st, sid)).cloned())
+    }
+
+    async fn upsert_config_schema(
+        &self,
+        namespace: &str,
+        schema: Value,
+        description: Option<String>,
+    ) -> Result<ConfigSchema> {
+        crate::config::validate_config_namespace(namespace)?;
+        if let Some(ref desc) = description {
+            crate::config::validate_text(desc)?;
+        }
+        crate::config::validate_config_schema(&schema)?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        let entry = ConfigSchema {
+            namespace: namespace.to_owned(),
+            schema_json: schema,
+            description,
+            updated_at: now,
+        };
+        state
+            .config_schemas
+            .insert(namespace.to_owned(), entry.clone());
+        Ok(entry)
+    }
+
+    async fn get_config_schema(&self, namespace: &str) -> Result<Option<ConfigSchema>> {
+        crate::config::validate_config_namespace(namespace)?;
+        Ok(self.lock()?.config_schemas.get(namespace).cloned())
     }
 }

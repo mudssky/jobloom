@@ -13,6 +13,7 @@
 //! ```
 
 pub mod backend;
+pub mod config;
 pub mod error;
 pub mod monitor;
 pub use monitor::Monitor;
@@ -47,11 +48,16 @@ pub use crate::backend::sql::SqliteBackend;
 #[cfg(feature = "postgres")]
 pub use crate::backend::sql::{PostgresBackend, PostgresLeaderLock};
 pub use crate::backend::{
-    Backend, CacheStore, ClaimRequest, ClaimedJob, CleanupReport, Cursor, DatabaseNames,
-    EnqueueOutcome, EnqueueRequest, JobFilter, JobLease, LeaderGuard, LeaderLock, OpsReader, Page,
-    QueueStore, ResourceLimitRequest, ResourceLimitStore, RetentionPolicy, RetentionStore,
-    RunFilter, RunStore, ScheduleClaim, ScheduleLease, ScheduleStore, SubmitRunItem,
-    SubmitRunRequest, WorkerFilter, WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest,
+    Backend, CacheStore, ClaimRequest, ClaimedJob, CleanupReport, ConfigStore, Cursor,
+    DatabaseNames, EnqueueOutcome, EnqueueRequest, JobFilter, JobLease, LeaderGuard, LeaderLock,
+    OpsReader, Page, QueueStore, ResourceLimitRequest, ResourceLimitStore, RetentionPolicy,
+    RetentionStore, RunFilter, RunStore, ScheduleClaim, ScheduleLease, ScheduleStore,
+    SubmitRunItem, SubmitRunRequest, WorkerFilter, WorkerHeartbeatRequest, WorkerStore,
+    WorkerUpsertRequest,
+};
+pub use crate::config::{
+    ConfigEntry, ConfigFilter, ConfigSchema, ConfigScopeType, EffectiveConfig, GLOBAL_SCOPE_ID,
+    RUNTIME_NAMESPACE, UpsertConfigRequest, builtin_runtime_config_schema,
 };
 use crate::backend::{invalid, millis};
 pub use crate::error::{JobLoomError, Result};
@@ -216,6 +222,8 @@ impl EnqueueBuilder<'_> {
     }
 }
 
+type ConfigSubscriberFn = Arc<dyn Fn(EffectiveConfig) + Send + Sync>;
+
 /// Cloneable facade over a store and this process's handler registrations.
 #[derive(Clone)]
 pub struct JobLoom {
@@ -224,6 +232,7 @@ pub struct JobLoom {
     backend: Arc<dyn Backend>,
     job_handlers: Arc<RwLock<HashMap<String, RegisteredJob>>>,
     schedule_handlers: Arc<RwLock<HashMap<String, ScheduleHandlerFn>>>,
+    config_subscribers: Arc<RwLock<HashMap<String, Vec<ConfigSubscriberFn>>>>,
     runtime: Arc<runtime::State>,
     lease_duration_ms: i64,
 }
@@ -242,9 +251,15 @@ impl JobLoom {
             backend,
             job_handlers: Arc::new(RwLock::new(HashMap::new())),
             schedule_handlers: Arc::new(RwLock::new(HashMap::new())),
+            config_subscribers: Arc::new(RwLock::new(HashMap::new())),
             runtime: Arc::default(),
             lease_duration_ms: 30_000,
         }
+    }
+
+    /// Return backend-aware recommended runtime defaults (SQLite vs Postgres vs Redis vs Memory).
+    pub fn default_runtime_options(&self) -> RuntimeOptions {
+        RuntimeOptions::for_backend(self.backend.mode())
     }
 
     /// Access the underlying storage capabilities directly.
@@ -478,5 +493,136 @@ impl JobLoom {
         self.execute_schedule(run, handler)
             .await
             .inspect_err(|e| self.observe_error(e))
+    }
+
+    /// Validate against the secret guard and built-in/registered schema, then persist.
+    pub async fn upsert_config(&self, req: UpsertConfigRequest) -> Result<ConfigEntry> {
+        let req = req.normalized()?;
+        let enforce_required = req.scope_type == ConfigScopeType::Global;
+        if req.namespace == RUNTIME_NAMESPACE {
+            let builtin = builtin_runtime_config_schema();
+            config::validate_config_against_schema(
+                &req.config_json,
+                &builtin.schema_json,
+                enforce_required,
+            )?;
+        } else if let Some(schema) = self.backend.get_config_schema(&req.namespace).await? {
+            config::validate_config_against_schema(
+                &req.config_json,
+                &schema.schema_json,
+                enforce_required,
+            )?;
+        }
+        self.backend.upsert_config(req).await
+    }
+
+    /// Delete a dynamic config entry.
+    pub async fn delete_config(
+        &self,
+        scope_type: ConfigScopeType,
+        scope_id: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        self.backend
+            .delete_config(scope_type, scope_id, namespace)
+            .await
+    }
+
+    /// List matching dynamic config entries.
+    pub async fn list_configs(&self, filter: ConfigFilter) -> Result<Vec<ConfigEntry>> {
+        self.backend.list_configs(filter).await
+    }
+
+    /// Resolve global < service < queue < worker dynamic config using RFC 7396 merge.
+    pub async fn get_effective_config(
+        &self,
+        namespace: &str,
+        service_name: Option<&str>,
+        queue: Option<&str>,
+        worker_id: Option<&str>,
+    ) -> Result<EffectiveConfig> {
+        let ns = if namespace.is_empty() {
+            RUNTIME_NAMESPACE
+        } else {
+            namespace
+        };
+        config::validate_config_namespace(ns)?;
+        let svc = service_name.unwrap_or(&self.service_name);
+        let q = queue.unwrap_or("default");
+        let wid = worker_id.unwrap_or(&self.instance_id);
+        let mut merged = serde_json::Value::Object(serde_json::Map::new());
+        let mut rev_sum: i64 = 0;
+        for (st, sid) in [
+            (ConfigScopeType::Global, GLOBAL_SCOPE_ID),
+            (ConfigScopeType::Service, svc),
+            (ConfigScopeType::Queue, q),
+            (ConfigScopeType::Worker, wid),
+        ] {
+            if sid.is_empty() {
+                continue;
+            }
+            if let Some(entry) = self.backend.get_config(st, sid, ns).await? {
+                merged = config::merge_config_patch(&merged, &entry.config_json);
+                rev_sum += entry.revision;
+            }
+        }
+        Ok(EffectiveConfig {
+            namespace: ns.to_owned(),
+            config: merged,
+            revision: rev_sum,
+        })
+    }
+
+    /// Register a JSON Schema for a custom dynamic config namespace.
+    pub async fn register_config_schema(
+        &self,
+        namespace: &str,
+        schema: serde_json::Value,
+        description: Option<String>,
+    ) -> Result<ConfigSchema> {
+        config::validate_config_namespace(namespace)?;
+        if namespace == RUNTIME_NAMESPACE {
+            return Err(invalid("cannot overwrite built-in runtime config schema"));
+        }
+        if let Some(ref desc) = description {
+            config::validate_text(desc)?;
+        }
+        config::validate_config_schema(&schema)?;
+        self.backend
+            .upsert_config_schema(namespace, schema, description)
+            .await
+    }
+
+    /// List the built-in runtime schema alongside all registered custom schemas.
+    pub async fn list_config_schemas(&self) -> Result<Vec<ConfigSchema>> {
+        let mut by_ns: HashMap<String, ConfigSchema> = self
+            .backend
+            .list_config_schemas()
+            .await?
+            .into_iter()
+            .map(|s| (s.namespace.clone(), s))
+            .collect();
+        by_ns.insert(
+            RUNTIME_NAMESPACE.to_owned(),
+            builtin_runtime_config_schema(),
+        );
+        let mut out: Vec<ConfigSchema> = by_ns.into_values().collect();
+        out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        Ok(out)
+    }
+
+    /// Subscribe to hot-reloaded effective config changes for a namespace.
+    pub fn on_config_change<F>(&self, namespace: &str, callback: F) -> Result<()>
+    where
+        F: Fn(EffectiveConfig) + Send + Sync + 'static,
+    {
+        config::validate_config_namespace(namespace)?;
+        self.config_subscribers
+            .write()
+            .expect("config subscribers poisoned")
+            .entry(namespace.to_owned())
+            .or_default()
+            .push(Arc::new(callback));
+        Ok(())
     }
 }

@@ -4,6 +4,7 @@ export type LeadershipState = 'single' | 'leader' | 'standby' | 'unavailable'
 export type JobStatus = 'pending' | 'running' | 'retry_wait' | 'completed' | 'dead' | 'cancelled'
 export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'partial_failed' | 'cancelled'
 export type WorkerStatus = 'online' | 'draining' | 'offline'
+export type ConfigScopeType = 'global' | 'service' | 'queue' | 'worker'
 
 /** A stable machine code; the HTTP status alone does not establish write safety. */
 export const errorCodes = [
@@ -135,6 +136,56 @@ export interface WorkerQuery {
   status?: WorkerStatus
   queue?: string
   job_type?: string
+}
+
+export interface ConfigView {
+  scope_type: ConfigScopeType
+  scope_id: string
+  namespace: string
+  config: Record<string, unknown>
+  revision: number
+  updated_by?: string | null
+  updated_at: string
+}
+
+export interface ConfigList {
+  configs: ConfigView[]
+}
+
+export interface ConfigQuery {
+  namespace?: string
+  scope_type?: ConfigScopeType
+  scope_id?: string
+}
+
+export interface UpsertConfigRequest {
+  scope_type: ConfigScopeType
+  scope_id: string
+  namespace?: string
+  config: Record<string, unknown>
+  expected_revision?: number
+  updated_by?: string
+}
+
+export interface DeleteConfigRequest {
+  scope_type: ConfigScopeType
+  scope_id: string
+  namespace?: string
+}
+
+export interface DeleteConfigResponse {
+  deleted: boolean
+}
+
+export interface ConfigSchemaView {
+  namespace: string
+  schema: Record<string, unknown>
+  description?: string | null
+  updated_at: string
+}
+
+export interface ConfigSchemaList {
+  schemas: ConfigSchemaView[]
 }
 
 export type BatchRetryItem =

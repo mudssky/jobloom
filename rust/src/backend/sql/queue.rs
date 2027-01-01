@@ -231,11 +231,16 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn take(&mut self, req: ClaimRequest) -> Result<Vec<ClaimedJob>> {
+    async fn take(&mut self, mut req: ClaimRequest) -> Result<Vec<ClaimedJob>> {
         req.validate()?;
         if req.accepted_job_types.as_ref().is_some_and(Vec::is_empty) {
             return Ok(vec![]);
         }
+        let capped = self.clamp_global_limit(&req.queue, req.limit).await?;
+        if capped == 0 {
+            return Ok(vec![]);
+        }
+        req.limit = capped;
         // Discover and lock the entire selected set first in ResourceLimit ->
         // Run -> Job -> Attempt order. Even a maximum token at the end of the
         // page must reject the claim before any Attempt, budget or Run slot is written.

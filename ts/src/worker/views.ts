@@ -1,8 +1,9 @@
 import { isOrdinal } from '../ordinal.js'
 import type {
-  AttemptView, HealthSnapshot, JobView, QueueStatsView, RunView, ScheduleRunView, ScheduleView, WorkerView,
+  AttemptView, ConfigSchemaView, ConfigView, HealthSnapshot, JobView, QueueStatsView, RunView,
+  ScheduleRunView, ScheduleView, WorkerView,
 } from '../types.js'
-import type { Attempt, Job, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
+import type { Attempt, ConfigEntry, ConfigSchema, Job, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
 import { check, instant } from './validation.js'
 
 function stamp(ms: number): string {
@@ -82,6 +83,27 @@ export function workerView(w: Worker): WorkerView {
     started_at: stamp(w.startedAt),
     last_heartbeat_at: stamp(w.lastHeartbeatAt),
     expires_at: stamp(w.expiresAt),
+  }
+}
+
+export function configView(c: ConfigEntry): ConfigView {
+  return {
+    scope_type: c.scopeType,
+    scope_id: c.scopeId,
+    namespace: c.namespace,
+    config: c.config,
+    revision: c.revision,
+    updated_by: c.updatedBy ?? null,
+    updated_at: stamp(c.updatedAt),
+  }
+}
+
+export function configSchemaView(s: ConfigSchema): ConfigSchemaView {
+  return {
+    namespace: s.namespace,
+    schema: s.schema,
+    description: s.description ?? null,
+    updated_at: stamp(s.updatedAt),
   }
 }
 

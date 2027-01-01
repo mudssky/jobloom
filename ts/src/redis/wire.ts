@@ -1,7 +1,10 @@
 import { isOrdinal } from '../ordinal.js'
+import type { ConfigScopeType } from '../types.js'
+import { validConfigNamespace, validScopeType } from '../worker/config.js'
 import type {
-  Attempt, ClaimedJob, EnqueueOutcome, Job, JobOwner, JsonValue, LeaderGuard, QueueStats,
-  ResourceLimit, Run, ScheduleOwner, ScheduleRun, ScheduleState, StorePage, Worker,
+  Attempt, ClaimedJob, ConfigEntry, ConfigSchema, EnqueueOutcome, Job, JobOwner, JsonObject,
+  JsonValue, LeaderGuard, QueueStats, ResourceLimit, Run, ScheduleOwner, ScheduleRun, ScheduleState,
+  StorePage, Worker,
 } from '../worker/domain.js'
 import type { CleanupReport } from '../worker/retention.js'
 import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, workerStatuses } from '../worker/validation.js'
@@ -176,6 +179,60 @@ export function list<T>(item: (row: unknown) => T) {
 export function boolean(value: unknown) {
   check(typeof value === 'boolean')
   return value
+}
+
+export function configEntry(value: unknown): ConfigEntry {
+  const r = object(value)
+  const scopeType = String(r.scope_type) as ConfigScopeType
+  check(validScopeType(scopeType), 'internal_error')
+  check(typeof r.scope_id === 'string', 'internal_error')
+  const scopeId = text(r.scope_id)
+  const namespace = String(r.namespace)
+  check(validConfigNamespace(namespace), 'internal_error')
+  const rawCfg = typeof r.config_json === 'string' ? JSON.parse(r.config_json) : r.config_json
+  check(rawCfg !== null && typeof rawCfg === 'object' && !Array.isArray(rawCfg), 'internal_error')
+  const rev = integer(Number(r.revision), 1, Number.MAX_SAFE_INTEGER)
+  let updatedBy: string | undefined
+  if (r.updated_by !== undefined && r.updated_by !== null) {
+    check(typeof r.updated_by === 'string', 'internal_error')
+    updatedBy = text(r.updated_by)
+  }
+  return {
+    scopeType,
+    scopeId,
+    namespace,
+    config: rawCfg as JsonObject,
+    revision: rev,
+    updatedBy,
+    updatedAt: instant(Number(r.updated_at)),
+  }
+}
+
+export function optionalConfigEntry(value: unknown): ConfigEntry | undefined {
+  return value === null || value === undefined ? undefined : configEntry(value)
+}
+
+export function configSchema(value: unknown): ConfigSchema {
+  const r = object(value)
+  const namespace = String(r.namespace)
+  check(validConfigNamespace(namespace), 'internal_error')
+  const rawSchema = typeof r.schema_json === 'string' ? JSON.parse(r.schema_json) : r.schema_json
+  check(rawSchema !== null && typeof rawSchema === 'object' && !Array.isArray(rawSchema), 'internal_error')
+  let description: string | undefined
+  if (r.description !== undefined && r.description !== null) {
+    check(typeof r.description === 'string', 'internal_error')
+    description = text(r.description)
+  }
+  return {
+    namespace,
+    schema: rawSchema as JsonObject,
+    description,
+    updatedAt: instant(Number(r.updated_at)),
+  }
+}
+
+export function optionalConfigSchema(value: unknown): ConfigSchema | undefined {
+  return value === null || value === undefined ? undefined : configSchema(value)
 }
 export function ack(value: unknown) { check(value === true) }
 export function id(value: unknown) { check(typeof value === 'string'); return text(value) }

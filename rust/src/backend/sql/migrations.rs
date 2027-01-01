@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::backend::names::{TABLES, TABLES_0001, TABLES_0002};
+use crate::backend::names::{TABLES, TABLES_0001, TABLES_0002, TABLES_0003};
 use sha2::{Digest, Sha256};
 
 pub(super) fn checksum(bytes: &[u8]) -> String {
@@ -31,6 +31,14 @@ impl Layout {
         }
     }
 
+    fn ddl_0003(&self) -> &'static str {
+        if self.pg {
+            include_str!("../../../contracts/postgres_0003.sql")
+        } else {
+            include_str!("../../../contracts/sqlite_0003.sql")
+        }
+    }
+
     // Tokens are taken from the trusted canonical DDL, not from user SQL. Only
     // allowlisted names are rendered; an index cannot be schema-qualified.
     fn render(&self, source: &str) -> Result<String> {
@@ -51,9 +59,10 @@ impl Layout {
 
     fn rendered(&self) -> Result<String> {
         Ok(format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             self.render(self.ddl_0001())?,
-            self.render(self.ddl_0002())?
+            self.render(self.ddl_0002())?,
+            self.render(self.ddl_0003())?
         ))
     }
 }
@@ -148,24 +157,31 @@ impl Session<'_> {
             .iter()
             .filter(|t| found.contains(&format!("{}{t}", names.prefix())))
             .count();
+        let c3 = TABLES_0003
+            .iter()
+            .filter(|t| found.contains(&format!("{}{t}", names.prefix())))
+            .count();
         let ddl1 = self.layout.ddl_0001();
         let ddl2 = self.layout.ddl_0002();
+        let ddl3 = self.layout.ddl_0003();
         let sum1 = checksum(ddl1.as_bytes());
         let sum2 = checksum(ddl2.as_bytes());
+        let sum3 = checksum(ddl3.as_bytes());
         let migrations = self.table("schema_migrations");
 
-        if c1 == 0 && c2 == 0 {
+        if c1 == 0 && c2 == 0 && c3 == 0 {
             if !migrate {
                 return Err(state("schema not initialized; enable explicit migration"));
             }
             self.apply_revision("0001", ddl1, &sum1).await?;
             self.apply_revision("0002", ddl2, &sum2).await?;
+            self.apply_revision("0003", ddl3, &sum3).await?;
             return Ok(());
         }
-        if c1 == TABLES_0001.len() && c2 == 0 {
+        if c1 == TABLES_0001.len() && c2 == 0 && c3 == 0 {
             let records = self
                 .query::<Version>(
-                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 3"),
+                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 4"),
                     vec![],
                 )
                 .await?;
@@ -174,16 +190,17 @@ impl Session<'_> {
             }
             if !migrate {
                 return Err(state(
-                    "schema at revision 0001 requires explicit migration to 0002",
+                    "schema at revision 0001 requires explicit migration to 0003",
                 ));
             }
             self.apply_revision("0002", ddl2, &sum2).await?;
+            self.apply_revision("0003", ddl3, &sum3).await?;
             return Ok(());
         }
-        if c1 == TABLES_0001.len() && c2 == TABLES_0002.len() {
+        if c1 == TABLES_0001.len() && c2 == TABLES_0002.len() && c3 == 0 {
             let records = self
                 .query::<Version>(
-                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 3"),
+                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 4"),
                     vec![],
                 )
                 .await?;
@@ -192,6 +209,31 @@ impl Session<'_> {
                 || records[0].checksum != sum1
                 || records[1].version != "0002"
                 || records[1].checksum != sum2
+            {
+                return Err(state("unsupported migration history or checksum mismatch"));
+            }
+            if !migrate {
+                return Err(state(
+                    "schema at revision 0002 requires explicit migration to 0003",
+                ));
+            }
+            self.apply_revision("0003", ddl3, &sum3).await?;
+            return Ok(());
+        }
+        if c1 == TABLES_0001.len() && c2 == TABLES_0002.len() && c3 == TABLES_0003.len() {
+            let records = self
+                .query::<Version>(
+                    format!("SELECT version,checksum FROM {migrations} ORDER BY version LIMIT 4"),
+                    vec![],
+                )
+                .await?;
+            if records.len() != 3
+                || records[0].version != "0001"
+                || records[0].checksum != sum1
+                || records[1].version != "0002"
+                || records[1].checksum != sum2
+                || records[2].version != "0003"
+                || records[2].checksum != sum3
             {
                 return Err(state("unsupported migration history or checksum mismatch"));
             }
