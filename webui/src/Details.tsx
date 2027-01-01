@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import type { JobView, RunView } from 'jobloom'
+import type { AttemptView, JobView, RunView, ScheduleRunView } from 'jobloom'
 import { useState } from 'react'
 import { useConsole } from './context'
 import type { Service } from './data'
@@ -64,8 +64,17 @@ export function ServiceDetails({ service }: { service: Service }) {
   )
 }
 
-function Attempts({ item, service }: { item: JobView; service: Service }) {
+function HistoryTime({ row }: { row: AttemptView | ScheduleRunView }) {
   const { t, fmt } = useLocale()
+  return (
+    <div className="history-time">
+      {fmt.stamp(row.started_at)} → {row.finished_at ? fmt.stamp(row.finished_at) : t('detail.running')}
+    </div>
+  )
+}
+
+function Attempts({ item, service }: { item: JobView; service: Service }) {
+  const { t } = useLocale()
   const { cursor, controls } = usePager()
   const q = useQuery({
     queryKey: [service.id, 'attempts', item.id, cursor],
@@ -95,10 +104,7 @@ function Attempts({ item, service }: { item: JobView; service: Service }) {
                 {row.phase && <code>{row.phase}</code>}
                 {row.error_code && <code className="negative">{row.error_code}</code>}
               </div>
-              <div className="history-time">
-                {fmt.stamp(row.started_at)} →{' '}
-                {row.finished_at ? fmt.stamp(row.finished_at) : t('detail.running')}
-              </div>
+              <HistoryTime row={row} />
               <div className="history-info">
                 <code>{row.id}</code>
                 <span>
@@ -257,10 +263,7 @@ function ScheduleHistory({ item, service, accepted }: ScheduleTarget) {
                 {t(`status.${row.trigger_source}`)}
                 <Pill status={row.status} />
               </div>
-              <div className="history-time">
-                {fmt.stamp(row.started_at)} →{' '}
-                {row.finished_at ? fmt.stamp(row.finished_at) : t('detail.running')}
-              </div>
+              <HistoryTime row={row} />
               <div className="history-info">
                 <code>{row.id}</code>
                 <code>{row.instance_id}</code>
