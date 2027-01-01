@@ -28,17 +28,19 @@ export function bundle(host: Host) {
 
   entries.set('LICENSE', readFileSync('../LICENSE'))
   for (const name of programs) add(sourceFile(host, name))
+  const contracts = host === 'go' ? 'internal/contracts' : host === 'python' ? 'src/jobloom/assets' : 'contracts'
+  include(contracts, /\.(lua|sql)$/)
+  add(contracts + '/timezone-names.json')
+  add(contracts + '/timezone-rules.json')
   if (host === 'python') {
     add('pyproject.toml')
     add('README.md')
-    include('src/jobloom', /\.(py|lua|sql)$/)
+    include('src/jobloom', /\.py$/)
   } else if (host === 'go') {
     add('go.mod')
     add('go.sum')
     include('', /^(?:(?:backend|cmd|internal|webui)\/.*|[^/]+)(?<!_test)\.go$/)
-    include('internal/contracts', /\.(lua|sql)$/)
   } else {
-    include('contracts', /\.(lua|sql)$/)
     if (host === 'rust') {
       add('Cargo.toml')
       add('Cargo.lock')

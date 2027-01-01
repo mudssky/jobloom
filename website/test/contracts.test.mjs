@@ -76,9 +76,11 @@ test('each download supplies exactly the standalone sources shown, in both langu
   }
 })
 
-test('downloads contain every canonical migration and the same embedded console', () => {
+test('downloads match canonical migrations, Redis script, calendar data and embedded console', () => {
   const schema = '../spec/v1/schema'
   const sql = readdirSync(schema).filter(file => file.endsWith('.sql'))
+  const calendar = '../spec/v1/timezone'
+  const zones = readdirSync(calendar).filter(file => file.endsWith('.json'))
   const consoleRoot = '../rust/webui'
   const assets = readdirSync(consoleRoot, { recursive: true })
     .filter(file => statSync(join(consoleRoot, file)).isFile())
@@ -89,11 +91,13 @@ test('downloads contain every canonical migration and the same embedded console'
     const prefix = name + '/' + contracts + '/'
     const expected = new Map(sql.map(file => [prefix + file, join(schema, file)]))
     expected.set(prefix + 'dispatch.lua', '../spec/v1/redis/dispatch.lua')
+    for (const file of zones) expected.set(prefix + file, join(calendar, file))
     const ui = name + (host === 'go' ? '/webui/assets/' : '/webui/')
     if (host === 'go' || host === 'rust') {
       for (const file of assets) expected.set(ui + file.replaceAll('\\', '/'), join(consoleRoot, file))
     }
-    const files = Object.keys(archive).filter(file => /\.(sql|lua)$/.test(file) || file.startsWith(ui))
+    const files = Object.keys(archive).filter(file =>
+      /\.(sql|lua)$/.test(file) || (file.startsWith(prefix) && file.endsWith('.json')) || file.startsWith(ui))
     assert.deepEqual(files.sort(), [...expected.keys()].sort())
     for (const [file, source] of expected) assert.ok(readFileSync(source).equals(archive[file]), file)
   }
