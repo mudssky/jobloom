@@ -112,6 +112,11 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
 
 ## Dispatch tracking (M9)
 
+- Use the SDK's pinned name list for the schedule time zone, default UTC,
+  allow recognized aliases, and submit the canonical spelling. Explain
+  that a Cron uses this zone and timestamps are displayed in the device's
+  zone. Do not use the device's ICU to compute the next occurrence.
+
 - Use a successful [definitions read](ops.md#dispatch-operations-m9)
   to detect this profile per service. A missing route is not an empty
   inventory. Preserve old service reads and callback controls. Do not use

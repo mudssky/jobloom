@@ -1411,7 +1411,7 @@ components:
         name: { type: string, minLength: 1 }
         interval_seconds: { type: integer, minimum: 1, maximum: 2147483647 }
         cron_expr: { type: string, minLength: 1 }
-        timezone: { type: string, minLength: 1, default: UTC }
+        timezone: { type: string, minLength: 1, default: UTC, description: "JobLoom IANA name or accepted alias; receipts use canonical spelling." }
         mode: { type: string, enum: [cas, leader], default: cas }
         queue: { type: string, minLength: 1 }
         job_type: { type: string, minLength: 1 }

@@ -19,4 +19,5 @@ def revisions(schema: Path) -> dict[str, dict[str, Path]]:
 def assets(spec: Path) -> dict[str, Path]:
     """Map flat SDK resource names to their source under spec/v1."""
     sql = {p.name: p for pair in revisions(spec / "schema").values() for p in pair.values()}
-    return {**sql, "dispatch.lua": spec / "redis/dispatch.lua"}
+    zones = {name: spec / "timezone" / name for name in ("timezone-names.json", "timezone-rules.json")}
+    return {**sql, **zones, "dispatch.lua": spec / "redis/dispatch.lua"}

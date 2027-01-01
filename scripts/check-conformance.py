@@ -174,6 +174,27 @@ def check_phase_fixture(path, api):
             "C39: missing 64/65 non-BMP boundary")
 
 
+def check_timezones(path):
+    """Pin aliases and real DST edges, not the test runner's local ICU."""
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    names = json.loads((SPEC / "timezone/timezone-names.json").read_bytes())
+    rules = json.loads((SPEC / "timezone/timezone-rules.json").read_bytes())
+    require(rules["version"] == fixture["version"] and set(names.values()) == rules["zones"].keys(),
+            "C28: name and transition data drift")
+    require({"UTC", "utc", "asia/shanghai", "US/Pacific", "Europe/Kiev"} <= fixture["names"].keys()
+            and all(names.get(k.lower()) == v for k, v in fixture["names"].items())
+            and {"CST", "PST", "Local", "+08:00"} <= set(fixture["invalid"])
+            and all(not k.isascii() or k.lower() not in names for k in fixture["invalid"]),
+            "C28: incomplete spelling or alias corpus")
+    zones = {row[0] for row in fixture["cron"]}
+    require({"America/Vancouver", "America/New_York", "Australia/Lord_Howe", "Pacific/Apia"}
+            <= zones <= set(names.values()), "C28: missing shared transition cases")
+    for zone, expr, after, expected in fixture["cron"]:
+        require(len(expr.split()) in (5, 6) and expected > after, f"C28: invalid sample for {zone}")
+        for stamp in (after, expected):
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def check_claim_windows(path):
     """Keep the off-by-one and old 256-row starvation cases in every SDK."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -186,6 +207,9 @@ def check_claim_windows(path):
     require([w["blocked_count"] for w in windows] == [63, 64, 65, 256]
             and all(w["max_calls"] == w["blocked_count"] // 64 + 1 for w in windows),
             "C42: missing boundary or incorrect progress bound")
+    require(data["mixed"] == {"keys": ["A", "B"], "winner": "C", "per_key": [64, 320], "max_calls": 10}
+            and data["reopen"] == {"head": 128, "tail": 128, "other_keys": 27, "priorities": [50, 40, 30, 10]},
+            "C42: missing mixed-key and restored middle-row regressions")
 
 
 def check_queue_policies(path, expected):
@@ -242,6 +266,7 @@ def check_queue_policies(path, expected):
 def check_dispatch_inputs(path, approved):
     """Keep C73's nested input rejections independent of a particular SDK."""
     corpus = json.loads(path.read_text(encoding="utf-8"))
+    require(corpus["limits"] == {"max_depth": 8, "max_object_members": 128}, "C73: structural bounds drift")
     require(corpus["valid"] == [row["input"] for row in approved], "C73: approved input drift")
     invalid = corpus["invalid"]
     require(all(isinstance(v, dict) and v not in corpus["valid"] for v in invalid),
@@ -372,6 +397,9 @@ def check_vectors(doc, scenarios=SCENARIOS):
         if case["suite"] in ("fallback", "leader", "sqlite", "dispatch_durable") or case["suite"].startswith("governance_"):
             require(case.get("fault_injection"), f"{code}: missing fault injection")
         check_steps(case, code, strings(case["actors"], f"{code}.actors"))
+        if code == "C28":
+            require(case["initial_state"].get("fixture") == "timezones.json", "C28: missing shared calendar")
+            check_timezones(scenarios.with_name("timezones.json"))
         if code in DISPATCH_CASES:
             check_dispatch_vector(case, code, scenarios)
         if code in {"C30", "C39"}:

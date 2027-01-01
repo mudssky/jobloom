@@ -276,8 +276,10 @@ use flat UTC ms fields and string ordinals, including expected tokens.
   replacement that disables pacing clears only the ordinary gate. Apply
   the same progress budget to the queue/type merge and inner Run streams;
   do not return `again` repeatedly for an unchanged blocked head.
-  A cached prefix in `blocked` is valid only while its single gate remains
-  closed. Recheck it before seeking, invalidate it on any change to order
+  A cached prefix in `blocked` is valid only while its gate (or every
+  resource in a bounded list of at most 16 keys) remains closed. Older
+  single-key hints are readable. Do not publish a partial proof to older
+  clients. Recheck before seeking, invalidate on any change to order
   or membership, and never skip an unproven inner stream. If the budget
   ends among interleaved Run heads, keep the first unproven member of each
   skipped Run in the outer stream's `frontier` ZSET. Merge it with the

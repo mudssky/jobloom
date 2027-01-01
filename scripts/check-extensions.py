@@ -62,6 +62,13 @@ def check_fields(schemas, fields):
                 f"unsafe {name} fields")
 
 
+def schema_check(base):
+    """Resolve references against the complete OpenAPI document for this profile."""
+    def accepts(name, value):
+        return Draft202012Validator({**base, "$ref": "#/components/schemas/" + name}).is_valid(value)
+    return accepts
+
+
 def check_governance(base):
     """Keep the guarded writes and their independent grants in the core API."""
     prefix = "#/components/schemas/"
@@ -89,10 +96,7 @@ def check_governance(base):
         require(row["additionalProperties"] is False and set(row["properties"]) == row_fields,
                 f"unsafe {model} fields")
 
-    def accepts(name, value):
-        schema = {**base, "$ref": prefix + name}
-        return Draft202012Validator(schema).is_valid(value)
-
+    accepts = schema_check(base)
     targets = [{"id": str(i), "fencing_token": "9007199254740993"} for i in range(101)]
     require(accepts("ReplayDeadJobsRequest", {"targets": targets[:100], "max_per_second": 100}),
             "missing bounded replay")
@@ -140,9 +144,7 @@ def check_dispatch(base):
     require(schemas["DeclareScheduleRequest"]["properties"]["input"]["writeOnly"] is True,
             "dispatch input must be write-only")
 
-    def accepts(name, value):
-        return Draft202012Validator({**base, "$ref": prefix + name}).is_valid(value)
-
+    accepts = schema_check(base)
     binding = {"id": "s", "expected_revision": 1}
     requests = {
         "DeclareScheduleRequest": {**binding, "queue": "q", "job_type": "fetch", "input": {}, "interval_seconds": 2},

@@ -13,6 +13,21 @@ in real handlers on every SDK/backend. Apply `valid` in order, reject each
 on both Job and Attempt. A language-native test may additionally exercise
 malformed strings that cannot be represented portably in JSON.
 
+C28 uses [timezones.json](timezones.json) in every language. Check the
+spelling lookup without ICU or an OS timezone installation, real cron
+instants across gaps/folds, the Vancouver rule change, the skipped Apia
+date and a future recurrence. Include unsupported stored rows in the same
+page as valid definitions. Verify inventory, policy, exact replacement,
+non-advancement and healthy peers, not just calendar arithmetic.
+
+C42 also exercises [mixed](claim-windows.json) closed A/B streams (grouped
+and interleaved), and a paused job that resumes between two higher/lower
+blocks of A while the first ID is unchanged. Keep one lower-priority choice
+available to expose incorrect ordering. Re-read the skipped gates before
+a SQL reservation, including release by a concurrent PG owner. C73 counts
+input nesting from depth 1 and checks the inclusive width and depth
+limits in [dispatch-inputs.json](dispatch-inputs.json) and one past each.
+
 ## M8 governance inventory
 
 The [governance rules](../README.md#18-claim-protection-and-recovery-m8)

@@ -4,7 +4,7 @@
 
 ```sh
 # 建议新建虚拟环境，并在仓库根运行：
-python3 -m pip install 'pyyaml>=6,<7' 'openapi-spec-validator>=0.7,<0.9' 'jsonschema>=4.22,<5' build ruff
+python3 -m pip install 'pyyaml>=6,<7' 'openapi-spec-validator>=0.7,<0.9' 'jsonschema>=4.22,<5' build ruff tzdata==2026.6
 ruff check --config python/pyproject.toml scripts
 python3 -m unittest discover -s scripts -p '*_test.py'
 python3 scripts/check-schema.py
@@ -12,6 +12,7 @@ python3 scripts/check-conformance.py
 python3 -m openapi_spec_validator spec/v1/openapi.yaml
 python3 -m openapi_spec_validator spec/v1/ops-extensions.yaml
 python3 scripts/check-extensions.py
+python3 scripts/build-timezones.py --check  # 用 CPython 3.12 的构建工具核对时区；SDK 不依赖 tzdata
 python3 scripts/sync-contracts.py --check
 scripts/test-services.sh python3 scripts/check-schema.py --postgres
 scripts/test-services.sh python3 scripts/check-redis.py
@@ -44,6 +45,8 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 ```
 
 ## 跨语言改动如何防止行为分叉
+
+调度端使用[同一版 IANA 规则和名称表](../spec/v1/timezone/README.md)，而非机器时区。升级规则时先验证 C28 的真实 UTC 结果与旧数据混页，按命名空间切换全部日历写入端；服务只消费普通 Job 时不需要跟随切换。CI 分别检查数据可复现和四份副本字节一致。
 
 1. 先在 [一致性场景](../spec/v1/conformance/scenarios.yaml) 明确输入、预期和适用后端。边界值交给同一份数据驱动，例如 C39 的[阶段标签样例](../spec/v1/conformance/phase-labels.json)，不要给四种语言分别维护四份期望。
 2. 每种语言用原生 API 执行场景并检查持久化结果。新增编号也要登记到向量检查器；缺少某个适用后端的成功记录、跳过或失败都不能通过 `check-native.py`。跨进程可见的变更还要让不同 SDK 互相写入、读取，不能只查方法名和类型声明。

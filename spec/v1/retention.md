@@ -135,6 +135,11 @@ legacy rotation list or an explicitly configured single queue. Omission
 preserves the current single queue and legacy rotation options, including
 their existing handling of holes. An explicit one-shot queue bypasses
 selection and does not consume a turn. No producer routing changes.
+With an explicit policy on a managed runtime, a one-shot invocation
+(including a named queue) must own a free local slot just like background
+work. A full runtime may wait or return idle without a probe or ticket;
+both paths respect admission stop and drain. A host driving an independent
+low-level selector supplies that slot. Preserve legacy unconfigured calls.
 
 | Strategy | First probe for the next free slot |
 | --- | --- |

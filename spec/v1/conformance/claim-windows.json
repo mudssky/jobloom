@@ -2,6 +2,8 @@
   "shapes": ["standalone", "run"],
   "limit": 1,
   "candidate_budget": 256,
+  "mixed": {"keys": ["A", "B"], "winner": "C", "per_key": [64, 320], "max_calls": 10},
+  "reopen": {"head": 128, "tail": 128, "other_keys": 27, "priorities": [50, 40, 30, 10]},
   "blocked": { "concurrency_key": "A", "priority": 10 },
   "winner": { "concurrency_key": "B", "priority": 0 },
   "windows": [

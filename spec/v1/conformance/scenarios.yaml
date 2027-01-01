@@ -635,7 +635,7 @@ scenarios:
     summary: Skip wall-time gaps, select only the first repeated wall time, coalesce interval ticks without drift.
     clock: *t0
     actors: [scheduler]
-    initial_state: {schedules: {s: {interval_seconds: 10, next_run_at_ms: 0, revision: 1}}}
+    initial_state: {fixture: timezones.json, schedules: {s: {interval_seconds: 10, next_run_at_ms: 0, revision: 1}}}
     steps:
       - {at_ms: 0, actor: scheduler, op: next_cron, timezone: America/New_York, cron_expr: "30 2 * * *", after: "2026-03-08T05:00:00.000Z", expect: {next: "2026-03-09T06:30:00.000Z"}}
       - {at_ms: 0, actor: scheduler, op: next_cron, timezone: America/New_York, cron_expr: "30 1 * * *", after: "2026-11-01T04:00:00.000Z", expect: {next: "2026-11-01T05:30:00.000Z"}}
@@ -925,7 +925,7 @@ scenarios:
     category: limits
     suite: governance
     applies_to: *all
-    summary: A stable saturated prefix cannot hide B, including inside a single Run.
+    summary: A stable saturated prefix cannot hide eligible work, even with mixed keys or a reopened middle row.
     clock: *t0
     actors: [ops, holder, a]
     initial_state:

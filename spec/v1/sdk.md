@@ -160,6 +160,10 @@ scheduler, never on the Schedule itself.
    Never wrap or fetch a second page in the same tick. A continuously due
    prefix cannot hide later stable rows. An insertion behind the cursor
    waits for the next sweep. A restart may rescan, never redispatch a tick.
+   Resolve stored [time zones](timezone/README.md) per row. A recognized
+   alias participates using its canonical name. Advance the local tuple
+   and report an unrecognized zone without poisoning the page, invoking
+   host policy or spending an occurrence. Keep inventory readable.
 3. Use the current store clock, not the sweep cutoff, for missed ticks and
    the atomic claim. Recheck §1.4/§1.9 even for a just-read row. Compute
    the proposed next time outside the write; a stale proposal loses CAS.
@@ -170,6 +174,8 @@ scheduler, never on the Schedule itself.
 4. Elect/renew independently of page contents, including empty, future-only
    and entirely ineligible pages. Drive eligibility from configured leader
    callbacks or explicit Enqueue leader participation, not a full scan.
+   Having the callback proof does not opt a managed scheduler into Leader
+   Enqueue: require the explicit flag as well as proof and policy.
    Renewal must not wait for callbacks or a long page. Loss immediately
    invalidates local leadership; the store still checks each proof. Standby
    may run CAS. All leader contenders must cover the same callback revisions

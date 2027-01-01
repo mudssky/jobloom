@@ -1,4 +1,5 @@
 {
+  "limits": {"max_depth": 8, "max_object_members": 128},
   "valid": [
     {"page": 1}
   ],

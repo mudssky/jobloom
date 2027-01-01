@@ -253,7 +253,13 @@ Job execution. The new operations expose the distinction explicitly.
   duplicate/unknown fields, null optionals and missing preconditions.
   Apply §1.4 calendar validation, exact ID and nonblank name checks.
   Require a write-only JSON object `input` (≤16 KiB of original UTF-8 JSON)
-  for the approved, non-sensitive payload. Never accept a business key,
+  for the approved, non-sensitive payload. Inside a declaration, each JSON
+  object has at most 128 members. Maximum value depth is 8: the declaration
+  is depth 0 and `input` depth 1; each object value or array element counts
+  one level, including scalars and nulls. Reject excess with 400 before
+  host policy or mutation. Do not re-encode the private JSON to check this.
+  Normalize the [calendar name](timezone/README.md) for receipt matching.
+  Never accept a business key,
   lease, Job ID, executable, URL destination or credentials as dispatch
   configuration. Only the SDK can set dedup/resource keys. To avoid
   silently dropping those options, replacement of definitions containing

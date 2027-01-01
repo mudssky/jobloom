@@ -153,6 +153,16 @@ completion. Coalesce missed ticks into one fire and advance strictly beyond
 now. A definition change advances revision and recomputes next_run_at, not
 paused/enabled, ownership or history; identical registration is idempotent.
 
+Calendar authority is the [pinned IANA data](timezone/README.md), not the
+machine zone, ICU, or the DB session. Resolve ASCII case and listed aliases
+to the same name **before** comparing definitions, authorizing, persisting
+or checking receipts. This applies to both kinds, including intervals.
+Only omission defaults to UTC. Reject unknown names and ambiguous
+abbreviations such as CST. A stored, unsupported zone is a row-local
+calendar error: never assume UTC, fire it, change its revision or advance
+its persisted occurrence. Report it and continue the local due sweep.
+This is not permission to skip storage errors or other corrupt state.
+
 An automatic claim compares observed revision and scheduled_for (= observed
 next_run_at) against an enabled, unpaused, non-null due schedule. Insert a
 unique (schedule_id, scheduled_for) occurrence and advance next_run_at in the
@@ -325,6 +335,13 @@ bounded continuation is fine; never restart forever on the same blocked page,
 spin until empty or rely on an unbounded scan. Reconsider the head when the
 gate opens; a continuation is not permission to skip a newly eligible head.
 Changing arrivals and contended locks have no global fairness guarantee.
+
+The [mixed windows](conformance/claim-windows.json) are also mandatory:
+alternating or grouped A/B behind two closed gates must not hide an eligible
+C. A seek hint tied only to the first ID does not prove the skipped range.
+Reconsider eligibility across the entire gap on resume, including a newly
+due Job, a new insertion and a resumed type/Run. Take all needed resource
+locks in byte order before any Run or Job; recheck every excluded gate.
 
 #### Pacing and explicit cooldown
 

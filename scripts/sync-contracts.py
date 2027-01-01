@@ -21,7 +21,7 @@ def sync(root: Path, *, write: bool) -> int:
             raise ValueError(f"Refusing a symlink in {package}")
         # Never silently ship or remove a migration that only one SDK knows.
         for path in directory.glob("*"):
-            if path.suffix in {".sql", ".lua"} and path.name not in sources:
+            if path.suffix in {".sql", ".lua", ".json"} and path.name not in sources:
                 raise ValueError(f"Unexpected contract: {package}/{path.name}")
     for source in sources.values():
         if source.is_symlink():
@@ -49,5 +49,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--check", action="store_true", help="check without writing (default)")
-    flags.add_argument("--write", action="store_true", help="copy canonical SQL revisions and Redis Lua")
+    flags.add_argument("--write", action="store_true", help="copy canonical SQL, Redis Lua and time zone data")
     raise SystemExit(sync(ROOT, write=parser.parse_args().write))

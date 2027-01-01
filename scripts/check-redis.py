@@ -345,6 +345,23 @@ class RedisContract(RedisFixture):
         self.assertEqual([r["id"] for r in [row, *rest]], ["j0519", "j0000", "extra"])
         self.assertEqual(self.call("queue_stats")[0]["pending"], 518)
 
+    def test_calendar_name_barrier_and_legacy_rebind(self):
+        self.clock(1000)
+        row = dict(id="local", interval_seconds=60, initial_next_run_at=900)
+        for name in ("CST", "Local", "bad/zone"):
+            self.reject("invalid_argument", "upsert_schedule", **row, timezone=name)
+        created = self.call("upsert_schedule", **row, timezone="us/pacific")
+        self.assertEqual(created["timezone"], "America/Los_Angeles")
+        table = self.namespace + "schedules"
+        self.db.cmd("HSET", table, row["id"], json.dumps(dict(created, timezone="US/Pacific")))
+        same = self.call("upsert_schedule", **dict(row, initial_next_run_at=5000), timezone=created["timezone"])
+        self.assertEqual((same["revision"], same["next_run_at"]), (1, 900))
+        self.assertEqual(json.loads(self.db.cmd("HGET", table, row["id"]))["timezone"], "US/Pacific")
+        self.db.cmd("HSET", table, row["id"], json.dumps(dict(created, timezone="CST")))
+        self.reject("invalid_state_transition", "claim_schedule_run", schedule_id="local",
+                    trigger_source="manual", run_id="bad", instance_id="i")
+        self.assertEqual(self.call("list_schedules")[0]["timezone"], "CST")
+
     def test_schedule_occurrence_and_recovery(self):
         due = self.call("time") - 10
         definition = {"id": "s", "name": "s", "interval_seconds": 60, "initial_next_run_at": due}
@@ -633,6 +650,23 @@ class Governance(RedisFixture):
                         high, = self.call("claim", **claim)
                         self.assertEqual((high["job"]["concurrency_key"], high["job"]["attempts"]), (name, 1))
                         self.clock(1000, fixture["candidate_budget"])
+
+    def test_mixed_gate_proof_is_invalidated_by_either_key(self):
+        self.clock(100, 256)
+        for key in ("A", "B"):
+            self.call("upsert_resource_limit", resource_key=key, max_concurrency=1)
+            self.call("cooldown_resource", resource_key=key, delay_ms=200 if key == "A" else 100)
+        for queue in ("two", "released"):
+            rows = [{"id": f"{queue}{i:03}", "queue": queue, "job_type": "t", "priority": 10,
+                     "concurrency_key": "AB"[i % 2]} for i in range(640)]
+            self.call("enqueue_batch", items=[*rows, dict(id=queue, queue=queue, job_type="t")])
+            self.assertEqual(self.call("claim", queue=queue, worker_id="w"), [])
+        self.assertEqual(self.call("claim", queue="two", worker_id="w"), [])
+        winner, = self.call("claim", queue="two", worker_id="w")
+        self.assertEqual(winner["job"]["id"], "two")
+        self.clock(200, 256)
+        first, = self.call("claim", queue="released", worker_id="w")
+        self.assertEqual(first["job"]["id"], "released001")
 
     def test_interleaved_run_heads_keep_a_bounded_ordered_frontier(self):
         self.clock(100, 256)
