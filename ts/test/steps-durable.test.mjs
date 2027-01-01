@@ -35,6 +35,36 @@ steps('C87', async (t, f) => {
 const target = { queue: 'reports', job_type: 'report', payload_json: '{}', when: ['failed'] }
 const id = 'r_j_0001'
 
+for (const name of postgresEnabled ? ['sqlite', 'postgres'] : ['sqlite']) {
+  test(name + ' C86 a step mutation that outlasts its proof rolls back', async t => {
+    const { store, peer } = await setup(t, name)
+    const { owner, job } = await claim(store)
+    await store.commitStep(owner, 'x@v1', '1')
+    await store.failOrRetry(owner, { message: 'retry', retryAt: await store.now() })
+    const before = await peer.listJobSteps(job.id)
+    const change = Session.prototype.change
+    let until, mutations = 0
+    // Delay the driver's return after the actual DML but before COMMIT.
+    t.mock.method(Session.prototype, 'change', async function (sql, ...args) {
+      await change.call(this, sql, ...args)
+      if (!sql.includes('job_steps')) return
+      mutations++
+      const ms = until - await this.now()
+      if (ms > 0) await new Promise(resolve => setTimeout(resolve, ms + 10))
+    })
+    const [retry] = await store.claim({ ...controls, leaseMs: 250 })
+    until = retry.job.lockedUntil
+    await assert.rejects(store.loadStep(retry.owner, 'x@v1'), stale)
+    assert.deepEqual(await peer.listJobSteps(job.id), before)
+
+    const next = await claim(store, { executionTimeoutMs: 250 })
+    until = next.attempt.executionDeadline
+    await assert.rejects(store.commitStep(next.owner, 'x@v1', '1'), stale)
+    assert.equal((await peer.listJobSteps(next.job.id)).steps.length, 0)
+    assert.equal(mutations, 2)
+  })
+}
+
 async function oldSql(t, name) {
   const { f, naming, withConnection, ledger, legacy } = await legacySql(t, name, 5)
   await legacy(async q => {

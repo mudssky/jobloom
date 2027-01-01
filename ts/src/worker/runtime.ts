@@ -480,7 +480,10 @@ export class JobLoom {
             try { result = json(value) } catch { throw new PermanentFailure('invalid result') }
           }
         } catch (error) {
-          if (error instanceof StepStorageError) throw error
+          if (error instanceof StepStorageError) {
+            if (error.operation !== 'commit' || error.code !== 'invalid_state_transition') throw error
+            error = new PermanentFailure('step commit rejected', { code: error.code })
+          }
           failure = { error }
         }
       }, remaining, this.backend.mode === 'postgres' ? localWakeups.get(this.backend) : undefined)

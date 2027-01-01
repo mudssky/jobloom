@@ -226,7 +226,10 @@ const timeline = await app.listJobSteps(job.id) // calls === 1 on an otherwise e
   idempotency key derived from Job ID and versioned step key. A lost commit
   reply is `outcome_unknown`, not permission to retry the effect. Reconcile
   by calling the same step on the original authority under a live lease.
-  Uncaught store failures are not converted to ordinary handler retries.
+  A confirmed commit refusal (capacity or conflict) propagated out of
+  the handler sends the Job to `dead` with `invalid_state_transition`.
+  Failed lookups and uncertain writes instead reject `runOnce` without
+  settlement. Callback exceptions retain the normal retry policy.
 - Same-Job retry, rescue and in-place dead replay preserve confirmed results.
   Clones, failed-item reruns and other new Jobs start empty. Checkpoints have
   no separate TTL; [cleanup](#explicit-retention) removes them with the Job.

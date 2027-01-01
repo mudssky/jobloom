@@ -6,9 +6,9 @@ import { stepIdentity, stepOutput, stepValue } from './steps.js'
 import type { StepOptions } from './steps.js'
 import { check } from './validation.js'
 
-/** A lost storage acknowledgement must never enter the handler retry path. */
+/** Preserve the owner operation: only a definite commit refusal is permanent. */
 export class StepStorageError extends JobLoomError {
-  constructor(error?: unknown) {
+  constructor(error?: unknown, readonly operation: 'load' | 'commit' = 'load') {
     super(error instanceof JobLoomError ? error.code : 'backend_unavailable')
   }
 }
@@ -42,9 +42,8 @@ class Steps {
       store.degraded || store.mode === 'redis_memory_fallback') throw new StepStorageError()
     this.#busy.add(key)
     try {
-      let saved: string | undefined
       try {
-        saved = await loadStep.call(store, owner, key)
+        const saved = await loadStep.call(store, owner, key)
         this.#signal.throwIfAborted()
         if (saved !== undefined) return stepValue(saved, true).value as T
       } catch (error) {
@@ -58,7 +57,7 @@ class Steps {
       const output = stepOutput(result)
       this.#signal.throwIfAborted()
       try { await commitStep.call(store, owner, key, output.raw, label) }
-      catch (error) { throw new StepStorageError(error) }
+      catch (error) { throw new StepStorageError(error, 'commit') }
       return output.value as T
     } finally { this.#busy.delete(key) }
   }

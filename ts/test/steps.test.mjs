@@ -187,6 +187,33 @@ steps('C80', async (t, { store, peer }) => {
   }
 })
 
+steps('C80', async (t, { store, peer }, vector) => {
+  const app = new JobLoom({ backend: store })
+  const { max_attempts: maxAttempts, expect } = vector.steps.find(s => s.op === 'run_once')
+  let calls = 0
+  app.registerJob('work', async (job, ctx) => {
+    const count = job.payload
+    for (let i = 0; i <= count; i++) {
+      await ctx.step('x' + i + '@v1', () => {
+        calls++
+        if (!count) throw new JobLoomError(changed.code)
+        return count === 4 ? 'x'.repeat(4094) : 1
+      })
+    }
+  })
+  for (const count of [32, 4, 0]) {
+    calls = 0
+    const { job } = await app.enqueue('work', count, { maxAttempts })
+    assert.equal(await app.runOnce(), 1)
+    const settled = await peer.getJob(job.id)
+    assert.equal(calls, count + 1)
+    assert.equal((await peer.listJobSteps(job.id)).steps.length, count)
+    assert.equal(settled.attempts, expect.attempts)
+    assert.equal(settled.status, count ? expect.status : 'retry_wait')
+    assert.equal(settled.lastErrorCode, count ? expect.error_code : 'handler_error')
+  }
+}, 'only an unhandled commit rejection is permanent, not a callback with the same code')
+
 steps('C81', async (t, { store, peer }) => {
   const { owner, job } = await claim(store)
   const key = 'x@v1'
