@@ -1,16 +1,78 @@
 # JobLoom
 
-[English README](./README.md) · [部署拓扑与最佳实践](./docs/best-practices.md) · [Spec v1 规范](./spec/v1/README.md)
+[English README](./README.md) · [跨语言 Worker 指南](./docs/polyglot-workers.md) · [部署拓扑与最佳实践](./docs/best-practices.md) · [Spec v1 规范](./spec/v1/README.md)
 
-[npm](https://www.npmjs.com/package/jobloom) · [crates.io](https://crates.io/crates/jobloom) · [Go](https://pkg.go.dev/github.com/mudssky/jobloom/go) · [CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0)
+[npm](https://www.npmjs.com/package/jobloom) · [crates.io](https://crates.io/crates/jobloom) · [Go](https://pkg.go.dev/github.com/mudssky/jobloom/go) · [Releases](https://github.com/mudssky/jobloom/releases)
 
-JobLoom 把耗时操作移到后台。比如，发布接口先把文章交给队列并返回任务 ID，Worker 再生成搜索索引。你可以把它嵌入现有应用，也可以分开部署生产者和 Worker，不必更换 Web 框架。
+**零额外中间件。共享一张现有数据库。一套协议驱动 Rust / Go / Python / TypeScript 四语言多进程协同。**
 
-同机运行可以只用一个 SQLite 文件。多实例可以共享 PostgreSQL 或独立 Redis。只想测试处理器时，用进程内的 Memory 即可。
+JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run`）、定时调度与轻量动态配置框架。直接复用你已有的 **PostgreSQL**、**SQLite** 或独立 **Redis**（单测用 **Memory**），就能让不同语言的进程共享同一条持久化队列——比如 **Go 控制面 + Python 爬虫/AI Worker + TypeScript 服务**——无需额外部署 RabbitMQ、Kafka、Temporal 或独立配置中心。
+
+## 为什么选择 JobLoom？
+
+很多框架放在商业版 Pro 或需要外挂多套中间件才能获得的能力，在 JobLoom 中以 MIT 开源开箱即用：
+
+- **跨语言多进程原生协同**：Rust / Go / Python / TypeScript 四语言 SDK 严格对齐同一份 `spec/v1` 契约与统一动词表；Go 与 Python 共享同一个命名空间隔离的 PostgreSQL `LISTEN/NOTIFY` 实时唤醒频道。
+- **全局 `global_limit` + 单节点 `local_limit` 并发双上限热控**：无需重启容器，通过数据库或 Ops WebUI 在线热调集群总并发上限、单进程并发槽位上限、`draining` 优雅停接新活与轮询间隔（严格上限语义：在线容器不足上限时正常接活，不越权启停容器）。
+- **跨进程资源级限流**：给任务附加 `concurrency_key`，在 SQL/Redis 原子层跨语言强制执行 `max_concurrency` 与 `min_interval_ms`（如同一目标站点全局限速），同时绝不饿死其他无关队列。
+- **轻量 DB 驱动动态配置 + Schema 注册校验**：内置 `global < service < queue < worker` 四层继承（RFC 7396 合并），支持非敏感业务默认配置热重载；写入时框架强制拦截疑似 `password` / `secret` / `cookie` / `token` / `api_key` 等凭据键，并按已注册 JSON Schema 自动校验 + 驱动 WebUI 自动渲染表单。
+- **按存储后端区分的合理默认频率**：PostgreSQL 开启 `LISTEN/NOTIFY` 时兜底轮询自动放宽至 `2s`；SQLite 采用同进程提交即唤醒 + `750ms` 温和兜底轮询避免写锁竞争；用户显式传参始终优先。
+- **批任务 `Run` 控制面与差异化留存清理**：支持暂停/恢复/取消批次、一键 `rerun_failed` 只重跑失败项、`clone` 复制；按需开启的分级留存清理允许给成功任务与死信报错设置不同保留窗口（如成功保留 1 天、报错死信保留 7 天便于排查），防止大业务表无限膨胀。
+- **内嵌 & 多服务联邦 Ops WebUI**：自带零依赖 React 控制台（中英文 + 明暗主题），可单机独立启动（`jobloom ui`）或直接嵌入现有后台，默认只读并严格隔离 `ops:read` / `ops:control` / `ops:replay` 权限。
+
+## 诚实清晰的同类框架对比
+
+| 框架 | 支持语言 | 额外中间件 | 跨进程全局并发与热调 | 内置动态配置 & Schema 表单 | 核心甜点区 |
+| --- | --- | --- | --- | --- | --- |
+| **JobLoom（MIT）** | **Rust / Go / Python / TS** | **无**（SQLite / PG / Redis） | **开源内置**（`global_limit`、`local_limit`、`concurrency_key`、`draining`） | **开源内置**（DB 驱动 + 防凭据泄露 + 自动表单） | 混合技术栈协同、多源爬虫调度、AI/媒体流水线、日均几十万级异步任务与自托管平台 |
+| River / River Pro | 仅 Go | PostgreSQL | 商业版 Pro 提供全局/分区并发 | 无 | 纯 Go + PG 服务 |
+| Oban / Oban Pro | 仅 Elixir | PostgreSQL | 商业版 Pro `DynamicQueues` + Smart Engine | 仅队列运行参数 | Elixir / Phoenix 生态 |
+| Asynq | 仅 Go | Redis | 单进程并发，跨节点配额需手写 | 无 | 纯 Go + Redis 轻量队列 |
+| Celery / Dramatiq | 仅 Python | Broker + Backend | 依赖外部 Broker 手动控制 | 无 | 纯 Python 异步任务集群 |
+| Temporal | 多语言 | 独立 Temporal 集群 + DB | 任务队列限流 | 集群级配置 | 金融账务等超长周期、确定性事件重放工作流 |
+
+**适用边界声明**：JobLoom v1 专注做**轻量高可靠的任务队列、批处理、定时调度与运行态热控**，刻意不做 Temporal 式的重型确定性事件重放引擎。任务提供重试预算内的至少一次投递（At-Least-Once）与单调递增 `fencing_token` 防脑裂，建议业务处理器保持外部副作用幂等。
+
+## 跨语言实战：Go 控制面 + Python 外部 Worker
+
+Go 控制面把任务写入共享 PostgreSQL 并在线下发并发天花板；独立运行的 Python Worker 通过同一数据库的 `LISTEN/NOTIFY` 毫秒级唤醒消费并热响应业务配置变更：
+
+**Go 控制面（入队 + 在线热调集群并发上限）**
+
+```go
+// 带跨进程资源限流 key 入队
+_, _ = loom.Enqueue(ctx, "crawl.feed", map[string]any{"source_id": "news"},
+    jobloom.WithConcurrencyKey("site:news"),
+)
+
+// 不重启容器，直接热调 default 队列集群总上限与单节点并发槽位
+_, _ = loom.UpsertConfig(ctx, jobloom.UpsertConfigRequest{
+    ScopeType: jobloom.ConfigScopeQueue,
+    ScopeID:   "default",
+    Namespace: jobloom.ConfigNamespaceRuntime,
+    Config:    json.RawMessage(`{"global_limit": 4, "local_limit": 2}`),
+})
+```
+
+**Python Worker（直连同一 PG，默认开启 `LISTEN/NOTIFY` 实时唤醒）**
+
+```python
+backend = await PostgresBackend.open(dsn, auto_migrate=True)
+app = JobLoom(backend, service_name="crawler-worker", concurrency=2)
+
+@app.task("crawl.feed")
+async def crawl(payload):
+    await set_phase("fetching")
+    ...
+    return {"fetched": 42}
+
+app.on_config_change("crawler", lambda eff: print("业务默认配置已热更新:", eff.config))
+await app.start()
+```
 
 ## 在自己的项目里安装
 
-下面四种方式**任选一种**，不需要克隆 JobLoom。每个示例只用 SQLite。前三种使用正式包；Python 暂未发布到 PyPI，使用固定提交的 GitHub 源码。命令假设已进入对应的项目目录。
+下面四种 SDK **任选一种**，无需克隆仓库。
 
 **TypeScript**
 
@@ -24,30 +86,26 @@ npm install jobloom
 cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
-**Go**
+**Go**（纯 Go，零 CGO）
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+go get github.com/mudssky/jobloom/go/backend/sqlite
 ```
 
-**Python** · GitHub
+**Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git#subdirectory=python"
 ```
 
-## 跑通一个 SQLite 任务
+## 一分钟跑通 SQLite 任务
 
-安装后，把下表对应的示例保存到**新的测试项目**中，再运行最后一列的命令。别覆盖已有的入口文件。
-
-| SDK | 环境 | 示例文件 → 放到项目中 | 运行 |
+| SDK | 环境要求 | 示例文件 | 运行 |
 | --- | --- | --- | --- |
-| [TypeScript](ts/README.md) | Node.js 22.16+ | [`reading.mjs`](ts/examples/reading_sqlite.mjs) | `node reading.mjs` |
-| [Rust](rust/README.md) | Cargo 项目、稳定版 Rust、C 工具链 | [`src/main.rs`](rust/examples/reading_sqlite.rs) | `cargo run` |
-| [Go](go/README.md) | Go 1.24+，已有 go.mod，零 CGO | [`main.go`](go/examples/reading_sqlite/main.go) | `go run main.go` |
-| [Python](python/README.md) | Python 3.10+、已激活虚拟环境、Git | [`reading.py`](python/examples/reading_sqlite.py) | `python reading.py` |
-
-以 Node.js 为例，以下是完整的 `reading.mjs`。正文有 24 个字符，每秒读 5 个字符，向上取整得到 5 秒。
+| [TypeScript](ts/README.md) | Node.js 22.16+ | [`reading_sqlite.mjs`](ts/examples/reading_sqlite.mjs) | `node reading.mjs` |
+| [Rust](rust/README.md) | 稳定版 Rust / Cargo | [`reading_sqlite.rs`](rust/examples/reading_sqlite.rs) | `cargo run` |
+| [Go](go/README.md) | Go 1.24+，零 CGO | [`reading_sqlite/main.go`](go/examples/reading_sqlite/main.go) | `go run main.go` |
+| [Python](python/README.md) | Python 3.10+，venv | [`reading_sqlite.py`](python/examples/reading_sqlite.py) | `python reading.py` |
 
 ```js
 import { JobLoom } from 'jobloom/worker'
@@ -68,86 +126,36 @@ try {
   await app.runOnce()
 
   const saved = await app.backend.getJob(job.id)
-  if (saved.status !== 'completed') throw new Error('Job did not complete')
   console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
 } finally {
   await backend.close()
 }
 ```
 
-四种语言都应输出 **`completed | 海边散步 | 5 s`**。程序会在当前目录初始化 `reading.db`，入队、执行一次，再按 ID 回查结果。入队成功不等于任务完成。示例假设队列为空，且没有其他消费者。
+## 在控制台查看与热调配置
 
-## 在控制台查看刚才的任务
-
-[下载 CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.1.0) 并将 `jobloom` 加入 PATH，或者使用 Go 安装：
+从 [Releases](https://github.com/mudssky/jobloom/releases) 下载或用 Go 安装独立 CLI：
 
 ```sh
-go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0
-```
-
-在生成 `reading.db` 的目录执行（macOS / Linux）。打开终端打印的本机地址，在「任务队列」查看 `article.reading_time`。CLI 只读连接数据库，不会启动 Worker。按 Ctrl+C 退出。
-
-```sh
+go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 
-## 嵌入已有后台
+也可以将同一份 [WebUI](webui/README.md) 直接嵌入宿主后台（`/_jobloom/?layout=embed&theme=auto&lang=zh-CN`）。默认挂载严格**只读**（`ops:read`），动态配置编辑与控制类操作（`ops:control`）、死信重放（`ops:replay`）均需宿主显式开启并独立鉴权。
 
-已有管理后台可以挂载 `/_jobloom/?layout=embed&theme=auto&lang=zh-CN`，保留宿主侧栏。详见[控制台接入](webui/README.md)和[联邦授权](docs/go.md#本地查看与联邦)。
+## 四种存储后端与默认运行频率
 
-前端是独立的 pnpm、React、Vite、TypeScript 工程，使用 Tailwind、shadcn/ui、TanStack Router 与 Query、i18next，支持中英文和自动、浅色、暗色主题。Go CLI 用 Cobra，内置同一份静态资源。控制台复用 19 项 Ops，不另建业务 WebAPI，接入 SDK 不需要引入 CLI 或前端框架。
+| 后端 | 外部依赖 | 适用场景 | 默认轮询 / 调度间隔 | 唤醒机制 |
+| --- | --- | --- | --- | --- |
+| **Memory** | 无 | 单测、尝鲜、Redis 降级回退 | `250ms` / `1s` | 进程内内存 |
+| **SQLite** | 单 `.db` 文件 | 单机持久化、桌面端、轻量自托管 | `750ms` / `2s` | 同进程提交即唤醒 + 温和兜底轮询 |
+| **PostgreSQL** | PostgreSQL | 多实例分布式、跨语言协同集群 | `2s`（无 NOTIFY 时 `1s`）/ `2s` | 跨语言 `LISTEN/NOTIFY` + 兜底轮询 |
+| **Redis** | 独立 Redis 7+ | 低延迟队列、无关系型库微服务 | `500ms` / `2s` | 原子 Lua `dispatch.lua` + 显式降级策略 |
 
-## 接入场景：发布文章后更新索引
+## 延伸文档
 
-下面是**仓库内**的完整 HTTP 示例，不是 npm 安装后自动生成的文件。打开 [ts/](ts/) 目录，执行：
-
-```sh
-npm ci --ignore-scripts && npm run build && node examples/publish_server.mjs
-```
-
-打开终端打印的地址提交文章，进入状态链接，确认任务为 `pending`。另开终端，在同一 `ts/` 目录执行 `node examples/index_worker.mjs`。刷新链接，核对同一 ID 变为 `completed`，再打开 `search-index.json` 查看摘要。后续提交由常驻 Worker 自动处理。两个终端分别按 Ctrl+C 退出。
-
-示例会覆盖 `article.json` 和 `search-index.json`。生产环境中，文件写入与入队并非原子操作；重试可能重复执行。请使用事务入队或 Outbox，并按文章 ID 和版本幂等更新索引。详见[最佳实践](docs/best-practices.md)。
-
-## 四种可选后端
-
-| 后端 | 外部依赖 | 适用场景 | 关键特性 |
-| --- | --- | --- | --- |
-| **Memory** | 无 | 尝鲜、单测、临时脚本、Redis 降级回退 | 零配置、进程内执行（进程重启不持久） |
-| **SQLite** | 单 `.db` 文件 | 单机持久化、桌面端、轻量自托管 | 事务内入队、重启恢复、长期历史审计 |
-| **PostgreSQL** | PG | 多实例分布式、多副本服务 | `SKIP LOCKED`、`LISTEN/NOTIFY`、CAS/Leader 选主、事务入队 |
-| **Redis** | Redis | 无库微服务、高吞吐低延迟 | `ZSET`+Lua 原子抢占/租约、历史滚动保留、可选 `FallbackMemory` 自动降级 |
-
-## 核心运维与防坑原语
-
-- **去重与原地提权插队**：同一队列中，待执行或等待重试的任务可按 `dedup_key` 原地提高优先级；不提前重试、不改写执行中的任务。
-- **Lease 续租 + Fencing Token**：Worker 持有带单调递增 `fencing_token` 的执行租约；崩溃超时由 Reconciler 回收重派；迟到的旧 Worker 回写状态时因 token 过期被安全拒绝。
-- **批任务（Run）控制面**：汇总各状态计数，供控制台计算进度、吞吐和预计完成时间，支持 `pause`、`resume`、`cancel`、`rerun-failed`（一键只重跑失败项，爬虫/批量刮削利器）与 `clone`。
-- **定时任务一等公民**：Cron / 固定间隔、**手动立即执行（Run Now）**、启停控制、防并发重入、运行历史；可按服务时钟与下次执行时间计算延迟。
-- **精细化策略**：`RetryPolicy`（固定/指数退避 + jitter，且支持 handler 返回显式 `Retry-After` 覆盖）、`RateLimitPolicy`（进程内并发与 pacing）、**跨进程 `concurrency_key` 共享并发与间隔配额**、`CachePolicy`（同 key 结果缓存）、`DatabaseNamingConfig`（`schema` / `table_prefix` 宿主库隔离）。
-- **[跨语言 Worker 发现与 Handler 易用性](docs/polyglot-workers.md)**：独立多语言 Worker 自动上报在线心跳、消费队列、支持任务类型与非敏感能力元数据，支持只读 `GET /api/v1/workers`、`jobloom worker list` 与 WebUI「工作节点」视图；四语言统一提供受租约保护的 `set_phase` 进度更新与自定义低基数永久错误码。
-- **跨语言动词一致 & 零 Web 框架绑定**：Rust / Go / Python / TS 共用统一动词表（`register_job` / `enqueue` / `submit_run` / `trigger_schedule_now` / `rerun_failed` 等）；宿主自行挂载 Go `net/http`、Rust `OpsService` + `http`/`tower`（可选 `axum`）、Python ASGI 3.0 或 TS Fetch 适配器。
-- **按需启用[吞吐与留存策略](spec/v1/retention.md)**：多队列轮询、按块原子入队、进程内合并缓存填充、终态整组清理。默认不按 TTL 清理；删除回执后，原提交不再具备幂等保护。
-- **独立的[监控扩展](spec/v1/observability.md)**：七组指标和 SSE 要求宿主单独授予 `ops:read`，不会由联邦代理自动转发；异常 Webhook 需显式开启，不保证送达。默认不导出业务载荷和链路标头。
-
-## 设计参照与边界
-
-- **SQL 优先持久化与事务内入队**：参考 River（Go）与 Oban（Elixir）；
-- **纯 Redis 原子 ZSET/Lua 队列**：参考 BullMQ 与 Asynq，并补齐显式 `FallbackMemory` 降级能力；
-- **定时任务控制面（Run Now / 历史 / 防重入）**：参考 Hangfire 与 Jellyfin Scheduled Tasks；
-- **批处理 `Run → Job → Attempt`（`rerun-failed` / `clone`）+ Fencing Token 防脑裂**：覆盖爬虫、批量刮削与数据管道；
-- **v1 明确不做**：不做复杂 DAG 编排、不做任意脚本沙盒、不强迫常驻独立中心 Broker。
-
-## 目录结构
-
-- [spec/v1](spec/v1/README.md)：跨语言契约、DDL、Lua、OpenAPI 与一致性场景。
-- [rust](rust/README.md)：原生实现、可选后端、Tower 和 Axum 适配器。
-- [go](go/README.md)：零 CGO 模块，导入路径 `github.com/mudssky/jobloom/go`，CLI 位于 [go/cmd/jobloom](go/cmd/jobloom/)。
-- [python](python/README.md)、[ts](ts/README.md)：异步 SDK、可选存储驱动、ASGI / Fetch 接口。
-- [website](website/README.md)：双语静态官网、浏览器试跑和可下载示例。
-- [webui](webui/)：共享与联邦运维界面。
-- [验证与发布检查](docs/verification.md)：隔离测试、本地门禁、包资源及标签规则。
-
-## 开源协议
-
-[MIT](./LICENSE)
+- [Spec v1 规范](./spec/v1/README.md) — 领域模型、Fencing Token、增量迁移（`0001`–`0003`）、动态配置与多语言动词表
+- [跨语言 Worker 与共享限流](./docs/polyglot-workers.md) — Worker 自动发现、`concurrency_key`、`set_phase` 与自定义永久错误码
+- [吞吐优化与差异化留存清理](./spec/v1/retention.md) — 按类分窗口清理、多队列公平轮询、按块原子入队与缓存合并
+- [监控扩展](./spec/v1/observability.md) — Prometheus 指标、SSE 事件流与异常 Webhook
+- [部署拓扑与最佳实践](./docs/best-practices.md) — 单机 / 分布式 / 联邦部署建议

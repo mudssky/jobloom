@@ -19,6 +19,10 @@ const descriptions: Record<string,string> = {
   listJobs: '按多个条件筛选任务', listAttempts: '查看任务尝试历史', retryJob: '重试单个死信任务',
   retryJobs: '按输入顺序逐项重试死信', cancelJob: '取消单个任务', queueStats: '汇总各队列当前留存计数',
   listWorkers: '列出已注册的工作节点及能力状态',
+  listConfigs: '列出分层动态配置条目',
+  upsertConfig: '新增或热更新动态配置（强制拦截敏感键并校验 Schema）',
+  deleteConfig: '删除动态配置条目',
+  listConfigSchemas: '列出已注册的配置 Schema（含内置 runtime）',
 }
 const operations = Object.entries(document.paths).flatMap(([path,item]) => Object.entries(item).map(([method,op]) => {
   const label = zh ? descriptions[op.operationId] : op.summary

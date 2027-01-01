@@ -10,22 +10,48 @@ import '../styles/landing.css'
 interface Props { locale: Locale }
 const { locale } = Astro.props
 const zh = locale === 'zh'
-const title = zh?'JobLoom · 嵌入式多语言任务队列':'JobLoom · An embedded job queue for four languages'
+const title = zh?'JobLoom · 零中间件跨语言任务队列与动态配置':'JobLoom · Zero-broker polyglot job queue & hot runtime config'
 const description = zh?
-  '用 Rust、Go、Python 或 TypeScript 跑后台任务、批处理和定时调度。先在内存里试用，无需单独部署队列服务。':
-  'Run jobs, batches and schedules in Rust, Go, Python or TypeScript. Start in memory without a separate queue service.'
-const choices = zh ? [
-  ['试用与测试','Memory','进程退出即清空'],
-  ['单机持久化','SQLite','使用本地文件'],
-  ['随业务事务入队','SQLite / PostgreSQL','同库、同事务'],
-  ['多实例协作','PostgreSQL','共享领取与租约'],
-  ['低延迟队列','Redis','单机版，显式配置持久化'],
+  '零额外部署，共享一张现有数据库（PostgreSQL / SQLite / Redis），即可驱动 Rust、Go、Python、TypeScript 四语言多进程协同、全局并发热控与动态配置。':
+  'Zero extra broker. Share your existing PostgreSQL, SQLite, or Redis to coordinate Rust, Go, Python, and TypeScript workers with cluster-wide hot concurrency limits and schema-validated dynamic config.'
+const advantages = zh ? [
+  ['跨语言多进程协同', '四语言统一协议与动词，Go 与 Python 共享 PostgreSQL LISTEN/NOTIFY 毫秒级实时唤醒。'],
+  ['全局 / 本地并发双上限热控', '在线调整 global_limit、local_limit、draining 与轮询间隔，不重启容器、不越权启停。'],
+  ['DB 驱动动态配置 + Schema 表单', '四层继承（global < service < queue < worker），强制拦截敏感凭据，Ops UI 自动生成表单。'],
+  ['差异化留存与批次控制', '支持 Run 暂停/取消/一键仅重跑失败项，并可按成功与死信独立窗口自动清理防表膨胀。'],
 ] : [
-  ['Testing','Memory','Volatile'],
-  ['One host','SQLite','Local file'],
-  ['Transactional enqueue','SQLite / PostgreSQL','Same transaction'],
-  ['Multiple replicas','PostgreSQL','Shared claims'],
-  ['Low latency','Redis','Standalone, configure durability'],
+  ['Polyglot multi-process queues', 'Four SDKs share one spec, identical verbs, and cross-language PostgreSQL LISTEN/NOTIFY wakeups.'],
+  ['Hot global & local concurrency caps', 'Tune global_limit, local_limit, draining, and poll cadence live without restarting containers.'],
+  ['DB-backed config + schema UI', 'Layered inheritance with write-time schema validation, mandatory secret-key rejection, and auto UI forms.'],
+  ['Batch runs & differentiated retention', 'Pause, cancel, or rerun_failed on batches, and prune completed jobs separately from dead-letter failures.'],
+]
+const comparison = zh ? [
+  ['JobLoom（MIT）', 'Rust / Go / Python / TS', '无（复用 PG / SQLite / Redis）', '开源内置 global/local 上限 + 动态配置'],
+  ['River / River Pro', '仅 Go', 'PostgreSQL', '全局并发与分区限流位于商业版 Pro'],
+  ['Oban / Oban Pro', '仅 Elixir', 'PostgreSQL', 'DynamicQueues 位于商业版 Pro'],
+  ['Asynq', '仅 Go', 'Redis', '单进程并发，跨节点配额需手写'],
+  ['Celery / Dramatiq', '仅 Python', '独立 Broker + Backend', '无内置跨语言并发与动态配置表单'],
+  ['Temporal', '多语言', '独立 Temporal 集群 + DB', '重型金融级确定性事件重放工作流'],
+] : [
+  ['JobLoom (MIT)', 'Rust / Go / Python / TS', 'None (PG / SQLite / Redis)', 'Built-in global/local caps + schema config'],
+  ['River / River Pro', 'Go only', 'PostgreSQL', 'Global & partitioned limits in paid Pro'],
+  ['Oban / Oban Pro', 'Elixir only', 'PostgreSQL', 'DynamicQueues in paid Pro'],
+  ['Asynq', 'Go only', 'Redis', 'Single-process concurrency; cluster caps manual'],
+  ['Celery / Dramatiq', 'Python only', 'Broker + Result backend', 'No cross-language hot limits or schema UI'],
+  ['Temporal', 'Polyglot', 'Temporal cluster + DB', 'Heavy deterministic event-replay workflows'],
+]
+const choices = zh ? [
+  ['试用与测试','Memory','250ms / 1s 默认，进程退出即清空'],
+  ['单机持久化','SQLite','同进程提交即唤醒 + 750ms 兜底轮询'],
+  ['随业务事务入队','SQLite / PostgreSQL','同库、同事务原子入队'],
+  ['跨语言多实例协作','PostgreSQL','LISTEN/NOTIFY 实时唤醒 + 2s 兜底轮询'],
+  ['低延迟队列','Redis','500ms 默认，单机 Lua 原子调度'],
+] : [
+  ['Testing','Memory','250ms / 1s defaults, volatile'],
+  ['One host','SQLite','In-process commit wakeup + 750ms fallback'],
+  ['Transactional enqueue','SQLite / PostgreSQL','Atomic with host transaction'],
+  ['Polyglot replicas','PostgreSQL','LISTEN/NOTIFY wakeup + 2s fallback poll'],
+  ['Low latency','Redis','500ms default, atomic Lua dispatch'],
 ]
 ---
 <Shell locale={locale} title={title} description={description}>
@@ -48,6 +74,31 @@ const choices = zh ? [
   <RunJob locale={locale}/>
   <Starter locale={locale}/>
   <Console locale={locale}/>
+  <section id="why" class="section wrap why">
+    <h2 data-rise>{zh?'为什么选择 JobLoom？':'Why JobLoom?'}</h2>
+    <div class="advantage-grid">
+      {advantages.map(([heading, body]) => (
+        <article class="advantage-card" data-rise>
+          <h3>{heading}</h3>
+          <p>{body}</p>
+        </article>
+      ))}
+    </div>
+    <h3 class="compare-title" data-rise>{zh?'与主流队列及工作流框架的清晰边界':'Honest comparison with existing queues'}</h3>
+    <table class="compare-table" aria-label={zh?'框架定位对比':'Framework comparison'}>
+      <thead><tr>
+        <th>{zh?'框架':'Framework'}</th>
+        <th>{zh?'语言':'Languages'}</th>
+        <th>{zh?'额外中间件':'Extra middleware'}</th>
+        <th>{zh?'并发与动态管控定位':'Concurrency & controls'}</th>
+      </tr></thead>
+      <tbody>
+        {comparison.map(([name, langs, infra, caps]) => (
+          <tr data-rise><th scope="row">{name}</th><td>{langs}</td><td>{infra}</td><td>{caps}</td></tr>
+        ))}
+      </tbody>
+    </table>
+  </section>
   <section id="storage" class="section wrap storage">
     <h2 data-rise>{zh?'任务存到哪里？':'Where should jobs live?'}</h2>
     <div class="storage-content">

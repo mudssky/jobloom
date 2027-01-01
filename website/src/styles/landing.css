@@ -162,6 +162,13 @@ summary:hover .opener { transform: rotate(90deg); }
 .storage-content { margin-top: 70px; display: grid; grid-template-columns: 30fr 62fr; gap: 8%; }
 .storage-note { align-self: end; }
 .storage-note p { margin-bottom: 20px; }
+.why h2 { padding-inline-start: 2.5vw; }
+.advantage-grid { margin-top: 40px; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; }
+.advantage-card { padding: 20px 22px; border: 1px solid var(--line, rgba(0,0,0,.12)); border-radius: 14px; }
+.advantage-card h3 { margin: 0 0 8px; font-size: 1.05rem; }
+.advantage-card p { margin: 0; line-height: 1.55; opacity: .88; }
+.compare-title { margin: 56px 0 20px; font-size: 1.25rem; }
+.compare-table { width: 100%; border-collapse: collapse; }
 .storage table { border-collapse: collapse; text-align: left; width: 100%; font-size: clamp(16px,1.26vw,19px); }
 .storage th, .storage td { padding: 14px 14px 14px 0; vertical-align: baseline; }
 .storage :is(th,td):last-child { text-align: right; padding-right: 0; }
