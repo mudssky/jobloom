@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "v0-polyglot-release",
   "title": "JobLoom v0 多语言统一任务队列与定时调度路线图",
-  "description": "M0.5–M7 为多语言队列、调度、控制台、共享配额与动态配置基线；M8 先治理生产队列，M9 解耦投递与执行，M10 支持单 Job 续跑。M11 仅评估有界静态依赖图。",
+  "description": "M0.5–M7 为多语言队列、调度、控制台、共享配额与动态配置基线。M8 队列治理、M9 定时投递与批收尾、M10 单 Job 续跑均已验收。M11 有界静态 DAG 已完成设计评审，暂缓实现。",
   "status": "active",
   "scope": null,
   "naming": "version",
@@ -186,7 +186,7 @@
     },
     {
       "id": "v0-11-bounded-dag",
-      "title": "M11 · 有界静态 DAG 设计评审（候选）",
+      "title": "M11 · 有界静态 DAG 设计评审（暂缓实现）",
       "target_version": null,
       "acceptance": "评估小型静态依赖图的真实需求、原子解锁、失败传播、重试与留存成本。用同一案例评审首版 WebUI 只读执行图，覆盖未入队节点、阻塞原因、失败影响和关联 Job 详情。给出推进、缩小或暂缓结论；本阶段不改公共契约、不含实现、不承诺发版。",
       "checkpoint": "review",
