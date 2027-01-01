@@ -36,30 +36,26 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep released SQL migrations byte-identical
+        shell: bash
+        run: |
+          # Compare with released history, not another copy from this checkout.
+          # New revisions are allowed; rewriting, renaming or deleting old DDL is not.
+          git tag --merged HEAD --list 'go/v[0-9]*' 'rust/v[0-9]*' 'ts/v[0-9]*' 'python/v[0-9]*' --format='%(objectname)' |
+            sort -u | while read -r release; do
+              git diff --exit-code --no-renames --name-status --diff-filter=MDT "$release" HEAD -- 'spec/v1/schema/*.sql'
+            done
       - id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # A missing base, tag, scheduled/manual run, contract, workflow or common script runs all gates.
-          all=true
+          # A new branch, tag, scheduled/manual run or unknown base needs every gate.
           if [[ "$GITHUB_EVENT_NAME" != "schedule" && "$GITHUB_EVENT_NAME" != "workflow_dispatch" && "$GITHUB_REF" != refs/tags/* && -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            git diff --no-renames --name-only "$BASE" HEAD -- > "$RUNNER_TEMP/files"
-            if ! grep -qE '^(spec/|scripts/|\.github/|webui/)' "$RUNNER_TEMP/files"; then all=false; fi
+            git diff --no-renames --name-only -z "$BASE" HEAD -- > "$RUNNER_TEMP/files"
+            python3 scripts/ci_scope.py < "$RUNNER_TEMP/files" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_scope.py --all >> "$GITHUB_OUTPUT"
           fi
-          for sdk in rust go python ts; do
-            enabled=false
-            if $all || grep -q "^$sdk/" "$RUNNER_TEMP/files"; then enabled=true; fi
-            echo "$sdk=$enabled" >> "$GITHUB_OUTPUT"
-          done
-          # WebUI embeds into Go and Rust hosts and validates against spec/v1/openapi.yaml (not ts/).
-          webui=false
-          if $all || grep -qE '^(webui/|go/|rust/)' "$RUNNER_TEMP/files"; then webui=true; fi
-          echo "webui=$webui" >> "$GITHUB_OUTPUT"
-          # Build and exercise the static site on docs, website, example, manifest or shared contract changes;
-          # ordinary SDK code/test edits are covered by their SDK + interop gates, plus weekly/manual full runs.
-          website=false
-          if $all || grep -qE '^(website/|README\.md$|README\.zh-CN\.md$|LICENSE$|ts/README\.md$|(rust|go|python|ts)/examples/|rust/Cargo\.toml$|go/go\.mod$|python/pyproject\.toml$|ts/package\.json$)' "$RUNNER_TEMP/files"; then website=true; fi
-          echo "website=$website" >> "$GITHUB_OUTPUT"
       - name: Scan the incoming commit range for credentials
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -86,7 +82,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install 'pyyaml>=6,<7' 'openapi-spec-validator>=0.7,<0.9' 'jsonschema>=4.22,<5' ruff
       - run: ruff check --config python/pyproject.toml scripts
-      - run: python -m unittest discover -s scripts -p 'release_test.py'
+      - run: python -m unittest discover -s scripts -p '*_test.py'
       - run: python scripts/sync-contracts.py --check
       - run: python scripts/check-conformance.py
       - run: python scripts/check-schema.py
