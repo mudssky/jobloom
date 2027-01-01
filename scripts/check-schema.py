@@ -1,11 +1,17 @@
-"""Executable storage invariants; uses a disposable SQLite WAL file only."""
+"""SQLite storage invariants. Add --postgres under scripts/test-services.sh for live PG probes."""
+import datetime as dt
 import re
+import secrets
 import sqlite3
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 from contract_catalog import revisions
+from disposable import isolated_service
 
 ROOT = Path(__file__).resolve().parents[1] / "spec/v1/schema"
 CATALOG = revisions(ROOT)
@@ -184,5 +190,243 @@ class StorageContract(unittest.TestCase):
                     VALUES (?,?,?,10)""", bad)
 
 
+PREFIX = "test_" + "x" * 35  # longest supported prefix
+IDENT = re.compile(r"\b(idx_|uq_)?jobloom_(\w+)\b")
+
+
+class Governance:
+    """The same strict rendering and 0003 fixtures for both real engines."""
+
+    dialect = "sqlite"
+    schema = ""
+    integrity_error = sqlite3.IntegrityError
+    collation = ""
+
+    def setUp(self):
+        self.db = self.connect()
+        self.upgrade("0001", "0002", "0003")
+
+    def connect(self):
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def query(self, sql, *args, db=None):
+        def render(match):
+            index, suffix = match.groups()
+            name = f"{index or ''}{PREFIX}{suffix}"
+            self.assertLessEqual(len(name), 63)
+            return ("" if index else self.schema) + f'"{name}"'
+
+        sql = IDENT.sub(render, sql.replace(" IF NOT EXISTS ", " "))
+        if self.dialect == "postgres":
+            sql = sql.replace("?", "%s")
+        return (db or self.db).execute(sql, args)
+
+    def upgrade(self, *versions):
+        self.db.execute("BEGIN IMMEDIATE" if self.dialect == "sqlite" else "BEGIN")
+        try:
+            for version in versions:
+                for step in CATALOG[version][self.dialect].read_text().split(";"):
+                    if step.strip():
+                        self.query(step)
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def stamp(self, ms):
+        return ms
+
+    def test_cutover(self):
+        t = self.stamp
+        self.query("""INSERT INTO jobloom_jobs
+            (id,job_type,submission_id,fencing_token,run_at,created_at,updated_at)
+            VALUES ('j','t','kept',9007199254740993,?,?,?)""", t(0), t(0), t(0))
+        for key, interval in (("a", None), ("b", 0), ("c", 1)):
+            self.query("""INSERT INTO jobloom_resource_limits
+                (resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at)
+                VALUES (?,1,?,?,?)""", key, interval, t(100), t(0))
+        # A host index collision on the last statement must also undo the repair.
+        self.query("CREATE TABLE host (v INTEGER)")
+        self.query("CREATE INDEX idx_jobloom_workers_offline ON host (v)")
+        with self.assertRaises(self.collision):
+            self.upgrade("0004")
+        self.assertEqual(self.query("SELECT count(next_allowed_at) FROM jobloom_resource_limits").fetchone(), (3,))
+        self.query("DROP INDEX idx_jobloom_workers_offline")
+        self.upgrade("0004")
+        self.assertEqual(self.query("""SELECT submission_id,fencing_token,execution_timeout_ms,expires_at
+            FROM jobloom_jobs WHERE id='j'""").fetchone(), ("kept", 9007199254740993, None, None))
+        self.assertEqual(self.query("""SELECT next_allowed_at,cooldown_until FROM jobloom_resource_limits
+            ORDER BY resource_key""").fetchall(), [(None, None), (None, None), (t(100), None)])
+
+    def test_governance_bounds(self):
+        self.upgrade("0004")
+        t = self.stamp
+        pause = "INSERT INTO jobloom_queue_pauses (id,queue,job_type,paused_at) VALUES (?,?,?,?)"
+        self.query(pause, "p", "q", None, t(0))
+        self.query(pause, "a", "q", "t", t(99999999999999))
+        self.query(pause, "b", "other", "t", t(1))
+        for params in [("q", None, 0), ("q", "t", 0), ("", None, 0), ("q", "", 0),
+                       ("other", None, -1), ("other", None, 100000000000000)]:
+            with self.assertRaises(self.integrity_error):
+                self.query(pause, "new", *params[:2], t(params[2]))
+        self.query("""INSERT INTO jobloom_jobs
+            (id,job_type,run_at,created_at,updated_at,execution_timeout_ms,expires_at)
+            VALUES ('a','t',?,?,?,86400000,?)""", t(1), t(0), t(0), t(99999999999999))
+        self.query("""INSERT INTO jobloom_attempts
+            (id,job_id,attempt_no,fencing_token,worker_id,started_at,execution_deadline)
+            VALUES ('att','a',1,1,'w',?,?)""", t(10), t(11))
+        self.query("""INSERT INTO jobloom_resource_limits
+            (resource_key,min_interval_ms,cooldown_until,updated_at) VALUES ('A',0,?,?)""", t(15), t(0))
+        for table, field, value in [("jobs", "execution_timeout_ms", 0), ("jobs", "execution_timeout_ms", 86400001),
+                                    ("jobs", "expires_at", t(-1)), ("attempts", "execution_deadline", t(10)),
+                                    ("resource_limits", "cooldown_until", t(100000000000000))]:
+            with self.assertRaises(self.integrity_error):
+                self.query(f"UPDATE jobloom_{table} SET {field}=?", value)
+
+    def test_bounded_indexes(self):
+        self.upgrade("0004")
+        if self.dialect == "postgres":
+            # Probe whether the ordered access path exists, independent of the
+            # cost of scanning and sorting an almost empty test database.
+            self.db.execute("SET enable_seqscan=off")
+            self.db.execute("SET enable_bitmapscan=off")
+        c = self.collation
+        plans = {
+            "jobs_expiry": f"""SELECT id FROM jobloom_jobs WHERE expires_at IS NOT NULL
+                AND status IN ('pending','retry_wait') ORDER BY expires_at,id{c}""",
+            "jobs_dead": f"""SELECT id FROM jobloom_jobs WHERE status='dead' AND run_id IS NULL
+                ORDER BY finished_at DESC,id{c} DESC""",
+            "workers_offline": f"SELECT worker_id FROM jobloom_workers ORDER BY expires_at,worker_id{c}",
+            "pauses_recent": "SELECT id FROM jobloom_queue_pauses ORDER BY paused_at DESC,id DESC",
+            "pauses_queue": """SELECT id FROM jobloom_queue_pauses WHERE queue='q'
+                ORDER BY paused_at DESC,id DESC""",
+            "jobs_key_claim": f"""SELECT concurrency_key FROM jobloom_jobs WHERE queue='q'
+                AND status IN ('pending','retry_wait') AND concurrency_key{c}>'A'
+                ORDER BY concurrency_key{c}""",
+        }
+        for suffix, sql in plans.items():
+            with self.subTest(index=suffix):
+                plan = str(self.query(self.explain + sql + " LIMIT 16").fetchall())
+                self.assertIn("idx_" + PREFIX + suffix, plan)
+                self.assertNotIn("TEMP B-TREE", plan)
+                self.assertNotIn("Sort Key", plan)
+
+    def test_seek_past_cooling_key(self):
+        self.upgrade("0004")
+        c = self.collation
+        self.query("""INSERT INTO jobloom_resource_limits
+            (resource_key,max_concurrency,cooldown_until,updated_at) VALUES ('A',1,?,?)""",
+                   self.stamp(100), self.stamp(0))
+        for parent in (None, "r"):
+            queue = parent or "solo"
+            if parent:
+                self.query("""INSERT INTO jobloom_runs (id,queue,task_type,total_items,created_at,updated_at)
+                    VALUES ('r','r','t',1025,?,?)""", self.stamp(0), self.stamp(0))
+            self.query("""WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+                INSERT INTO jobloom_jobs (id,run_id,queue,job_type,concurrency_key,priority,run_at,created_at,updated_at)
+                SELECT ? || CAST(i AS TEXT),?,?,'t',CASE WHEN i<1024 THEN 'A' ELSE 'B' END,
+                    CASE WHEN i<1024 THEN 10 ELSE 0 END,?,?,? FROM n""",
+                       queue, parent, queue, self.stamp(0), self.stamp(0), self.stamp(0))
+            waiting = "queue=? AND status IN ('pending','retry_wait')"
+            for now, winner in ((99, "B"), (100, "A")):
+                gate, = self.query("""SELECT cooldown_until FROM jobloom_resource_limits
+                    WHERE resource_key='A'""").fetchone()
+                key, = self.query(f"""SELECT concurrency_key FROM jobloom_jobs WHERE {waiting}
+                    AND concurrency_key{c}>? ORDER BY concurrency_key{c} LIMIT 1""",
+                                  queue, "A" if self.stamp(now) < gate else "").fetchone()
+                job, = self.query(f"""SELECT id FROM jobloom_jobs WHERE {waiting}
+                    AND concurrency_key{c}=? AND run_at<=? ORDER BY priority DESC,run_at,id{c} LIMIT 1""",
+                                  queue, key, self.stamp(now)).fetchone()
+                self.assertEqual((key, job), (winner, queue + ("1024" if winner == "B" else "0")))
+
+
+class SQLiteGovernance(Governance, unittest.TestCase):
+    collision = sqlite3.OperationalError
+    explain = "EXPLAIN QUERY PLAN "
+
+
+class PostgresProbes(Governance):
+    dialect = "postgres"
+    collation = ' COLLATE "C"'
+    explain = "EXPLAIN "
+
+    def connect(self):
+        import psycopg
+
+        self.integrity_error = psycopg.IntegrityError
+        self.collision = psycopg.errors.DuplicateTable
+        db = psycopg.connect(self.dsn, autocommit=True)
+        self.addCleanup(db.close)
+        if not self.schema:
+            schema = "probe_" + secrets.token_hex(8)
+            db.execute(f'CREATE SCHEMA "{schema}"')
+            self.addCleanup(db.execute, f'DROP SCHEMA "{schema}" CASCADE')
+            self.schema = f'"{schema}".'
+        db.execute(f"SET search_path TO {self.schema[:-1]}")
+        db.execute("SET statement_timeout='5s'")
+        return db
+
+    def stamp(self, ms):
+        return dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(milliseconds=ms)
+
+    def test_first_pause_serializes_with_claim(self):
+        self.upgrade("0004")
+        other = self.connect()
+        # Same relation through an explicit schema vs search_path. There is no row to lock yet.
+        lock = "hashtextextended(?,to_regclass(?)::oid::bigint)"
+        name = PREFIX + "queue_pauses"
+        probe = f"SELECT pg_try_advisory_xact_lock({lock})"
+        with self.db.transaction():
+            self.query(f"SELECT pg_advisory_xact_lock_shared({lock})", "q", self.schema + name)
+            self.assertEqual(self.query(probe, "q", name, db=other).fetchone(), (False,))
+            self.assertEqual(self.query(probe, "other", name, db=other).fetchone(), (True,))
+        self.assertEqual(self.query(probe, "q", name, db=other).fetchone(), (True,))
+
+    def test_reverse_discovery_serializes_before_reservation(self):
+        self.upgrade("0004")
+        self.query("""INSERT INTO jobloom_resource_limits (resource_key,max_concurrency)
+            VALUES ('A',1),('B',1)""")
+        self.query("""INSERT INTO jobloom_jobs (id,queue,job_type,priority,concurrency_key) VALUES
+            ('la','left','t',10,'A'),('lb','left','t',0,'B'),
+            ('rb','right','t',10,'B'),('ra','right','t',0,'A')""")
+        sync = Barrier(2, timeout=5)
+
+        def claim(queue, db):
+            with db.transaction():
+                rows = self.query("""SELECT id,concurrency_key FROM jobloom_jobs
+                    WHERE queue=? AND status='pending' ORDER BY priority DESC""", queue, db=db).fetchall()
+                keys = [key for _, key in rows]
+                sync.wait()
+                limits = dict(self.query("""SELECT resource_key,max_concurrency FROM jobloom_resource_limits
+                    WHERE resource_key=ANY(?) ORDER BY resource_key COLLATE "C" FOR UPDATE""", keys, db=db))
+                for jid, key in rows:
+                    running, = self.query("""SELECT count(*) FROM jobloom_jobs
+                        WHERE concurrency_key=? AND status='running'""", key, db=db).fetchone()
+                    if running >= limits[key]:
+                        continue
+                    self.query("""UPDATE jobloom_jobs SET status='running',locked_by=?,active_attempt_id=?,
+                        attempts=1,fencing_token=1,locked_until=clock_timestamp()+interval '60 seconds'
+                        WHERE id=? AND status='pending'""", queue, jid, jid, db=db)
+                    self.query("""INSERT INTO jobloom_attempts (id,job_id,attempt_no,fencing_token,worker_id)
+                        VALUES (?,?,1,1,?)""", jid, jid, queue, db=db)
+                return keys
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(claim, ["left", "right"], [self.db, self.connect()])),
+                             [["A", "B"], ["B", "A"]])
+        self.assertEqual(self.query("""SELECT concurrency_key,count(*) FROM jobloom_jobs
+            WHERE status='running' GROUP BY 1 ORDER BY 1""").fetchall(), [("A", 1), ("B", 1)])
+        self.assertEqual(self.query("SELECT count(*) FROM jobloom_attempts").fetchone(), (2,))
+
+
 if __name__ == "__main__":
+    if "--postgres" in sys.argv:
+        sys.argv.remove("--postgres")
+
+        class PostgreSQLGovernance(PostgresProbes, unittest.TestCase):
+            dsn = isolated_service("postgres")["JOBLOOM_TEST_PG_DSN"]
+
     unittest.main()

@@ -397,6 +397,10 @@ schema/{sqlite,postgres}_0002.sql is strictly additive: it adds
 `jobloom_workers` (`idx_jobloom_workers_exp`) and `jobloom_resource_limits`.
 Revision 0003 in schema/{sqlite,postgres}_0003.sql is strictly additive: it adds
 `jobloom_configs` (`idx_jobloom_configs_rev`) and `jobloom_config_schemas`.
+Revision [0004](schema/README.md) adds `jobloom_queue_pauses`, nullable Job
+time bounds, an Attempt cutoff, an independent resource cooldown and bounded
+access paths. It clears stale ordinary pacing **only** when the interval is
+absent or zero. It does not create another lease table or rewrite tokens.
 Physical names default to jobloom_ + fixed logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
 matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
 default. SQLite ignores schema. Validate final table/index names at most 63
