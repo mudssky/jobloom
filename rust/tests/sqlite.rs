@@ -568,3 +568,70 @@ async fn c83_step_cleanup_and_replay() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+#[path = "support/step_deadline.rs"]
+mod step_deadline;
+
+#[tokio::test]
+async fn step_proof_does_not_decode_the_job_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(&dir, "q_", true).await;
+    db.enqueue(EnqueueRequest::new("fetch", serde_json::json!({})))
+        .await
+        .unwrap();
+    let owner = db
+        .claim(ClaimRequest::new("worker"))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .lease();
+    // Valid JSON deeper than serde_json's default tree limit. A reader of
+    // just the owner proof must not attempt to interpret these business bytes.
+    let payload = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+    sqlx::query("UPDATE q_jobs SET payload_json=? WHERE id=?")
+        .bind(payload)
+        .bind(&owner.job_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let steps = db.step_store().unwrap();
+    steps.commit_step(&owner, "x@v1", "1", None).await.unwrap();
+    assert_eq!(
+        steps.load_step(&owner, "x@v1").await.unwrap().as_deref(),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn c86_step_expiry_inside_mutation() {
+    let db = SqliteBackend::connect(SqliteConfig {
+        dsn: "sqlite::memory:".into(),
+        auto_migrate: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    step_deadline::check(&db, async {
+        // SQLite runs this comparison on its dedicated driver thread.
+        let mut conn = db.pool().acquire().await.unwrap();
+        conn.lock_handle()
+            .await
+            .unwrap()
+            .create_collation("delay_step", |a, b| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                a.cmp(b)
+            })
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TRIGGER slow_insert AFTER INSERT ON jobloom_job_steps
+             BEGIN SELECT NEW.step_key COLLATE delay_step = 'sample'; END;
+             CREATE TEMP TRIGGER slow_update AFTER UPDATE ON jobloom_job_steps
+             BEGIN SELECT NEW.step_key COLLATE delay_step = 'sample'; END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    })
+    .await;
+}

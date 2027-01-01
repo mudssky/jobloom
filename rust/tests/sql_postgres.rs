@@ -866,75 +866,27 @@ async fn c83_step_cleanup_and_replay() {
     assert_eq!(rows, 0);
 }
 
+#[path = "support/step_deadline.rs"]
+mod step_deadline;
+
 #[tokio::test]
 #[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
-async fn step_write_waiting_past_the_lease_rolls_back_insert_and_reuse() {
+async fn c86_step_expiry_inside_mutation() {
     let cfg = config();
     let names = cfg.naming.postgres().unwrap();
     let db = PostgresBackend::connect(cfg).await.unwrap();
-    let steps = db.step_store().unwrap();
-    let claim = async |ms| {
-        db.claim(ClaimRequest {
-            lease_duration_ms: ms,
-            ..ClaimRequest::new("owner")
-        })
-        .await
-        .unwrap()
-        .pop()
-        .unwrap()
-        .lease()
-    };
-    db.enqueue(EnqueueRequest::new("fetch", serde_json::json!({})))
-        .await
-        .unwrap();
-    let old = claim(30_000).await;
-    steps
-        .commit_step(&old, "saved@v1", "1", None)
-        .await
-        .unwrap();
-    db.fail_or_retry(&old, None, "retry".into(), Some(db.now().await.unwrap()))
-        .await
-        .unwrap();
-
-    // Force a wait *inside* each modifying statement, after both row locks
-    // and the pre-write clock sample. No trigger may make a stale receipt visible.
-    let schema = names.schema().unwrap();
-    let table = names.table("job_steps").unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION {schema}.slow_step() RETURNS trigger LANGUAGE plpgsql AS
+    step_deadline::check(&db, async {
+        let schema = names.schema().unwrap();
+        let table = names.table("job_steps").unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {schema}.slow_step() RETURNS trigger LANGUAGE plpgsql AS
          $$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$;
          CREATE TRIGGER slow_step AFTER INSERT OR UPDATE ON {table}
          FOR EACH ROW EXECUTE FUNCTION {schema}.slow_step()"
-    )))
-    .execute(db.pool())
-    .await
-    .unwrap();
-    let next = claim(250).await;
-    assert_eq!(
-        steps.load_step(&next, "saved@v1").await.unwrap_err().code(),
-        "fencing_mismatch"
-    );
-    assert_eq!(
-        db.list_job_steps(&old.job_id).await.unwrap().steps[0].reused_attempt,
-        None
-    );
-    db.enqueue(EnqueueRequest::new("fetch", serde_json::json!({})))
+        )))
+        .execute(db.pool())
         .await
         .unwrap();
-    let other = claim(250).await;
-    assert_eq!(
-        steps
-            .commit_step(&other, "late@v1", "2", None)
-            .await
-            .unwrap_err()
-            .code(),
-        "fencing_mismatch"
-    );
-    assert!(
-        db.list_job_steps(&other.job_id)
-            .await
-            .unwrap()
-            .steps
-            .is_empty()
-    );
+    })
+    .await;
 }

@@ -5,6 +5,18 @@ use super::*;
 use crate::{JobStep, JobSteps, StepStore, steps};
 
 #[derive(Deserialize)]
+struct Owner {
+    locked_until: Option<Time>,
+}
+
+#[derive(Deserialize)]
+struct ActiveAttempt {
+    #[serde(with = "crate::types::ordinal")]
+    attempt_no: i64,
+    execution_deadline: Option<Time>,
+}
+
+#[derive(Deserialize)]
 struct Saved {
     raw: String,
     label: Option<String>,
@@ -20,6 +32,51 @@ struct Budget {
 }
 
 impl Session<'_> {
+    // Lock Job before Attempt, but never transfer or decode a Job payload
+    // for a checkpoint. A missing Job differs from a rejected proof.
+    async fn step_owner(&mut self, lease: &JobLease) -> Result<(i64, Time)> {
+        let id = lease.job_id.as_str();
+        let proof = || {
+            vec![
+                id.into(),
+                lease.attempt_id.as_str().into(),
+                lease.fencing_token.into(),
+            ]
+        };
+        let sql = format!(
+            "SELECT CASE WHEN status='running' AND active_attempt_id=$2 AND fencing_token=$3
+                    THEN locked_until END AS locked_until FROM {} WHERE id=$1{}",
+            self.table("jobs"),
+            self.lock(false)
+        );
+        let until = self
+            .query::<Owner>(sql, proof())
+            .await?
+            .pop()
+            .ok_or_else(|| missing(id))?
+            .locked_until
+            .ok_or_else(|| stale(id))?;
+        let sql = format!(
+            "SELECT attempt_no,execution_deadline FROM {}
+             WHERE job_id=$1 AND id=$2 AND fencing_token=$3 AND status='running'{}",
+            self.table("attempts"),
+            self.lock(false)
+        );
+        let attempt = self
+            .query::<ActiveAttempt>(sql, proof())
+            .await?
+            .pop()
+            .ok_or_else(|| stale(id))?;
+        let until = until.min(attempt.execution_deadline.unwrap_or(until));
+        if self.now().await? >= until {
+            return Err(stale(id));
+        }
+        if attempt.attempt_no <= 0 {
+            return Err(steps::conflict());
+        }
+        Ok((attempt.attempt_no, until))
+    }
+
     async fn apply_step(
         &mut self,
         lease: &JobLease,
@@ -34,18 +91,7 @@ impl Session<'_> {
             .await?;
         }
         let id = lease.job_id.as_str();
-        let job = self.one::<Job>(id, true).await?;
-        job.check_lease(lease, self.now().await?)?;
-        let attempt = self
-            .one::<Attempt>(&lease.attempt_id, true)
-            .await
-            .map_err(|e| {
-                if matches!(e, JobLoomError::NotFound(_)) {
-                    stale(id)
-                } else {
-                    e
-                }
-            })?;
+        let (number, until) = self.step_owner(lease).await?;
         let table = self.table("job_steps");
         // Alias the TEXT result so the general SQLite row codec won't
         // deserialize it like a Job result and lose its exact spelling.
@@ -67,17 +113,11 @@ impl Session<'_> {
         } else {
             None
         };
-        let now = self.now().await?;
-        job.check_lease(lease, now)?;
-        let number = steps::attempt_no(lease, Some(&attempt), now)?;
         // The statement itself might wait on an index, lock or trigger.
         // With both owner rows still locked, a fresh post-write check can
         // abort the transaction rather than publish a late receipt.
-        let recheck = |at| {
-            job.check_lease(lease, at)?;
-            steps::attempt_no(lease, Some(&attempt), at)?;
-            Ok::<_, JobLoomError>(())
-        };
+        let recheck = |at| if at < until { Ok(at) } else { Err(stale(id)) };
+        let now = recheck(self.now().await?)?;
         if let Some(row) = saved {
             if row.raw.len() != row.size_bytes {
                 return Err(steps::conflict());
