@@ -19,7 +19,10 @@ import (
 )
 
 func sample(ctx context.Context) (*jl.Loom, error) {
-	loom := jl.New(jl.WithServiceName("library"))
+	loom := jl.New(jl.WithServiceName("library"), jl.WithDispatchPolicy("library", dispatchPolicy))
+	if err := sampleDispatch(ctx, loom); err != nil {
+		return nil, err
+	}
 	err := loom.RegisterJob("media.inspect", func(_ context.Context, j *jl.Job) error {
 		if j.ItemKey != "cover" {
 			return jl.Permanent(errors.New("missing input"))
@@ -61,7 +64,7 @@ func mount(loom *jl.Loom, token string) http.Handler {
 		if p == jl.OpsRead {
 			return nil
 		}
-		if p != jl.OpsControl && p != jl.OpsReplay {
+		if p != jl.OpsControl && p != jl.OpsReplay && p != jl.OpsDispatch {
 			return jl.ErrForbidden
 		}
 		if len(r.Header.Values("Authorization")) == 1 && subtle.ConstantTimeCompare(
@@ -70,7 +73,7 @@ func mount(loom *jl.Loom, token string) http.Handler {
 		}
 		return jl.ErrUnauthorized
 	}))
-	return webui.Handler(ops, jl.OpsControl, jl.OpsReplay)
+	return webui.Handler(ops, jl.OpsControl, jl.OpsReplay, jl.OpsDispatch)
 }
 
 func run() error {

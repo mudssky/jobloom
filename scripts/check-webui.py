@@ -81,7 +81,7 @@ def exercise(tmp):
         axum = stack.enter_context(serve([rust], tmp, dict(env, JOBLOOM_WEBUI_TOKEN=rust_token)))
         local = stack.enter_context(serve(viewer, tmp, direct, gateway=True))
         controls = "ops:read,ops:control"
-        all_scopes = controls + ",ops:replay"
+        all_scopes = controls + ",ops:replay,ops:dispatch"
         federated = dict(
             env,
             JOBLOOM_UI_TOKEN=direct_token,

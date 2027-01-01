@@ -136,7 +136,7 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
   // Radix hides the background from assistive technology while a dialog
   // is open. Verify the two real inventories before reopening the target.
   await dismiss()
-  await expect(go.getByText('Enabled')).toBeVisible()
+  await expect(go.getByText('Enabled')).toHaveCount(2)
   await expect(rust.getByText('Paused', { exact: true })).toBeVisible()
   await rust.getByText('library.scan', { exact: true }).click()
   await action(modal, 'Resume schedule').click()
@@ -182,6 +182,8 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
   await expect(modal.getByText('Pending', { exact: true })).toBeVisible()
   await dismiss()
   await nav.getByText('Dead letters', { exact: true }).click()
+  await page.getByPlaceholder('Exact queue name').fill('single')
+  await action(page, 'Preview').click()
   await expect(go.getByRole('checkbox')).toHaveCount(1)
   await go.getByText('media.inspect', { exact: true }).click()
   await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
@@ -310,5 +312,99 @@ test('real Go and Rust pause the same empty queue independently and resume only 
       return [`/services/${id}/api/v1/queues/${verb}`, 200]
     }),
   )
+  expect(problems).toEqual([])
+})
+
+test('real federation separates admission from failure and follows both finishes after retry', async ({
+  page,
+}) => {
+  const url = mount('FEDERATED')
+  const { events, problems } = monitor(page, url)
+  await page.goto(url)
+  const token = process.env.JOBLOOM_BROWSER_CALLER
+  if (!token) throw Error('No temporary caller credential')
+  await page.getByLabel(/Bearer/i).fill(token)
+  await action(page, 'Connect').click()
+  const nav = page.getByRole('navigation')
+  const modal = page.getByRole('dialog')
+  const go = page.getByRole('region', { name: 'go', exact: true })
+  const rust = page.getByRole('region', { name: 'rust', exact: true })
+  const close = async () => {
+    await page.keyboard.press('Escape')
+    await expect(modal).toHaveCount(0)
+  }
+  await nav.getByText('Schedules', { exact: true }).click()
+  await expect(rust.getByText('No dispatch permission')).toBeVisible()
+  await go.getByText('digest.hourly', { exact: true }).click()
+  await expect(modal.getByText('Enqueued · r1')).toBeVisible()
+  await expect(modal.getByText('Dead', { exact: true })).toBeVisible()
+  await modal.getByRole('button', { name: /^job_/ }).click()
+  await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
+  await expect(modal.getByText('Failed', { exact: true })).toBeVisible()
+  await close()
+  await nav.getByText('Batch runs', { exact: true }).click()
+  await go.getByText('digest.build', { exact: true }).click()
+  await expect(modal.getByText('Generation 2 · Completed')).toBeVisible()
+  await expect(modal.getByText('Generation 1 · Failed')).toBeVisible()
+  await expect(modal.getByText('Finish job enqueued')).toHaveCount(2)
+  const targets = await modal.getByRole('button', { name: /^job_/ }).allTextContents()
+  expect(new Set(targets).size).toBe(2)
+  await close()
+  await nav.getByText('Schedules', { exact: true }).click()
+  await action(go, 'Find or create').click()
+  await modal.getByLabel('Schedule ID').fill('digest.daily')
+  await action(modal, 'Check ID').click()
+  const confirm = async (label: string) => {
+    await expect(modal.getByText('go', { exact: true })).toBeVisible()
+    await action(modal, `Confirm: ${label}`).click()
+  }
+  const declare = async (label: string, input: string) => {
+    await action(modal, label).click()
+    await modal.getByLabel('Queue', { exact: true }).fill('digest')
+    await modal.getByLabel('Job type', { exact: true }).fill('digest.build')
+    await modal.getByLabel('Approved JSON input').fill(input)
+    await action(modal, 'Review schedule').click()
+    await confirm(label)
+  }
+  await declare('Create schedule', '{"page":1}')
+  await expect(modal.getByText('forbidden', { exact: true })).toBeVisible()
+  await action(modal, 'Refresh records').click()
+  await declare('Create schedule', '{}')
+  await expect(modal.getByText('digest.daily · r1')).toBeVisible()
+  await action(modal, 'Pause').click()
+  await confirm('Pause')
+  await expect(modal.getByText('digest.daily · r2')).toBeVisible()
+  await action(modal, 'Dispatch now').click()
+  await confirm('Dispatch now')
+  await expect(modal.getByText('Enqueued · r2')).toBeVisible()
+  await expect(modal.getByText('Pending', { exact: true })).toBeVisible()
+  await action(modal, 'Retire').click()
+  await confirm('Retire')
+  await expect(modal.getByText('digest.daily · r3')).toBeVisible()
+  await expect(modal.getByText('Enqueued · r2')).toBeVisible()
+  await close()
+  await action(go, 'Find or create').click()
+  await modal.getByLabel('Schedule ID').fill('digest.daily')
+  await action(modal, 'Check ID').click()
+  await declare('Recreate schedule', '{}')
+  await expect(modal.getByText('digest.daily · r4')).toBeVisible()
+  await expect(modal.getByText('Enabled', { exact: true })).toBeVisible()
+  await expect(modal.getByText('Enqueued · r2')).toBeVisible()
+  const prefix = '/services/go/api/v1/'
+  expect(events.filter((e) => e.method === 'POST').map((e) => [e.path, e.status])).toEqual(
+    [
+      ['declare', 403],
+      ['declare', 200],
+      ['set-paused', 200],
+      ['dispatch', 200],
+      ['unregister', 200],
+      ['declare', 200],
+    ].map(([op, status]) => [`${prefix}schedules/${op}`, status]),
+  )
+  expect(
+    events.some(
+      (e) => e.path.startsWith(`${prefix}jobs/`) && e.path.endsWith('/attempts') && e.status === 200,
+    ),
+  ).toBe(true)
   expect(problems).toEqual([])
 })
