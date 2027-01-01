@@ -101,6 +101,9 @@ if (postgresEnabled) {
         "SELECT pid,usename,query FROM pg_stat_activity WHERE application_name='jobloom-listen' AND query IN ($1,$2)",
         ['LISTEN ' + channel('suite_'), 'LISTEN ' + channel('other_')])).rows
       const a = await open({ listen: true }), b = await open({ listen: true })
+      assert.equal(new JobLoom({ backend: store }).pollIntervalMs, 1000)
+      assert.equal(new JobLoom({ backend: a }).pollIntervalMs, 2000)
+      assert.equal(new JobLoom({ backend: b, pollIntervalMs: 35 }).pollIntervalMs, 35)
       const initial = await sessions()
       assert.equal(initial.length, 1)
       const aliasUrl = new URL(process.env.JOBLOOM_TEST_PG_DSN)

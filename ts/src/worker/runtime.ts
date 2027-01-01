@@ -105,7 +105,7 @@ function backendDefaultIntervals(backend: Backend): { pollIntervalMs: number; sc
     case 'sqlite':
       return { pollIntervalMs: 750, schedulerIntervalMs: 2000 }
     case 'postgres':
-      return { pollIntervalMs: 1000, schedulerIntervalMs: 2000 }
+      return { pollIntervalMs: localWakeups.has(backend) ? 2000 : 1000, schedulerIntervalMs: 2000 }
     case 'redis':
     case 'redis_memory_fallback':
       return { pollIntervalMs: 500, schedulerIntervalMs: 2000 }

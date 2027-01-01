@@ -409,7 +409,9 @@ LISTEN session or HTTP server. Opt in with `listen: true` on a writable
 session-affine endpoint, **not** a transaction pool. Compatible handles
 share one dedicated session per database, credentials, security settings
 and physical namespace. Hints are delivered only on commit and carry no
-business data. Polls and heartbeats remain active across reconnects. Closing
+business data. The default fallback poll is 2 s with `listen: true`, 1 s
+otherwise; an explicit `pollIntervalMs` takes precedence. Polls and
+heartbeats remain active across reconnects. Closing
 the last listening handle releases the session; the function returned by
 `app.onConfigChange(namespace, callback)` removes that callback.
 
