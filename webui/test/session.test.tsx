@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
 import {
+  callback,
   death,
   gateway,
   health,
@@ -10,7 +11,6 @@ import {
   json,
   queue,
   run,
-  schedule,
   services,
   single,
   worker,
@@ -42,14 +42,14 @@ function serve(
     const path = String(url)
     if (path === '/workspace/ops/jobloom-config.json')
       return json(mode === 'single' ? { ...single, permissions } : gateway)
-    if (path === '/workspace/ops/services?permissions=1') return json({ services })
+    if (path === '/workspace/ops/services') return json({ services })
     if (init.method === 'POST') return write(path, init)
     const reply = read?.(path)
     if (reply) return reply
     if (path.endsWith('/health'))
       return json({ ...health, service_name: path.includes('/west/') ? 'West' : 'East' })
     if (path.endsWith('/queues/stats')) return json({ queues: [queue] })
-    if (path.endsWith('/schedules')) return json({ schedules: [schedule] })
+    if (path.endsWith('/schedules/definitions')) return json({ definitions: [callback] })
     if (path.includes('/jobs/dead?')) return json({ jobs: [death, { ...death, id: 'id-2' }] })
     if (path.includes('/queues/pauses?')) return json({ pauses: [] })
     if (path.includes('/jobs?'))
@@ -73,7 +73,7 @@ it.each([
     reads: ['runs?status=running&limit=3', 'runs?status=pending&limit=3'],
     visible: 'East · batch',
   },
-  { service: 'east', reads: ['schedules'], visible: 'West · UTC' },
+  { service: 'east', reads: ['schedules/definitions'], visible: 'West · UTC' },
 ])('keeps other overview data and retries only $service $reads', async ({ service, reads, visible }) => {
   const base = `/workspace/ops/services/${service}/api/v1/`
   let failing = true

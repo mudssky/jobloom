@@ -2,6 +2,7 @@ import type {
   AttemptView,
   DeadJobView,
   HealthSnapshot,
+  JobStepView,
   JobView,
   QueueStatsView,
   RunFinish,
@@ -14,6 +15,15 @@ import type {
 } from 'jobloom'
 
 export const stamp = '2026-03-04T05:06:07.000Z'
+export const checkpoint: JobStepView = {
+  ordinal: 1,
+  label: 'Read input',
+  size_bytes: 24,
+  committed_attempt: '9007199254740993',
+  committed_at: stamp,
+  reused_attempt: '9007199254740994',
+  reused_at: '2026-03-04T05:07:08.000Z',
+}
 export const health: HealthSnapshot = {
   service_name: 'Reader',
   instance_id: 'reader-01',
@@ -124,6 +134,13 @@ export const services = ['east', 'west'].map((id) => ({
   permissions: single.permissions,
 }))
 
+export const callback: ScheduleDefinition = {
+  id: schedule.id,
+  kind: 'callback',
+  revision: 1,
+  deleted: false,
+  schedule,
+}
 export const definition: ScheduleDefinition = {
   id: schedule.id,
   kind: 'enqueue',

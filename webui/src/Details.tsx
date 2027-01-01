@@ -1,10 +1,17 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import type { AttemptView, JobView, RunView, ScheduleRunView } from 'jobloom'
+import { type UseQueryResult, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  type AttemptView,
+  JobLoomApiError,
+  type JobSteps,
+  type JobView,
+  type RunView,
+  type ScheduleRunView,
+} from 'jobloom'
 import { useState } from 'react'
 import { useConsole } from './context'
 import { Dispatch } from './Dispatch'
 import { Finishes } from './DispatchHistory'
-import type { Service } from './data'
+import { permitted, type Service } from './data'
 import { type Entity, entityName, lag, runStats, type Status, scheduleState } from './domain'
 import { useLocale } from './i18n'
 import { Icon } from './icons'
@@ -76,19 +83,87 @@ function HistoryTime({ row }: { row: AttemptView | ScheduleRunView }) {
   )
 }
 
+function StepTimeline({ query }: { query: UseQueryResult<JobSteps> }) {
+  const { t, fmt } = useLocale()
+  if (query.isError) {
+    const status = query.error instanceof JobLoomApiError ? query.error.status : 0
+    if (status === 404) return <p className="soft">{t('steps.unavailable')}</p>
+    if (status === 401 || status === 403) return <p className="soft">{t('steps.denied')}</p>
+    return <Issue error={query.error} retry={() => void query.refetch()} />
+  }
+  if (!query.isSuccess) return <Loading />
+  const { present, steps } = query.data
+  if (!present) return <p className="soft">{t('steps.missing')}</p>
+  if (!steps.length) return <p className="soft">{t('steps.empty')}</p>
+
+  return (
+    <ol className="history step-history" aria-label={t('steps.title')}>
+      {steps.map((row) => (
+        <li className="history-item" key={row.ordinal}>
+          <div className="history-title">
+            <span>
+              {t('steps.ordinal', { n: row.ordinal })}
+              {row.label && (
+                <>
+                  {' '}
+                  · <bdi>{row.label}</bdi>
+                </>
+              )}
+            </span>
+            <small className="meta">{fmt.number(row.size_bytes)} B</small>
+          </div>
+          <div className="history-time">
+            <span>{t('steps.committed', { n: row.committed_attempt })}</span>
+            <time dateTime={row.committed_at} title={row.committed_at}>
+              {fmt.stamp(row.committed_at)}
+            </time>
+          </div>
+          {row.reused_attempt && row.reused_at && (
+            <div className="history-time">
+              <span className="good">{t('steps.reused', { n: row.reused_attempt })}</span>
+              <time dateTime={row.reused_at} title={row.reused_at}>
+                {fmt.stamp(row.reused_at)}
+              </time>
+            </div>
+          )}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 export function Attempts({ item, service }: { item: Pick<JobView, 'id'>; service: Service }) {
+  const { t } = useLocale()
+  if (!permitted(service, 'listJobSteps')) return <p className="soft">{t('steps.denied')}</p>
+  // A different service may use the same ID. Reset the pager as well as
+  // the outstanding reads; each identity already owns its QueryClient.
+  return <JobHistory key={JSON.stringify([service.id, item.id])} id={item.id} service={service} />
+}
+
+function JobHistory({ id, service }: { id: string; service: Service }) {
   const { t } = useLocale()
   const { cursor, controls } = usePager()
   const q = useQuery({
-    queryKey: [service.id, 'attempts', item.id, cursor],
-    queryFn: ({ signal }) => service.call(signal, 'listAttempts', item.id, { limit: 20, cursor }),
+    queryKey: [service.id, 'attempts', id, cursor],
+    queryFn: ({ signal }) => service.call(signal, 'listAttempts', id, { limit: 20, cursor }),
   })
+  const steps = useQuery({
+    queryKey: [service.id, 'steps', id],
+    queryFn: ({ signal }) => service.call(signal, 'listJobSteps', id),
+    gcTime: 0,
+  })
+  function refresh() {
+    void steps.refetch()
+    void q.refetch()
+  }
   return (
     <>
       <div className="links-row">
-        <h4>{t('detail.attempts')}</h4>
-        <Mini icon="refresh" title={t('detail.updated')} onClick={() => void q.refetch()} />
+        <h4>{t('steps.title')}</h4>
+        <Mini icon="refresh" title={t('detail.updated')} onClick={refresh} />
       </div>
+      <StepTimeline query={steps} />
+      <h4>{t('detail.attempts')}</h4>
       {q.isError ? (
         <Issue error={q.error} retry={() => void q.refetch()} />
       ) : !q.isSuccess ? (
@@ -355,8 +430,7 @@ export function Details({ target }: { target: Entity }) {
   return <EntityDetails target={target} />
 }
 
-// Search and Overview expose the legacy projection, which contains no
-// target kind. Resolve it on the same service before showing controls.
+// Resolve the current service definition before showing controls.
 function ScheduleDrawer({ target }: { target: ScheduleTarget }) {
   const { t } = useLocale()
   const { open } = useConsole()
@@ -367,9 +441,8 @@ function ScheduleDrawer({ target }: { target: ScheduleTarget }) {
         {q.isError ? <Issue error={q.error} retry={() => void q.refetch()} /> : <Loading />}
       </Dialog>
     )
-  const row = q.data.rows.find((r) => r.item.id === target.item.id)
-  if (q.data.supported && row?.definition?.kind !== 'callback')
-    return <Dispatch service={target.service} id={target.item.id} />
+  const row = q.data.find((r) => r.item.id === target.item.id)
+  if (row?.definition.kind === 'enqueue') return <Dispatch service={target.service} id={target.item.id} />
   if (!row)
     return (
       <Dialog kind="drawer" title={t('detail.schedule')} close={() => open(null)}>

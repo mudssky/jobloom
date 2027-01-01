@@ -11,15 +11,18 @@ const indexKey = (service: Service) => [service.id, 'scheduleIndex'] as const
 export function useScheduleIndex(service: Service) {
   return useQuery({
     queryKey: indexKey(service),
-    queryFn: ({ client, signal, queryKey }) =>
-      scheduleInventory(service, signal, client.getQueryData<ScheduleIndex>(queryKey)?.supported),
+    queryFn: ({ signal }) => scheduleInventory(service, signal),
   })
 }
 
 export function currentCallback(client: QueryClient, service: Service, id: string) {
   const state = client.getQueryState<ScheduleIndex>(indexKey(service))
   if (state?.status !== 'success' || state.isInvalidated || state.fetchStatus !== 'idle') return false
-  return state.data?.rows.some((row) => row.item.id === id && row.definition?.kind !== 'enqueue') ?? false
+  return state.data?.some((row) => row.item.id === id && row.definition.kind === 'callback') ?? false
+}
+
+export function useScheduleIndexes(services: readonly Service[], poll = false) {
+  return useReads(services, 'scheduleIndex', scheduleInventory, poll)
 }
 
 export const pauseKey = (s: Service, query: QueuePauseQuery) => [s.id, 'pauses', query] as const

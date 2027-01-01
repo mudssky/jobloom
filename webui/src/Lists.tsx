@@ -173,16 +173,14 @@ function ScheduleRow({
 }: {
   item: ScheduleView
   s: Snapshot
-  definition?: ScheduleDefinition
+  definition: ScheduleDefinition
 }) {
   const { t, fmt } = useLocale()
   const { open } = useConsole()
   const target = { kind: 'schedule', service: s.service, item } as const
   const delay = lag(item, s.at)
-  const enqueue = definition?.kind === 'enqueue'
-  const subtitle = definition
-    ? [item.id, t(`dispatch.${definition.kind}`), `r${definition.revision}`].join(' · ')
-    : `${s.title} · ${item.id}`
+  const enqueue = definition.kind === 'enqueue'
+  const subtitle = [item.id, t(`dispatch.${definition.kind}`), `r${definition.revision}`].join(' · ')
   return (
     <div className="data-row sched-row" data-open={item.id}>
       <Identity title={item.name} sub={subtitle} target={target} />
@@ -246,38 +244,32 @@ function Schedules({ s }: { s: Snapshot }) {
   const q = useScheduleIndex(s.service)
   if (q.isError) return <Issue error={q.error} name={s.service.id} retry={() => void q.refetch()} />
   if (!q.isSuccess) return <Loading />
-  const rows = q.data.rows.filter(
+  const rows = q.data.filter(
     ({ item, definition }) =>
       (!filters.schedule || filters.schedule === scheduleState(item)) &&
-      matches(filters.search ?? '', item.id, item.name, definition?.queue, definition?.job_type),
+      matches(filters.search ?? '', item.id, item.name, definition.queue, definition.job_type),
   )
   return (
     <Group
       snapshot={s}
       count={rows.length}
       tools={
-        q.data.supported ? (
-          <div className="definition-meta">
-            {!canDispatch(s) && (
-              <small>
-                {t(
-                  s.service.permissions.includes('ops:dispatch')
-                    ? 'governance.unready'
-                    : 'dispatch.readOnly',
-                )}
-              </small>
-            )}
-            <Button
-              icon="search"
-              kind="compact"
-              onClick={() => open({ type: 'dispatch', service: s.service })}
-            >
-              {t(canDispatch(s) ? 'dispatch.findCreate' : 'dispatch.find')}
-            </Button>
-          </div>
-        ) : (
-          <small>{t('dispatch.legacy')}</small>
-        )
+        <div className="definition-meta">
+          {!canDispatch(s) && (
+            <small>
+              {t(
+                s.service.permissions.includes('ops:dispatch') ? 'governance.unready' : 'dispatch.readOnly',
+              )}
+            </small>
+          )}
+          <Button
+            icon="search"
+            kind="compact"
+            onClick={() => open({ type: 'dispatch', service: s.service })}
+          >
+            {t(canDispatch(s) ? 'dispatch.findCreate' : 'dispatch.find')}
+          </Button>
+        </div>
       }
     >
       <Head

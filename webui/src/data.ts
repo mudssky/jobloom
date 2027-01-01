@@ -34,10 +34,14 @@ const permissions = [
   'ops:maintenance',
   'ops:dispatch',
 ] as const satisfies readonly Permission[]
+const grants = z.array(z.enum(permissions))
 const bootstrap = z.strictObject({
   source: z.enum(['single', 'gateway']),
   layout: z.enum(['standalone', 'embed']),
-  permissions: z.optional(z.array(z.enum(permissions))),
+  permissions: z.optional(grants),
+})
+const inventory = z.strictObject({
+  services: z.array(z.strictObject({ id: z.string(), base_path: z.string(), permissions: grants })),
 })
 const serviceId = /^[a-z][a-z0-9_]{0,31}$/
 const bearer = /^[A-Za-z0-9._~+/-]+=*$/
@@ -50,12 +54,6 @@ function requireShape(value: unknown): asserts value {
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
-}
-
-function grants(value: unknown): Permission[] {
-  if (value === undefined) return ['ops:read']
-  requireShape(Array.isArray(value) && value.every((p) => permissions.includes(p)))
-  return permissions.filter((p) => value.includes(p))
 }
 
 // JSON Schema validates one response; it cannot compare that response with
@@ -237,21 +235,21 @@ export async function connect(
       layout,
       theme,
       gateway,
-      services: [createService('local', base, grants(config.permissions), transportWithAuth)],
+      services: [createService('local', base, config.permissions ?? ['ops:read'], transportWithAuth)],
     }
-  const inventory = await read(transportWithAuth, `${root}services?permissions=1`, signal)
-  requireShape(object(inventory) && Array.isArray(inventory.services) && inventory.services.length)
-  const entries: unknown[] = inventory.services
+  const result = inventory.safeParse(await read(transportWithAuth, `${root}services`, signal))
+  requireShape(result.success && result.data.services.length)
+  const entries = result.data.services
   const seen = new Set<string>()
   const services = entries.map((row) => {
-    requireShape(object(row) && typeof row.id === 'string' && serviceId.test(row.id) && !seen.has(row.id))
+    requireShape(serviceId.test(row.id) && !seen.has(row.id))
     seen.add(row.id)
     const direct = row.base_path === '' && row.id === 'local' && entries.length === 1
     requireShape(direct || row.base_path === `/services/${row.id}`)
     return createService(
       row.id,
       base + row.base_path,
-      direct ? ['ops:read'] : grants(row.permissions),
+      direct ? row.permissions.filter((p) => p === 'ops:read') : row.permissions,
       transportWithAuth,
     )
   })

@@ -40,7 +40,6 @@ async function host(page: Page) {
     reads.push(pathname + search)
     if (pathname.endsWith('/health')) return reply(health)
     if (pathname.endsWith('/queues/stats')) return reply({ queues: [queue] })
-    if (pathname.endsWith('/schedules')) return reply({ schedules: [schedule] })
     if (pathname.endsWith('/definitions')) return reply({ definitions: [definition] })
     if (pathname.endsWith('/deliveries'))
       return reply({ deliveries: [{ ...delivery, outcome: 'deduplicated' }] })
@@ -231,7 +230,7 @@ test('denied capabilities are not old hosts, and degraded hosts cannot write', a
   await expect(modal.getByText('Deduplication hit · r3')).toBeVisible()
   await expect(button(modal, 'Dispatch now')).toHaveCount(0)
   expect(writes).toEqual([])
-  expect(reads.filter((p) => p.endsWith('/west/api/v1/schedules')).length).toBeLessThanOrEqual(1)
+  expect(reads.filter((p) => p.endsWith('/west/api/v1/schedules'))).toHaveLength(0)
 })
 
 test('finish condition misses, missing jobs and truncated int64 histories remain distinct', async ({

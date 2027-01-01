@@ -23,12 +23,11 @@ assets, unknown paths or API errors. Public static files have no secrets.
   advertise control, replay, maintenance and dispatch independently, but must still authorize every
   request. The bundle works as plain files beside an existing Ops adapter.
 - `gateway`: the Go CLI uses `{"source":"gateway","layout":"standalone"}`.
-  Request `GET services?permissions=1` from the same mount. Authorization is
-  identical to the existing inventory. Only for this explicit query, extend
-  each service with a `permissions` array: the permitted intersection of
+  Request `GET services` from the same mount with read authorization.
+  Require a `permissions` array on every service: the permitted intersection of
   caller and target grants, excluding writes unless both credentials and
   the write switch are present. A direct viewer advertises reads only.
-  Preserve the legacy `GET services` response byte shape. No response
+  Reject queries and entries without explicit permissions. No response
   contains tokens, connection strings, target URLs or cookie data.
 - Only allow a single direct entry `{"id":"local","base_path":""}` or
   unique configured gateway IDs with exact `/services/{id}` base paths.
@@ -100,7 +99,7 @@ step. Never infer steps from phases or attempt counts.
 
 Show the commit ordinal, reviewed label if any, commit time and attempt;
 distinguish a later reuse and its attempt/time from the original commit.
-Present no checkpoints, missing/cleaned Job, unavailable old capability,
+Present no checkpoints, missing/cleaned Job, unavailable capability,
 permission denial and read failure separately. Never render a key or raw
 output, offer a rerun button for a step, or include private material in
 diagnostics, DOM attributes or URLs. Existing Job controls are independent.
@@ -132,10 +131,10 @@ diagnostics, DOM attributes or URLs. Existing Job controls are independent.
   that a Cron uses this zone and timestamps are displayed in the device's
   zone. Do not use the device's ICU to compute the next occurrence.
 
-- Use a successful [definitions read](ops.md#dispatch-operations-m9)
-  to detect this profile per service. A missing route is not an empty
-  inventory. Preserve old service reads and callback controls. Do not use
-  the legacy control path to work around a missing or denied dispatch grant.
+- Use the same [definitions read](ops.md#dispatch-operations-m9)
+  for the overview, search, schedules and callback confirmations. A missing
+  or denied route is not an empty inventory. Never substitute untyped rows
+  or infer that an unknown definition is safe to run as a callback.
 - Distinguish callback and Enqueue from CAS and leader. Show the intended
   service, queue, type, cadence, local time zone and exact revision before
   confirmation. A write requires host-advertised `ops:dispatch`; target

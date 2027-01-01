@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -49,12 +48,21 @@ func sampleDispatch(ctx context.Context, loom *jl.Loom) error {
 		return err
 	}
 
-	var retried atomic.Bool
-	if err = loom.RegisterJob("digest.build", func(_ context.Context, j *jl.Job) error {
-		if j.RunID == "" || !retried.Swap(true) {
-			return jl.Permanent(errors.New("input unavailable"))
+	if err = loom.RegisterJob("digest.build", func(ctx context.Context, j *jl.Job) error {
+		// The retained member reuses its first read after in-place replay.
+		source, err := jl.Step(ctx, "read-digest@v1", func(context.Context) (string, error) {
+			return "source-bundle", nil
+		}, "Read input")
+		if err != nil {
+			return err
 		}
-		return nil
+		if j.RunID == "" || j.FencingToken == 1 {
+			return jl.Permanent(errors.New("destination unavailable"))
+		}
+		_, err = jl.Step(ctx, "build-digest@v1", func(context.Context) (int, error) {
+			return len(source), nil
+		}, "Build digest")
+		return err
 	}); err != nil {
 		return err
 	}

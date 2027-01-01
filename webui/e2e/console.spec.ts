@@ -1,6 +1,8 @@
 import { expect, type Page, test } from '@playwright/test'
 import {
   attempt,
+  callback,
+  checkpoint,
   death,
   event,
   gateway,
@@ -8,7 +10,6 @@ import {
   job,
   queue,
   run,
-  schedule,
   services,
   single,
   stamp,
@@ -27,7 +28,7 @@ async function fixture(page: Page, multi: boolean) {
     const finish = (value: unknown, status = 200) => route.fulfill({ json: value, status })
     if (origin !== 'http://127.0.0.1:43915') return route.abort()
     if (pathname === '/jobloom-config.json') return finish(multi ? gateway : single)
-    if (pathname === '/services' && search === '?permissions=1') return finish({ services })
+    if (pathname === '/services' && !search) return finish({ services })
     if (!pathname.includes('/api/')) return route.continue()
     const west = pathname.startsWith('/services/west/')
     const name = west ? 'Archive' : 'Catalog'
@@ -75,7 +76,7 @@ async function fixture(page: Page, multi: boolean) {
       }
       return finish({ jobs: [death, { ...death, id: 'id-2' }], next_cursor: name })
     }
-    if (pathname.endsWith('/schedules')) return finish({ schedules: [schedule] })
+    if (pathname.endsWith('/schedules/definitions')) return finish({ definitions: [callback] })
     if (pathname.endsWith('/hourly/runs'))
       return finish({ runs: started ? [{ ...event, status: 'completed', finished_at: stamp }] : [] })
     if (pathname.endsWith('/runs'))
@@ -90,7 +91,8 @@ async function fixture(page: Page, multi: boolean) {
       }
       return finish({ jobs: [job, { ...job, id: 'id-2' }], next_cursor: name })
     }
-    if (pathname.endsWith('/attempts')) return finish({ attempts: [attempt] })
+    if (pathname.endsWith('/attempts'))
+      return finish({ attempts: [{ ...attempt, job_id: pathname.split('/').at(-2) }] })
     return finish({ code: 'not_found', message: 'private' }, 404)
   })
   return { reads, writes, errors }
@@ -273,7 +275,7 @@ test('narrow preview applies the UTC half-open window, drops stale picks and sub
   expect(errors).toEqual([])
 })
 
-test('a federated service switch discards the selection and legacy services never offer a fallback write', async ({
+test('a federated service switch discards the selection and unsupported services never offer a fallback write', async ({
   page,
 }) => {
   const { writes, errors } = await fixture(page, true)
@@ -290,4 +292,114 @@ test('a federated service switch discards the selection and legacy services neve
   await expect(page.getByRole('checkbox', { name: 'Select east · id-1' })).not.toBeChecked()
   expect(writes).toHaveLength(0)
   expect(errors).toEqual([])
+})
+
+test('job history switches authorities, refreshes reuse and drops stale or unsafe data', async ({
+  page,
+}) => {
+  const { writes, errors } = await fixture(page, true)
+  const calls: string[] = []
+  const hidden = 'PRIVATE_STEP_CONTENT'
+  const diagnostics: string[] = []
+  page.on('console', (message) => {
+    if (message.text().includes(hidden)) diagnostics.push('private message')
+  })
+  let state = 'valid'
+  await page.route('**/jobs/*/steps', async (route) => {
+    const request = route.request()
+    const { pathname, search } = new URL(request.url())
+    calls.push(pathname)
+    expect(request.method()).toBe('GET')
+    expect(search).toBe('')
+    const job_id = pathname.split('/').at(-2)
+    if (pathname.includes('/west/')) return route.fulfill({ json: { job_id, present: false, steps: [] } })
+    if (job_id === 'id-2') return route.fulfill({ json: { job_id, present: true, steps: [] } })
+    if (state === 'absent') return route.fulfill({ status: 404, body: hidden })
+    if (state === 'denied')
+      return route.fulfill({ status: 403, json: { code: 'forbidden', message: hidden } })
+    if (state === 'malformed')
+      return route.fulfill({
+        json: {
+          job_id,
+          present: true,
+          steps: [{ ...checkpoint, result_json: hidden, step_key: 'hidden@v1' }],
+        },
+      })
+    return route.fulfill({ json: { job_id, present: true, steps: [checkpoint] } })
+  })
+  await page.goto('/?lang=en&theme=dark')
+  await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
+  const east = page.getByRole('region', { name: 'east' })
+  const west = page.getByRole('region', { name: 'west' })
+  await expect(east.getByText('fetch', { exact: true })).toHaveCount(2)
+  expect(calls).toEqual([])
+  const modal = page.getByRole('dialog')
+  await east.getByText('fetch', { exact: true }).first().click()
+  await expect(modal.getByText('Committed on attempt 9007199254740993')).toBeVisible()
+  await expect(modal.getByText('Last reused on attempt 9007199254740994')).toBeVisible()
+  await expect(modal.getByText('Read input')).toBeVisible()
+  const reload = modal.getByRole('button', { name: 'Refresh history' })
+  state = 'malformed'
+  await reload.click()
+  await expect(modal.getByText('invalid_response', { exact: true })).toBeVisible()
+  await expect(modal.getByText('Read input')).toHaveCount(0)
+  for (const [mode, text] of [
+    ['denied', 'You don’t have permission to read step history.'],
+    ['absent', 'This service does not provide step history.'],
+    ['valid', 'Read input'],
+  ] as const) {
+    state = mode
+    await reload.click()
+    await expect(modal.getByText(text)).toBeVisible()
+  }
+  await page.keyboard.press('Escape')
+  await west.getByText('fetch', { exact: true }).first().click()
+  await expect(modal.getByText('This job is missing or has been cleaned up.')).toBeVisible()
+  await expect(modal.getByText('Read input')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await east.getByText('fetch', { exact: true }).last().click()
+  await expect(modal.getByText('No steps committed for this job.')).toBeVisible()
+  expect(calls.slice(-2)).toEqual([
+    '/services/west/api/v1/jobs/id-1/steps',
+    '/services/east/api/v1/jobs/id-2/steps',
+  ])
+  expect(await page.content()).not.toContain(hidden)
+  expect(await page.content()).not.toContain('hidden@v1')
+  expect([...errors, ...writes, ...diagnostics]).toEqual([])
+})
+
+test('a delayed timeline cannot follow the user to the same job ID on another service', async ({
+  page,
+}) => {
+  const { errors, writes } = await fixture(page, true)
+  let release!: () => void
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/east/api/v1/jobs/id-1/steps', async (route) => {
+    await stalled
+    await route.fulfill({ json: { job_id: 'id-1', present: true, steps: [checkpoint] } })
+  })
+  await page.route('**/west/api/v1/jobs/id-1/steps', (route) =>
+    route.fulfill({ json: { job_id: 'id-1', present: true, steps: [] } }),
+  )
+  await page.goto('/?lang=en')
+  await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
+  const open = (name: string) =>
+    page.getByRole('region', { name }).getByText('fetch', { exact: true }).first().click()
+  const modal = page.getByRole('dialog')
+  const request = page.waitForRequest('**/east/api/v1/jobs/id-1/steps')
+  try {
+    await open('east')
+    await request
+    await page.keyboard.press('Escape')
+    await open('west')
+    await expect(modal.getByText('No steps committed for this job.')).toBeVisible()
+  } finally {
+    release()
+  }
+  await modal.getByRole('button', { name: 'Refresh history' }).click()
+  await expect(modal.getByText('Read input')).toHaveCount(0)
+  await expect(modal.getByText('No steps committed for this job.')).toBeVisible()
+  expect([...errors, ...writes]).toEqual([])
 })

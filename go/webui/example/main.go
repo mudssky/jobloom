@@ -57,10 +57,11 @@ func sample(ctx context.Context) (*jl.Loom, error) {
 
 // A real deployment should use its own principal and CSRF policy.
 func mount(loom *jl.Loom, token string) http.Handler {
+	labels := jl.WithPublicLabels("Read input")
 	if token == "" {
-		return webui.Handler(loom.HTTPHandler())
+		return webui.Handler(loom.HTTPHandler(labels))
 	}
-	ops := loom.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
+	ops := loom.HTTPHandler(labels, jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
 		if p == jl.OpsRead {
 			return nil
 		}

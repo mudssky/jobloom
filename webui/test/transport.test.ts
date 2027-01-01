@@ -6,6 +6,7 @@ import { connect, problem, type Service } from '../src/data'
 import { scheduleInventory } from '../src/dispatch'
 import {
   attempt,
+  checkpoint,
   death,
   definition,
   delivery,
@@ -53,7 +54,7 @@ describe('mounts and caller authority', () => {
     expect(await m.services[1]?.call(signal, 'health')).toEqual(health)
     expect(send.mock.calls.map((c) => c[0])).toEqual([
       '/tools/ops/jobloom-config.json',
-      '/tools/ops/services?permissions=1',
+      '/tools/ops/services',
       '/tools/ops/services/west/api/v1/health',
     ])
     for (const [i, [, init]] of send.mock.calls.entries()) {
@@ -71,6 +72,8 @@ describe('mounts and caller authority', () => {
       [services[0], services[0]],
       [{ id: 'local', base_path: '' }, services[1]],
       [{ id: 'east', base_path: '/services/east', permissions: ['ops:admin'] }],
+      [{ id: 'east', base_path: '/services/east' }],
+      [{ ...services[0], target: 'not public' }],
     ].map((entries) => ({ entries })),
   )('rejects invalid service inventory $entries', async ({ entries }) => {
     const send = vi
@@ -157,7 +160,41 @@ describe('OpenAPI projections and receipts', () => {
     expect(result.attempts[0]?.attempt_no).toBe('9007199254740993')
     expect(workers.workers[0]?.worker_id).toBe('worker-py-1')
     expect(send).toHaveBeenCalledTimes(8)
-    expect(Object.keys(operations)).toHaveLength(36)
+    expect(Object.keys(operations)).toHaveLength(37)
+  })
+  it('accepts a timeline only for the requested job and only under read access', async () => {
+    const send = vi.fn<typeof fetch>()
+    const denied = await one(send, ['ops:control'])
+    await expect(denied.call(signal, 'listJobSteps', job.id)).rejects.toMatchObject({ code: 'forbidden' })
+    expect(send).not.toHaveBeenCalled()
+    const service = await one(send, ['ops:read'])
+    const read = () => service.call(signal, 'listJobSteps', job.id)
+    const ok = { job_id: job.id, present: true, steps: [checkpoint] }
+    send.mockResolvedValueOnce(json(ok))
+    await expect(read()).resolves.toEqual(ok)
+    expect(send.mock.calls[0]?.[0]).toBe('/tools/ops/api/v1/jobs/id-1/steps')
+    for (const bad of [
+      { ...ok, job_id: 'wrong' },
+      { ...ok, present: false },
+      { ...ok, result_json: 'private' },
+      { ...ok, steps: [{ ...checkpoint, step_key: 'private@v1' }] },
+      { ...ok, steps: [{ ...checkpoint, reused_at: null }] },
+      { ...ok, steps: [{ ...checkpoint, reused_attempt: checkpoint.committed_attempt }] },
+      { ...ok, steps: [{ ...checkpoint, committed_attempt: 3 }] },
+      { ...ok, steps: [checkpoint, checkpoint] },
+      {
+        ...ok,
+        steps: Array.from({ length: 5 }, (_, i) => ({ ...checkpoint, ordinal: i + 1, size_bytes: 4096 })),
+      },
+    ]) {
+      send.mockResolvedValueOnce(json(bad))
+      await expect(read()).rejects.toMatchObject({ code: 'invalid_response' })
+    }
+    for (const present of [false, true]) {
+      const empty = { ...ok, present, steps: [] }
+      send.mockResolvedValueOnce(json(empty))
+      await expect(read()).resolves.toEqual(empty)
+    }
   })
   it('rejects broadened, repeated and private preview rows, including the exclusive time boundary', async () => {
     const send = vi.fn<typeof fetch>()
@@ -379,14 +416,14 @@ it('checks config targets, CAS receipts, duplicate keys and list filters', async
 })
 
 describe('dispatch authority and original-target binding', () => {
-  it('never downgrades a known dispatch profile on an inventory error', async () => {
+  it('never guesses a callback profile on an inventory error', async () => {
     const send = vi.fn<typeof fetch>()
     const s = await one(send)
     for (const status of [404, 403, 503]) {
       send.mockResolvedValueOnce(
         json({ code: status === 404 ? 'not_found' : 'forbidden', message: '' }, status),
       )
-      await expect(scheduleInventory(s, signal, true)).rejects.toMatchObject({ status })
+      await expect(scheduleInventory(s, signal)).rejects.toMatchObject({ status })
     }
     expect(send.mock.calls.map(([path]) => path)).toEqual(
       Array(3).fill('/tools/ops/api/v1/schedules/definitions'),

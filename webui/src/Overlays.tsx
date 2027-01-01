@@ -10,7 +10,7 @@ import { problem } from './data'
 import { type Entity, entityName, matches } from './domain'
 import { LanguagePicker, useLocale } from './i18n'
 import { Icon, type IconName } from './icons'
-import { useReads } from './queries'
+import { useReads, useScheduleIndexes } from './queries'
 import { Button, Dialog, Empty, Facts, Issue, Loading } from './ui'
 
 function Search() {
@@ -18,7 +18,7 @@ function Search() {
   const [term, set] = useState('')
   const { visible, go, open } = useConsole()
   const services = visible.map((s) => s.service)
-  const schedules = useReads(services, 'schedules', (s, signal) => s.call(signal, 'listSchedules'))
+  const schedules = useScheduleIndexes(services)
   const jobs = useReads(services, 'recent-jobs', (s, signal) => s.call(signal, 'listJobs', { limit: 20 }))
   const runs = useReads(services, 'recent-runs', (s, signal) => s.call(signal, 'listRuns', { limit: 20 }))
   type Result = { id: string; icon: IconName; title: string; info: string; choose: () => void }
@@ -56,7 +56,7 @@ function Search() {
     const a = schedules[i],
       b = runs[i],
       c = jobs[i]
-    if (a?.isSuccess) for (const item of a.data.schedules) add({ kind: 'schedule', service, item }, 'clock')
+    if (a?.isSuccess) for (const { item } of a.data) add({ kind: 'schedule', service, item }, 'clock')
     if (b?.isSuccess)
       for (const item of b.data.runs) add({ kind: 'run', service, item }, 'layers', item.queue)
     if (c?.isSuccess)

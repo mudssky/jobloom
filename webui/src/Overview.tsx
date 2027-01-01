@@ -5,7 +5,7 @@ import { useConsole } from './context'
 import { activity, lag, metricNames, runStats, type Snapshot, timeZone, tone, totals } from './domain'
 import { useLocale } from './i18n'
 import { Icon } from './icons'
-import { useReads } from './queries'
+import { useReads, useScheduleIndexes } from './queries'
 import {
   Button,
   Dot,
@@ -372,16 +372,14 @@ function ActiveRuns() {
 function Upcoming() {
   const { t, fmt } = useLocale()
   const { visible, go, open } = useConsole()
-  const rows = useReads(
+  const rows = useScheduleIndexes(
     visible.map((s) => s.service),
-    'schedules',
-    (s, signal) => s.call(signal, 'listSchedules'),
     true,
   )
   const entries = visible
     .flatMap((source, i) =>
       rows[i]?.isSuccess
-        ? rows[i].data.schedules.flatMap((item) =>
+        ? rows[i].data.flatMap(({ item }) =>
             item.enabled && !item.paused && item.next_run_at
               ? [{ source, item, due: Date.parse(item.next_run_at) }]
               : [],

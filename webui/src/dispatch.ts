@@ -1,7 +1,6 @@
 import {
   type DeclareScheduleRequest,
   type DispatchScheduleRequest,
-  JobLoomApiError,
   normalizeTimezone,
   type ScheduleDelivery,
   validDispatchInputShape,
@@ -9,22 +8,12 @@ import {
 import type { Service } from './data'
 import type { Snapshot } from './domain'
 
-/** Only a missing inventory means a legacy host. A denied or malformed
- * projection must never unlock the callback path for an Enqueue target. */
-export async function scheduleInventory(service: Service, signal: AbortSignal, known = false) {
-  try {
-    const { definitions } = await service.call(signal, 'listScheduleDefinitions')
-    return {
-      supported: true,
-      rows: definitions.flatMap((definition) =>
-        definition.schedule ? [{ item: definition.schedule, definition }] : [],
-      ),
-    }
-  } catch (error) {
-    if (known || !(error instanceof JobLoomApiError && error.status === 404)) throw error
-    const { schedules } = await service.call(signal, 'listSchedules')
-    return { supported: false, rows: schedules.map((item) => ({ item, definition: undefined })) }
-  }
+/** Only an explicit live definition can authorize the callback path. */
+export async function scheduleInventory(service: Service, signal: AbortSignal) {
+  const { definitions } = await service.call(signal, 'listScheduleDefinitions')
+  return definitions.flatMap((definition) =>
+    definition.schedule ? [{ item: definition.schedule, definition }] : [],
+  )
 }
 
 export function canDispatch(snapshot: Snapshot | undefined) {

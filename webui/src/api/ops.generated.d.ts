@@ -248,6 +248,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/jobs/{id}/steps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the bounded checkpoint timeline for one Job
+         * @description No query. A missing Job has present=false; 404 means unavailable capability.
+         */
+        get: operations["listJobSteps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/jobs/{id}/retry": {
         parameters: {
             query?: never;
@@ -730,6 +750,20 @@ export interface components {
         RunPage: {
             runs: components["schemas"]["RunView"][];
             next_cursor?: components["schemas"]["Cursor"];
+        };
+        JobStepView: {
+            ordinal: number;
+            label: components["schemas"]["PublicLabel"];
+            size_bytes: number;
+            committed_attempt: string;
+            committed_at: components["schemas"]["Instant"];
+            reused_attempt: string | null;
+            reused_at: components["schemas"]["OptionalInstant"];
+        };
+        JobSteps: {
+            job_id: string;
+            present: boolean;
+            steps: components["schemas"]["JobStepView"][];
         };
         JobView: {
             id: string;
@@ -1539,6 +1573,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AttemptPage"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listJobSteps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque identifier encoded as one path segment. */
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ordered safe metadata only */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobSteps"];
                 };
             };
             400: components["responses"]["InvalidArgument"];

@@ -163,6 +163,7 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
 
   await nav.getByText('Jobs', { exact: true }).click()
   await go.getByText('catalog.refresh', { exact: true }).click()
+  await expect(modal.getByText('No steps committed for this job.')).toBeVisible()
   await action(modal, 'Cancel job').click()
   await confirm('Cancel job')
   await expect(modal.getByText('Cancelled', { exact: true })).toBeVisible()
@@ -339,6 +340,9 @@ test('real federation separates admission from failure and follows both finishes
   await expect(modal.getByText('Enqueued · r1')).toBeVisible()
   await expect(modal.getByText('Dead', { exact: true })).toBeVisible()
   await modal.getByRole('button', { name: /^job_/ }).click()
+  await expect(modal.getByText('Committed on attempt 1')).toBeVisible()
+  // The federation hop does not independently approve this host label.
+  await expect(modal.getByText('Read input')).toHaveCount(0)
   await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
   await expect(modal.getByText('Failed', { exact: true })).toBeVisible()
   await close()
@@ -406,5 +410,39 @@ test('real federation separates admission from failure and follows both finishes
       (e) => e.path.startsWith(`${prefix}jobs/`) && e.path.endsWith('/attempts') && e.status === 200,
     ),
   ).toBe(true)
+  expect(problems).toEqual([])
+})
+
+test('embedded Go: in-place replay shows the original checkpoint and a later reuse without private data', async ({
+  page,
+}) => {
+  const url = mount('GO')
+  const { events, problems } = monitor(page, url)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${url}?lang=en`)
+  await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
+  await page.getByLabel('All statuses').selectOption('completed')
+  const digest = page.getByText('digest.build', { exact: true })
+  await expect(digest).toHaveCount(1)
+  expect(events.filter((e) => e.path.endsWith('/steps'))).toEqual([])
+  const response = page.waitForResponse((r) => r.url().endsWith('/steps'))
+  await digest.click()
+  const raw = await (await response).text()
+  const modal = page.getByRole('dialog')
+  await expect(modal.getByText('Read input')).toBeVisible()
+  await expect(modal.getByText('Last reused on attempt 2')).toBeVisible()
+  await expect(modal.getByText('Committed on attempt 2')).toBeVisible()
+  for (const value of [
+    'read-digest@v1',
+    'build-digest@v1',
+    'source-bundle',
+    'Build digest',
+    'step_key',
+    'result_json',
+  ]) {
+    expect(raw).not.toContain(value)
+    expect(await page.content()).not.toContain(value)
+  }
+  expect(events.filter((e) => e.method !== 'GET')).toEqual([])
   expect(problems).toEqual([])
 })

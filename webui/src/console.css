@@ -170,6 +170,10 @@ dialog .history-time { align-items:center }
 .search-dialog .dialog-body { padding-top:12px }
 .search-row { text-align:left }
 .history-item { overflow-wrap:anywhere }
+.step-history .history-title { align-items:baseline; gap:10px }
+.step-history .meta { font-variant-numeric:tabular-nums; white-space:nowrap }
+.step-history .history-time { justify-content:space-between; gap:2px 12px; font-variant-numeric:tabular-nums }
+.step-history time { white-space:nowrap }
 .mini-stats { grid-template-columns:repeat(4,minmax(0,1fr)); overflow-wrap:anywhere }
 .detail-header h3 { overflow-wrap:anywhere }
 .detail-header code { word-break:break-all }
