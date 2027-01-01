@@ -1,41 +1,20 @@
-# JobLoom Contributor & Agent Guide (`AGENTS.md`)
+# JobLoom contributor guide
 
-## Repository Positioning
+JobLoom is an MIT-licensed embedded job queue, batch runner and scheduler with a federated Ops UI. See the [roadmap](.fernflow/roadmaps/v0-polyglot-release/roadmap.md) for scope.
 
-`jobloom` is an **open-source (MIT)** polyglot job queue, batch run engine, cron scheduler, and federated ops UI library (`github.com/mudssky/jobloom`).
+## Change workflow
 
-### Hard Open-Source-Ready Rules (Mandatory)
-- Never commit secrets, API tokens, credentials, cookies, internal hostnames, private IP addresses, or personal absolute paths anywhere in source, docs, fixtures, or git history.
-- Keep all dependencies compatible with MIT open-source distribution.
-- Go code MUST remain **pure Go (zero CGO)** (`modernc.org/sqlite`, `pgx/v5`, `go-redis/v9`, standard `net/http`).
-- Rust code MUST keep default features lightweight (`memory` enabled by default; `sqlite`, `postgres`, `redis`, `axum`, `webui` strictly behind feature flags).
+- **Spec first:** update [spec/v1](spec/v1/README.md) and its conformance scenarios before changing public behavior. Align all four SDKs, the [CLI](go/cmd/jobloom/) and WebUI with the canonical API verbs.
+- Append migrations and test upgrades. Never edit a released revision.
+- Never hand-edit generated copies. Run `python3 scripts/sync-contracts.py` (SQL/Lua) or `python3 scripts/sync-webui.py` (built WebUI) with `--write`, then `--check`.
+- Follow the [verification guide](docs/verification.md). Report contract checks, native SDK tests and cross-language interop separately. Skipped checks are not passes.
 
-## Single Source of Truth (`spec/v1/`)
+## Guardrails
 
-All language implementations (`rust/`, `go/`, `python/`, `ts/`) and UI/CLI (`webui/`, `cmd/jobloom/`) MUST conform to `spec/v1/`:
-1. `spec/v1/README.md` — Domain model, state transitions, Lease/Fencing semantics, naming isolation, fallback policy.
-2. `spec/v1/schema/sqlite.sql` & `spec/v1/schema/postgres.sql` — Authoritative SQL schemas.
-3. `spec/v1/redis-model.md` — Authoritative Redis keyspace, Lua atomicity, and fallback contract.
-4. `spec/v1/openapi.yaml` — Authoritative HTTP Management & Federated Ops API contract.
-5. `spec/v1/conformance/scenarios.yaml` — Authoritative cross-language behavioral test matrix.
-
-When adding or changing any public behavior, **update `spec/v1/` first**, then align SDKs and conformance tests.
-
-## Architectural Red Lines
-
-1. **No DAG / Arbitrary Workflow Orchestration in v1**: Keep JobLoom focused on single-step durable jobs, batch `Run`s, and cron/interval `Schedule`s.
-2. **Fencing Token Guard on Every Terminal Write**: Every `complete`, `fail`, `retry`, and `heartbeat` call MUST verify `(job_id, attempt_id, fencing_token)`. Stale workers MUST receive `FencingMismatch` and never overwrite newer attempts.
-3. **Explicit Fallback Policy for Redis**: Default is `FailClosed`. Only when the caller explicitly opts into `FallbackMemory` may Redis connectivity failures degrade to local in-memory execution, and `/api/v1/health` MUST report `backend_mode: "redis_memory_fallback"` and `degraded: true`.
-4. **Host Database Isolation**: SQL backends MUST honor `DatabaseNamingConfig` (`schema` for Postgres, `table_prefix` for SQLite & Postgres) without hardcoding table names.
-5. **Read-Only Ops API Decoupling**: Listing runs, jobs, schedules, health, and history MUST work without registering business handlers.
-6. **Cross-Language Verb Parity & Zero Web-Framework Lock-In**: Follow the canonical method vocabulary in `spec/v1/README.md` §5. Core libraries MUST remain Web-framework agnostic (Go `net/http`, Rust `OpsService` + `http`/`tower` with optional thin `axum` glue, Python ASGI 3.0, TS Fetch API).
-
-## Verification Commands
-
-- **Rust**: `cd rust && cargo test --all-targets`
-- **Go**: `cd go && go vet ./... && go test -race ./... && go build ./cmd/jobloom`
-- **Docs / Secrets**: Verify no internal hostnames or secrets before committing.
-
-## Milestone Implementation Guide
-
-See the [roadmap](./.fernflow/roadmaps/v0-polyglot-release/roadmap.md) for milestone scope and the [verification guide](./docs/verification.md) for local checks and release criteria.
+- Keep dependencies MIT-compatible. Never commit secrets, credentials, cookies, internal hostnames, private IPs or personal absolute paths, including in docs and fixtures.
+- Keep [SDKs](spec/v1/sdk.md) framework-neutral. Ship pure Go (`CGO_ENABLED=0`). Rust defaults to `memory` only; drivers, HTTP adapters and WebUI are opt-in.
+- Prefer Jobs, Runs and Schedules. Any DAG design must be static, reject cycles, limit size, depth and work, and define failure handling. No replay engine or separate orchestrator.
+- Honor `DatabaseNamingConfig` for PostgreSQL schemas and SQL table prefixes. Never hardcode table names.
+- Atomically check running state, live lease and `(job_id, attempt_id, fencing_token)` on every heartbeat, completion, failure and worker retry. Stale writes return `fencing_mismatch` without mutation.
+- Redis defaults to `FailClosed`. Explicit `FallbackMemory` covers only unsent, disposable standalone jobs without receipts. Report `backend_mode=redis_memory_fallback` and `degraded=true` in health.
+- Keep [Ops](spec/v1/ops.md) read-only by default. Reads require no business handlers. Authorize control and replay separately.
