@@ -59,7 +59,7 @@ if (redisEnabled) {
     assert.equal(link.cleanups, 1)
     assert.equal((await b.listJobs()).length, 1)
     assert.equal((await a.getJob(local.id)).status, 'cancelled')
-    assert.deepEqual(await a.cleanup({ jobsMs: 1 }), { jobs: 1, runs: 0, scheduleRuns: 0 })
+    assert.deepEqual(await a.cleanup({ jobsMs: 1 }), { jobs: 1, runs: 0, scheduleRuns: 0, workers: 0 })
     assert.deepEqual(await b.queueStats(), [])
     assert.equal((await a.getJob(local.id)).status, 'cancelled')
   })

@@ -6,7 +6,7 @@ export { nextAfter } from './worker/calendar.js'
 export { setPhase } from './worker/lease.js'
 export { MemoryBackend } from './worker/memory.js'
 export type { MemoryOptions } from './worker/memory.js'
-export type { CleanupReport, RetentionPolicy, RetentionStore } from './worker/retention.js'
+export type { CleanupReport, MaintenanceOptions, RetentionPolicy, RetentionStore } from './worker/retention.js'
 export { PermanentError, PermanentFailure, RetryAfter, RetryAfterError } from './worker/policy.js'
 export type {
   CachePolicy, JobContext, JobHandler, JobOptions, PermanentErrorOptions, RateLimitPolicy, RetryPolicy, ScheduleContext, ScheduleHandler,

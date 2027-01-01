@@ -10,7 +10,7 @@ if (postgresEnabled) {
   runConformance('postgres', pgFixture)
   runSqlChecks('postgres', pgFixture)
 
-  test('postgres config commits notify listeners even though the Node worker polls', async t => {
+  test('postgres config commits notify listeners even when the Node worker polls', async t => {
     const { store, schema, pool } = await pgFixture(t)
     const listener = await pool.connect()
     const channel = 'jlq_' + createHash('sha256').update(schema + ':suite_').digest('hex').slice(0, 32)
@@ -144,7 +144,7 @@ if (postgresEnabled) {
     const naming = { tablePrefix: 'concurrent_' }
     await Promise.all([open({ autoMigrate: true, naming }), open({ autoMigrate: true, naming })])
     const ledger = (await pool.query('SELECT version,checksum FROM ' + schema + '.concurrent_schema_migrations ORDER BY version')).rows
-    const expected = ['0001', '0002', '0003'].map(version => {
+    const expected = ['0001', '0002', '0003', '0004'].map(version => {
       const suffix = version === '0001' ? '' : '_' + version
       const ddl = readFileSync(new URL('../contracts/postgres' + suffix + '.sql', import.meta.url))
       return { version, checksum: createHash('sha256').update(ddl).digest('hex') }
@@ -159,9 +159,9 @@ if (postgresEnabled) {
     }
     await pool.query('CREATE TABLE ' + schema + '.old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
-    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0004','future')")
+    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0005','future')")
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })
-    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0004'")
+    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0005'")
     await pool.query("UPDATE " + schema + ".concurrent_schema_migrations SET checksum='drift' WHERE version='0002'")
     await assert.rejects(open({ readOnly: true, naming }), { code: 'invalid_state_transition' })
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })

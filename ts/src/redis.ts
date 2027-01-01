@@ -5,19 +5,21 @@ import {
 } from './worker/config.js'
 import type {
   Backend, BatchEnqueuer, CacheStore, ClaimRequest, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore,
-  EnqueueRequest, Failure, JobFilter, JobOwner, JsonObject, JsonValue,
+  DeadJobFilter, EnqueueRequest, Failure, GovernanceStore, JobFilter, JobOwner, JsonObject, JsonValue,
+  LeaderGuard, PauseFilter, ReplayRequest, TimeBounds,
   ResourceLimit, ResourceLimitInput, RunFilter, StorePage, SubmitRunRequest, UpsertConfigInput,
   Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './worker/domain.js'
+import { deadFilter, death, pauseFilter, replay, validateProof } from './worker/governance.js'
 import { retention } from './worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from './worker/retention.js'
 import {
-  check, compare, instant, jobsFilter, jobStatuses, json, newId, normalizeClaim, normalizeEnqueue,
+  check, compare, instant, integer, jobsFilter, jobStatuses, json, newId, normalizeClaim, normalizeEnqueue,
   normalizeResourceLimit, normalizeRun, normalizeWorkerHeartbeat, normalizeWorkerUpsert,
   optional, paginate, runsFilter, text, workersFilter,
 } from './worker/validation.js'
 import { Local } from './redis/local.js'
-import { lease, RedisSchedules } from './redis/schedules.js'
+import { lease, proof, RedisSchedules } from './redis/schedules.js'
 import { Remote } from './redis/transport.js'
 import type { RedisOptions } from './redis/transport.js'
 import * as wire from './redis/wire.js'
@@ -26,7 +28,7 @@ export type { FallbackPolicy, RedisOptions } from './redis/transport.js'
 
 /** A Redis connection and optional explicitly non-durable local delegate.
  * Remote writes always use the shared versioned Lua dispatcher. */
-export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore {
+export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore, GovernanceStore {
   readonly #local?: Local
 
   private constructor(remote: Remote, fallback: boolean) {
@@ -41,6 +43,22 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return new RedisBackend(await Remote.open(config), config.fallback === 'fallback_memory')
   }
 
+  /** Advance one bounded page of a fenced, offline 0001 namespace. Keep all
+   * writers stopped until done; reconcile unknown outcomes before resuming. */
+  static upgradeStorage(options: RedisOptions, limit = 16) {
+    return Remote.upgrade({ ...options }, limit)
+  }
+
+  #governed() {
+    // An isolated fallback namespace cannot promise shared controls, even
+    // while Redis is reachable. In particular never defer them to Local.
+    check(!this.#local, 'invalid_state_transition')
+  }
+
+  #bounds(input: TimeBounds) {
+    if (input.executionTimeoutMs !== undefined || input.expiresAt !== undefined) this.#governed()
+  }
+
   /** Stop probes and invalidate locally observed leadership terms. */
   close() { return this.remote.close() }
 
@@ -50,15 +68,22 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return this.#local && (this.remote.offline || this.localBacklog > 0) ? 'redis_memory_fallback' : 'redis'
   }
   get degraded() { return this.mode === 'redis_memory_fallback' || !this.remote.online }
+  /** An isolated disposable fallback namespace cannot offer governance. */
+  get governanceEnabled() { return !this.#local }
+  /** Inspection handles never start distributed background work. */
+  get readOnly() { return this.remote.readOnly }
 
   now() { return this.remote.now() }
 
   /** Run one bounded Lua pass on Redis only, never on the fallback delegate. */
-  async cleanup(policy: RetentionPolicy = {}) {
+  async cleanup(policy: RetentionPolicy = {}, guard?: LeaderGuard) {
     const plan = retention(policy)
+    if (guard || plan.workersMs) this.#governed()
+    if (guard) check(guard.lockName === 'maintenance' && !guard.lost.aborted, 'fencing_mismatch')
     return this.remote.call('cleanup', {
       jobs_ms: plan.jobsMs, dead_ms: plan.deadMs, receipts_ms: plan.receiptsMs,
-      schedule_runs_ms: plan.scheduleRunsMs, limit: plan.limit,
+      schedule_runs_ms: plan.scheduleRunsMs, limit: plan.limit, workers_ms: plan.workersMs,
+      ...guard && proof(guard),
     }, wire.cleanup)
   }
 
@@ -75,6 +100,7 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
    * cannot reenter it, including after losing a successful reply. */
   async enqueue(request: EnqueueRequest) {
     const req = normalizeEnqueue(request)
+    this.#bounds(req)
     if (this.#local && this.remote.offline && req.disposable && !req.submissionId) {
       const admitted = await this.#local.admit(req)
       if (admitted) return admitted
@@ -85,7 +111,11 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
   async enqueueBatch(items: readonly EnqueueRequest[]) {
     check(Array.isArray(items) && items.length > 0 && items.length <= 1024)
     return this.remote.call('enqueue_batch', {
-      items: Array.from(items, item => wire.input(normalizeEnqueue(item))),
+      items: Array.from(items, item => {
+        const req = normalizeEnqueue(item)
+        this.#bounds(req)
+        return wire.input(req)
+      }),
     }, wire.list(wire.job))
   }
 
@@ -138,6 +168,73 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return this.remote.call('retry_dead_job', { job_id: id }, wire.job)
   }
 
+  /** Inspect the private active binding at the authoritative store. */
+  async getJobByDedupKey(queue: string, dedupKey: string) {
+    this.#governed()
+    return this.remote.call('get_job_by_dedup_key', { queue: text(queue), dedup_key: text(dedupKey) },
+      raw => raw === null ? undefined : wire.job(raw))
+  }
+
+  /** Atomically recheck and revoke exactly the observed binding. */
+  async cancelByDedupKey(queue: string, dedupKey: string, id: string, token: string) {
+    this.#governed()
+    validateProof(id, token)
+    return this.remote.call('cancel_by_dedup_key', {
+      queue: text(queue), dedup_key: text(dedupKey), expected_job_id: id, expected_fencing_token: token,
+    }, wire.job)
+  }
+
+  /** Read only a bounded standalone death selection. */
+  async previewDeadJobs(filter: DeadJobFilter = {}) {
+    this.#governed()
+    const f = deadFilter(filter)
+    return this.remote.call('preview_dead_jobs', {
+      ...wire.cursor(f), queue: f.queue, job_type: f.jobType, error_code: f.errorCode,
+      finished_from: f.finishedFrom, finished_before: f.finishedBefore,
+    }, wire.list(raw => death(wire.job(raw))))
+  }
+
+  /** Pace one guarded script call per target, never an ID-only retry. */
+  async replayDeadJobs(request: ReplayRequest) {
+    this.#governed()
+    this.remote.assertOpen(true)
+    return replay(request, target => this.remote.call('retry_dead_job', {
+      job_id: target.id, expected_fencing_token: target.fencingToken,
+    }, wire.job))
+  }
+
+  /** Settle one bounded expiry page in Redis. */
+  async expireJobs(limit = 16) {
+    this.#governed()
+    return this.remote.call('expire_jobs', { limit: integer(limit, 1, 64) }, value => {
+      check(typeof value === 'number')
+      return integer(value, 0, limit)
+    })
+  }
+
+  async #pause(queue: string, paused: boolean, jobType?: string) {
+    this.#governed()
+    const op = (paused ? 'pause_' : 'resume_') + (jobType === undefined ? 'queue' : 'job_type')
+    return this.remote.call(op, { queue: text(queue), job_type: jobType, id: paused ? newId('pause') : undefined },
+      wire.pauseState)
+  }
+
+  /** Pause new reservations for a queue. */
+  pauseQueue(queue: string) { return this.#pause(queue, true) }
+  /** Remove a queue-wide pause. */
+  resumeQueue(queue: string) { return this.#pause(queue, false) }
+  /** Pause a type in exactly this queue. */
+  async pauseJobType(queue: string, jobType: string) { return this.#pause(queue, true, text(jobType)) }
+  /** Remove just this type's pause. */
+  async resumeJobType(queue: string, jobType: string) { return this.#pause(queue, false, text(jobType)) }
+
+  /** Inspect active pauses, including empty queues. */
+  async listQueuePauses(filter: PauseFilter = {}) {
+    this.#governed()
+    const f = pauseFilter(filter)
+    return this.remote.call('list_queue_pauses', { ...wire.cursor(f), queue: f.queue }, wire.list(wire.pause))
+  }
+
   async rescueExpiredLeases() {
     const local = this.#local && this.localBacklog ? await this.#local.rescue() : []
     if (this.#local && this.remote.offline) return local
@@ -181,6 +278,7 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
   async submitRun(request: SubmitRunRequest) {
     check(request && Array.isArray(request.items) && request.items.length <= 1024)
     const req = normalizeRun(request)
+    for (const item of req.items) this.#bounds(item)
     return this.remote.call('submit_run', {
       id: newId('run'), task_type: req.taskType, queue: req.queue, max_attempts: req.maxAttempts,
       run_concurrency: req.runConcurrency, metadata_json: wire.jsonText(req.metadata), items: req.items.map(wire.item),
@@ -265,6 +363,17 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
 
   async deleteResourceLimit(resourceKey: string): Promise<boolean> {
     return this.remote.call('delete_resource_limit', { resource_key: text(resourceKey) }, wire.boolean)
+  }
+
+  /** Extend the shared cooldown at Redis TIME. Never retry a lost acknowledgement. */
+  async cooldownResource(resourceKey: string, delayMs: number) {
+    this.#governed()
+    return this.remote.call('cooldown_resource', {
+      resource_key: text(resourceKey), delay_ms: integer(delayMs, 1, 86400000),
+    }, value => {
+      check(typeof value === 'number')
+      return instant(value)
+    })
   }
 
   async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {

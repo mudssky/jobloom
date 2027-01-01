@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { ErrorCode } from '../types.js'
 import { JobLoomError } from '../worker/domain.js'
@@ -31,6 +32,7 @@ const revisions = [
   ] },
   { version: '0002', tables: ['workers', 'resource_limits'] },
   { version: '0003', tables: ['configs', 'config_schemas'] },
+  { version: '0004', tables: ['queue_pauses'] },
 ] as const
 const suffixes = revisions.map(r => r.tables).flat()
 type Logical = typeof suffixes[number]
@@ -47,12 +49,14 @@ export class Layout {
   readonly tables: Readonly<Tables>
   readonly autoMigrate: boolean
   readonly readOnly: boolean
+  channel: string
 
   constructor(readonly dialect: Dialect, options: SqlOptions) {
     check(options.naming?.tablePrefix === undefined || typeof options.naming.tablePrefix === 'string')
     check(dialect === 'sqlite' || options.naming?.schema === undefined || typeof options.naming.schema === 'string')
     this.schema = dialect === 'postgres' ? options.naming?.schema ?? '' : ''
     this.prefix = options.naming?.tablePrefix || 'jobloom_'
+    this.channel = notificationChannel(this.schema, this.prefix)
     this.autoMigrate = options.autoMigrate ?? false
     this.readOnly = options.readOnly ?? false
     check(typeof this.autoMigrate === 'boolean' && typeof this.readOnly === 'boolean' && !(this.readOnly && this.autoMigrate))
@@ -74,6 +78,10 @@ export class Layout {
   }
 }
 
+export function notificationChannel(schema: string, prefix: string) {
+  return 'jlq_' + createHash('sha256').update(schema + ':' + prefix).digest('hex').slice(0, 32)
+}
+
 export function sqlError(error: unknown): JobLoomError {
   if (error instanceof JobLoomError) return error
   const code = (error as {code?: unknown} | null)?.code
@@ -87,6 +95,16 @@ export function sqlError(error: unknown): JobLoomError {
 
 export function marks(n: number) {
   return '(' + Array(n).fill('?').join(',') + ')'
+}
+
+/** An SDK may only open an exact ledger prefix it recognizes. Check every
+ * ordered digest, including when an older catalog sees a new revision. */
+export function verifyLedger(ledger: Row[], plan: readonly { version: string; checksum: string }[]) {
+  check(ledger.length > 0 && ledger.length <= plan.length, 'invalid_state_transition')
+  for (const [index, row] of ledger.entries()) {
+    const expected = plan[index]!
+    check(row.version === expected.version && row.checksum === expected.checksum, 'invalid_state_transition')
+  }
 }
 
 export class Session {
@@ -112,6 +130,26 @@ export class Session {
 
   lock(skip = false) {
     return this.pg ? (skip ? ' FOR UPDATE SKIP LOCKED' : ' FOR UPDATE') : ''
+  }
+
+  /** Physical OIDs keep search_path aliases in one lock domain, even before
+   * the first row exists. All participating SDKs use the same hash and seed. */
+  async advisory(table: 'queue_pauses' | 'resource_limits' | 'leader_leases' | 'configs', key: string, shared = false) {
+    if (!this.pg) return
+    const lock = shared ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock'
+    await this.rows('SELECT ' + lock + '(hashtextextended(?,to_regclass(?)::oid::bigint))', [key, this.t[table]])
+  }
+
+  /** In PostgreSQL, pg_notify participates in the caller's transaction too. */
+  async wake() {
+    if (this.wakeAfterCommit) return
+    this.wakeAfterCommit = true
+    if (this.pg) {
+      await this.exec("SELECT pg_notify(?, '')", [this.layout.channel])
+      if (!this.layout.schema && this.layout.channel === notificationChannel('public', this.layout.prefix)) {
+        await this.exec("SELECT pg_notify(?, '')", [notificationChannel('', this.layout.prefix)])
+      }
+    }
   }
 
   rows(sql: string, values: Value[] = []) { return this.connection.query(sql, values) }
@@ -206,10 +244,8 @@ export abstract class Driver {
         const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations +
           ' ORDER BY version LIMIT ?', [plan.length + 1])
         installed = ledger.length
-        check(installed > 0 && installed <= plan.length, 'invalid_state_transition')
-        for (const [i, row] of ledger.entries()) {
-          const revision = plan[i]!
-          check(row.version === revision.version && row.checksum === revision.checksum, 'invalid_state_transition')
+        verifyLedger(ledger, plan)
+        for (const revision of plan.slice(0, installed)) {
           for (const name of revision.tables) check(found.delete(prefix + name), 'invalid_state_transition')
         }
         check(!found.size, 'invalid_state_transition')

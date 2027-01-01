@@ -102,14 +102,17 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
     const canonical1 = readFileSync(new URL('../contracts/sqlite.sql', import.meta.url))
     const canonical2 = readFileSync(new URL('../contracts/sqlite_0002.sql', import.meta.url))
     const canonical3 = readFileSync(new URL('../contracts/sqlite_0003.sql', import.meta.url))
+    const canonical4 = readFileSync(new URL('../contracts/sqlite_0004.sql', import.meta.url))
     const ledger = raw.prepare('SELECT version,checksum FROM suite_schema_migrations ORDER BY version').all()
-    assert.equal(ledger.length, 3)
+    assert.equal(ledger.length, 4)
     assert.equal(ledger[0].version, '0001')
     assert.equal(ledger[0].checksum, createHash('sha256').update(canonical1).digest('hex'))
     assert.equal(ledger[1].version, '0002')
     assert.equal(ledger[1].checksum, createHash('sha256').update(canonical2).digest('hex'))
     assert.equal(ledger[2].version, '0003')
     assert.equal(ledger[2].checksum, createHash('sha256').update(canonical3).digest('hex'))
+    assert.equal(ledger[3].version, '0004')
+    assert.equal(ledger[3].checksum, createHash('sha256').update(canonical4).digest('hex'))
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='idx_suite_jobs_claim'").get().name, 'idx_suite_jobs_claim')
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='idx_suite_jobs_conc'").get().name, 'idx_suite_jobs_conc')
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='suite_workers'").get().name, 'suite_workers')
@@ -128,9 +131,9 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
     raw.exec("INSERT INTO suite_schema_migrations VALUES('9999','future',0)")
     await assert.rejects(open({ autoMigrate: true }), { code: 'invalid_state_transition' })
     // A valid ledger prefix is insufficient if later tables already exist.
-    raw.exec("DELETE FROM suite_schema_migrations WHERE version IN ('9999','0003')")
+    raw.exec("DELETE FROM suite_schema_migrations WHERE version IN ('9999','0004')")
     await assert.rejects(open({ autoMigrate: true }), { code: 'invalid_state_transition' })
-    raw.prepare("INSERT INTO suite_schema_migrations VALUES('0003',?,0)").run(ledger[2].checksum)
+    raw.prepare("INSERT INTO suite_schema_migrations VALUES('0004',?,0)").run(ledger[3].checksum)
     raw.exec("UPDATE suite_schema_migrations SET checksum='mismatch' WHERE version='0002'")
     await assert.rejects(open(), { code: 'invalid_state_transition' })
     await assert.rejects(open({ readOnly: true }), { code: 'invalid_state_transition' })
@@ -148,6 +151,7 @@ test('sqlite upgrades an existing 0001 database without losing existing jobs', a
     const sum1 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite.sql', import.meta.url))).digest('hex')
     const sum2 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite_0002.sql', import.meta.url))).digest('hex')
     const sum3 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite_0003.sql', import.meta.url))).digest('hex')
+    const sum4 = createHash('sha256').update(readFileSync(new URL('../contracts/sqlite_0004.sql', import.meta.url))).digest('hex')
     raw.exec(ddl0001)
     raw.prepare('INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES (?,?,?)').run('0001', sum1, 1000)
     raw.prepare(
@@ -166,6 +170,7 @@ test('sqlite upgrades an existing 0001 database without losing existing jobs', a
       { version: '0001', checksum: sum1 },
       { version: '0002', checksum: sum2 },
       { version: '0003', checksum: sum3 },
+      { version: '0004', checksum: sum4 },
     ])
     await upgraded.setResourceLimit({ resourceKey: 'site:a', maxConcurrency: 1 })
     assert.equal((await upgraded.getResourceLimit('site:a')).maxConcurrency, 1)

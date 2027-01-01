@@ -11,6 +11,7 @@ const mount = '/library/_jobloom'
 const api = base + '/api/v1/'
 const options = { mount, writes: true, authorize: () => true }
 const spec = parse(readFileSync(new URL('../../spec/v1/openapi.yaml', import.meta.url), 'utf8'))
+const paths = { ...spec.paths, ...spec['x-jobloom-governance']?.paths }
 const post = (path, body, contentType = 'application/json') =>
   new Request(api + path, { method: 'POST', body, headers: { 'content-type': contentType } })
 
@@ -55,9 +56,9 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
     assert.equal(response.headers.get('cache-control'), 'no-store')
     assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
     const actual = new URL(url).pathname.slice(mount.length)
-    const template = Object.keys(spec.paths).find(pattern =>
+    const template = Object.keys(paths).find(pattern =>
       new RegExp('^' + pattern.replace('{id}', '[^/]+') + '$').test(actual))
-    const operation = spec.paths[template][init.method.toLowerCase()]
+    const operation = paths[template][init.method.toLowerCase()]
     assert.equal(grants.pop(), operation['x-permission'])
     assert.ok(operation.responses[response.status])
     const raw = await response.clone().text()
@@ -100,7 +101,17 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
   const workers = await client.listWorkers({ status: 'online', queue: 'single', job_type: 'fetch' })
   assert.equal(workers.workers.length, 1)
   assert.equal(workers.workers[0].worker_id, 'worker_a')
-  assert.equal(success.size, 19)
+  const target = { queue: 'batch', job_type: 'fetch' }
+  assert.equal((await client.pauseClaims(target)).paused, true)
+  assert.equal((await client.listQueuePauses({ queue: target.queue })).pauses.length, 1)
+  assert.equal((await client.resumeClaims(target)).paused, false)
+  const candidate = await dead(b, 'review')
+  const { jobs: [item] } = await client.previewDeadJobs({ queue: 'review', limit: 1 })
+  assert.equal(item.id, candidate)
+  assert.deepEqual(await client.replayDeadJobs({ targets: [{ id: item.id, fencing_token: item.fencing_token }] }),
+    { results: [{ id: candidate, ok: true }] })
+  assert.deepEqual(await client.expireJobs(), { expired: 0 })
+  assert.equal(success.size, 25)
 })
 
 test('Fetch: explicit independent grants precede storage, lookup, and body parsing', async () => {

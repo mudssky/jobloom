@@ -6,11 +6,15 @@ import {
 import type {
   Attempt, Backend, BatchEnqueuer, CacheStore, ClaimedJob, ClaimRequest, ConfigEntry, ConfigFilter,
   ConfigSchema, ConfigStore, EnqueueOutcome, EnqueueRequest, Failure, Job, JobFilter, JobOwner,
-  JsonObject, JsonValue, QueueStats, ResourceLimit, ResourceLimitInput, Run, RunFilter,
+  DeadJobFilter, GovernanceStore, JsonObject, JsonValue, LeaderGuard, PauseFilter, QueuePause, QueueStats,
+  ReplayRequest, ResourceLimit, ResourceLimitInput, Run, RunFilter,
   StorePage, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 import { MemorySchedules } from './memory-schedules.js'
-import { ReadyQueues } from './ready.js'
+import {
+  deadFilter, death, executionDeadline, expired, lostAttempt, pauseFilter, replay, validateProof, validStart,
+} from './governance.js'
+import { Heap, ReadyQueues } from './ready.js'
 import { memberBudget, removable, removableGroup, retention, TerminalIndex } from './retention.js'
 import type { CleanupReport, RetentionPolicy, RetentionStore } from './retention.js'
 import { applyRunTransition } from './run-state.js'
@@ -32,19 +36,27 @@ const scoped = (queue: string, key: string) => queue + '\0' + key
 
 /** Isolated volatile store. Each transition is one synchronous event-loop
  * turn: no awaits, handlers or observers between preflight and publication. */
-export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore, ConfigStore {
+export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore, ConfigStore, GovernanceStore {
   readonly mode = 'memory' as const
   readonly degraded = false
+  readonly governanceEnabled = true
   readonly cache: CacheStore = this
   readonly #values = new Map<string, { value: JsonValue; expiresAt?: number }>()
   readonly #jobs = new Map<string, Job>()
-  readonly #running = new Map<string, Job>()
+  readonly #queueRunning = new Map<string, number>()
   readonly #attempts = new Map<string, Attempt[]>()
   readonly #receipts = new Map<string, Job>()
   readonly #active = new Map<string, Job>()
   readonly #runs = new Map<string, Run>()
   readonly #members = new Map<string, Job[]>()
   readonly #ready = new ReadyQueues()
+  readonly #pauses = new Map<string, QueuePause>()
+  readonly #expiry = new Heap<Job>((a, b) => a.expiresAt! < b.expiresAt! ||
+    (a.expiresAt === b.expiresAt && compare(a.id, b.id) < 0))
+  readonly #leases = new Heap<Job>((a, b) => a.lockedUntil! < b.lockedUntil! ||
+    (a.lockedUntil === b.lockedUntil && compare(a.id, b.id) < 0))
+  readonly #presence = new Heap<Worker>((a, b) => a.expiresAt < b.expiresAt ||
+    (a.expiresAt === b.expiresAt && compare(a.workerId, b.workerId) < 0))
   readonly #finishedJobs = new TerminalIndex<Job>()
   readonly #finishedRuns = new TerminalIndex<Run>()
   readonly #workers = new Map<string, Worker>()
@@ -80,6 +92,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     if (j.dedupKey) this.#active.set(scoped(j.queue, j.dedupKey), j)
     if (j.submissionId) this.#receipts.set(scoped(j.queue, j.submissionId), j)
     if (runId) this.#members.get(runId)!.push(j)
+    if (j.expiresAt !== undefined) this.#expiry.add(j)
     this.#ready.push(j, now)
     return j
   }
@@ -88,10 +101,11 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const r = normalizeEnqueue(request), now = this.time()
     const receipt = r.submissionId && this.#receipts.get(scoped(r.queue, r.submissionId))
     if (receipt) return { job: structuredClone(receipt), deduplicated: true, priorityBumped: false }
+    validStart(r, now)
     const active = r.dedupKey && this.#active.get(scoped(r.queue, r.dedupKey))
     if (!active) return { job: structuredClone(this.#insert(r, now)), deduplicated: false, priorityBumped: false }
     check(!r.submissionId, 'already_exists')
-    const priorityBumped = active.status !== 'running' && r.priority > active.priority
+    const priorityBumped = active.status !== 'running' && !expired(active, now) && r.priority > active.priority
     if (priorityBumped) {
       this.#ready.remove(active)
       active.priority = r.priority
@@ -121,6 +135,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   async enqueueBatch(items: readonly EnqueueRequest[]) {
     check(Array.isArray(items) && items.length > 0)
     const inputs = Array.from(items, normalizeEnqueue), now = this.time()
+    for (const input of inputs) validStart(input, now)
     this.#preflight(inputs)
     return structuredClone(inputs.map(input => this.#insert(input, now)))
   }
@@ -131,17 +146,20 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const previous = job.status
     job.status = state
     job.updatedAt = now
-    if (job.concurrencyKey) {
-      if (state === 'running' && previous !== 'running') {
-        this.#concRunning.set(job.concurrencyKey, (this.#concRunning.get(job.concurrencyKey) ?? 0) + 1)
-      } else if (previous === 'running' && state !== 'running') {
-        const next = (this.#concRunning.get(job.concurrencyKey) ?? 1) - 1
-        if (next <= 0) this.#concRunning.delete(job.concurrencyKey)
-        else this.#concRunning.set(job.concurrencyKey, next)
+    const delta = Number(state === 'running') - Number(previous === 'running')
+    if (delta) {
+      const change = (counts: Map<string, number>, key: string) => {
+        const next = (counts.get(key) ?? 0) + delta
+        if (next) counts.set(key, next)
+        else counts.delete(key)
       }
+      change(this.#queueRunning, job.queue)
+      if (job.concurrencyKey) change(this.#concRunning, job.concurrencyKey)
     }
+    if (previous === 'pending' || previous === 'retry_wait') this.#expiry.remove(job)
     if (state === 'pending' || state === 'retry_wait') {
       this.#ready.push(job, now)
+      if (job.expiresAt !== undefined) this.#expiry.add(job)
     } else if (state !== 'running') {
       job.finishedAt = now
       if (!job.runId) this.#finishedJobs.add(job)
@@ -158,25 +176,27 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   async claim(request: ClaimRequest): Promise<ClaimedJob[]> {
     const r = normalizeClaim(request), now = this.time(), until = deadline(now, r.leaseMs)
     const limit = this.#clampGlobalLimit(r.queue, r.limit)
-    if (limit <= 0) return []
+    if (limit <= 0 || this.#pauses.has(r.queue)) return []
     const { chosen: rows, keyNext } = this.#ready.take(
       r.queue, limit, r.acceptedJobTypes, now, this.#runs, this.#resourceLimits, this.#concRunning,
+      type => this.#pauses.has(scoped(r.queue, type)),
     )
     const out = rows.map(job => {
       const token = (BigInt(job.fencingToken) + 1n).toString()
       const attempt: Attempt = {
         id: newId('att'), workerId: r.workerId, jobId: job.id, fencingToken: token,
         attemptNo: token, status: 'running', startedAt: now,
+        executionDeadline: executionDeadline(job, now),
       }
       job.attempts++
       job.fencingToken = token
       job.startedAt ??= now
       job.activeAttemptId = attempt.id
       job.lockedBy = r.workerId
-      job.lockedUntil = until
+      job.lockedUntil = Math.min(until, attempt.executionDeadline ?? Infinity)
       job.phase = undefined
       this.#attempts.get(job.id)!.push(attempt)
-      this.#running.set(job.id, job)
+      this.#leases.add(job)
       this.#transition(job, 'running', now)
       const owner = { jobId: job.id, attemptId: attempt.id, fencingToken: token }
       return structuredClone({ job, attempt, owner })
@@ -203,7 +223,10 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   async heartbeat(owner: JobOwner, leaseMs?: number, phase?: string) {
     const now = this.time(), j = this.#owned(owner, now)
     const label = optional(phase)
-    j.lockedUntil = Math.max(j.lockedUntil!, deadline(now, leaseMs))
+    const until = Math.min(Math.max(j.lockedUntil!, deadline(now, leaseMs)), this.#latest(j).executionDeadline ?? Infinity)
+    this.#leases.remove(j)
+    j.lockedUntil = until
+    this.#leases.add(j)
     if (label) j.phase = this.#latest(j).phase = label
     j.updatedAt = now
   }
@@ -212,9 +235,9 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const a = this.#latest(j)
     a.finishedAt = now
     a.status = outcome
+    this.#leases.remove(j)
     j.activeAttemptId = j.lockedBy = undefined
     j.lockedUntil = undefined
-    this.#running.delete(j.id)
     this.#transition(j, status, now)
   }
 
@@ -231,6 +254,11 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     j.lastErrorCode = a.errorCode = f.code
     j.lastErrorMessage = a.errorMessage = f.message
     const retry = f.retryAt !== undefined && j.attempts < j.maxAttempts
+    if (retry && expired(j, now)) {
+      j.lastErrorCode = 'job_expired'
+      j.lastErrorMessage = undefined
+      return this.#finish(j, 'cancelled', lost ? 'lost' : 'failed', now)
+    }
     if (retry) j.runAt = f.retryAt!
     this.#finish(j, retry ? 'retry_wait' : 'dead', lost ? 'lost' : retry ? 'retry' : 'failed', now)
   }
@@ -246,16 +274,40 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async rescueExpiredLeases() {
     const ids: string[] = [], now = this.time()
-    for (const job of this.#running.values()) {
-      if (job.lockedUntil! > now) continue
-      this.#failure(job, { code: 'lease_expired', message: 'worker lease expired', retryAt: now }, now, true)
+    while (ids.length < 256 && this.#leases.head && this.#leases.head.lockedUntil! <= now) {
+      const job = this.#leases.head
+      this.#failure(job, lostAttempt(job, this.#latest(job).executionDeadline, now), now, true)
       ids.push(job.id)
     }
     return ids.sort(compare)
   }
 
-  async retryDeadJob(id: string) {
+  /** Settle waiting Jobs in expiry order, even inside a paused Run. */
+  async expireJobs(limit = 16) {
+    integer(limit, 1, 64)
+    const now = this.time()
+    let count = 0
+    while (count < limit && this.#expiry.head && expired(this.#expiry.head, now)) {
+      const job = this.#expiry.head
+      this.#ready.remove(job)
+      job.lastErrorCode = 'job_expired'
+      job.lastErrorMessage = undefined
+      this.#transition(job, 'cancelled', now)
+      count++
+    }
+    return count
+  }
+
+  /** Replay only confirmed standalone deaths. */
+  replayDeadJobs(request: ReplayRequest) {
+    return replay(request, target => this.#retry(target.id, target.fencingToken))
+  }
+
+  retryDeadJob(id: string) { return this.#retry(id) }
+
+  async #retry(id: string, expected?: string) {
     const now = this.time(), j = this.#job(id)
+    check(!expired(j, now) && (expected === undefined || (!j.runId && j.fencingToken === expected)), 'invalid_state_transition')
     check(j.status === 'dead' && (!j.runId || this.#run(j.runId).controlStatus !== 'cancelled'), 'invalid_state_transition')
     if (j.dedupKey) {
       const key = scoped(j.queue, j.dedupKey)
@@ -290,6 +342,55 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async getJob(id: string) { return structuredClone(this.#job(id)) }
 
+  /** Observe only the active owner of this queue's dedup key. */
+  async getJobByDedupKey(queue: string, dedupKey: string) {
+    return structuredClone(this.#active.get(scoped(text(queue), text(dedupKey))))
+  }
+
+  /** Compare the original binding and revoke it without yielding. */
+  async cancelByDedupKey(queue: string, dedupKey: string, id: string, token: string) {
+    validateProof(id, token)
+    const job = this.#active.get(scoped(text(queue), text(dedupKey)))
+    check(job, 'not_found')
+    check(job.id === id && job.fencingToken === token && job.finishedAt === undefined, 'invalid_state_transition')
+    this.#cancel(job, this.time())
+    return structuredClone(job)
+  }
+
+  /** Page retained standalone deaths, filtering before the cursor and limit. */
+  async previewDeadJobs(filter: DeadJobFilter = {}) {
+    const f = deadFilter(filter)
+    const dead = [...this.#finishedJobs].filter(j => j.status === 'dead' &&
+      (!f.queue || j.queue === f.queue) && (!f.jobType || j.jobType === f.jobType) &&
+      (!f.errorCode || j.lastErrorCode === f.errorCode) && j.finishedAt! >= (f.finishedFrom ?? 0) &&
+      j.finishedAt! < (f.finishedBefore ?? Infinity))
+    return paginate(dead.map(death), f, j => j.finishedAt)
+  }
+
+  #pause(queue: string, paused: boolean, jobType?: string) {
+    const key = jobType === undefined ? text(queue) : scoped(text(queue), text(jobType))
+    if (!paused) this.#pauses.delete(key)
+    else if (!this.#pauses.has(key)) {
+      this.#pauses.set(key, { id: newId('pause'), queue, jobType, pausedAt: this.time() })
+    }
+    return jobType === undefined ? { queue, paused } : { queue, jobType, paused }
+  }
+
+  /** Stop new reservations in the queue. */
+  async pauseQueue(queue: string) { return this.#pause(queue, true) }
+  /** Remove only the queue-wide pause. */
+  async resumeQueue(queue: string) { return this.#pause(queue, false) }
+  /** Pause this queue-local type. */
+  async pauseJobType(queue: string, jobType: string) { return this.#pause(queue, true, text(jobType)) }
+  /** Remove only this queue-local type pause. */
+  async resumeJobType(queue: string, jobType: string) { return this.#pause(queue, false, text(jobType)) }
+
+  /** Inspect active scopes, including empty queues. */
+  async listQueuePauses(filter: PauseFilter = {}) {
+    const f = pauseFilter(filter)
+    return paginate([...this.#pauses.values()].filter(p => !f.queue || p.queue === f.queue), f, p => p.pausedAt)
+  }
+
   async listJobs(filter: JobFilter = {}) {
     const f = jobsFilter(filter)
     return paginate([...this.#jobs.values()].filter(j =>
@@ -317,6 +418,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   #createRun(input: ReturnType<typeof normalizeRun>, now: number, parentRunId?: string,
     rerunKind?: Run['rerunKind'], rerunReason?: string): Run {
+    for (const item of input.items) validStart(item, now, parentRunId !== undefined)
     this.#preflight(input.items)
     const run: Run = {
       id: newId('run'), taskType: input.taskType, queue: input.queue, metadata: input.metadata,
@@ -381,9 +483,21 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   }
 
   /** One synchronous pass. Never remove an individual Run member. */
-  async cleanup(policy: RetentionPolicy = {}): Promise<CleanupReport> {
+  async cleanup(policy: RetentionPolicy = {}, guard?: LeaderGuard): Promise<CleanupReport> {
     const plan = retention(policy), now = this.time()
-    const report = { jobs: 0, runs: 0, scheduleRuns: 0 }
+    this.checkMaintenance(guard, now)
+    const report = { jobs: 0, runs: 0, scheduleRuns: 0, workers: 0 }
+    if (plan.workersMs) {
+      for (let i = 0; i < plan.limit; i++) {
+        const w = this.#presence.head
+        if (!w || w.expiresAt > now - plan.workersMs) break
+        this.#presence.remove(w)
+        if (this.#workers.get(w.workerId) === w && w.lastHeartbeatAt <= w.expiresAt) {
+          this.#workers.delete(w.workerId)
+          report.workers++
+        }
+      }
+    }
     if (plan.jobsMs || plan.deadMs) {
       for (const job of this.#finishedJobs.page()) {
         if (!removable(job, now, plan)) continue
@@ -441,7 +555,9 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
       expiresAt: r.status === 'offline' ? now : deadline(now, r.ttlMs),
       updatedAt: now,
     }
+    if (prev) this.#presence.remove(prev)
     this.#workers.set(w.workerId, w)
+    this.#presence.add(w)
     return structuredClone(w)
   }
 
@@ -450,14 +566,17 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const w = this.#workers.get(r.workerId)
     check(w, 'not_found')
     const status = r.status ?? w.status
+    const until = status === 'offline' ? now : deadline(now, r.ttlMs)
+    this.#presence.remove(w)
     w.status = status
     if (r.queues !== undefined) w.queues = r.queues
     if (r.jobTypes !== undefined) w.jobTypes = r.jobTypes
     if (r.concurrency !== undefined) w.concurrency = r.concurrency
     if (r.hasMetadata) w.metadata = r.metadata
     w.lastHeartbeatAt = now
-    w.expiresAt = status === 'offline' ? now : deadline(now, r.ttlMs)
+    w.expiresAt = until
     w.updatedAt = now
+    this.#presence.add(w)
     return structuredClone(w)
   }
 
@@ -465,9 +584,11 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const id = text(workerId), now = this.time()
     const w = this.#workers.get(id)
     if (!w) return false
+    this.#presence.remove(w)
     w.status = 'offline'
     w.expiresAt = now
     w.updatedAt = now
+    this.#presence.add(w)
     return true
   }
 
@@ -493,7 +614,8 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
       resourceKey: r.resourceKey,
       maxConcurrency: r.maxConcurrency,
       minIntervalMs: r.minIntervalMs,
-      nextAllowedAt: prev?.nextAllowedAt,
+      nextAllowedAt: r.minIntervalMs ? prev?.nextAllowedAt : undefined,
+      cooldownUntil: prev?.cooldownUntil,
       updatedAt: now,
     }
     this.#resourceLimits.set(entry.resourceKey, entry)
@@ -501,7 +623,18 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   }
 
   async deleteResourceLimit(resourceKey: string): Promise<boolean> {
-    return this.#resourceLimits.delete(text(resourceKey))
+    const entry = this.#resourceLimits.get(text(resourceKey))
+    check((entry?.cooldownUntil ?? 0) <= this.time(), 'invalid_state_transition')
+    return this.#resourceLimits.delete(resourceKey)
+  }
+
+  /** Extend, never shorten, an explicit resource cooldown. */
+  async cooldownResource(resourceKey: string, delayMs: number) {
+    const now = this.time(), until = deadline(now, integer(delayMs, 1, 86400000))
+    const entry = this.#resourceLimits.get(text(resourceKey))
+    check(entry, 'not_found')
+    entry.updatedAt = now
+    return entry.cooldownUntil = Math.max(until, entry.cooldownUntil ?? 0)
   }
 
   async getResourceLimit(resourceKey: string): Promise<ResourceLimit | undefined> {
@@ -521,16 +654,14 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     const qRow = this.#configs.get(this.#configKey(RUNTIME_NAMESPACE, 'queue', queue))
     const qCap = qRow ? extractRuntimeGlobalLimit(qRow.config) : undefined
     if (qCap !== undefined) {
-      let running = 0
-      for (const j of this.#running.values()) if (j.queue === queue) running++
-      const rem = qCap - running
+      const rem = qCap - (this.#queueRunning.get(queue) ?? 0)
       if (rem <= 0) return 0
       limit = Math.min(limit, rem)
     }
     const gRow = this.#configs.get(this.#configKey(RUNTIME_NAMESPACE, 'global', GLOBAL_SCOPE_ID))
     const gCap = gRow ? extractRuntimeGlobalLimit(gRow.config) : undefined
     if (gCap !== undefined) {
-      const rem = gCap - this.#running.size
+      const rem = gCap - this.#leases.size
       if (rem <= 0) return 0
       limit = Math.min(limit, rem)
     }

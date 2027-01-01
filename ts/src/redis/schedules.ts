@@ -12,7 +12,7 @@ interface Term {
   timer?: ReturnType<typeof setTimeout>
 }
 
-function proof(g: LeaderGuard) {
+export function proof(g: LeaderGuard) {
   return { lock_name: g.lockName, holder_id: g.holderId, generation: g.generation }
 }
 

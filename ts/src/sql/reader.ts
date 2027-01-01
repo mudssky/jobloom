@@ -1,6 +1,9 @@
 import type {
-  CacheStore, JobFilter, JsonValue, OpsReader, QueueStats, ResourceLimit, RunFilter, StorePage, Worker, WorkerFilter,
+  CacheStore, DeadJobFilter, GovernanceReader, JobFilter, JsonValue, OpsReader, PauseFilter, QueueStats, ResourceLimit,
+  RunFilter, StorePage, Worker, WorkerFilter,
 } from '../worker/domain.js'
+import { deadFilter, pauseFilter } from '../worker/governance.js'
+import { isOrdinal } from '../ordinal.js'
 import { check, jobsFilter, jobStatuses, json, page, runsFilter, text, workersFilter } from '../worker/validation.js'
 import type { Driver, Session, Value } from './driver.js'
 import * as records from './records.js'
@@ -8,10 +11,22 @@ import * as records from './records.js'
 const emptyCounts = (queue: string): QueueStats =>
   ({ queue, pending: 0, running: 0, retry_wait: 0, completed: 0, dead: 0, cancelled: 0 })
 
-async function select(q: Session, fields: string, table: string, column: 'created_at' | 'started_at',
-  p: StorePage, filters: Record<string, string | undefined>) {
+async function select(q: Session, fields: string, table: string,
+  column: 'created_at' | 'started_at' | 'paused_at' | 'finished_at',
+  p: StorePage, filters: Record<string, string | undefined>, window?: DeadJobFilter) {
   const { before, limit } = page(p)
   const values: Value[] = [], predicates: string[] = []
+  if (window) {
+    predicates.push("status='dead' AND run_id IS NULL")
+    if (window.finishedFrom !== undefined) {
+      predicates.push('finished_at>=?')
+      values.push(q.stamp(window.finishedFrom))
+    }
+    if (window.finishedBefore !== undefined) {
+      predicates.push('finished_at<?')
+      values.push(q.stamp(window.finishedBefore))
+    }
+  }
   for (const [name, value] of Object.entries(filters)) {
     if (value === undefined) continue
     predicates.push(name + '=?')
@@ -27,12 +42,16 @@ async function select(q: Session, fields: string, table: string, column: 'create
     ' ORDER BY ' + column + ' DESC,' + id + ' DESC LIMIT ?', [...values, limit])
 }
 
-export abstract class SqlReader implements OpsReader, CacheStore {
+export abstract class SqlReader implements OpsReader, CacheStore, GovernanceReader {
   readonly #driver: Driver
   protected constructor(driver: Driver) { this.#driver = driver }
   protected get driver() { return this.#driver }
 
   get mode() { return this.driver.layout.dialect }
+  /** Layout verification guarantees support for governed admissions. */
+  readonly governanceEnabled = true
+  /** Inspection handles cannot start a Worker or automatic maintenance. */
+  get readOnly() { return this.driver.layout.readOnly }
   get degraded() { return this.driver.closed }
   get scheduleAvailable() { return !this.driver.closed && !this.driver.layout.readOnly }
   get cache(): CacheStore { return this }
@@ -44,6 +63,42 @@ export abstract class SqlReader implements OpsReader, CacheStore {
   getJob(id: string) {
     return this.driver.run(false, async q =>
       records.job(await q.one('SELECT ' + records.jobs + ' FROM ' + q.t.jobs + ' WHERE id=?', [id])))
+  }
+
+  /** Resolve a private active binding without exposing a dedup filter to Ops. */
+  async getJobByDedupKey(queue: string, dedupKey: string) {
+    text(queue)
+    text(dedupKey)
+    return this.driver.run(false, async q => {
+      const row = await q.first('SELECT ' + records.jobs + ' FROM ' + q.t.jobs +
+        " WHERE queue=? AND dedup_key=? AND status IN ('pending','retry_wait','running')", [queue, dedupKey])
+      return row && records.job(row)
+    })
+  }
+
+  /** Inspect active pauses in descending time and ID order. */
+  async listQueuePauses(filter: PauseFilter = {}) {
+    const f = pauseFilter(filter)
+    return this.driver.run(false, async q => (await select(q, 'id,queue,job_type,paused_at', q.t.queue_pauses,
+      'paused_at', f, { queue: f.queue })).map(row => ({
+      id: String(row.id), queue: String(row.queue), jobType: row.job_type === null ? undefined : String(row.job_type),
+      pausedAt: records.time(row.paused_at),
+    })))
+  }
+
+  /** Read only preview columns, applying the full filter before limiting. */
+  async previewDeadJobs(filter: DeadJobFilter = {}) {
+    const f = deadFilter(filter)
+    return this.driver.run(false, async q => (await select(q,
+      'id,queue,job_type,finished_at,last_error_code,CAST(fencing_token AS TEXT) AS fencing_token',
+      q.t.jobs, 'finished_at', f, { queue: f.queue, job_type: f.jobType, last_error_code: f.errorCode }, f)).map(row => {
+      check(isOrdinal(row.fencing_token), 'internal_error')
+      return {
+        id: String(row.id), queue: String(row.queue), jobType: String(row.job_type),
+        finishedAt: records.time(row.finished_at), fencingToken: row.fencing_token,
+        lastErrorCode: row.last_error_code === null ? undefined : String(row.last_error_code),
+      }
+    }))
   }
 
   getRun(id: string) {

@@ -18,6 +18,21 @@ async function current(q: Session, name: string) {
   return row && records.leader(row)
 }
 
+/** The same namespace guard excludes explicit cleanup during an automatic
+ * term and protects a missing lease row from concurrent first acquisition. */
+export async function lockMaintenance(q: Session, proof?: LeaderGuard) {
+  await q.advisory('leader_leases', 'maintenance')
+  const row = await current(q, 'maintenance')
+  const now = await q.now()
+  if (!proof) {
+    check(!row || row.expiresAt <= now, 'fencing_mismatch')
+    return
+  }
+  check(row && proof.lockName === 'maintenance' && proof.holderId === row.holderId &&
+    proof.generation === row.generation && row.expiresAt > now && !proof.lost.aborted, 'fencing_mismatch')
+  return row.expiresAt
+}
+
 /** Lock before sampling the authority clock. The schedule UPDATE additionally
  * tests the live generation using the database clock in its own predicate. */
 export async function lockLeader(q: Session, proof: LeaderGuard | undefined, instance: string) {
@@ -80,6 +95,7 @@ export abstract class SqlLeader extends SqlReader implements LeaderLock {
     text(holder)
     const expires = performance.now() + integer(ttlMs), epoch = this.driver.epoch
     const guard = await this.driver.run(true, async q => {
+      if (name === 'maintenance') await q.advisory('leader_leases', name)
       const start = q.stamp(await q.now())
       const inserted = await q.exec('INSERT INTO ' + q.t.leader_leases +
         ' (lock_name,holder_id,generation,expires_at,updated_at) VALUES (?,?,1,?,?) ON CONFLICT(lock_name) DO NOTHING',
@@ -101,6 +117,7 @@ export abstract class SqlLeader extends SqlReader implements LeaderLock {
 
   async #update(guard: LeaderGuard, ttlMs: number) {
     return this.driver.run(true, async q => {
+      if (guard.lockName === 'maintenance') await q.advisory('leader_leases', guard.lockName)
       const row = await current(q, guard.lockName)
       if (!row || row.holderId !== guard.holderId || row.generation !== guard.generation || guard.lost.aborted) return undefined
       const now = await q.now()

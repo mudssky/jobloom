@@ -2,11 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { MemoryBackend, scheduleOwner } from 'jobloom/worker'
-import { ReadyQueues } from '../dist/worker/ready.js'
-import { pgFixture, postgresEnabled, sqliteFixture } from './sql-fixture.mjs'
-import { config, inspect, open, redisEnabled } from './redis-fixture.mjs'
+import { fixture, names } from './storage-fixture.mjs'
+import { pgFixture, postgresEnabled } from './sql-fixture.mjs'
 
-const empty = { jobs: 0, runs: 0, scheduleRuns: 0 }
+const empty = { jobs: 0, runs: 0, scheduleRuns: 0, workers: 0 }
 const expired = { jobsMs: 1, deadMs: 1, receiptsMs: 1, scheduleRunsMs: 1 }
 const missing = { code: 'not_found' }
 const invalid = { code: 'invalid_state_transition' }
@@ -14,47 +13,6 @@ const stale = { code: 'fencing_mismatch' }
 const max = '9223372036854775807'
 const almost = '9223372036854775806'
 const request = { workerId: 'worker' }
-
-async function fixture(t, name) {
-  if (name === 'memory') {
-    // Capture private fixture references at heap insertion without giving
-    // production callers any token-setting or snapshot-mutation capability.
-    const rows = new Map(), push = ReadyQueues.prototype.push
-    t.mock.method(ReadyQueues.prototype, 'push', function (job, now) {
-      rows.set(job.id, job)
-      return push.call(this, job, now)
-    })
-    const store = new MemoryBackend()
-    return { store, peer: store, seed: (id, token) => { rows.get(id).fencingToken = token } }
-  }
-  if (name === 'redis') {
-    const opts = config(), raw = await inspect(t, opts)
-    return {
-      store: await open(t, opts), peer: await open(t, opts),
-      async seed(id, token) {
-        const row = JSON.parse(await raw('HGET', 'jobs', id))
-        row.fencing_token = token
-        await raw('HSET', 'jobs', id, JSON.stringify(row))
-      },
-    }
-  }
-  if (name === 'postgres') {
-    const { store, peer, pool, schema } = await pgFixture(t)
-    return { store, peer, seed: (id, token) =>
-      pool.query('UPDATE ' + schema + '.suite_jobs SET fencing_token=$1 WHERE id=$2', [token, id]) }
-  }
-  const { DatabaseSync } = await import('node:sqlite')
-  const { store, peer, path } = await sqliteFixture(t)
-  return { store, peer, seed(id, token) {
-    const db = new DatabaseSync(path)
-    try { db.prepare('UPDATE suite_jobs SET fencing_token=? WHERE id=?').run(BigInt(token), id) }
-    finally { db.close() }
-  } }
-}
-
-const names = ['memory', 'sqlite']
-if (postgresEnabled) names.push('postgres')
-if (redisEnabled) names.push('redis')
 
 for (const name of names) {
   test(name + ' retention is opt-in and respects independent receipt, DLQ and active key lifetimes', async t => {
@@ -138,7 +96,7 @@ for (const name of names) {
     const before = await store.getSchedule(state.id)
     await sleep(5)
     for (let i = 0; i < 2; i++) {
-      assert.deepEqual(await peer.cleanup({ ...expired, limit: 1 }), { jobs: 3, runs: 1, scheduleRuns: 1 })
+      assert.deepEqual(await peer.cleanup({ ...expired, limit: 1 }), { jobs: 3, runs: 1, scheduleRuns: 1, workers: 0 })
       assert.equal((await store.listScheduleRuns(state.id)).length, 2 - i)
       assert.equal((await store.listJobs()).length, (1 - i) * 3)
     }

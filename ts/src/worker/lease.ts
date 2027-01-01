@@ -1,6 +1,7 @@
 import { JobLoomError } from './domain.js'
 import type { JobContext } from './policy.js'
 import { check, phaseLabel } from './validation.js'
+import type { Wakeup } from './wakeup.js'
 
 interface ContextStore<T> {
   getStore(): T | undefined
@@ -44,6 +45,8 @@ export async function leased<T>(
   leaseMs: number,
   renew: (phase?: string) => Promise<void>,
   work: (context: JobContext) => Promise<T>,
+  remainingMs?: number,
+  hints?: Wakeup,
 ): Promise<T> {
   const loss = new AbortController()
   const signal = AbortSignal.any([parent, loss.signal])
@@ -70,6 +73,8 @@ export async function leased<T>(
     return next
   }
   const updatePhase = async (phase: string) => {
+    check(accepting, 'fencing_mismatch')
+    signal.throwIfAborted()
     const label = phaseLabel(phase)
     const now = Date.now()
     if (lastPhase === label && now - lastPhaseAt < 100) return
@@ -77,12 +82,26 @@ export async function leased<T>(
     lastPhaseAt = now
     await heartbeat(label)
   }
-  const interval = setInterval(() => {
-    if (!pending && !signal.aborted) void heartbeat()
-  }, period)
+  const beat = () => {
+    if (accepting && !pending && !signal.aborted) void heartbeat()
+  }
+  const interval = setInterval(beat, period)
+  // Notifications are anonymous. Coalesce bursts before checking the original
+  // proof; losing the listener cannot disable the independent periodic beat.
+  let hint: ReturnType<typeof setTimeout> | undefined
+  const unsubscribe = hints?.subscribe(() => {
+    hint ??= setTimeout(() => { hint = undefined; beat() }, Math.min(200, period))
+  })
+  const cutoff = remainingMs === undefined ? undefined :
+    setTimeout(() => loss.abort(new JobLoomError('fencing_mismatch')), remainingMs)
   // A host callback may never resume after cancellation. It must not leave
   // a timer behind that keeps an otherwise drained Node/Bun process alive.
-  const stop = () => clearInterval(interval)
+  const stop = () => {
+    clearInterval(interval)
+    clearTimeout(cutoff)
+    clearTimeout(hint)
+    unsubscribe?.()
+  }
   signal.addEventListener('abort', stop, { once: true })
   const context: JobContext = {
     signal,
@@ -91,6 +110,7 @@ export async function leased<T>(
   }
   try {
     signal.throwIfAborted()
+    check(remainingMs === undefined || remainingMs > 0, 'fencing_mismatch')
     return await activeContext.run(context, () => work(context))
   } finally {
     accepting = false

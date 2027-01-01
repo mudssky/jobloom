@@ -6,13 +6,17 @@ import { PGConnection, PGDriver } from './sql/pg-driver.js'
 import type { PostgresOptions, PostgresTransaction } from './sql/pg-driver.js'
 import type { EnqueueRequest } from './worker/domain.js'
 import { check, normalizeEnqueue } from './worker/validation.js'
+import { localWakeups } from './worker/wakeup.js'
 
 export type { DatabaseNamingConfig } from './sql/driver.js'
 export type { PostgresOptions, PostgresTransaction }
 
 /** Pool-backed PostgreSQL with durable expiring leader generations. */
 export class PostgresBackend extends SqlBackend {
-  private constructor(driver: PGDriver) { super(driver) }
+  private constructor(driver: PGDriver) {
+    super(driver)
+    if (driver.wakeup) localWakeups.set(this, driver.wakeup)
+  }
 
   /** Verify an existing ledger or explicitly initialize an empty namespace. */
   static async open(options: PostgresOptions) {

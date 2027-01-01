@@ -207,3 +207,60 @@ export interface JobQuery extends PageQuery {
   job_type?: string
 }
 export type Page<K extends string, T> = Record<K, T[]> & { next_cursor?: string }
+
+/** Exact pause scope. Omitting job_type targets only the queue. */
+export interface QueuePauseTarget {
+  queue: string
+  job_type?: string
+}
+
+/** State of this scope; other restrictions may still block claims. */
+export interface QueuePauseState extends QueuePauseTarget {
+  paused: boolean
+}
+
+/** Active pause with stable identity until it is resumed. */
+export interface QueuePauseView extends QueuePauseTarget {
+  id: string
+  paused_at: string
+}
+
+/** Active scopes in descending pause time and ID order. */
+export interface QueuePauseQuery extends PageQuery {
+  queue?: string
+}
+
+/** Standalone dead Jobs filtered before paging; time bounds are UTC RFC3339 ms. */
+export interface DeadJobQuery extends QueuePauseQuery {
+  job_type?: string
+  error_code?: string
+  /** Inclusive. */
+  finished_from?: string
+  /** Exclusive. */
+  finished_before?: string
+}
+
+/** Proof of the particular death that was reviewed. */
+export interface DeadJobTarget {
+  id: string
+  fencing_token: string
+}
+
+/** Public preview contains no payload, raw key, lease or failure text. */
+export interface DeadJobView extends DeadJobTarget {
+  queue: string
+  job_type: string
+  finished_at: string
+  last_error_code?: string | null
+}
+
+/** Confirm 1–100 distinct IDs and their tokens, never a query. */
+export interface ReplayDeadJobsRequest {
+  targets: readonly DeadJobTarget[]
+  max_per_second?: number
+}
+
+/** One expiry pass, independent of retention or automatic maintenance. */
+export interface ExpireJobsRequest {
+  limit?: number
+}

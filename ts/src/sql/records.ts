@@ -7,8 +7,8 @@ import type { Row } from './driver.js'
 const fields = {
   jobs: 'id run_id queue job_type item_key dedup_key concurrency_key submission_id cache_key trace_parent priority status payload_json ' +
     'result_json phase attempts max_attempts fencing_token active_attempt_id locked_by locked_until run_at ' +
-    'last_error_code last_error_message created_at started_at finished_at updated_at',
-  attempts: 'id job_id attempt_no fencing_token worker_id status phase error_code error_message result_json started_at finished_at',
+    'last_error_code last_error_message created_at started_at finished_at updated_at execution_timeout_ms expires_at',
+  attempts: 'id job_id attempt_no fencing_token worker_id status phase error_code error_message result_json started_at finished_at execution_deadline',
   runs: 'id task_type queue status control_status parent_run_id rerun_kind rerun_reason run_concurrency running_items ' +
     'total_items completed_items failed_items cancelled_items metadata_json created_at started_at finished_at updated_at',
   schedules: 'id name description cron_expr interval_seconds timezone mode allow_concurrent enabled paused revision running_run_id ' +
@@ -16,14 +16,14 @@ const fields = {
   schedule_runs: 'id schedule_id scheduled_for locked_until trigger_source instance_id status summary error_message started_at finished_at duration_ms',
   leader_leases: 'lock_name holder_id generation expires_at updated_at',
   workers: 'worker_id service_name queues_json job_types_json concurrency metadata_json status started_at last_heartbeat_at expires_at updated_at',
-  resource_limits: 'resource_key max_concurrency min_interval_ms next_allowed_at updated_at',
+  resource_limits: 'resource_key max_concurrency min_interval_ms next_allowed_at cooldown_until updated_at',
 }
 const ordinals = new Set(['attempt_no', 'fencing_token', 'generation'])
 const flags = new Set(['enabled', 'paused', 'allow_concurrent'])
 const numeric = new Set([
   'priority', 'attempts', 'max_attempts', 'run_concurrency', 'total_items', 'running_items', 'completed_items',
   'failed_items', 'cancelled_items', 'interval_seconds', 'revision', 'last_duration_ms', 'duration_ms', 'consecutive_failures',
-  'concurrency', 'max_concurrency', 'min_interval_ms',
+  'concurrency', 'max_concurrency', 'min_interval_ms', 'execution_timeout_ms',
 ])
 
 /** Cast ordinals before any driver can parse them as a Number. JSON text
@@ -66,7 +66,7 @@ function decode<T>(row: Row, list: string): T {
       check(isOrdinal(raw), 'internal_error')
       out[field] = raw
     } else if (k.endsWith('_json')) out[field] = readJson(raw)
-    else if (k.endsWith('_at') || k === 'locked_until' || k === 'scheduled_for') out[field] = time(raw)
+    else if (k.endsWith('_at') || k.endsWith('_until') || k === 'execution_deadline' || k === 'scheduled_for') out[field] = time(raw)
     else if (flags.has(k)) out[field] = raw === true || raw === 1 || raw === 1n
     else if (numeric.has(k)) {
       const n = Number(raw)

@@ -4,7 +4,7 @@ import { validConfigNamespace, validScopeType } from '../worker/config.js'
 import type {
   Attempt, ClaimedJob, ConfigEntry, ConfigSchema, EnqueueOutcome, Job, JobOwner, JsonObject,
   JsonValue, LeaderGuard, QueueStats, ResourceLimit, Run, ScheduleOwner, ScheduleRun, ScheduleState,
-  StorePage, Worker,
+  PauseState, QueuePause, StorePage, Worker,
 } from '../worker/domain.js'
 import type { CleanupReport } from '../worker/retention.js'
 import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, workerStatuses } from '../worker/validation.js'
@@ -14,7 +14,7 @@ const ordinals = new Set(['fencing_token', 'attempt_no', 'generation'])
 const numbers = new Set([
   'attempts', 'max_attempts', 'running_items', 'total_items', 'completed_items', 'failed_items',
   'cancelled_items', 'run_concurrency', 'interval_seconds', 'revision', 'last_duration_ms',
-  'consecutive_failures', 'duration_ms', 'concurrency', 'max_concurrency', 'min_interval_ms',
+  'consecutive_failures', 'duration_ms', 'concurrency', 'max_concurrency', 'min_interval_ms', 'execution_timeout_ms',
 ])
 const flags = new Set(['allow_concurrent', 'paused', 'enabled'])
 
@@ -50,7 +50,7 @@ function record<T>(value: unknown, required: string, optional = ''): T {
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase())
     if (ordinals.has(key)) out[field] = ordinal(raw)
     else if (key.endsWith('_json')) out[field] = readJson(raw)
-    else if (key.endsWith('_at') || key === 'locked_until' || key === 'scheduled_for') {
+    else if (key.endsWith('_at') || key.endsWith('_until') || key === 'execution_deadline' || key === 'scheduled_for') {
       check(typeof raw === 'number')
       out[field] = instant(raw)
     } else if (numbers.has(key) || key === 'priority') {
@@ -71,7 +71,7 @@ export function job(value: unknown) {
   const j = record<Job>(value,
     'id queue job_type priority status payload_json attempts max_attempts fencing_token run_at created_at updated_at',
     'run_id item_key dedup_key concurrency_key submission_id trace_parent cache_key result_json phase active_attempt_id ' +
-    'locked_by locked_until last_error_code last_error_message started_at finished_at')
+    'locked_by locked_until last_error_code last_error_message started_at finished_at execution_timeout_ms expires_at')
   check(j.id && jobStatuses.includes(j.status) && j.maxAttempts > 0 && j.attempts <= j.maxAttempts)
   if (j.status === 'running') check(j.activeAttemptId && j.lockedBy && j.lockedUntil !== undefined)
   return j
@@ -79,7 +79,7 @@ export function job(value: unknown) {
 
 export function attempt(value: unknown) {
   const a = record<Attempt>(value, 'id job_id attempt_no fencing_token worker_id status started_at',
-    'phase error_code error_message result_json finished_at')
+    'phase error_code error_message result_json finished_at execution_deadline')
   check(a.id && a.jobId && a.attemptNo !== '0' && a.fencingToken !== '0' &&
     ['running', 'completed', 'failed', 'lost', 'retry'].includes(a.status))
   return a
@@ -126,10 +126,13 @@ export function worker(value: unknown): Worker {
 }
 
 export function resourceLimit(value: unknown): ResourceLimit {
-  const rl = record<ResourceLimit>(value, 'resource_key updated_at', 'max_concurrency min_interval_ms next_allowed_at')
+  const rl = record<ResourceLimit>(value, 'resource_key updated_at', 'max_concurrency min_interval_ms next_allowed_at cooldown_until')
   check(rl.resourceKey && (rl.maxConcurrency !== undefined || rl.minIntervalMs !== undefined))
   return rl
 }
+
+export const pause = (value: unknown) => record<QueuePause>(value, 'id queue paused_at', 'job_type')
+export const pauseState = (value: unknown) => record<PauseState>(value, 'queue paused', 'job_type')
 
 export function optionalResourceLimit(value: unknown): ResourceLimit | undefined {
   return value === null ? undefined : resourceLimit(value)
@@ -153,7 +156,10 @@ export function cleanup(value: unknown): CleanupReport {
     check(typeof n === 'number')
     return integer(n, 0, max)
   }
-  return { jobs: count(row.jobs, 1024 + 64), runs: count(row.runs, 64), scheduleRuns: count(row.schedule_runs, 64) }
+  return {
+    jobs: count(row.jobs, 1024 + 64), runs: count(row.runs, 64),
+    scheduleRuns: count(row.schedule_runs, 64), workers: count(row.workers, 64),
+  }
 }
 
 export function outcome(value: unknown): EnqueueOutcome {
@@ -241,6 +247,7 @@ export function item(r: Input) {
   return {
     item_key: r.itemKey, dedup_key: r.dedupKey, concurrency_key: r.concurrencyKey, trace_parent: r.traceParent,
     cache_key: r.cacheKey, priority: r.priority, payload_json: jsonText(r.payload),
+    execution_timeout_ms: r.executionTimeoutMs, expires_at: r.expiresAt,
   }
 }
 export function input(r: Input) {

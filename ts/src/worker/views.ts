@@ -1,9 +1,9 @@
 import { isOrdinal } from '../ordinal.js'
 import type {
-  AttemptView, ConfigSchemaView, ConfigView, HealthSnapshot, JobView, QueueStatsView, RunView,
+  AttemptView, ConfigSchemaView, ConfigView, DeadJobView, HealthSnapshot, JobView, QueuePauseView, QueueStatsView, RunView,
   ScheduleRunView, ScheduleView, WorkerView,
 } from '../types.js'
-import type { Attempt, ConfigEntry, ConfigSchema, Job, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
+import type { Attempt, ConfigEntry, ConfigSchema, DeadJob, Job, QueuePause, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
 import { check, instant } from './validation.js'
 
 function stamp(ms: number): string {
@@ -26,6 +26,18 @@ export function jobView(j: Job, labels: ReadonlySet<string>): JobView {
     created_at: stamp(j.createdAt), run_at: stamp(j.runAt), started_at: optional(j.startedAt),
     finished_at: optional(j.finishedAt), phase: j.phase && labels.has(j.phase) ? j.phase : undefined,
     last_error_code: j.lastErrorCode && labels.has(j.lastErrorCode) ? j.lastErrorCode : undefined,
+  }
+}
+
+export function pauseView(pause: QueuePause): QueuePauseView {
+  return { id: pause.id, queue: pause.queue, job_type: pause.jobType, paused_at: stamp(pause.pausedAt) }
+}
+
+export function deadView(job: DeadJob, labels: ReadonlySet<string>): DeadJobView {
+  return {
+    id: job.id, queue: job.queue, job_type: job.jobType, fencing_token: ordinal(job.fencingToken),
+    finished_at: stamp(job.finishedAt),
+    last_error_code: job.lastErrorCode && labels.has(job.lastErrorCode) ? job.lastErrorCode : undefined,
   }
 }
 

@@ -1,4 +1,4 @@
-import type { Job, Run } from './domain.js'
+import type { Job, LeaderGuard, Run } from './domain.js'
 import { check, integer } from './validation.js'
 
 /** Disabled windows (zero or absent) retain that class indefinitely. */
@@ -9,6 +9,8 @@ export interface RetentionPolicy {
   /** Additional window for any Job with a submission receipt. */
   receiptsMs?: number
   scheduleRunsMs?: number
+  /** Offline horizon measured from expiresAt, including graceful deregistration. */
+  workersMs?: number
   /** Maximum per class (standalone Jobs, whole Runs, history). Default 16. */
   limit?: number
 }
@@ -18,15 +20,25 @@ export interface CleanupReport {
   jobs: number
   runs: number
   scheduleRuns: number
+  /** Offline registrations removed independently of any Job lease. */
+  workers: number
 }
 
-/** Optional maintenance capability. No reads or worker loops start cleanup. */
+/** Optional maintenance capability. Reads never start cleanup. */
 export interface RetentionStore {
-  cleanup(policy?: RetentionPolicy): Promise<CleanupReport>
+  cleanup(policy?: RetentionPolicy, guard?: LeaderGuard): Promise<CleanupReport>
 }
 
 export type Plan = Required<RetentionPolicy>
 export const memberBudget = 1024
+
+/** Explicitly opt in to one guarded cleanup pass per cadence, never an exhaustion loop. */
+export interface MaintenanceOptions {
+  intervalMs: number
+  policy: RetentionPolicy
+  /** Defaults to at least three intervals; independent of scheduler leadership. */
+  ttlMs?: number
+}
 
 export function retention(policy: RetentionPolicy): Plan {
   check(policy && typeof policy === 'object' && !Array.isArray(policy))
@@ -34,6 +46,7 @@ export function retention(policy: RetentionPolicy): Plan {
   return {
     jobsMs: window(policy.jobsMs), deadMs: window(policy.deadMs),
     receiptsMs: window(policy.receiptsMs), scheduleRunsMs: window(policy.scheduleRunsMs),
+    workersMs: window(policy.workersMs),
     limit: integer(policy.limit === undefined ? 16 : policy.limit, 1, 64),
   }
 }

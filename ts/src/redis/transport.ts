@@ -29,6 +29,8 @@ type Decode<T> = (value: unknown) => T
 const reads = new Set([
   'time', 'get_job', 'list_jobs', 'list_attempts', 'queue_stats', 'get_run', 'list_runs',
   'get_schedule', 'list_schedules', 'list_schedule_runs', 'cache_get',
+  'get_job_by_dedup_key', 'list_queue_pauses', 'preview_dead_jobs', 'list_workers',
+  'get_resource_limit', 'list_resource_limits', 'get_config', 'list_configs', 'get_config_schema', 'list_config_schemas',
 ])
 
 const networkErrors = new Set([
@@ -123,13 +125,34 @@ export class Remote {
     check(typeof this.readOnly === 'boolean' && (!this.readOnly || options.fallback !== 'fallback_memory'))
   }
 
-  static async open(options: RedisOptions) {
+  static async #create(options: RedisOptions) {
     validateUrl(options.url)
     check(options.fallback === undefined || options.fallback === 'fail_closed' || options.fallback === 'fallback_memory')
     let script: string
     try { script = await readFile(new URL('../../contracts/dispatch.lua', import.meta.url), 'utf8') }
     catch { throw new JobLoomError('internal_error') }
-    const remote = new Remote(options, script)
+    return new Remote(options, script)
+  }
+
+  /** One explicit offline upgrade page. An ordinary open must never bypass
+   * TIME's revision barrier; a lost upgrade reply is not grounds to retry. */
+  static async upgrade(options: RedisOptions, limit: number) {
+    check(!options.readOnly && options.fallback !== 'fallback_memory', 'forbidden')
+    integer(limit, 1, 64)
+    const remote = await Remote.#create(options)
+    try {
+      await remote.#connect(true)
+      return await remote.call('upgrade_storage', { from_version: '0001', to_version: '0002', limit }, raw => {
+        const result = raw as { version: string; done: boolean; inspected: number }
+        check(typeof result.done === 'boolean' && result.version === (result.done ? '0002' : '0001'))
+        integer(result.inspected, 0, limit)
+        return result
+      })
+    } finally { await remote.close() }
+  }
+
+  static async open(options: RedisOptions) {
+    const remote = await Remote.#create(options)
     try { await remote.#probe() } catch (error) {
       if (options.fallback !== 'fallback_memory' || !remote.offline) {
         await remote.close()
@@ -176,7 +199,7 @@ export class Remote {
     }
   }
 
-  async #connect() {
+  async #connect(upgrading = false) {
     let candidate: RedisClientType
     try {
       candidate = createClient({
@@ -188,9 +211,11 @@ export class Remote {
     candidate.on('error', error => this.#lost(candidate, error))
     try {
       await bounded(candidate.connect(), 3500)
-      const reply = envelope(await this.#send(candidate, 'time', '{}'), true)
-      check(!reply.again, 'internal_error')
-      clock(reply.data)
+      if (!upgrading) {
+        const reply = envelope(await this.#send(candidate, 'time', '{}'), true)
+        check(!reply.again, 'internal_error')
+        clock(reply.data)
+      }
       if (!candidate.isReady) throw new SocketClosedUnexpectedlyError()
       this.assertOpen()
       this.#connection = candidate

@@ -89,6 +89,16 @@ does not follow redirects or retry writes. On an `outcome_unknown` error inspect
 the original service before repeating the action. Treat tokens and attempt
 ordinals as decimal strings.
 
+For governed services, use `listQueuePauses({ queue })`,
+`pauseClaims({ queue, job_type })` and `resumeClaims(...)`. Omit `job_type`
+for the queue itself. `previewDeadJobs` lists only standalone deaths; its
+optional `finished_from` and `finished_before` form a half-open UTC millisecond
+window. After explicit review, submit **only** selected `{ id, fencing_token }`
+pairs to `replayDeadJobs({ targets, max_per_second: 10 })`. Inspect every
+result. A later death invalidates the previous token. `expireJobs({ limit: 16 })`
+settles waiting work; it never deletes history. An older service may return
+404. Never fall back to an ID-only retry.
+
 ## Async runtime — `jobloom/worker`
 
 Use Node 22+ or Bun with Web Crypto, Fetch, AbortSignal and IANA time zone
@@ -147,6 +157,45 @@ const batch = await app.submitRun({
   64-bit maximum rejects the whole claim. Cancellation still revokes ownership
   and marks the active Attempt lost, without wrapping that token.
 
+### Shared claim controls and time bounds
+
+```ts
+await app.pauseQueue('bulk')
+await app.pauseJobType('bulk', 'fetch')
+await app.setResourceLimit({ resourceKey: 'origin', maxConcurrency: 2 })
+await app.enqueue('fetch', {}, {
+  queue: 'bulk', concurrencyKey: 'origin', dedupKey: 'recent',
+  executionTimeoutMs: 15_000, expiresAt: await backend.now() + 60_000,
+})
+await app.resumeQueue('bulk') // fetch is still paused
+await app.resumeJobType('bulk', 'fetch')
+```
+
+- Pauses are idempotent, allow admission and leave in-flight work, other
+  scopes and Run controls untouched. Inspect them with `app.listQueuePauses()`.
+- An upstream 429 may justify `await app.cooldownResource('origin', 5000)`.
+  This explicitly extends a configured resource's shared deadline, even
+  without a minimum interval. A Job's `RetryAfter` does not. Replacing the
+  limit with an omitted or zero `minIntervalMs` clears only ordinary pacing;
+  a live cooldown prevents deletion.
+- Both time bounds apply to standalone, batch/chunk and Run item inputs.
+  `executionTimeoutMs` (1–86400000) starts at reservation on **each**
+  Attempt, including time waiting on a local gate or cache. Pass the handler
+  signal to I/O. Cancellation is cooperative; late results are discarded.
+  `expiresAt` gates starts only and must follow both now and `runAt`.
+  Expiry cannot interrupt a running Attempt or refresh a replay or child.
+  The rescue loop performs bounded expiry even without registered handlers.
+  A maintenance-only host can call `await app.expireJobs(16)` directly.
+- SDK-only lookup `app.getJobByDedupKey(queue, key)` returns the active Job or
+  `undefined`. To cancel that exact owner pass its original `id` and
+  `fencingToken` to `app.cancelByDedupKey(queue, key, id, fencingToken)`.
+  Never look up and cancel a replacement on a failed comparison.
+- SDK replay uses camelCase: `app.previewDeadJobs({ queue })` and
+  `app.replayDeadJobs({ targets: [{ id, fencingToken }], maxPerSecond: 10, signal })`.
+  Up to 100 unique targets are validated before the first write. The rate
+  is per request, not cluster-wide. Aborting stops future starts, not an
+  already submitted operation. Reconcile uncertain outcomes before acting.
+
 ### Optional throughput policies
 
 ```ts
@@ -189,12 +238,12 @@ async function ingest(source: AsyncIterable<EnqueueRequest>, signal: AbortSignal
 ### Explicit retention
 
 All four concrete backends implement the separate `RetentionStore` capability.
-No sweep runs automatically. A host can schedule a single pass, for example:
+No physical deletion runs by default. A host can issue a single pass, for example:
 
 ```ts
 const day = 86_400_000
-const { jobs, runs, scheduleRuns } = await backend.cleanup({
-  jobsMs: 7 * day, deadMs: 30 * day, receiptsMs: 60 * day, scheduleRunsMs: day, limit: 16,
+const { jobs, runs, scheduleRuns, workers } = await backend.cleanup({
+  jobsMs: 7 * day, deadMs: 30 * day, receiptsMs: 60 * day, scheduleRunsMs: day, workersMs: day, limit: 16,
 })
 ```
 
@@ -211,6 +260,17 @@ Larger Runs require offline administration. `jobs` includes removed members.
 A short or empty result does not prove exhaustion; schedule another bounded
 pass later. Read-only handles reject maintenance. Redis cleanup always uses
 the remote script, never local fallback. An ambiguous reply is not a count.
+
+To opt in during `start()`, pass
+`maintenance: { intervalMs: 60000, policy: { workersMs: 86400000, limit: 16 } }`
+to a writable `JobLoom`. The optional `ttlMs` must cover at least three
+intervals. Only the live `maintenance` lease may delete during its term;
+this lease is independent of the scheduler. A pass never overlaps the next
+or loops to exhaust a backlog. An uncertain deletion stops the automatic
+loop until reconciliation and restart. `workersMs` ages from the recorded
+expiry (deregistration sets expiry to now); removing presence never revokes
+an Attempt. Use `heartbeatWorker` to patch a registration: omit fields to
+retain them, send `[]` to clear lists and `metadata: null` to clear metadata.
 
 ## Fetch server
 
@@ -230,7 +290,7 @@ reads at the host. Return `true` for a verified grant, `'unauthorized'` for
 missing/invalid credentials, or `false` for insufficient scope.
 
 POST additionally requires `writes: true` and an explicit authorizer. Check
-`ops:read`, `ops:control` and `ops:replay` independently; cookie-authenticated
+`ops:read`, `ops:control`, `ops:replay` and `ops:maintenance` independently; cookie-authenticated
 hosts must enforce CSRF protection. Phase and error labels are omitted unless
 explicitly reviewed and included in `publicLabels`. Run Now accepts a manual
 execution (HTTP 202); keep the host event loop alive and poll the schedule
@@ -288,8 +348,12 @@ Import only the adapter you need. The SQLite and PostgreSQL subpaths share
 the v1 tables, exact decimal-string ordinals, migration checksums and UTC
 timestamps with the other SDKs. Always await `close()` **after** draining
 workers. Opening without `autoMigrate` verifies an existing namespace.
-Setting `autoMigrate: true` permits initialization of an empty namespace;
-unversioned tables, unknown revisions and checksum drift are not adopted.
+Setting `autoMigrate: true` permits initialization or an additive upgrade
+through SQL 0004; unversioned tables, unknown revisions and checksum drift
+are not adopted. This is a [namespace cutover](../spec/v1/README.md#governance-cutover),
+not a rolling upgrade. Drain and stop **all** old writers, fence their
+connections, reconcile uncertain operations and back up before upgrading.
+An opening-time check cannot evict an already connected legacy worker.
 
 ### SQLite — `jobloom/sqlite`
 
@@ -340,8 +404,14 @@ try {
 Concurrent claimers use `FOR UPDATE SKIP LOCKED` and reserve Run slots
 before locking members. Scheduler leadership uses expiring durable generations
 rather than a session advisory lock. Dispatch still checks the current
-generation and occurrence CAS at the database. There is no implicit worker,
-LISTEN session or HTTP server.
+generation and occurrence CAS at the database. There is no implicit Worker,
+LISTEN session or HTTP server. Opt in with `listen: true` on a writable
+session-affine endpoint, **not** a transaction pool. Compatible handles
+share one dedicated session per database, credentials, security settings
+and physical namespace. Hints are delivered only on commit and carry no
+business data. Polls and heartbeats remain active across reconnects. Closing
+the last listening handle releases the session; the function returned by
+`app.onConfigChange(namespace, callback)` removes that callback.
 
 ### Host transactions and readers
 
@@ -385,6 +455,13 @@ try {
 }
 ```
 
+- Governed prefixes require `fail_closed` on **every** client. Use a fresh
+  prefix or follow the [offline barrier](../spec/v1/redis-model.md#governance-layout-0002-m8)
+  for layout 0001: with writers fenced, call
+  `await RedisBackend.upgradeStorage(options, 16)` for one bounded page.
+  Repeat confirmed pages until `done` is true and `version` is `0002`;
+  zero inspected is not completion. Reconcile a lost reply before resuming.
+  A normal open, including read-only, never upgrades a legacy prefix.
 - Remote operations use the packaged Lua dispatcher. An atomic Run or batch
   accepts up to 1,024 jobs and the encoded request must fit in 8 MiB. An
   individual claim accepts up to 256 jobs. `historyLimit` defaults to 100
@@ -395,7 +472,9 @@ try {
   If a response is lost, `outcome_unknown` means the script may have applied.
   Inspect the **original** authority and reconcile using the original
   `submissionId`; do not submit another copy elsewhere.
-- Explicit `fallback: 'fallback_memory'` is for **disposable work only**.
+- Explicit `fallback: 'fallback_memory'` is for **disposable work only**
+  on a separate authority. It cannot offer governance, time bounds or
+  automatic maintenance. Never point it at a governed prefix.
   Only unsent standalone jobs with `{ disposable: true }` and no receipt may
   enter Memory after a detected connection outage. Local work can be lost
   on process exit. Neither deduplication nor the cache spans authorities.
@@ -411,7 +490,7 @@ try {
 
 `npm ci`, `npm run typecheck`, `npm test` and `npm pack --dry-run`.
 The native tests read the repository's v1 vectors; the distributed package
-contains the three storage contract resources, not the test harness.
+contains eight SQL migration files and the Redis dispatcher, not the test harness.
 By default the worker suites use Memory and real temporary SQLite files.
 The PostgreSQL suite additionally requires `JOBLOOM_TEST_EPHEMERAL=1` and
 `JOBLOOM_TEST_PG_DSN` pointing to a disposable server. It creates and removes
@@ -420,6 +499,12 @@ The Redis suite requires `JOBLOOM_TEST_EPHEMERAL=1` and
 `JOBLOOM_TEST_REDIS_URL` for a disposable non-TLS Redis server. Each test
 uses a random private namespace. Fault tests isolate their own TCP streams
 with a loopback proxy instead of stopping the server or clearing its data.
+Run the complete matrix from the repository root using
+`scripts/test-services.sh python3 scripts/check-native.py ts --monitor`.
+The isolated C42 Redis probe counts per-namespace Lua operations without
+retaining command frames. To additionally exercise the original 0001
+dispatcher in C56, set `JOBLOOM_TEST_REDIS_0001_SCRIPT` to the local
+pre-governance file. The test checks its digest before use.
 
 To check real monitoring wire samples, set `JOBLOOM_MONITOR_EVIDENCE` to a
 new empty directory for one test run. The suite stores only `metrics.txt`,

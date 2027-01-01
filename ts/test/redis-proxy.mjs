@@ -13,6 +13,8 @@ export async function proxy(t, options, online = true) {
     dropAdmission: false,
     cleanups: 0,
     dropCleanup: false,
+    cooldowns: 0,
+    dropCooldown: false,
     readScript: false,
     writeScript: false,
     setOnline(enabled) {
@@ -39,6 +41,7 @@ export async function proxy(t, options, online = true) {
     client.on('data', bytes => {
       if (bytes.includes('\r\nEVAL_RO\r\n')) state.readScript = true
       if (bytes.includes('\r\nEVAL\r\n') || bytes.includes('\r\nEVALSHA\r\n')) state.writeScript = true
+      if (bytes.includes('\r\ncooldown_resource\r\n')) state.cooldowns++
     })
     client.pipe(upstream)
     let incoming = Buffer.alloc(0)
@@ -57,6 +60,13 @@ export async function proxy(t, options, online = true) {
             if (end > incoming.length) return
             let reply
             try { reply = JSON.parse(incoming.toString('utf8', from, from + length)) } catch { /* not a dispatcher reply */ }
+            // The armed cooldown is the only operation returning a future
+            // instant. Never drop a monitor's ordinary TIME response.
+            if (state.dropCooldown && typeof reply?.data === 'number' && reply.data > Date.now() + 1000) {
+              state.dropCooldown = false
+              stop()
+              return
+            }
             if (typeof reply?.data?.deduplicated === 'boolean') {
               state.admissions++
               // The authoritative script has committed. Do not forward even a

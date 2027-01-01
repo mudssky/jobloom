@@ -1,5 +1,6 @@
 import type { JobStatus } from '../types.js'
 import type { Run, RunStore, SubmitRunRequest } from '../worker/domain.js'
+import { validStart } from '../worker/governance.js'
 import { applyRunTransition } from '../worker/run-state.js'
 import { check, newId, normalizeRun, optional } from '../worker/validation.js'
 import { insertJobs, pending } from './admission.js'
@@ -32,6 +33,7 @@ interface Source {
 
 async function create(q: Session, input: ReturnType<typeof normalizeRun>, source?: Source): Promise<Run> {
   const now = await q.now()
+  for (const item of input.items) validStart(item, now, !!source)
   const r: Run = {
     id: newId('run'), taskType: input.taskType, queue: input.queue, runConcurrency: input.runConcurrency,
     status: 'pending', controlStatus: 'active', totalItems: input.items.length, runningItems: 0,
@@ -98,6 +100,7 @@ export abstract class SqlRuns extends SqlSchedules implements RunStore {
         r.finishedAt = now
       }
       await save(q, r, now)
+      if (target !== 'paused') await q.wake()
       return r
     })
   }

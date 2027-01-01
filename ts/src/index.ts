@@ -2,6 +2,8 @@ import { isOrdinal } from './ordinal.js'
 import { errorCodes } from './types.js'
 import type {
   AttemptView, BatchRetryItem, ConfigList, ConfigQuery, ConfigSchemaList, ConfigView,
+  DeadJobQuery, DeadJobView, ExpireJobsRequest, QueuePauseQuery, QueuePauseState, QueuePauseTarget,
+  QueuePauseView, ReplayDeadJobsRequest,
   DeleteConfigRequest, DeleteConfigResponse, ErrorCode, HealthSnapshot, JobQuery, JobView,
   Page, PageQuery, QueueStatsView, RunQuery, RunView, ScheduleRunView, ScheduleView,
   UpsertConfigRequest, WorkerList, WorkerQuery,
@@ -68,6 +70,34 @@ function knownCode(value: unknown): value is ErrorCode {
   return errorCodes.some(code => code === value)
 }
 
+function exact(row: object, keys: string[]) {
+  return !!row && typeof row === 'object' && !Array.isArray(row) && Object.keys(row).every(k => keys.includes(k))
+}
+
+function name(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Cs}]/u.test(value)
+}
+
+function time(value: string) {
+  const ms = Date.parse(value)
+  return Number.isSafeInteger(ms) && ms >= 0 && ms <= 99_999_999_999_999 && new Date(ms).toISOString() === value
+}
+
+function validScope(target: QueuePauseTarget) {
+  return name(target.queue) && (target.job_type === undefined || name(target.job_type))
+}
+
+function boundedBody(value: object) {
+  const body = JSON.stringify(value)
+  if (new TextEncoder().encode(body).length > 65536) throw new RangeError('Request too large')
+  return body
+}
+
+function validPage(page: { next_cursor?: string }, key: string) {
+  return exact(page, [key, 'next_cursor']) &&
+    (page.next_cursor === undefined || /^[A-Za-z0-9_-]{1,1024}$/.test(page.next_cursor))
+}
+
 /** Zero-runtime-dependency Fetch client. baseUrl includes the host mount, not /api/v1. */
 export class JobLoomOpsClient {
   readonly #base: string
@@ -87,7 +117,8 @@ export class JobLoomOpsClient {
     this.#options = typeof options === 'string' ? { token: options } : { ...options }
   }
 
-  async #request<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: string): Promise<T> {
+  async #request<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: string,
+    validate?: (reply: T) => boolean): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' }
     if (this.#options.token) headers.Authorization = 'Bearer ' + this.#options.token
     if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -125,9 +156,14 @@ export class JobLoomOpsClient {
       for (const [key, val] of Object.entries(row)) {
         if (['payload_json', 'result_json', 'metadata_json', 'config_json', 'schema_json', 'dedup_key', 'item_key',
           'active_attempt_id', 'last_error_message', 'error_message', 'last_error',
-          'trace_parent', 'cache_key', 'submission_id', 'locked_by', 'locked_until'].includes(key)) throw invalid()
+          'trace_parent', 'cache_key', 'submission_id', 'locked_by', 'locked_until', 'concurrency_key',
+          'resource_key', 'execution_deadline'].includes(key)) throw invalid()
         if ((key === 'fencing_token' || key === 'attempt_no') && !isOrdinal(val)) throw invalid()
       }
+    }
+    if (validate) {
+      try { if (response.status !== 200 || !validate(value as T)) throw invalid() }
+      catch { throw invalid() }
     }
     return value as T
   }
@@ -225,6 +261,83 @@ export class JobLoomOpsClient {
   /** Read counts for every retained queue. */
   queueStats(): Promise<{ queues: QueueStatsView[] }> {
     return this.#request('/queues/stats')
+  }
+
+  /** List active queue and queue-local type pauses, including empty queues. */
+  listQueuePauses(query: QueuePauseQuery = {}): Promise<Page<'pauses', QueuePauseView>> {
+    if (query.queue !== undefined && !name(query.queue)) throw new TypeError('Invalid queue')
+    return this.#request<Page<'pauses', QueuePauseView>>('/queues/pauses' + search(query, ['queue']), 'GET', undefined,
+      page => validPage(page, 'pauses') && Array.isArray(page.pauses) && page.pauses.length <= (query.limit ?? 50) &&
+        page.pauses.every(p => exact(p, ['id', 'queue', 'job_type', 'paused_at']) && name(p.id) &&
+          validScope(p) && time(p.paused_at)))
+  }
+
+  #pause(target: QueuePauseTarget, paused: boolean) {
+    if (!exact(target, ['queue', 'job_type']) || !validScope(target)) throw new TypeError('Invalid pause target')
+    const { queue, job_type } = target
+    return this.#request<QueuePauseState>(paused ? '/queues/pause' : '/queues/resume', 'POST',
+      boundedBody({ queue, job_type }), state => exact(state, ['queue', 'job_type', 'paused']) &&
+        state.paused === paused && state.queue === queue && state.job_type === job_type)
+  }
+
+  /** Stop new claims in exactly the supplied scope. */
+  pauseClaims(target: QueuePauseTarget): Promise<QueuePauseState> { return this.#pause(target, true) }
+
+  /** Remove just this pause; this does not override other gates. */
+  resumeClaims(target: QueuePauseTarget): Promise<QueuePauseState> { return this.#pause(target, false) }
+
+  /** Review standalone dead Jobs without reserving any of them. */
+  previewDeadJobs(query: DeadJobQuery = {}): Promise<Page<'jobs', DeadJobView>> {
+    const { finished_from: from, finished_before: before, error_code: code, queue, job_type: type } = query
+    if ((query.limit !== undefined && query.limit > 100) || (from !== undefined && !time(from)) ||
+      (before !== undefined && !time(before)) || (from && before && from >= before) ||
+      (queue !== undefined && !name(queue)) || (type !== undefined && !name(type)) ||
+      (code !== undefined && (!name(code) || !/^[a-z][a-z0-9_.-]{0,63}$/.test(code)))) {
+      throw new TypeError('Invalid preview filter')
+    }
+    const path = '/jobs/dead' + search(query, ['queue', 'job_type', 'error_code', 'finished_from', 'finished_before'])
+    return this.#request<Page<'jobs', DeadJobView>>(path, 'GET', undefined, page =>
+      validPage(page, 'jobs') && Array.isArray(page.jobs) && page.jobs.length <= (query.limit ?? 50) &&
+      page.jobs.every(j => exact(j, ['id', 'queue', 'job_type', 'finished_at', 'last_error_code', 'fencing_token']) &&
+        name(j.id) && name(j.queue) && name(j.job_type) && isOrdinal(j.fencing_token) && time(j.finished_at) &&
+        (j.last_error_code == null || name(j.last_error_code))))
+  }
+
+  /** Requeue a reviewed selection only; never substitute the legacy batch endpoint. */
+  replayDeadJobs(input: ReplayDeadJobsRequest): Promise<{ results: BatchRetryItem[] }> {
+    if (!exact(input, ['targets', 'max_per_second']) || !Array.isArray(input.targets) ||
+      !input.targets.length || input.targets.length > 100) throw new TypeError('Invalid replay request')
+    const rate = input.max_per_second
+    if (rate !== undefined && (!Number.isInteger(rate) || rate < 1 || rate > 100)) throw new RangeError('Invalid rate')
+    const seen = new Set<string>()
+    const targets = Array.from(input.targets, target => {
+      if (!exact(target, ['id', 'fencing_token']) || !name(target.id) || [...target.id].length > 255 ||
+        seen.has(target.id) || !isOrdinal(target.fencing_token)) throw new TypeError('Invalid replay target')
+      segment(target.id)
+      seen.add(target.id)
+      return { id: target.id, fencing_token: target.fencing_token }
+    })
+    return this.#request<{ results: BatchRetryItem[] }>('/jobs/replay', 'POST',
+      boundedBody({ targets, max_per_second: rate }), reply => exact(reply, ['results']) &&
+      Array.isArray(reply.results) && reply.results.length === targets.length && reply.results.every((item, index) =>
+        item.id === targets[index]!.id && (item.ok === true ? exact(item, ['id', 'ok']) :
+          item.ok === false && exact(item, ['id', 'ok', 'error']) && exact(item.error, ['code', 'message']) &&
+          knownCode(item.error.code) && typeof item.error.message === 'string'))).then(reply => {
+      // Even an otherwise valid batch may contain an upstream exception
+      // string. Return reviewed machine codes with local, fixed explanations.
+      for (const item of reply.results) if (!item.ok) item.error.message = item.error.code.replaceAll('_', ' ')
+      return reply
+    })
+  }
+
+  /** Settle one bounded page of expired waiting Jobs. Never deletes history. */
+  expireJobs(input: ExpireJobsRequest = {}): Promise<{ expired: number }> {
+    if (!exact(input, ['limit'])) throw new TypeError('Invalid expiry request')
+    const limit = input.limit
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 64)) throw new RangeError('Invalid limit')
+    return this.#request<{ expired: number }>('/maintenance/expire', 'POST', boundedBody({ limit }),
+      reply => exact(reply, ['expired']) && Number.isInteger(reply.expired) &&
+        reply.expired >= 0 && reply.expired <= (limit ?? 16))
   }
 
   /** List registered workers in ascending worker_id order. Expired online/draining rows project as offline. */

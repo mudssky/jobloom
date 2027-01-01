@@ -5,16 +5,24 @@ import { parse } from 'yaml'
 import { errorCodes, JobLoomApiError, JobLoomOpsClient } from '../dist/index.js'
 
 const spec = parse(readFileSync(new URL('../../spec/v1/openapi.yaml', import.meta.url), 'utf8'))
+const paths = { ...spec.paths, ...spec['x-jobloom-governance']?.paths }
 const client = (send) => new JobLoomOpsClient('/mount/', {fetch: send})
 
 test('every operationId reaches the declared method + path, preserving mount and IDs', async () => {
   const calls = []
   const c = client(async (url, init) => {
     calls.push({url, ...init})
+    if (url.endsWith('/queues/pauses')) return Response.json({ pauses: [] })
+    if (url.endsWith('/queues/pause') || url.endsWith('/queues/resume')) {
+      return Response.json({ ...JSON.parse(init.body), paused: url.endsWith('/pause') })
+    }
+    if (url.endsWith('/jobs/dead')) return Response.json({ jobs: [] })
+    if (url.endsWith('/jobs/replay')) return Response.json({ results: [{ id: 'j', ok: true }] })
+    if (url.endsWith('/maintenance/expire')) return Response.json({ expired: 0 })
     return Response.json({})
   })
   let n = 0
-  for (const [path, methods] of Object.entries(spec.paths)) {
+  for (const [path, methods] of Object.entries(paths)) {
     for (const [method, op] of Object.entries(methods)) {
       const id = 's #房间'
       let args = []
@@ -30,6 +38,14 @@ test('every operationId reaches the declared method + path, preserving mount and
       } else if (op.operationId === 'deleteConfig') {
         expectedBody = { scope_type: 'global', scope_id: 'default', namespace: 'runtime' }
         args = [expectedBody]
+      } else if (['pauseClaims', 'resumeClaims'].includes(op.operationId)) {
+        expectedBody = { queue: 'bulk', job_type: 'fetch' }
+        args = [expectedBody]
+      } else if (op.operationId === 'replayDeadJobs') {
+        expectedBody = { targets: [{ id: 'j', fencing_token: '9007199254740993' }], max_per_second: 1 }
+        args = [expectedBody]
+      } else if (op.operationId === 'expireJobs') {
+        expectedBody = {}
       }
       await c[op.operationId](...args)
       const call = calls[n++]
@@ -40,7 +56,7 @@ test('every operationId reaches the declared method + path, preserving mount and
       if (op.requestBody) assert.deepEqual(JSON.parse(call.body), expectedBody)
     }
   }
-  assert.equal(n, 23)
+  assert.equal(n, 29)
   assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
 })
 

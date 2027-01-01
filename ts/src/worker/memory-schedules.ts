@@ -220,6 +220,13 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
     return g.holderId === term.guard.holderId && g.generation === term.guard.generation
   }
 
+  /** This check and the complete synchronous deletion pass share one turn. */
+  protected checkMaintenance(proof: LeaderGuard | undefined, now: number) {
+    const active = this.#terms.get('maintenance')
+    check(proof === undefined ? !active || !this.#owns(active.guard, now) :
+      proof.lockName === 'maintenance' && this.#owns(proof, now), 'fencing_mismatch')
+  }
+
   async tryAcquire(name: string, holder: string, ttlMs: number): Promise<LeaderGuard | undefined> {
     const now = this.time(), expiresAt = deadline(now, integer(ttlMs))
     text(name)

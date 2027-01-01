@@ -4,16 +4,17 @@ import {
   builtinRuntimeConfigSchema, configObject, RUNTIME_NAMESPACE, validConfigNamespace, validScopeType,
 } from './config.js'
 import { JobLoomError } from './domain.js'
-import type { ConfigStore, OpsReader, StorePage } from './domain.js'
+import type { ConfigStore, GovernanceReader, OpsReader, StorePage } from './domain.js'
+import { deadFilter, selection as replaySelection } from './governance.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
 import { check, compare, instant, integer, jobStatuses, phaseLabel, resource, runStatuses, text, workerStatuses } from './validation.js'
 import {
-  attemptView, configSchemaView, configView, executionView, healthView, jobView, runView, scheduleView,
+  attemptView, configSchemaView, configView, deadView, executionView, healthView, jobView, pauseView, runView, scheduleView,
   statsView, workerView,
 } from './views.js'
 
-export type Permission = 'ops:read' | 'ops:control' | 'ops:replay'
+export type Permission = 'ops:read' | 'ops:control' | 'ops:replay' | 'ops:maintenance'
 export type FetchHandler = (request: Request) => Promise<Response>
 export interface FetchOptions {
   /** Host prefix only, without /api/v1. Matched exactly once at a segment boundary. */
@@ -34,17 +35,19 @@ const status: Record<ErrorCode, number> = {
 }
 
 const routes = new Map<string, Permission>()
-for (const path of ['health', 'jobs', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs', 'queues/stats', 'workers', 'configs', 'config-schemas']) {
+for (const path of ['health', 'jobs', 'jobs/dead', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs',
+  'queues/stats', 'queues/pauses', 'workers', 'configs', 'config-schemas']) {
   routes.set('GET ' + path, 'ops:read')
 }
 for (const path of [
   'jobs/:id/cancel', 'runs/:id/pause', 'runs/:id/resume', 'runs/:id/cancel',
   'schedules/:id/run', 'schedules/:id/pause', 'schedules/:id/resume',
-  'configs', 'configs/delete',
+  'configs', 'configs/delete', 'queues/pause', 'queues/resume',
 ]) routes.set('POST ' + path, 'ops:control')
-for (const path of ['jobs/:id/retry', 'jobs/retry-batch', 'runs/:id/rerun-failed', 'runs/:id/clone']) {
+for (const path of ['jobs/:id/retry', 'jobs/retry-batch', 'jobs/replay', 'runs/:id/rerun-failed', 'runs/:id/clone']) {
   routes.set('POST ' + path, 'ops:replay')
 }
+routes.set('POST maintenance/expire', 'ops:maintenance')
 
 function problem(error: unknown) {
   const code = error instanceof JobLoomError && errorCodes.includes(error.code) ? error.code : 'internal_error'
@@ -108,18 +111,20 @@ function decodeCursor(value: string) {
 
 function query(url: URL, filters: string[] = []) {
   // URLSearchParams alone replaces malformed UTF-8 instead of rejecting it.
-  decode(url.search)
-  const args = url.searchParams, keys = new Set(['limit', 'cursor', ...filters])
-  for (const [key, value] of args) {
-    check(keys.delete(key))
-    text(value)
-  }
+  const args = filterQuery(url, ['limit', 'cursor', ...filters])
   const raw = args.get('limit') ?? '50'
   const limit = integer(Number(raw), 1, 200)
   check(String(limit) === raw)
   const cursor = args.get('cursor')
   const page: StorePage = { limit: limit + 1, before: cursor ? decodeCursor(cursor) : undefined }
   return { page, limit, args }
+}
+
+function wireInstant(value: string | null) {
+  if (value === null) return undefined
+  const ms = instant(Date.parse(value))
+  check(new Date(ms).toISOString() === value)
+  return ms
 }
 
 function filterQuery(url: URL, allowed: string[]) {
@@ -207,7 +212,7 @@ function configName(value: unknown): string {
   return value
 }
 
-function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
+function mount(reader: OpsReader & Partial<GovernanceReader>, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
   app?: JobLoom): FetchHandler {
   const { authorize } = options
   const writes = options.writes === true
@@ -227,6 +232,24 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
       const id = parts.length === 3 ? resource(decode(parts[1]!)) : ''
       if (permission === 'ops:read') {
         switch (path) {
+          case 'queues/pauses': {
+            const { page, limit, args } = query(url, ['queue'])
+            check(reader.listQueuePauses, 'not_found')
+            const rows = await reader.listQueuePauses({ ...page, queue: args.get('queue') ?? undefined })
+            return respond(projectPage('pauses', rows, limit, pauseView, p => p.pausedAt))
+          }
+          case 'jobs/dead': {
+            const { page, limit, args } = query(url, ['queue', 'job_type', 'error_code', 'finished_from', 'finished_before'])
+            const errorCode = args.get('error_code') ?? undefined
+            check(limit <= 100 && (errorCode === undefined || labels.has(errorCode)))
+            const filter = deadFilter({
+              ...page, errorCode, queue: args.get('queue') ?? undefined, jobType: args.get('job_type') ?? undefined,
+              finishedFrom: wireInstant(args.get('finished_from')), finishedBefore: wireInstant(args.get('finished_before')),
+            })
+            check(reader.previewDeadJobs, 'not_found')
+            const rows = await reader.previewDeadJobs(filter)
+            return respond(projectPage('jobs', rows, limit, j => deadView(j, labels), j => j.finishedAt))
+          }
           case 'jobs': {
             const { page, args, limit } = query(url, ['queue', 'job_type', 'status', 'run_id'])
             const rows = await reader.listJobs({
@@ -293,6 +316,51 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
       check(app, 'forbidden')
       check(!url.search)
       const store = app.backend
+      check(!store.readOnly, 'forbidden')
+      if (path === 'queues/pause' || path === 'queues/resume') {
+        const body = await jsonBody(request)
+        const { queue, job_type: type } = body
+        check(Object.keys(body).every(k => k === 'queue' || k === 'job_type') && typeof queue === 'string')
+        check(type === undefined || typeof type === 'string')
+        text(queue)
+        if (type !== undefined) text(type)
+        const pause = path === 'queues/pause'
+        const state = type === undefined
+          ? await (pause ? app.pauseQueue(queue) : app.resumeQueue(queue))
+          : await (pause ? app.pauseJobType(queue, type) : app.resumeJobType(queue, type))
+        check(state?.queue === queue && state.jobType === type && state.paused === pause, 'outcome_unknown')
+        return respond({ queue: state.queue, job_type: state.jobType, paused: state.paused })
+      }
+      if (path === 'maintenance/expire') {
+        const body = await jsonBody(request)
+        check(Object.keys(body).every(k => k === 'limit'))
+        check(body.limit === undefined || typeof body.limit === 'number')
+        const limit = integer(body.limit === undefined ? 16 : body.limit, 1, 64)
+        const expired = await app.expireJobs(limit)
+        check(Number.isInteger(expired) && expired >= 0 && expired <= limit, 'outcome_unknown')
+        return respond({ expired })
+      }
+      if (path === 'jobs/replay') {
+        const body = await jsonBody(request)
+        check(Object.keys(body).every(k => k === 'targets' || k === 'max_per_second') && Array.isArray(body.targets))
+        const maxPerSecond = body.max_per_second
+        check(maxPerSecond === undefined || typeof maxPerSecond === 'number')
+        const selection = body.targets.map(target => {
+          check(configObject(target) && Object.keys(target).every(k => k === 'id' || k === 'fencing_token'))
+          check(typeof target.id === 'string' && typeof target.fencing_token === 'string')
+          return { id: target.id, fencingToken: target.fencing_token }
+        })
+        const { targets } = replaySelection({ targets: selection, maxPerSecond })
+        const outcomes = await app.replayDeadJobs({ targets, maxPerSecond, signal: request.signal })
+        check(outcomes.length === targets.length, 'outcome_unknown')
+        const results = outcomes.map((item, index) => {
+          check(item.id === targets[index]!.id && typeof item.ok === 'boolean', 'outcome_unknown')
+          if (item.ok) return { id: item.id, ok: true }
+          check(item.error && errorCodes.includes(item.error.code), 'outcome_unknown')
+          return { id: item.id, ok: false, error: problem(new JobLoomError(item.error.code)) }
+        })
+        return respond({ results })
+      }
       if (path === 'configs' || path === 'configs/delete') {
         const obj = await jsonBody(request)
         const { scope_type: scopeType, namespace, expected_revision: expectedRevision } = obj
@@ -343,14 +411,14 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
   }
 }
 
-/** Mount all 19 v1 operations. Reads are trusted-local by default; remote
+/** Mount v1 operations. Reads are trusted-local by default; remote
  * hosts must authenticate them too. Cookie-based writes require host CSRF protection. */
 export function createFetchHandler(app: JobLoom, options: FetchOptions = {}): FetchHandler {
   return mount(app.backend, () => app.health(), options, app)
 }
 
 /** Mount an inspection-only source. An authorizer cannot turn this into a controller. */
-export function createReadOnlyHandler(reader: OpsReader, health: () => Awaitable<HealthSnapshot>,
+export function createReadOnlyHandler(reader: OpsReader & Partial<GovernanceReader>, health: () => Awaitable<HealthSnapshot>,
   options: Omit<FetchOptions, 'writes'> = {}): FetchHandler {
   return mount(reader, health, options)
 }

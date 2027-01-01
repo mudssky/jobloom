@@ -21,12 +21,18 @@ export async function redisFixture(t) {
 
 /** Test-only raw access for version and exact-integer fixtures. Never scan
  * keys, modify global configuration, or touch an unowned namespace. */
-export async function inspect(t, options) {
-  if (!/^jobloomts_[a-f0-9]{32}$/.test(options.keyPrefix)) throw new Error('invalid fixture prefix')
+export async function fixtureClient(t, options) {
+  if (!redisEnabled || options.url !== process.env.JOBLOOM_TEST_REDIS_URL ||
+      !/^jobloomts_[a-f0-9]{32}$/.test(options.keyPrefix)) throw new Error('invalid fixture prefix')
   const client = createClient({ url: options.url, socket: { reconnectStrategy: false }, disableOfflineQueue: true })
   client.on('error', () => {})
   t.after(() => { if (client.isOpen) client.destroy() })
   try { await client.connect() } catch { throw new Error('test connection failed') }
+  return client
+}
+
+export async function inspect(t, options) {
+  const client = await fixtureClient(t, options)
   return async (op, suffix, ...params) => {
     if (!['GET', 'SET', 'HGET', 'HSET', 'EXISTS'].includes(op) || !['version', 'jobs', 'generations'].includes(suffix)) {
       throw new Error('unsupported fixture command')

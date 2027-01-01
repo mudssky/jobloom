@@ -8,6 +8,7 @@ import {
 import { JobLoomError } from './domain.js'
 import type {
   Backend, ClaimedJob, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore, EffectiveConfig,
+  DeadJobFilter, GovernanceStore, LeaderGuard, PauseFilter, ReplayRequest, TimeBounds,
   EnqueueOptions, EnqueueRequest, Job, JsonObject, JsonValue, ResourceLimit, ResourceLimitInput,
   ScheduleDef, ScheduleOutcome, ScheduleRun, SubmitRunRequest, UpsertConfigInput, Worker, WorkerFilter,
 } from './domain.js'
@@ -17,6 +18,8 @@ import { registry } from './monitor.js'
 import type { Monitor } from './monitor.js'
 import { abortable, CacheFills, normalizeRetry, PermanentFailure, ResourceGate, RetryAfter, retryDelay, wait } from './policy.js'
 import type { Awaitable, JobHandler, JobOptions, RetryPolicy, ScheduleHandler } from './policy.js'
+import { retention } from './retention.js'
+import type { MaintenanceOptions, RetentionStore } from './retention.js'
 import { Scheduler, scheduleAvailable } from './scheduler.js'
 import { localWakeups, Wakeup } from './wakeup.js'
 import { check, compare, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
@@ -43,6 +46,8 @@ export interface JobLoomOptions {
   pollIntervalMs?: number
   schedulerIntervalMs?: number
   rescueIntervalMs?: number
+  /** Opt-in automatic history/Worker deletion. Expiry recovery is independent. */
+  maintenance?: MaintenanceOptions
   shutdownTimeoutMs?: number
   /** Optional non-sensitive worker metadata persisted in the durable worker registry. */
   workerMetadata?: JsonValue
@@ -136,7 +141,8 @@ export class JobLoom {
   readonly backend: Backend
   readonly serviceName: string
   readonly instanceId: string
-  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue' | 'workerMetadata'>>
+  readonly #options: Required<Omit<JobLoomOptions, 'serviceName' | 'instanceId' | 'backend' | 'observe' | 'fairQueues' | 'queue' | 'workerMetadata' | 'maintenance'>>
+  readonly #maintenance?: Required<MaintenanceOptions>
   readonly #workerMetadata?: JsonValue
   readonly #observer: JobLoomOptions['observe']
   readonly #handlers = new Map<string, Registration>()
@@ -163,6 +169,13 @@ export class JobLoom {
     this.instanceId = text(options.instanceId ?? newId('inst'))
     this.#workerMetadata = options.workerMetadata === undefined ? undefined : json(options.workerMetadata)
     this.#observer = options.observe
+    if (options.maintenance !== undefined) {
+      check(options.maintenance && this.backend.leader && !this.backend.readOnly &&
+        this.backend.governanceEnabled === true && typeof (this.backend as Partial<RetentionStore>).cleanup === 'function')
+      const intervalMs = bounded(options.maintenance.intervalMs)
+      const ttlMs = integer(options.maintenance.ttlMs ?? Math.max(intervalMs * 3, 30000), intervalMs * 3)
+      this.#maintenance = { intervalMs, policy: retention(options.maintenance.policy), ttlMs }
+    }
     if (options.fairQueues === undefined) this.#queues = [text(options.queue ?? 'default')]
     else {
       check(options.queue === undefined && Array.isArray(options.fairQueues))
@@ -259,8 +272,17 @@ export class JobLoom {
     return override ?? this.#handlers.get(type)?.retry.maxAttempts ?? 3
   }
 
+  #checkBounds(input: TimeBounds) {
+    // Extra object properties are silently ignored by many older adapters.
+    // Never send a time-bounded request without explicit storage support.
+    check(input && typeof input === 'object')
+    check(this.backend.governanceEnabled === true ||
+      (input.executionTimeoutMs === undefined && input.expiresAt === undefined), 'invalid_state_transition')
+  }
+
   /** Admit a standalone job, applying submission overrides before registered defaults. */
   async enqueue(jobType: string, payload: JsonValue = {}, options: EnqueueOptions = {}) {
+    this.#checkBounds(options)
     return this.backend.enqueue({ ...options, jobType, payload, maxAttempts: this.#budget(jobType, options.maxAttempts) })
   }
 
@@ -268,6 +290,7 @@ export class JobLoom {
   async enqueueBatch(items: readonly EnqueueRequest[]) {
     check(this.backend.enqueueBatch, 'backend_unavailable')
     check(Array.isArray(items) && items.length)
+    for (const item of items) this.#checkBounds(item)
     return this.backend.enqueueBatch(items.map(r => ({ ...r, maxAttempts: this.#budget(r.jobType, r.maxAttempts) })))
   }
 
@@ -283,6 +306,7 @@ export class JobLoom {
       signal?.throwIfAborted()
       // Snapshot before pulling another value: producers may reuse a buffer.
       check(item && typeof item === 'object')
+      this.#checkBounds(item)
       items.push(normalizeEnqueue({ ...item, maxAttempts: this.#budget(item.jobType, item.maxAttempts) }))
       if (items.length === chunkSize) {
         yield await this.backend.enqueueBatch(items)
@@ -296,6 +320,8 @@ export class JobLoom {
 
   /** Submit a nonempty homogeneous Run. */
   async submitRun(request: SubmitRunRequest) {
+    check(request && Array.isArray(request.items))
+    for (const item of request.items) this.#checkBounds(item)
     return this.backend.submitRun({ ...request, maxAttempts: this.#budget(request.taskType, request.maxAttempts) })
   }
 
@@ -327,6 +353,37 @@ export class JobLoom {
     return this.backend.listResourceLimits()
   }
 
+  #governance<K extends keyof GovernanceStore>(verb: K): GovernanceStore[K] {
+    const method = this.backend[verb]
+    check(typeof method === 'function', 'backend_unavailable')
+    return method.bind(this.backend) as GovernanceStore[K]
+  }
+
+  /** Pause new reservations for this queue. */
+  async pauseQueue(queue: string) { return this.#governance('pauseQueue')(queue) }
+  /** Clear only this queue's pause. */
+  async resumeQueue(queue: string) { return this.#governance('resumeQueue')(queue) }
+  /** Pause this type in the named queue only. */
+  async pauseJobType(queue: string, jobType: string) { return this.#governance('pauseJobType')(queue, jobType) }
+  /** Clear just the requested queue-local type pause. */
+  async resumeJobType(queue: string, jobType: string) { return this.#governance('resumeJobType')(queue, jobType) }
+  /** Page active pauses, including empty queues. */
+  async listQueuePauses(filter?: PauseFilter) { return this.#governance('listQueuePauses')(filter) }
+  /** Explicitly extend a shared cooldown; a Job RetryAfter never does this. */
+  async cooldownResource(key: string, delayMs: number) { return this.#governance('cooldownResource')(key, delayMs) }
+  /** Observe an active private dedup binding. */
+  async getJobByDedupKey(queue: string, key: string) { return this.#governance('getJobByDedupKey')(queue, key) }
+  /** Revoke only the previously observed proof, never a new owner. */
+  async cancelByDedupKey(queue: string, key: string, id: string, token: string) {
+    return this.#governance('cancelByDedupKey')(queue, key, id, token)
+  }
+  /** Inspect standalone deaths without reserving them. */
+  async previewDeadJobs(filter?: DeadJobFilter) { return this.#governance('previewDeadJobs')(filter) }
+  /** Requeue a confirmed selection with independent outcomes, never a live query. */
+  async replayDeadJobs(request: ReplayRequest) { return this.#governance('replayDeadJobs')(request) }
+  /** Settle one bounded page of elapsed starts without deleting history. */
+  async expireJobs(limit?: number) { return this.#governance('expireJobs')(limit) }
+
   #jobNow(id: string) {
     return this.backend.jobNow ? this.backend.jobNow(id) : this.backend.now()
   }
@@ -344,6 +401,10 @@ export class JobLoom {
     let result: JsonValue | undefined, failure: { error: unknown } | undefined
     const leaseMs = this.#options.leaseMs
     try {
+      // The hard deadline began at reservation, not when JS received the
+      // claim. Never let a permit wait, cache miss or late callback reset it.
+      const remaining = attempt.executionDeadline === undefined ? undefined :
+        attempt.executionDeadline - await this.#jobNow(id)
       await leased(parent, leaseMs, phase => this.backend.heartbeat(owner, leaseMs, phase), async context => {
         if (cache && cacheKey && registration.coalesce) {
           releaseFill = await this.#fills.enter(cache, cacheKey, context.signal)
@@ -364,7 +425,7 @@ export class JobLoom {
         } catch (error) {
           failure = { error }
         }
-      })
+      }, remaining, this.backend.mode === 'postgres' ? localWakeups.get(this.backend) : undefined)
       parent.throwIfAborted()
       // Never catch an acknowledgement failure as a handler failure: the
       // write may already have committed on its original authority.
@@ -488,9 +549,34 @@ export class JobLoom {
     const jobs = await this.backend.rescueExpiredLeases()
     let schedules = 0
     try {
+      if (this.backend.governanceEnabled !== false && this.backend.expireJobs) await this.backend.expireJobs()
       if (scheduleAvailable(this.backend)) schedules = (await this.backend.rescueScheduleLeases()).length
     } finally {
       if (jobs.length || schedules) this.#emit({ kind: 'rescued', jobs: jobs.length, schedules })
+    }
+  }
+
+  async #maintain(group: Group, options: Required<MaintenanceOptions>) {
+    const leader = this.backend.leader!, store = this.backend as Backend & RetentionStore
+    const signal = group.admission.signal
+    let guard: LeaderGuard | undefined
+    try {
+      while (!signal.aborted) {
+        try {
+          guard = guard ? await leader.renew(guard, options.ttlMs) :
+            await leader.tryAcquire('maintenance', this.instanceId, options.ttlMs)
+          if (guard && !signal.aborted && !guard.lost.aborted) await store.cleanup(options.policy, guard)
+        } catch (error) {
+          if (!signal.aborted) this.#error(error)
+          // A lost acknowledgement requires operator reconciliation before
+          // another deletion pass. A stale term must not be reused either.
+          if (error instanceof JobLoomError && error.code === 'outcome_unknown') return
+          guard = undefined
+        }
+        await wait(options.intervalMs, signal)
+      }
+    } finally {
+      if (guard) await leader.release(guard)
     }
   }
 
@@ -575,11 +661,18 @@ export class JobLoom {
   }
 
   /** Subscribe to hot-reloaded effective config updates for a namespace. */
-  onConfigChange(namespace: string, callback: (effective: EffectiveConfig) => Awaitable<void>): void {
+  onConfigChange(namespace: string, callback: (effective: EffectiveConfig) => Awaitable<void>): () => void {
     check(validConfigNamespace(namespace) && typeof callback === 'function')
     const list = this.#configSubscribers.get(namespace) ?? []
     list.push(callback)
     this.#configSubscribers.set(namespace, list)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      list.splice(list.indexOf(callback), 1)
+      if (!list.length) this.#configSubscribers.delete(namespace)
+    }
   }
 
   async #loop(group: Group, interval: () => number, step: () => Promise<void>, changed?: Wakeup) {
@@ -640,7 +733,8 @@ export class JobLoom {
         if (previous.get(ns) === snapshot) continue
         previous.set(ns, snapshot)
         if (ns === RUNTIME_NAMESPACE) this.#applyRuntimeConfig(group, workersEnabled, eff.config)
-        for (const cb of this.#configSubscribers.get(ns) ?? []) {
+        for (const cb of [...this.#configSubscribers.get(ns) ?? []]) {
+          if (group.admission.signal.aborted || !this.#configSubscribers.get(ns)?.includes(cb)) continue
           try { await cb(structuredClone(eff)) } catch (error) { this.#error(error) }
         }
       } catch (error) {
@@ -701,11 +795,14 @@ export class JobLoom {
     const workersEnabled = !schedulerOnly && this.#handlers.size > 0
     if (!admission.aborted && typeof (this.backend as Partial<ConfigStore>).getConfig === 'function') {
       const previous = new Map<string, string>()
+      const hints = this.backend.mode === 'postgres' ? localWakeups.get(this.backend) : undefined
+      let hint = hints?.signal
       await this.#syncConfigsOnce(group, false, previous)
       const watchPeriod = Math.max(50, Math.min(Math.floor(leaseMs / 3), 5000))
       group.track((async () => {
         while (!admission.aborted) {
-          await wait(watchPeriod, admission)
+          await wait(watchPeriod, hint ? AbortSignal.any([admission, hint]) : admission)
+          hint = hints?.signal
           if (!admission.aborted) await this.#syncConfigsOnce(group, workersEnabled, previous)
         }
       })(), this.#error)
@@ -750,6 +847,7 @@ export class JobLoom {
       await this.#scheduler.tick(admission, work, task => group.track(task, this.#error))
     }, group.scheduleChanged).finally(() => this.#scheduler.release()))
     group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue()))
+    if (this.#maintenance) group.track(this.#maintain(group, this.#maintenance), this.#error)
     if (!admission.aborted) await new Promise<void>(resolve => {
       admission.addEventListener('abort', () => resolve(), { once: true })
     })
@@ -782,6 +880,7 @@ export class JobLoom {
   /** Supervise workers, scheduler and lease recovery until signal or stop().
    * The host owns cancellation; no process-global signal handlers are installed. */
   async start(signal?: AbortSignal): Promise<void> {
+    check(!this.backend.readOnly, 'forbidden')
     check(!this.#group && !this.#ticking, 'already_exists')
     const group = this.#group = new Group()
     group.done = this.#serve(group, signal)

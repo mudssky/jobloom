@@ -1,4 +1,4 @@
-import type { BackendMode, ConfigScopeType, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
+import type { BackendMode, BatchRetryItem, ConfigScopeType, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
 
 /** Values accepted by the durable JSON boundary. Use strings for large identifiers. */
 export type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string]: JsonValue }
@@ -17,7 +17,15 @@ export class JobLoomError extends Error {
   }
 }
 
-export interface EnqueueOptions {
+/** Expiry gates new starts only; the timeout applies to each individual Attempt. */
+export interface TimeBounds {
+  /** Integer 1–86400000 ms from reservation, including local waits. */
+  executionTimeoutMs?: number
+  /** Absolute UTC ms, strictly after admission and runAt. */
+  expiresAt?: Instant
+}
+
+export interface EnqueueOptions extends TimeBounds {
   queue?: string
   priority?: number
   runAt?: Instant
@@ -38,7 +46,7 @@ export interface EnqueueRequest extends EnqueueOptions {
 }
 
 /** Private storage snapshot, not an Ops projection. */
-export interface Job {
+export interface Job extends TimeBounds {
   id: string
   queue: string
   jobType: string
@@ -77,6 +85,8 @@ export interface Attempt {
   fencingToken: Ordinal
   status: 'running' | 'completed' | 'retry' | 'failed' | 'lost'
   startedAt: Instant
+  /** Immutable per-attempt cutoff, independent of the renewable lease. */
+  executionDeadline?: Instant
   finishedAt?: Instant
   phase?: string
   result?: JsonValue
@@ -119,7 +129,7 @@ export interface Failure {
   retryAt?: Instant
 }
 
-export interface SubmitRunItem {
+export interface SubmitRunItem extends TimeBounds {
   itemKey?: string
   dedupKey?: string
   concurrencyKey?: string
@@ -297,6 +307,8 @@ export interface ResourceLimit {
   maxConcurrency?: number
   minIntervalMs?: number
   nextAllowedAt?: Instant
+  /** Explicit shared cooldown survives ordinary limit replacements. */
+  cooldownUntil?: Instant
   updatedAt: Instant
 }
 
@@ -304,6 +316,89 @@ export interface ResourceLimitInput {
   resourceKey: string
   maxConcurrency?: number
   minIntervalMs?: number
+}
+
+/** A queue-wide pause omits jobType. Empty strings are never wildcards. */
+export interface PauseTarget {
+  queue: string
+  jobType?: string
+}
+
+/** The state of the exact scope, not overall claimability. */
+export interface PauseState extends PauseTarget {
+  paused: boolean
+}
+
+/** One retained, active pause. */
+export interface QueuePause extends PauseTarget {
+  id: string
+  pausedAt: Instant
+}
+
+/** Active pauses ordered by descending (pausedAt, id). */
+export interface PauseFilter extends StorePage {
+  queue?: string
+}
+
+/** Standalone deaths ordered by descending (finishedAt, id). */
+export interface DeadJobFilter extends PauseFilter {
+  jobType?: string
+  errorCode?: string
+  /** Inclusive lower bound. */
+  finishedFrom?: Instant
+  /** Exclusive upper bound. */
+  finishedBefore?: Instant
+}
+
+/** A selection identifies a particular death, not just its Job. */
+export interface ReplayTarget {
+  readonly id: string
+  readonly fencingToken: Ordinal
+}
+
+/** Preview does not lock or authorize a future replay. */
+export interface DeadJob extends ReplayTarget {
+  queue: string
+  jobType: string
+  finishedAt: Instant
+  lastErrorCode?: string
+}
+
+/** At most 100 unique targets. Cancellation stops future starts, not submitted writes. */
+export interface ReplayRequest {
+  targets: readonly ReplayTarget[]
+  maxPerSecond?: number
+  signal?: AbortSignal
+}
+
+/** Additional read capability; custom Ops readers need not implement it. */
+export interface GovernanceReader {
+  /** List exact active scopes, including empty queues. */
+  listQueuePauses(filter?: PauseFilter): Promise<QueuePause[]>
+  /** Inspect retained standalone dead Jobs without accessing their payloads. */
+  previewDeadJobs(filter?: DeadJobFilter): Promise<DeadJob[]>
+}
+
+/** Optional storage capability. Never emulate it with an unconditional legacy write. */
+export interface GovernanceStore extends GovernanceReader {
+  /** Pause new reservations without interrupting work. */
+  pauseQueue(queue: string): Promise<PauseState>
+  /** Remove just the queue pause. */
+  resumeQueue(queue: string): Promise<PauseState>
+  /** Pause a type only within this queue. */
+  pauseJobType(queue: string, jobType: string): Promise<PauseState>
+  /** Remove just this type pause. */
+  resumeJobType(queue: string, jobType: string): Promise<PauseState>
+  /** Extend an existing limit's cooldown using authority time, returning its new deadline. */
+  cooldownResource(resourceKey: string, delayMs: number): Promise<Instant>
+  /** Resolve an active binding, including a waiting Job not yet settled by expiry. */
+  getJobByDedupKey(queue: string, dedupKey: string): Promise<Job | undefined>
+  /** Cancel only the exact observed binding and token. */
+  cancelByDedupKey(queue: string, dedupKey: string, expectedJobId: string, expectedFencingToken: Ordinal): Promise<Job>
+  /** Pace confirmed, independent transitions in selection order. */
+  replayDeadJobs(request: ReplayRequest): Promise<BatchRetryItem[]>
+  /** Settle one due page (default 16, maximum 64); never delete history. */
+  expireJobs(limit?: number): Promise<number>
 }
 
 export interface ConfigEntry {
@@ -440,6 +535,11 @@ export interface CacheStore {
 export interface BackendInfo {
   readonly mode: BackendMode
   readonly degraded: boolean
+  /** Inspection handles cannot supervise a Worker or maintenance loop. */
+  readonly readOnly?: boolean
+  /** Explicit support for bounded admissions and guarded automatic maintenance.
+   * An older adapter may still serve ungoverned work without opting in. */
+  readonly governanceEnabled?: boolean
   now(): Promise<Instant>
   /** Recovery of the original authority is independent of the local backlog. */
   readonly scheduleAvailable?: boolean
@@ -448,7 +548,7 @@ export interface BackendInfo {
 }
 
 /** Required storage capabilities. A host owns its adapter's lifetime. */
-export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore {
+export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore, Partial<GovernanceStore> {
   enqueueBatch?: BatchEnqueuer['enqueueBatch']
   cache?: CacheStore
   leader?: LeaderLock

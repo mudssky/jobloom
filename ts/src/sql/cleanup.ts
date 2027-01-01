@@ -1,9 +1,11 @@
 import type { JobStatus, RunStatus } from '../types.js'
+import type { LeaderGuard } from '../worker/domain.js'
 import { elapsed, memberBudget, removable, removableGroup } from '../worker/retention.js'
 import type { CleanupReport, Plan } from '../worker/retention.js'
 import { check } from '../worker/validation.js'
 import { marks } from './driver.js'
 import type { Row, Session } from './driver.js'
+import { lockMaintenance } from './leader.js'
 import { time } from './records.js'
 
 // NULL cutoffs match no timestamps. Do not clamp a negative cutoff to the epoch.
@@ -84,11 +86,32 @@ async function history(q: Session, p: Plan) {
   return ids.length ? q.exec('DELETE FROM ' + q.t.schedule_runs + ' WHERE id IN ' + marks(ids.length), ids) : 0
 }
 
+/** Do not infer registration identity from worker_id or started_at alone:
+ * upsert can preserve both. Lock a bounded expiry page and compare its proof. */
+async function workers(q: Session, p: Plan) {
+  const rows = await q.rows('SELECT worker_id,started_at,last_heartbeat_at,expires_at,updated_at FROM ' + q.t.workers +
+    ' WHERE expires_at<=? ORDER BY expires_at,worker_id' + q.collation + ' LIMIT ?' + q.lock(true),
+  [cutoff(q, await q.now(), p.workersMs), p.limit])
+  let removed = 0
+  for (const row of rows) {
+    removed += await q.exec('DELETE FROM ' + q.t.workers +
+      ' WHERE worker_id=? AND started_at=? AND last_heartbeat_at=? AND expires_at=? AND updated_at=?' +
+      ' AND last_heartbeat_at<=expires_at AND expires_at<=?',
+    [String(row.worker_id), q.stamp(time(row.started_at)), q.stamp(time(row.last_heartbeat_at)),
+      q.stamp(time(row.expires_at)), q.stamp(time(row.updated_at)), cutoff(q, await q.now(), p.workersMs)])
+  }
+  return removed
+}
+
 /** The caller owns one BEGIN IMMEDIATE or PostgreSQL write transaction. */
-export async function cleanup(q: Session, p: Plan): Promise<CleanupReport> {
-  const report = { jobs: 0, runs: 0, scheduleRuns: 0 }
+export async function cleanup(q: Session, p: Plan, proof?: LeaderGuard): Promise<CleanupReport> {
+  const until = await lockMaintenance(q, proof)
+  const report = { jobs: 0, runs: 0, scheduleRuns: 0, workers: 0 }
   if (p.jobsMs) await groups(q, p, report)
   if (p.jobsMs || p.deadMs) report.jobs += await standalone(q, p)
   if (p.scheduleRunsMs) report.scheduleRuns = await history(q, p)
+  if (p.workersMs) report.workers = await workers(q, p)
+  // Roll back the entire pass if the term elapsed during a deletion.
+  if (until !== undefined) check(until > await q.now() && !proof?.lost.aborted, 'fencing_mismatch')
   return report
 }

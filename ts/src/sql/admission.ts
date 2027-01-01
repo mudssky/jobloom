@@ -1,5 +1,6 @@
 import { JobLoomError } from '../worker/domain.js'
 import type { EnqueueOutcome, Job, Run } from '../worker/domain.js'
+import { expired, validStart } from '../worker/governance.js'
 import { check, newId } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 import { marks } from './driver.js'
@@ -33,6 +34,7 @@ export async function lookup(q: Session, id: string): Promise<Pair> {
 }
 
 export function pending(input: Input, now: number, runId?: string): Job {
+  validStart(input, now)
   const { disposable: _, ...fields } = input
   return {
     ...fields, id: newId('job'), runId, runAt: input.runAt ?? now, status: 'pending',
@@ -52,23 +54,31 @@ export async function insertJobs(q: Session, jobs: Job[], ignore = false, raw?: 
         j.submissionId ?? null,
         j.cacheKey ?? null, j.traceParent ?? null, j.priority, raw?.[offset + index] ?? records.jsonText(j.payload),
         j.maxAttempts, q.stamp(j.runAt), q.stamp(j.createdAt), q.stamp(j.updatedAt),
+        j.executionTimeoutMs ?? null, q.stamp(j.expiresAt),
       ]
       params.push(...values)
       return marks(values.length)
     })
     const affected = await q.exec('INSERT INTO ' + q.t.jobs +
       ' (id,run_id,queue,job_type,item_key,dedup_key,concurrency_key,submission_id,cache_key,trace_parent,priority,payload_json,' +
-      'max_attempts,run_at,created_at,updated_at) VALUES ' + groups.join(',') + (ignore ? ' ON CONFLICT DO NOTHING' : ''), params)
+      'max_attempts,run_at,created_at,updated_at,execution_timeout_ms,expires_at) VALUES ' + groups.join(',') +
+      (ignore ? ' ON CONFLICT DO NOTHING' : ''), params)
     check(ignore || affected === groups.length, 'invalid_state_transition')
     total += affected
   }
-  if (total > 0) q.wakeAfterCommit = true
+  if (total > 0) await q.wake()
   return total
 }
 
 /** This operation is safe to borrow: ON CONFLICT avoids poisoning a caller's
  * PostgreSQL transaction. This function never commits, rolls back or retries it. */
 export async function admit(q: Session, request: Input): Promise<EnqueueOutcome> {
+  // An elapsed time bound invalidates a new start, not a prior submission.
+  if (request.submissionId && request.expiresAt !== undefined) {
+    const row = await q.first('SELECT ' + records.jobs + ' FROM ' + q.t.jobs +
+      ' WHERE queue=? AND submission_id=?', [request.queue, request.submissionId])
+    if (row) return { job: records.job(row), deduplicated: true, priorityBumped: false }
+  }
   const fresh = pending(request, await q.now())
   for (let pass = 0; pass < 4; pass++) {
     if (await insertJobs(q, [fresh], true)) return { job: fresh, deduplicated: false, priorityBumped: false }
@@ -86,13 +96,15 @@ export async function admit(q: Session, request: Input): Promise<EnqueueOutcome>
     const pair = await lockPair(q, String(row.id), row.run_id ? String(row.run_id) : undefined, false)
     if (!pair || pair.job.finishedAt !== undefined) continue
     const { job } = pair
-    const priorityBumped = job.status !== 'running' && fresh.priority > job.priority
+    const now = await q.now()
+    const priorityBumped = job.status !== 'running' && !expired(job, now) && fresh.priority > job.priority
     if (priorityBumped) {
       job.priority = fresh.priority
       if (job.status === 'pending') job.runAt = Math.min(job.runAt, fresh.runAt)
-      job.updatedAt = await q.now()
+      job.updatedAt = now
       await q.change('UPDATE ' + q.t.jobs + ' SET priority=?,run_at=?,updated_at=? WHERE id=?',
         [job.priority, q.stamp(job.runAt), q.stamp(job.updatedAt), job.id])
+      await q.wake()
     }
     return { job, deduplicated: true, priorityBumped }
   }

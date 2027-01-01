@@ -113,6 +113,8 @@ export function normalizeEnqueue(r: EnqueueRequest) {
     submissionId: optional(r.submissionId),
     traceParent: optional(r.traceParent), cacheKey: optional(r.cacheKey),
     runAt: r.runAt === undefined ? undefined : instant(r.runAt), disposable: r.disposable ?? false,
+    executionTimeoutMs: r.executionTimeoutMs === undefined ? undefined : integer(r.executionTimeoutMs, 1, 86400000),
+    expiresAt: r.expiresAt === undefined ? undefined : instant(r.expiresAt),
   }
 }
 
@@ -138,6 +140,7 @@ export function normalizeRun(r: SubmitRunRequest) {
     const input = normalizeEnqueue({
       jobType: taskType, queue, maxAttempts, itemKey: item.itemKey, dedupKey: item.dedupKey,
       concurrencyKey: item.concurrencyKey,
+      executionTimeoutMs: item.executionTimeoutMs, expiresAt: item.expiresAt,
       payload: item.payload, priority: item.priority, traceParent: item.traceParent, cacheKey: item.cacheKey,
     })
     if (input.dedupKey) {
@@ -170,17 +173,12 @@ function stringList(values: readonly string[] | undefined, max: number): string[
 
 export function normalizeWorkerUpsert(r: WorkerRegistration) {
   check(r && typeof r === 'object')
-  const status = r.status ?? 'online'
-  check(workerStatuses.includes(status))
+  const { hasMetadata: _, ...patch } = normalizeWorkerHeartbeat(r)
   return {
-    workerId: text(r.workerId),
-    serviceName: text(r.serviceName ?? 'default'),
-    queues: stringList(r.queues, 64),
-    jobTypes: stringList(r.jobTypes, 1024),
-    concurrency: integer(r.concurrency ?? 1, 1, 4096),
-    metadata: r.metadata === undefined ? undefined : json(r.metadata),
-    status,
-    ttlMs: integer(r.ttlMs ?? DEFAULT_LEASE, 1, Number.MAX_SAFE_INTEGER),
+    ...patch,
+    serviceName: r.serviceName === undefined ? 'default' : text(r.serviceName),
+    queues: patch.queues ?? [], jobTypes: patch.jobTypes ?? [],
+    concurrency: patch.concurrency ?? 1, status: patch.status ?? 'online',
   }
 }
 
@@ -190,7 +188,7 @@ export function normalizeWorkerHeartbeat(r: WorkerHeartbeat) {
   return {
     workerId: text(r.workerId),
     status: r.status,
-    ttlMs: integer(r.ttlMs ?? DEFAULT_LEASE, 1, Number.MAX_SAFE_INTEGER),
+    ttlMs: integer(r.ttlMs === undefined ? DEFAULT_LEASE : r.ttlMs, 1, Number.MAX_SAFE_INTEGER),
     queues: r.queues === undefined ? undefined : stringList(r.queues, 64),
     jobTypes: r.jobTypes === undefined ? undefined : stringList(r.jobTypes, 1024),
     concurrency: r.concurrency === undefined ? undefined : integer(r.concurrency, 1, 4096),

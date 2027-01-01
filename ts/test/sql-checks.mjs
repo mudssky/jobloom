@@ -17,7 +17,7 @@ export function runSqlChecks(name, factory) {
     await store.cancelRun(batch.id)
     await store.complete(claims[2].owner)
     await new Promise(resolve => setTimeout(resolve, 5))
-    assert.deepEqual(await peer.cleanup({ jobsMs: 1 }), { jobs: 1, runs: 0, scheduleRuns: 0 })
+    assert.deepEqual(await peer.cleanup({ jobsMs: 1 }), { jobs: 1, runs: 0, scheduleRuns: 0, workers: 0 })
     assert.equal((await store.getRun(batch.id)).cancelledItems, 1025)
     assert.equal((await store.queueStats())[0].cancelled, 1025)
   })

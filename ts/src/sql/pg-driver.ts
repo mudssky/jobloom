@@ -2,13 +2,16 @@ import { Pool } from 'pg'
 import type { PoolClient } from 'pg'
 import { JobLoomError } from '../worker/domain.js'
 import { check, integer, text } from '../worker/validation.js'
-import { Driver, Layout, Session, sqlError } from './driver.js'
+import { Driver, Layout, notificationChannel, Session, sqlError } from './driver.js'
 import type { Connection, Row, SqlOptions, Transaction, Value } from './driver.js'
+import { subscribe } from './pg-listener.js'
 
 export interface PostgresOptions extends SqlOptions {
   /** A service-owned PostgreSQL connection URL. Never expose to an Ops client. */
   dsn: string
   maxConnections?: number
+  /** Opt in to shared, dedicated LISTEN hints on a session-affine endpoint. Polling remains enabled. */
+  listen?: boolean
 }
 
 /** A connected pg.Client or PoolClient already inside the host's BEGIN. */
@@ -38,6 +41,9 @@ export class PGConnection implements Connection {
 export class PGDriver extends Driver {
   readonly #pool: Pool
   #closing?: Promise<void>
+  #subscription?: Awaited<ReturnType<typeof subscribe>>
+
+  get wakeup() { return this.#subscription?.wakeup }
 
   private constructor(layout: Layout, url: string, max: number) {
     super(layout)
@@ -49,10 +55,20 @@ export class PGDriver extends Driver {
     const layout = new Layout('postgres', options)
     const dsn = text(options.dsn), max = integer(options.maxConnections ?? 10, 1, 1024)
     check(/^postgres(ql)?:\/\//.test(dsn))
+    check(options.listen === undefined || typeof options.listen === 'boolean')
+    check(!options.listen || !layout.readOnly)
     let db: PGDriver | undefined
     try {
       db = new PGDriver(layout, dsn, max)
       await db.initialize()
+      if (!layout.schema || options.listen) {
+        const row = await db.run(false, q => q.one(
+          'SELECT current_database() AS db,current_user AS principal,current_schema() AS schema,' +
+          'to_regclass(?)::oid AS oid', [q.t.jobs]))
+        check(row.oid && (layout.schema || row.schema), 'invalid_state_transition')
+        layout.channel = notificationChannel(layout.schema || String(row.schema), layout.prefix)
+        if (options.listen) db.#subscription = await subscribe(dsn, layout.channel, [row.db, row.principal, row.oid])
+      }
       return db
     } catch (error) {
       await db?.close().catch(() => {})
@@ -101,7 +117,8 @@ export class PGDriver extends Driver {
   async close() {
     if (!this.closed) {
       this.markClosed()
-      this.#closing = this.#pool.end().catch(() => { throw new JobLoomError('backend_unavailable') })
+      this.#closing = Promise.all([this.#subscription?.close(), this.#pool.end()]).then(() => {},
+        () => { throw new JobLoomError('backend_unavailable') })
     }
     return this.#closing
   }
