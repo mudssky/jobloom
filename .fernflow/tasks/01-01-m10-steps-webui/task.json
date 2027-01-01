@@ -3,7 +3,7 @@
   "name": "m10-steps-webui",
   "title": "M10-G：脱敏步骤时间线",
   "description": "在任务详情中区分步骤提交和复用，只展示获准的元数据，不公开原始输出。",
-  "status": "planning",
+  "status": "completed",
   "dev_type": null,
   "scope": "frontend",
   "package": null,
@@ -11,7 +11,7 @@
   "creator": "fernflow",
   "assignee": "fernflow",
   "createdAt": "2027-01-01",
-  "completedAt": null,
+  "completedAt": "2027-01-02",
   "branch": null,
   "base_branch": null,
   "worktree_path": null,
@@ -29,7 +29,15 @@
         "scripts/check-webui.py",
         "scripts/sync-webui.py",
         "go/webui/assets/**",
-        "rust/webui/**"
+        "rust/webui/**",
+        "spec/v1/webui.md",
+        "spec/v1/ops.md",
+        "docs/go.md",
+        "go/internal/cli/server_test.go",
+        "go/internal/cli/relay/gateway.go",
+        "go/internal/cli/relay/*_test.go",
+        "go/webui/example/dispatch.go",
+        "go/webui/example/main.go"
       ],
       "contributors": [
         {
