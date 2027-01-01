@@ -87,6 +87,36 @@ async def test_reject_incompatible_namespaces(database: Database, case_id):
             await database.open(auto_migrate=migrate)
 
 
+async def test_distinct_resource_page_has_constant_query_count(
+    database: Database, monkeypatch
+):
+    from jobloom._sql.session import Session
+
+    queries = 0
+    original = Session._query
+
+    async def counted(self, *args, **kwargs):
+        nonlocal queries
+        queries += 1
+        return await original(self, *args, **kwargs)
+
+    async with await database.open(auto_migrate=True) as store:
+        await store.enqueue_batch(
+            [
+                EnqueueRequest("t", priority=200 - i, concurrency_key=f"key{i}")
+                for i in range(170)
+            ]
+        )
+        # Include both existing and absent rows. A per-key query or advisory
+        # lock would require at least 128 round trips to reserve a single Job.
+        for i in range(0, 128, 4):
+            await store.set_resource_limit(f"key{i}", max_concurrency=1)
+        monkeypatch.setattr(Session, "_query", counted)
+        (first,) = await store.claim("w", limit=1)
+        assert first.job.priority == 200
+        assert queries <= 24
+
+
 async def test_host_transaction_rolls_back_receipt_and_business_update(
     database: Database,
 ):
@@ -199,19 +229,50 @@ async def test_reject_untrusted_names_before_sql_generation():
     )
 
 
+async def test_C56_governance_sql_upgrade(database: Database):
+    from jobloom._sql.layout import SQLITE_CLOCK, Layout
+    from jobloom._sql.session import Session
+
+    legacy = Layout(database.pg, database.naming)
+    legacy.revisions = legacy.revisions[:3]
+    clock = "clock_timestamp()" if database.pg else SQLITE_CLOCK
+    async with database.native() as conn:
+        await conn.execute("BEGIN")
+        await legacy.prepare(Session(conn, legacy), True)
+        await conn.execute(f"""INSERT INTO {database.table("jobs")}
+            (id,job_type,submission_id,fencing_token,run_at,created_at,updated_at)
+            VALUES ('j','t','kept',9007199254740993,{clock},{clock},{clock})""")
+        await conn.commit()
+    with pytest.raises(JobLoomError, match="invalid_state_transition"):
+        await database.open(read_only=True)
+    async with (
+        await database.open(auto_migrate=True) as store,
+        database.native() as conn,
+    ):
+        await store.pause_queue("default")
+        with pytest.raises(JobLoomError, match="invalid_state_transition"):
+            await legacy.prepare(Session(conn, legacy), False)
+        assert not await store.claim("worker")
+        await store.resume_queue("default")
+        result = await store.enqueue(EnqueueRequest("t", submission_id="kept"))
+        assert result.deduplicated and result.job.id == "j"
+        (claim,) = await store.claim("worker")
+        assert claim.job.execution_timeout_ms is claim.job.expires_at is None
+        assert (claim.job.attempts, claim.job.fencing_token) == (1, 9007199254740994)
+
+
 async def test_simultaneous_first_startup(database: Database):
+    from jobloom.contracts import _SQL_REVISIONS
+
     async def start():
         async with await database.open(auto_migrate=True) as store:
             return await store.list_jobs()
 
     assert await asyncio.gather(start(), start(), start()) == [[], [], []]
     async with database.native() as conn:
-        assert (
-            await scalar(
-                conn, f"SELECT count(*) FROM {database.table('schema_migrations')}"
-            )
-            == 3
-        )
+        assert await scalar(
+            conn, f"SELECT count(*) FROM {database.table('schema_migrations')}"
+        ) == len(_SQL_REVISIONS)
 
 
 async def test_cancelled_blocked_write_is_rolled_back_before_reuse(database: Database):

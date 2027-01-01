@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
-from .models import JOB_STATES, Job, Run, ScheduleRun, check_int
+from .models import JOB_STATES, Job, LeaderGuard, Run, ScheduleRun, check_int
 
 if TYPE_CHECKING:
     from .memory import MemoryBackend
@@ -22,6 +23,7 @@ class RetentionPolicy:
     receipts_ms: int = 0
     schedule_runs_ms: int = 0
     limit: int = 16
+    workers_ms: int = 0
 
     def __post_init__(self) -> None:
         for value in (
@@ -29,6 +31,7 @@ class RetentionPolicy:
             self.dead_ms,
             self.receipts_ms,
             self.schedule_runs_ms,
+            self.workers_ms,
         ):
             check_int(value, 0, 315360000000)
         check_int(self.limit, maximum=64)
@@ -55,6 +58,7 @@ class CleanupResult:
     jobs: int = 0
     runs: int = 0
     schedule_runs: int = 0
+    workers: int = 0
 
 
 _DISABLED = RetentionPolicy()
@@ -63,7 +67,34 @@ _DISABLED = RetentionPolicy()
 class CleanupStore(Protocol):
     """Optional capability. No background sweep, implicit retry or public mutation."""
 
-    async def cleanup(self, policy: RetentionPolicy = _DISABLED) -> CleanupResult: ...
+    async def cleanup(
+        self, policy: RetentionPolicy = _DISABLED, *, guard: LeaderGuard | None = None
+    ) -> CleanupResult: ...
+
+
+class ExpiryIndex:
+    """Exact Memory deadlines; a heartbeat replaces rather than appends a key."""
+
+    def __init__(self):
+        self._entries: list[tuple[int, str]] = []
+        self._times: dict[str, int] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def set(self, key: str, new: int | None) -> None:
+        old = self._times.get(key)
+        if old == new:
+            return
+        if old is not None:
+            self._entries.pop(bisect_left(self._entries, (old, key)))
+            del self._times[key]
+        if new is not None:
+            insort(self._entries, (new, key))
+            self._times[key] = new
+
+    def due(self, cutoff: int, limit: int) -> list[tuple[int, str]]:
+        return [item for item in self._entries[:limit] if item[0] <= cutoff]
 
 
 T = TypeVar("T", Job, Run, ScheduleRun)

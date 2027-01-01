@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import transitions as tx
 from ..errors import fail, require
+from ..governance import QueuePauseState, check_binding
 from ..models import (
     ACTIVE,
     MAX_TOKEN,
@@ -18,19 +19,33 @@ from ..models import (
     Run,
     RunItem,
     SubmitRunRequest,
+    check_int,
+    new_id,
     snapshot_json,
+    valid_text,
 )
 from . import configs, workers
 from .session import Session
 
 _ACTIVE_SQL = "status IN ('pending','retry_wait','running')"
 _RUN_STATE = "status control_status running_items completed_items failed_items cancelled_items started_at finished_at updated_at"
-_WINDOW = 64
 
 
 async def admit(q: Session, request: EnqueueRequest) -> EnqueueOutcome:
     """DO NOTHING keeps the host transaction usable on constraint contention."""
-    job = tx.pending(request, await q.now())
+    now = await q.now()
+    if request.submission_id and request.expires_at is not None:
+        # A duplicate receipt still resolves even after its original start window.
+        matched = await q.records(
+            Job,
+            "WHERE queue=? AND submission_id=?",
+            request.queue,
+            request.submission_id,
+        )
+        if matched:
+            return EnqueueOutcome(matched[0], True)
+    tx.validate_start(request, now)
+    job = tx.pending(request, now)
     for _ in range(4):
         if await q.insert([job], ignore=True):
             await q.wake()
@@ -64,6 +79,8 @@ async def admit(q: Session, request: EnqueueRequest) -> EnqueueOutcome:
 
 async def batch(q: Session, requests: list[EnqueueRequest]) -> list[Job]:
     now = await q.now()
+    for request in requests:
+        tx.validate_start(request, now)
     jobs = [tx.pending(r, now) for r in requests]
     await q.insert(jobs)
     if jobs:
@@ -80,6 +97,8 @@ async def submit(
 ) -> Run:
     requests = request.prepare()
     now = await q.now()
+    for r in requests:
+        tx.validate_start(r, now, clone=parent is not None)
     run = tx.new_run(request, now, parent, kind, reason)
     await q.insert([run])
     await q.insert([tx.pending(r, now, run.id) for r in requests])
@@ -139,6 +158,7 @@ async def control(q: Session, run_id: str, target: str) -> Run:
         require(revoked == run.running_items, tx.INVALID)
         run.status, run.finished_at, run.running_items = "cancelled", now, 0
     await q.update(run, _RUN_STATE)
+    await q.wake()
     return run
 
 
@@ -171,26 +191,86 @@ async def _lookup(q: Session, identifier: str) -> tuple[Job, Run | None]:
     return pair
 
 
+async def set_pause(q: Session, state: QueuePauseState) -> QueuePauseState:
+    await q.scope_lock(q.pauses, state.queue)
+    if state.paused:
+        await q.execute(
+            f"""INSERT INTO {q.pauses}(id,queue,job_type,paused_at)
+                VALUES (?,?,?,?) ON CONFLICT DO NOTHING""",
+            new_id("pause"),
+            state.queue,
+            state.job_type,
+            q.stamp(await q.now()),
+        )
+    elif state.job_type is None:
+        await q.execute(
+            f"DELETE FROM {q.pauses} WHERE queue=? AND job_type IS NULL", state.queue
+        )
+    else:
+        await q.execute(
+            f"DELETE FROM {q.pauses} WHERE queue=? AND job_type=?",
+            state.queue,
+            state.job_type,
+        )
+    await q.wake()
+    return state
+
+
+async def bound_job(q: Session, queue: str, key: str) -> Job | None:
+    require(valid_text(queue) and valid_text(key))
+    rows = await q.records(
+        Job, "WHERE queue=? AND dedup_key=? AND " + _ACTIVE_SQL, queue, key
+    )
+    return rows[0] if rows else None
+
+
+async def cancel_bound(
+    q: Session, queue: str, key: str, expected: str, token: int
+) -> Job:
+    check_binding(queue, key, expected, token)
+    original = await bound_job(q, queue, key)
+    require(original is not None, "not_found")
+    require(original.id == expected, tx.INVALID)
+    pair = await _pair(q, expected, original.run_id)
+    if pair is None or pair[0].status not in ACTIVE:
+        # Never resolve a new target for cancellation. Only distinguish a key
+        # that disappeared from one that was reassigned while taking the lock.
+        fail(tx.INVALID if await bound_job(q, queue, key) else "not_found")
+    job, run = pair
+    require(
+        (job.queue, job.dedup_key, job.fencing_token) == (queue, key, token), tx.INVALID
+    )
+    attempt = await _attempt(q, job)
+    return await _settle(q, job, run, attempt, await q.now(), "cancelled")
+
+
 async def _candidates(
-    q: Session, queue: str, types: list[str] | None, cutoff: int, after: tuple | None
+    q: Session,
+    queue: str,
+    types: list[str] | None,
+    cutoff: int,
+    size: int,
+    *,
+    stream: str | None = None,
+    after: tuple | None = None,
 ) -> list[tuple]:
-    """Page by the complete priority key; locked heads must not hide later work."""
+    """One ordered discovery window. An empty stream name denotes unkeyed Jobs."""
     stmt = f"""SELECT j.id,j.run_id,j.concurrency_key,j.priority,j.run_at FROM {q.jobs} j
-        LEFT JOIN {q.resource_limits} rl ON rl.resource_key=j.concurrency_key
         WHERE j.queue=? AND j.status IN ('pending','retry_wait') AND j.run_at<=?
+        AND (j.expires_at IS NULL OR j.expires_at>?)
+        AND NOT EXISTS (SELECT 1 FROM {q.pauses} p WHERE p.queue=j.queue AND p.job_type=j.job_type)
         AND (j.run_id IS NULL OR EXISTS (SELECT 1 FROM {q.runs} r
-            WHERE r.id=j.run_id AND r.control_status='active' AND r.running_items<r.run_concurrency))
-        AND (j.concurrency_key IS NULL OR rl.resource_key IS NULL OR (
-            (rl.next_allowed_at IS NULL OR rl.next_allowed_at<=?)
-            AND (rl.max_concurrency IS NULL OR (SELECT count(*) FROM {q.jobs} rj
-                WHERE rj.concurrency_key=j.concurrency_key AND rj.status='running')<rl.max_concurrency)
-        ))"""
-    stamp_cutoff = q.stamp(cutoff)
-    args: list[Any] = [queue, stamp_cutoff, stamp_cutoff]
+            WHERE r.id=j.run_id AND r.control_status='active' AND r.running_items<r.run_concurrency))"""
+    args: list[Any] = [queue, q.stamp(cutoff), q.stamp(cutoff)]
     if types:
         stmt += " AND j.job_type IN (" + ",".join("?" for _ in types) + ")"
         args.extend(types)
-    if after is not None:
+    if stream == "":
+        stmt += " AND j.concurrency_key IS NULL"
+    elif stream is not None:
+        stmt += f" AND j.concurrency_key{q.collation}=?"
+        args.append(stream)
+    if after:
         identifier, _, _, priority, due = after
         stmt += f""" AND (j.priority<? OR (j.priority=? AND
                   (j.run_at>? OR (j.run_at=? AND j.id{q.collation}>?))))"""
@@ -198,37 +278,71 @@ async def _candidates(
     return await q.rows(
         stmt + f" ORDER BY j.priority DESC,j.run_at,j.id{q.collation} LIMIT ?",
         *args,
-        _WINDOW,
+        size,
     )
 
 
-async def _lock_limit(
-    q: Session,
-    concurrency_key: str,
-    locked_limits: dict[str, ResourceLimit | None],
-    has_locks: bool,
-) -> tuple[bool, ResourceLimit | None]:
-    """Acquire ResourceLimit lock before Run/Job; return (acquired_or_absent, limit)."""
-    if concurrency_key in locked_limits:
-        return True, locked_limits[concurrency_key]
-    if has_locks and q.pg:
-        exists = await q.scalar(
-            f"SELECT EXISTS(SELECT 1 FROM {q.resource_limits} WHERE resource_key=?)",
-            concurrency_key,
+async def _other_heads(
+    q: Session, queue: str, types: list[str] | None, cutoff: int, blocked: str
+) -> list[tuple] | None:
+    """Seek once per distinct resource, never through every waiting Job on A.
+
+    Merge one head per alternative, then take at most one extra reservation:
+    another member of that stream could precede a different key's head.
+    """
+    streams = [""]
+    for _ in range(24):
+        keys = await q.rows(
+            f"""SELECT concurrency_key FROM {q.jobs} WHERE queue=?
+                AND status IN ('pending','retry_wait') AND concurrency_key{q.collation}>?
+                ORDER BY concurrency_key{q.collation} LIMIT 1""",
+            queue,
+            streams[-1],
         )
-        if not exists:
-            locked_limits[concurrency_key] = None
-            return True, None
-        rl = await workers.find_resource_limit(
-            q, concurrency_key, lock=True, skip=True
+        if not keys:
+            heads = []
+            for key in streams:
+                if key != blocked:
+                    heads.extend(
+                        await _candidates(q, queue, types, cutoff, 1, stream=key)
+                    )
+            return sorted(heads, key=lambda r: (-r[3], r[4], r[0]))
+        streams.append(keys[0][0])
+    return None  # incomplete inventory, use the ordered stream instead
+
+
+async def _lock_limits(
+    q: Session, rows: list[tuple]
+) -> dict[str, tuple[ResourceLimit, int]]:
+    """Lock all resources before any Run/Job, in UTF-8 order rather than priority order."""
+    keys = sorted({r[2] for r in rows if r[2] is not None})
+    if not keys:
+        return {}
+    # Keep query count independent of the number of keys in a page. In
+    # particular, an unconfigured key still needs the absent-row lock.
+    await q.scope_lock(q.resource_limits, keys, shared=True)
+    marks = ",".join("?" for _ in keys)
+    limits = await q.records(
+        ResourceLimit,
+        f"WHERE resource_key IN ({marks}) ORDER BY resource_key{q.collation}"
+        + q.lock(),
+        *keys,
+    )
+    counted = [
+        limit.resource_key for limit in limits if limit.max_concurrency is not None
+    ]
+    counts = {}
+    if counted:
+        # A distinct statement observes reservations committed during lock acquisition.
+        slots = ",".join("?" for _ in counted)
+        counts = dict(
+            await q.rows(
+                f"""SELECT concurrency_key,count(*) FROM {q.jobs}
+                WHERE status='running' AND concurrency_key IN ({slots}) GROUP BY concurrency_key""",
+                *counted,
+            )
         )
-        if rl is None:
-            return False, None
-        locked_limits[concurrency_key] = rl
-        return True, rl
-    rl = await workers.find_resource_limit(q, concurrency_key, lock=True, skip=False)
-    locked_limits[concurrency_key] = rl
-    return True, rl
+    return {rl.resource_key: (rl, counts.get(rl.resource_key, 0)) for rl in limits}
 
 
 async def claim(
@@ -244,83 +358,121 @@ async def claim(
     limit = await configs.clamp_global_limit(q, queue, limit)
     if limit <= 0:
         return []
+    # This shared lock also protects the absence of a pause for a type not
+    # yet in the queue. Both scopes serialize on the same queue identity.
+    await q.scope_lock(q.pauses, queue, shared=True)
+    if await q.rows(
+        f"SELECT 1 FROM {q.pauses} WHERE queue=? AND job_type IS NULL", queue
+    ):
+        return []
     cutoff = await q.now()
-    after = None
-    out: list[ClaimedJob] = []
-    locked_limits: dict[str, ResourceLimit | None] = {}
-    while len(out) < limit:
-        rows = await _candidates(q, queue, types, cutoff, after)
-        for identifier, parent, concurrency_key, _, _ in rows:
-            rl: ResourceLimit | None = None
-            if concurrency_key is not None:
-                has_locks = bool(
-                    out or any(v is not None for v in locked_limits.values())
-                )
-                ok, rl = await _lock_limit(q, concurrency_key, locked_limits, has_locks)
-                if not ok:
-                    continue
-                if rl is not None:
-                    if rl.max_concurrency is not None:
-                        running = await q.scalar(
-                            f"SELECT count(*) FROM {q.jobs} WHERE concurrency_key=? AND status='running'",
-                            concurrency_key,
-                        )
-                        if running >= rl.max_concurrency:
-                            continue
-                    if (
-                        rl.min_interval_ms is not None
-                        and rl.next_allowed_at is not None
-                        and rl.next_allowed_at > await q.now()
-                    ):
-                        continue
-            pair = await _pair(q, identifier, parent, skip=True)
-            if pair is None:
-                continue
-            job, run = pair
-            if job.concurrency_key != concurrency_key:
-                continue
-            if run and (
-                run.control_status != "active"
-                or run.running_items >= run.run_concurrency
-            ):
-                continue
-            now = await q.now()
-            if (
-                rl is not None
-                and rl.min_interval_ms is not None
-                and rl.next_allowed_at is not None
-                and rl.next_allowed_at > now
-            ):
-                continue
-            previous = job.status
-            if previous not in ("pending", "retry_wait") or job.run_at > min(
-                now, cutoff
-            ):
-                continue
-            attempt = tx.assign(job, worker, tx.deadline(now, lease_ms), now)
-            await q.update(
-                job,
-                "status attempts fencing_token active_attempt_id locked_by locked_until phase started_at updated_at",
-                " AND status=? AND run_at<=" + q.live,
-                previous,
+    budget = min(4096, max(limit * 16, 256))
+    size = budget // 2
+    rows = await _candidates(q, queue, types, cutoff, size)
+    if not rows:
+        return []
+    prefix = len(rows)
+    key = rows[0][2]
+    hints = q.layout.claim_hints
+    source = queue, tuple(sorted(types or ()))
+    old = hints.pop(source, None)
+    continuing = False
+    if (
+        prefix == size
+        and key
+        and all(r[2] == key for r in rows)
+        and await workers.find_resource_limit(q, key) is not None
+    ):
+        heads = await _other_heads(q, queue, types, cutoff, key)
+        if heads is None:
+            # High cardinality: inspect at most the other half of the budget.
+            # Every call re-reads the priority front; a changed head starts over.
+            continuing = True
+            after = old[1] if old and old[0] == rows[0] else rows[-1]
+            rows += await _candidates(
+                q, queue, types, cutoff, budget - size, after=after
             )
-            await q.insert([attempt])
-            await _parent(q, run, previous, job)
-            if rl is not None and rl.min_interval_ms is not None:
-                rl.next_allowed_at = now + rl.min_interval_ms
-                rl.updated_at = now
+        else:
+            rows += heads
+    limits = await _lock_limits(q, rows)
+    out: list[ClaimedJob] = []
+    checked_at = await q.now()
+    tried_head = False
+    for i, (identifier, parent, ck, _, _) in enumerate(rows):
+        # We know only one alternate head per key. If its row was locked
+        # or changed, a better eligible sibling may precede the next key.
+        if tried_head:
+            break
+        if i == prefix:
+            checked_at = await q.now()
+            gate, active = limits.get(key, (None, 0))
+            if not gate or gate.allows_start(checked_at, active):
+                break  # lock contention is not a closed resource gate
+        rl, count = limits.get(ck, (None, 0))
+        if rl and not rl.allows_start(checked_at, count):
+            continue
+        tried_head = i >= prefix and not continuing
+        pair = await _pair(q, identifier, parent, skip=True)
+        if pair is None:
+            continue
+        job, run = pair
+        if (
+            job.concurrency_key != ck
+            or job.queue != queue
+            or (types and job.job_type not in types)
+        ):
+            continue
+        if run and (
+            run.control_status != "active" or run.running_items >= run.run_concurrency
+        ):
+            continue
+        now = await q.now()
+        if rl and not rl.allows_start(now, count):
+            continue
+        previous = job.status
+        if (
+            previous not in ("pending", "retry_wait")
+            or job.run_at > min(now, cutoff)
+            or tx.expired(job, now)
+        ):
+            continue
+        attempt = tx.assign(job, worker, tx.deadline(now, lease_ms), now)
+        if not await q.update(
+            job,
+            "status attempts fencing_token active_attempt_id locked_by locked_until phase started_at updated_at",
+            f" AND status=? AND run_at<={q.live} AND (expires_at IS NULL OR expires_at>{q.live})",
+            previous,
+            mismatch=None,
+        ):
+            # Time passed between sampling and writing. Do not publish the
+            # provisional Attempt or abort unrelated reservations in this batch.
+            continue
+        await q.insert([attempt])
+        await _parent(q, run, previous, job)
+        if rl is not None:
+            limits[ck] = (rl, count + 1)
+            if rl.min_interval_ms:
+                rl.next_allowed_at = tx.deadline(now, rl.min_interval_ms)
                 await q.change(
                     f"UPDATE {q.resource_limits} SET next_allowed_at=?, updated_at=? WHERE resource_key=?",
                     q.stamp(rl.next_allowed_at),
                     q.stamp(now),
-                    rl.resource_key,
+                    ck,
                 )
-            out.append(ClaimedJob(job, attempt))
-            if len(out) == limit:
-                return out
-        if len(rows) < _WINDOW:
+        out.append(ClaimedJob(job, attempt))
+        if len(out) == limit or i >= prefix:
             break
-        after = rows[-1]
+    if (
+        continuing
+        and not out
+        and len(rows) == budget
+        and all(r[2] == key for r in rows[prefix:])
+    ):
+        gate, active = limits.get(key, (None, 0))
+        if gate and not gate.allows_start(checked_at, active):
+            if len(hints) >= 256:
+                hints.pop(next(iter(hints)))
+            hints[source] = rows[0], rows[-1]
     return out
 
 
@@ -358,8 +510,7 @@ async def heartbeat(
     attempt = await _attempt(q, job)
     now = await q.now()
     tx.check_owner(job, attempt_id, token, now)
-    job.locked_until = max(job.locked_until, tx.deadline(now, lease_ms))
-    job.updated_at = now
+    tx.renew(job, attempt, now, lease_ms)
     if phase:
         job.phase = attempt.phase = phase
     await q.update(
@@ -408,8 +559,6 @@ async def _settle(
             now,
             "lost",
             retry_at=now,
-            error_code="lease_expired",
-            error_message="worker lease expired",
         )
         guard, args, mismatch = (
             " AND status='running' AND locked_until<=" + q.live,
@@ -449,6 +598,8 @@ async def _settle(
             mismatch=tx.STALE,
         )
     await _parent(q, run, previous, job)
+    if outcome == "cancelled":
+        await q.wake()
     return job
 
 
@@ -466,13 +617,15 @@ async def finish(q: Session, identifier: str, outcome: str, **options: Any) -> J
     return await _settle(q, job, run, attempt, await q.now(), outcome, **options)
 
 
-async def retry_dead(q: Session, identifier: str) -> Job:
+async def retry_dead(q: Session, identifier: str, expected: int | None) -> Job:
     job, run = await _lookup(q, identifier)
     require(
         job.status == "dead" and (not run or run.control_status != "cancelled"),
         tx.INVALID,
     )
-    tx.retry_dead(job, await q.now())
+    now = await q.now()
+    tx.check_retry(job, now, expected)
+    tx.retry_dead(job, now)
     # The active-key partial index fences a conflicting DLQ replay.
     await q.update(
         job,
@@ -480,7 +633,40 @@ async def retry_dead(q: Session, identifier: str) -> Job:
         " AND status='dead'",
     )
     await _parent(q, run, "dead", job)
+    await q.wake()
     return job
+
+
+async def expire(q: Session, limit: int) -> int:
+    """Discovery is bounded and ordered. Re-lock Run then Job and recheck time."""
+    check_int(limit, maximum=64)
+    rows = await q.rows(
+        f"""SELECT id,run_id FROM {q.jobs} WHERE expires_at IS NOT NULL AND expires_at<=?
+            AND status IN ('pending','retry_wait') ORDER BY expires_at,id{q.collation} LIMIT ?""",
+        q.stamp(await q.now()),
+        limit,
+    )
+    count = 0
+    for identifier, parent in rows:
+        pair = await _pair(q, identifier, parent, skip=True)
+        if pair is None:
+            continue
+        job, run = pair
+        now, previous = await q.now(), job.status
+        if previous not in ("pending", "retry_wait") or not tx.expired(job, now):
+            continue
+        tx.expire(job, now)
+        await q.update(
+            job,
+            "status finished_at updated_at last_error_code last_error_message",
+            " AND status=? AND expires_at<=" + q.live,
+            previous,
+        )
+        await _parent(q, run, previous, job)
+        count += 1
+    if count:
+        await q.wake()
+    return count
 
 
 async def rescue(q: Session) -> list[str]:

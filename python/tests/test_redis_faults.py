@@ -27,6 +27,78 @@ pytestmark = pytest.mark.asyncio
 LOCAL = FallbackPolicy.FALLBACK_MEMORY
 
 
+async def test_shutdown_survives_probe_finishing_during_cancellation(
+    redis_db: RedisDatabase, monkeypatch
+):
+    store = await redis_db.open()
+    started = asyncio.Event()
+
+    async def probe(op, args, convert, *, probe=False):
+        assert probe and op == "time"
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return wall_ms()  # model a read racing the cancellation of wait_for
+
+    monkeypatch.setattr(store._link, "call", probe)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(store.close(), 2)
+        assert store._link._monitor.done()
+    finally:
+        store._link._monitor.cancel()
+        await store.close()
+
+
+async def test_C55_lost_cooldown_ack_never_replays_or_switches(redis_db: RedisDatabase):
+    async with (
+        Proxy(redis_db.url) as proxy,
+        await redis_db.open(url=proxy.url) as a,
+        await redis_db.open() as b,
+    ):
+        await b.set_resource_limit("A", max_concurrency=1)
+        job = await b.enqueue(EnqueueRequest("fetch", concurrency_key="A"))
+        proxy.drop = "cooldown_resource"
+        with pytest.raises(JobLoomError, match="outcome_unknown"):
+            await a.cooldown_resource("A", 2200)
+        proxy.disconnect()
+        await connected(a, False)
+        with pytest.raises(JobLoomError, match="backend_unavailable"):
+            await a.pause_queue("default")
+        with pytest.raises(JobLoomError, match="backend_unavailable"):
+            await a.enqueue(EnqueueRequest("fetch", disposable=True))
+        cutoff = (await b.get_resource_limit("A")).cooldown_until
+        assert cutoff > await b.now() and not await b.claim("b")
+        proxy.online = True
+        await connected(a)
+        assert (await a.get_resource_limit("A")).cooldown_until == cutoff
+        assert proxy.replies["cooldown_resource"] == 1 and a.local_backlog == 0
+        await Case(a, b, 0).until(cutoff)
+        (claim,) = await b.claim("b")
+        assert claim.job.id == job.job.id and claim.job.attempts == 1
+
+
+async def test_disposable_handle_rejects_governed_admissions(redis_db: RedisDatabase):
+    async with (
+        Proxy(redis_db.url, online=False) as proxy,
+        await redis_db.open(url=proxy.url, fallback=LOCAL) as local,
+    ):
+        for action in (
+            local.enqueue(
+                EnqueueRequest("fetch", disposable=True, execution_timeout_ms=1)
+            ),
+            local.enqueue(
+                EnqueueRequest("fetch", disposable=True, expires_at=wall_ms() + 1000)
+            ),
+            local.cooldown_resource("key", 10),
+            local.pause_queue("default"),
+        ):
+            with pytest.raises(JobLoomError, match="invalid_state_transition"):
+                await action
+        assert local.local_backlog == 0
+
+
 async def connected(store, expected=True):
     async def observe():
         while store.schedule_available() != expected:

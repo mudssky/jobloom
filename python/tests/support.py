@@ -122,3 +122,27 @@ async def http(
     assert response_headers[b"content-type"].startswith(b"application/json")
     assert response_headers[b"cache-control"] == b"no-store"
     return start["status"], json.loads(end["body"]), response_headers
+
+
+async def seed_token(case: Case, key: str, token: int):
+    """The harness alone can seed an untouched pending fixture's token."""
+    from .redis_support import RedisDatabase
+
+    row = await case.store.get_job(key)
+    assert row.status == "pending" and row.fencing_token == row.attempts == 0
+    db = case.database
+    if db is None:
+        case.store._jobs[key].fencing_token = token
+    elif isinstance(db, RedisDatabase):
+        async with db.native() as client:
+            name = db.prefix + ":v1/jobs"
+            item = json.loads(await client.hget(name, key))
+            item["fencing_token"] = str(token)
+            assert await client.hset(name, key, json.dumps(item)) == 0
+    else:
+        sql = f"UPDATE {db.table('jobs')} SET fencing_token=? WHERE id=? AND fencing_token=0"
+        async with db.native() as connection:
+            cur = await connection.execute(
+                sql.replace("?", "%s") if db.pg else sql, (token, key)
+            )
+            assert cur.rowcount == 1

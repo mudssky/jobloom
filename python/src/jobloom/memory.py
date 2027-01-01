@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import MISSING, replace
+from dataclasses import replace
 from heapq import nlargest
 from typing import Any, TypeVar
 
 from . import transitions as tx
-from .calendar import MAX_MS, instant, wall_ms
+from .calendar import instant, wall_ms
 from .config import (
     GLOBAL_SCOPE_ID,
     RUNTIME_NAMESPACE,
@@ -28,9 +28,18 @@ from .config import (
 )
 from .contracts import BackendMode, ScheduleDef
 from .errors import require
+from .governance import (
+    DeadPage,
+    Governance,
+    QueuePause,
+    QueuePauseState,
+    check_binding,
+    check_maintenance,
+)
 from .models import (
     ACTIVE,
     JOB_STATES,
+    MAX_DURATION_MS,
     MAX_TOKEN,
     RUN_STATES,
     Attempt,
@@ -56,16 +65,22 @@ from .models import (
     check_int,
     check_page,
     check_resource_limit,
-    check_worker_list,
+    new_id,
     normalize_worker_filter,
-    normalize_worker_status,
     prepare_batch,
     snapshot_json,
     valid_id,
     valid_text,
 )
+from .presence import WorkerPresence, worker_snapshot
 from .ready import ReadyIndex
-from .retention import _DISABLED, CleanupResult, RetentionPolicy, _TerminalIndex
+from .retention import (
+    _DISABLED,
+    CleanupResult,
+    ExpiryIndex,
+    RetentionPolicy,
+    _TerminalIndex,
+)
 
 T = TypeVar("T")
 
@@ -80,7 +95,7 @@ def _page(rows: Iterable[T], limit: int, before: Cursor | None, attr: str) -> li
     return deepcopy(nlargest(limit, eligible, key=key))
 
 
-class MemoryBackend:
+class MemoryBackend(Governance, WorkerPresence):
     """A volatile authority. Pass a controllable millisecond clock only in tests."""
 
     mode = BackendMode.MEMORY
@@ -95,9 +110,11 @@ class MemoryBackend:
         self._members: dict[str, list[Job]] = defaultdict(list)
         self._active: dict[tuple[str, str], Job] = {}
         self._receipts: dict[tuple[str, str], Job] = {}
-        self._running: set[str] = set()
+        self._leases = ExpiryIndex()
         self._running_by_key: Counter[str] = Counter()
         self._waiting = ReadyIndex()
+        self._expiry = ExpiryIndex()
+        self._pauses: dict[tuple[str, str | None], QueuePause] = {}
         self._stats: dict[str, QueueStats] = {}
         self._schedules: dict[str, ScheduleState] = {}
         self._executions: dict[str, ScheduleRun] = {}
@@ -108,6 +125,7 @@ class MemoryBackend:
         self._leaders: dict[str, LeaderGuard] = {}
         self._cache: dict[str, tuple[CacheEntry, int | None]] = {}
         self._workers: dict[str, Worker] = {}
+        self._worker_expiry = ExpiryIndex()
         self._resource_limits: dict[str, ResourceLimit] = {}
         self._configs: dict[tuple[str, str, str], ConfigEntry] = {}
         self._config_schemas: dict[str, ConfigSchema] = {}
@@ -116,11 +134,68 @@ class MemoryBackend:
         """Return the authoritative millisecond timestamp."""
         return instant(self._clock())
 
-    async def cleanup(self, policy: RetentionPolicy = _DISABLED) -> CleanupResult:
+    async def cleanup(
+        self, policy: RetentionPolicy = _DISABLED, *, guard: LeaderGuard | None = None
+    ) -> CleanupResult:
         """Remove eligible units under the same lock as retry, cancel and clone."""
         require(isinstance(policy, RetentionPolicy))
         async with self._lock:
-            return self._terminal.clean(self, policy, self._clock())
+            now = self._clock()
+            check_maintenance(guard)
+            term = self._leaders.get("maintenance")
+            live = term is not None and term.expires_at > now
+            if guard is None:
+                require(not live, tx.STALE)
+            else:
+                require(
+                    live
+                    and (guard.holder_id, guard.generation)
+                    == (term.holder_id, term.generation),
+                    tx.STALE,
+                )
+            result = self._terminal.clean(self, policy, now)
+            if not policy.workers_ms:
+                return result
+            removed = 0
+            for expiry, wid in self._worker_expiry.due(
+                now - policy.workers_ms, policy.limit
+            ):
+                row = self._workers[wid]
+                if (
+                    row.worker_id == wid
+                    and row.last_heartbeat_at <= row.expires_at == expiry
+                ):
+                    self._worker_expiry.set(wid, None)
+                    del self._workers[wid]
+                    removed += 1
+            return replace(result, workers=removed)
+
+    async def _set_pause(self, state: QueuePauseState) -> QueuePauseState:
+        async with self._lock:
+            key = state.queue, state.job_type
+            if not state.paused:
+                self._pauses.pop(key, None)
+            elif key not in self._pauses:
+                self._pauses[key] = QueuePause(
+                    new_id("pause"), state.queue, self._clock(), state.job_type
+                )
+            return state
+
+    async def list_queue_pauses(
+        self, *, queue: str | None = None, limit: int = 50, before: Cursor | None = None
+    ) -> list[QueuePause]:
+        """List active scopes, including pauses on an empty queue."""
+        require(queue is None or valid_text(queue))
+        async with self._lock:
+            rows = (
+                p for p in self._pauses.values() if queue is None or p.queue == queue
+            )
+            return _page(rows, limit, before, "paused_at")
+
+    async def _dead_page(self, query: DeadPage) -> list[Job]:
+        async with self._lock:
+            rows = (j for j in self._terminal.jobs.values() if query.matches(j))
+            return _page(rows, query.limit, query.before, "finished_at")
 
     def _job(self, job_id: str) -> Job:
         require(job_id in self._jobs, "not_found")
@@ -133,10 +208,15 @@ class MemoryBackend:
     def _index(self, job: Job, before: str | None) -> None:
         """Update the active key, queue and parent counters exactly once."""
         stats = self._stats.setdefault(job.queue, QueueStats(job.queue))
+        if job.expires_at is not None:
+            self._expiry.set(
+                job.id,
+                job.expires_at if job.status in ("pending", "retry_wait") else None,
+            )
         if before is not None:
             setattr(stats, before, getattr(stats, before) - 1)
             if before == "running":
-                self._running.remove(job.id)
+                self._leases.set(job.id, None)
                 if job.concurrency_key:
                     self._running_by_key[job.concurrency_key] -= 1
                     if self._running_by_key[job.concurrency_key] <= 0:
@@ -147,7 +227,7 @@ class MemoryBackend:
                 )
         setattr(stats, job.status, getattr(stats, job.status) + 1)
         if job.status == "running":
-            self._running.add(job.id)
+            self._leases.set(job.id, job.locked_until)
             if job.concurrency_key:
                 self._running_by_key[job.concurrency_key] += 1
         elif job.status in ("pending", "retry_wait"):
@@ -181,6 +261,7 @@ class MemoryBackend:
                 seen := self._receipts.get((r.queue, r.submission_id))
             ):
                 return EnqueueOutcome(deepcopy(seen), True)
+            tx.validate_start(r, now)
             if r.dedup_key and (job := self._active.get((r.queue, r.dedup_key))):
                 require(not r.submission_id, "already_exists")
                 promoted = tx.bump(job, r, now)
@@ -189,8 +270,11 @@ class MemoryBackend:
                 return EnqueueOutcome(deepcopy(job), True, promoted)
             return EnqueueOutcome(deepcopy(self._insert(r, now)))
 
-    def _preflight(self, requests: list[EnqueueRequest]) -> None:
+    def _preflight(
+        self, requests: list[EnqueueRequest], now: int, *, clone: bool = False
+    ) -> None:
         for r in requests:
+            tx.validate_start(r, now, clone=clone)
             require(
                 (r.queue, r.dedup_key) not in self._active
                 and (r.queue, r.submission_id) not in self._receipts,
@@ -201,8 +285,8 @@ class MemoryBackend:
         """Admit all independent jobs in input order, or change nothing."""
         requests = prepare_batch(items)
         async with self._lock:
-            self._preflight(requests)
             now = self._clock()
+            self._preflight(requests, now)
             return deepcopy([self._insert(r, now) for r in requests])
 
     async def claim(
@@ -220,7 +304,7 @@ class MemoryBackend:
             now = self._clock()
             until = tx.deadline(now, lease_ms)
             limit = self._clamp_global_limit(queue, limit)
-            if limit <= 0:
+            if limit <= 0 or (queue, None) in self._pauses:
                 return []
             out = []
             selected, key_next = self._waiting.take(
@@ -232,6 +316,7 @@ class MemoryBackend:
                 limit,
                 limits=self._resource_limits,
                 running_by_key=self._running_by_key,
+                pauses=self._pauses,
             )
             for job in selected:
                 before = job.status
@@ -266,10 +351,10 @@ class MemoryBackend:
         async with self._lock:
             now = self._clock()
             job, attempt = self._owned(job_id, attempt_id, fencing_token, now)
-            job.locked_until = max(job.locked_until, tx.deadline(now, lease_ms))
+            tx.renew(job, attempt, now, lease_ms)
+            self._leases.set(job.id, job.locked_until)
             if phase:
                 job.phase = attempt.phase = phase
-            job.updated_at = now
 
     async def complete(
         self, job_id: str, attempt_id: str, fencing_token: int, result_json: Any = None
@@ -313,12 +398,10 @@ class MemoryBackend:
             return deepcopy(job)
 
     async def rescue_expired_leases(self) -> list[str]:
-        """Recover expired attempts without consuming another attempt."""
+        """Recover up to 256 lost attempts without consuming another attempt."""
         async with self._lock:
             now = self._clock()
-            expired = sorted(
-                k for k in self._running if self._jobs[k].locked_until <= now
-            )
+            expired = sorted(key for _, key in self._leases.due(now, 256))
             for key in expired:
                 job = self._jobs[key]
                 tx.finish(
@@ -326,14 +409,28 @@ class MemoryBackend:
                     self._attempts[key][-1],
                     now,
                     "lost",
-                    error_code="lease_expired",
-                    error_message="worker lease expired",
                     retry_at=now,
                 )
                 self._index(job, "running")
             return expired
 
-    async def retry_dead_job(self, job_id: str) -> Job:
+    async def expire_jobs(self, limit: int = 16) -> int:
+        """Cancel due waiting Jobs without spending an Attempt, across all queues."""
+        check_int(limit, maximum=64)
+        async with self._lock:
+            now = self._clock()
+            due = self._expiry.due(now, limit)
+            for _, key in due:
+                job = self._jobs[key]
+                before = job.status
+                self._waiting.remove(job)
+                tx.expire(job, now)
+                self._index(job, before)
+            return len(due)
+
+    async def retry_dead_job(
+        self, job_id: str, *, expected_fencing_token: int | None = None
+    ) -> Job:
         """Reset the budget, never the lifetime fencing identity."""
         async with self._lock:
             job = self._job(job_id)
@@ -345,8 +442,10 @@ class MemoryBackend:
                 ),
                 tx.INVALID,
             )
+            now = self._clock()
+            tx.check_retry(job, now, expected_fencing_token)
             require((job.queue, job.dedup_key) not in self._active, "already_exists")
-            tx.retry_dead(job, self._clock())
+            tx.retry_dead(job, now)
             self._index(job, "dead")
             return deepcopy(job)
 
@@ -363,6 +462,32 @@ class MemoryBackend:
         """Revoke ownership and close the live Attempt, if any."""
         async with self._lock:
             job = self._job(job_id)
+            self._cancel(job, self._clock())
+            return deepcopy(job)
+
+    async def get_job_by_dedup_key(self, queue: str, dedup_key: str) -> Job | None:
+        """Read just the current active owner, not a historical receipt."""
+        require(valid_text(queue) and valid_text(dedup_key))
+        async with self._lock:
+            return deepcopy(self._active.get((queue, dedup_key)))
+
+    async def cancel_by_dedup_key(
+        self,
+        queue: str,
+        dedup_key: str,
+        expected_job_id: str,
+        expected_fencing_token: int,
+    ) -> Job:
+        """Revoke only the observed owner under the mutation lock."""
+        check_binding(queue, dedup_key, expected_job_id, expected_fencing_token)
+        async with self._lock:
+            job = self._active.get((queue, dedup_key))
+            require(job is not None, "not_found")
+            require(
+                job.id == expected_job_id
+                and job.fencing_token == expected_fencing_token,
+                tx.INVALID,
+            )
             self._cancel(job, self._clock())
             return deepcopy(job)
 
@@ -417,8 +542,8 @@ class MemoryBackend:
         reason: str | None = None,
     ) -> Run:
         requests = req.prepare()
-        self._preflight(requests)
         now = self._clock()
+        self._preflight(requests, now, clone=parent is not None)
         run = tx.new_run(req, now, parent, kind, reason)
         self._runs[run.id] = run
         for r in requests:
@@ -761,93 +886,16 @@ class MemoryBackend:
             else:
                 self._cache[key] = (entry, expires_at)
 
-    async def upsert_worker(
-        self,
-        worker_id: str,
-        *,
-        service_name: str = "default",
-        queues: Sequence[str] = (),
-        job_types: Sequence[str] = (),
-        concurrency: int = 1,
-        metadata_json: Any = None,
-        status: str | WorkerStatus = WorkerStatus.ONLINE,
-        ttl_ms: int = 30000,
+    async def _save_worker(
+        self, worker_id: str, ttl_ms: int, values: dict[str, Any], *, heartbeat: bool
     ) -> Worker:
-        """Register or refresh a worker presence row, preserving started_at on update."""
-        require(valid_id(worker_id) and valid_text(service_name))
-        q_list = check_worker_list(queues, maximum=64)
-        t_list = check_worker_list(job_types, maximum=1024)
-        check_int(concurrency, 1, 4096)
-        st = normalize_worker_status(status)
-        check_int(ttl_ms, 1, MAX_MS)
-        meta = snapshot_json(metadata_json) if metadata_json is not None else None
         async with self._lock:
-            now = self._clock()
-            prev = self._workers.get(worker_id)
-            worker = Worker(
-                worker_id=worker_id,
-                service_name=service_name,
-                queues=q_list,
-                job_types=t_list,
-                concurrency=concurrency,
-                metadata_json=meta,
-                status=st,
-                started_at=prev.started_at if prev is not None else now,
-                last_heartbeat_at=now,
-                expires_at=now if st == "offline" else tx.deadline(now, ttl_ms),
-                updated_at=now,
-            )
-            self._workers[worker_id] = worker
-            return deepcopy(worker)
-
-    async def heartbeat_worker(
-        self,
-        worker_id: str,
-        *,
-        status: str | WorkerStatus | None = None,
-        ttl_ms: int = 30000,
-        queues: Sequence[str] | None = None,
-        job_types: Sequence[str] | None = None,
-        concurrency: int | None = None,
-        metadata_json: Any = MISSING,
-    ) -> Worker:
-        """Renew an existing worker's heartbeat and expiry TTL."""
-        require(valid_id(worker_id))
-        st = normalize_worker_status(status) if status is not None else None
-        check_int(ttl_ms, 1, MAX_MS)
-        q_list = check_worker_list(queues, maximum=64) if queues is not None else None
-        t_list = (
-            check_worker_list(job_types, maximum=1024)
-            if job_types is not None
-            else None
-        )
-        if concurrency is not None:
-            check_int(concurrency, 1, 4096)
-        meta = (
-            MISSING
-            if metadata_json is MISSING
-            else (snapshot_json(metadata_json) if metadata_json is not None else None)
-        )
-        async with self._lock:
-            require(worker_id in self._workers, "not_found")
-            worker = self._workers[worker_id]
-            now = self._clock()
-            if st is not None:
-                worker.status = st
-            if q_list is not None:
-                worker.queues = q_list
-            if t_list is not None:
-                worker.job_types = t_list
-            if concurrency is not None:
-                worker.concurrency = concurrency
-            if meta is not MISSING:
-                worker.metadata_json = meta
-            worker.last_heartbeat_at = now
-            worker.expires_at = (
-                now if worker.status == "offline" else tx.deadline(now, ttl_ms)
-            )
-            worker.updated_at = now
-            return deepcopy(worker)
+            old = self._workers.get(worker_id)
+            require(not heartbeat or old is not None, "not_found")
+            row = worker_snapshot(worker_id, ttl_ms, values, self._clock(), old)
+            self._worker_expiry.set(worker_id, row.expires_at)
+            self._workers[worker_id] = row
+            return deepcopy(row)
 
     async def deregister_worker(self, worker_id: str) -> bool:
         """Mark an existing worker offline immediately."""
@@ -857,6 +905,7 @@ class MemoryBackend:
             if worker is None:
                 return False
             now = self._clock()
+            self._worker_expiry.set(worker_id, now)
             worker.status = "offline"
             worker.expires_at = now
             worker.updated_at = now
@@ -895,8 +944,10 @@ class MemoryBackend:
         max_concurrency: int | None = None,
         min_interval_ms: int | None = None,
     ) -> ResourceLimit:
-        """Upsert a shared concurrency_key limit while preserving next_allowed_at."""
-        rk, mc, mi = check_resource_limit(resource_key, max_concurrency, min_interval_ms)
+        """Replace the quota. Omitting pacing clears only its ordinary deadline."""
+        rk, mc, mi = check_resource_limit(
+            resource_key, max_concurrency, min_interval_ms
+        )
         async with self._lock:
             now = self._clock()
             prev = self._resource_limits.get(rk)
@@ -904,16 +955,32 @@ class MemoryBackend:
                 resource_key=rk,
                 max_concurrency=mc,
                 min_interval_ms=mi,
-                next_allowed_at=prev.next_allowed_at if prev is not None else None,
+                next_allowed_at=prev.next_allowed_at if prev and mi else None,
+                cooldown_until=prev.cooldown_until if prev else None,
                 updated_at=now,
             )
             self._resource_limits[rk] = limit
             return deepcopy(limit)
 
+    async def cooldown_resource(self, resource_key: str, delay_ms: int) -> int:
+        """Extend the configured key's cooldown and return its UTC deadline."""
+        require(valid_text(resource_key))
+        check_int(delay_ms, maximum=MAX_DURATION_MS)
+        async with self._lock:
+            now = self._clock()
+            until = tx.deadline(now, delay_ms)
+            rl = self._resource_limits.get(resource_key)
+            require(rl is not None, "not_found")
+            if (rl.cooldown_until or 0) < until:
+                rl.cooldown_until, rl.updated_at = until, now
+            return rl.cooldown_until
+
     async def delete_resource_limit(self, resource_key: str) -> bool:
         """Remove a shared resource limit if configured."""
         require(valid_text(resource_key))
         async with self._lock:
+            if rl := self._resource_limits.get(resource_key):
+                require((rl.cooldown_until or 0) <= self._clock(), tx.INVALID)
             return self._resource_limits.pop(resource_key, None) is not None
 
     async def get_resource_limit(self, resource_key: str) -> ResourceLimit | None:
@@ -936,11 +1003,7 @@ class MemoryBackend:
         if q_row is not None:
             cap = extract_runtime_global_limit(q_row.config_json)
             if cap is not None:
-                running = sum(
-                    1
-                    for jid in self._running
-                    if jid in self._jobs and self._jobs[jid].queue == queue
-                )
+                running = self._stats[queue].running if queue in self._stats else 0
                 rem = cap - running
                 if rem <= 0:
                     return 0
@@ -949,7 +1012,7 @@ class MemoryBackend:
         if g_row is not None:
             cap = extract_runtime_global_limit(g_row.config_json)
             if cap is not None:
-                rem = cap - len(self._running)
+                rem = cap - len(self._leases)
                 if rem <= 0:
                     return 0
                 limit = min(limit, rem)
@@ -1070,6 +1133,5 @@ class MemoryBackend:
     async def list_config_schemas(self) -> list[ConfigSchema]:
         async with self._lock:
             return [
-                deepcopy(self._config_schemas[k])
-                for k in sorted(self._config_schemas)
+                deepcopy(self._config_schemas[k]) for k in sorted(self._config_schemas)
             ]

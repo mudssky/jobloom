@@ -32,7 +32,10 @@ class Layout:
         self.prefix = naming.table_prefix or "jobloom_"
         self.namespace = f"{self.schema or ''}:{self.prefix}"
         self.migration_key = "jobloom:migrate:" + self.namespace
-        self.channel = "jlq_" + hashlib.sha256(self.namespace.encode()).hexdigest()[:32]
+        self.resolve_channel(self.schema or "")
+        # Per-handle hints, never authorization. Only useful for a stable
+        # blocked prefix when even enumerating alternate keys would be costly.
+        self.claim_hints: dict[tuple[str, tuple[str, ...]], tuple[tuple, tuple]] = {}
         assets = files("jobloom").joinpath("assets")
         revisions: list[tuple[str, str, str]] = []
         for version in _SQL_REVISIONS:
@@ -44,6 +47,11 @@ class Layout:
             )
             revisions.append((version, checksum, ddl))
         self.revisions = tuple(revisions)
+
+    def resolve_channel(self, schema: str) -> None:
+        """Match explicitly named and search_path aliases of one PG namespace."""
+        physical = f"{schema}:{self.prefix}"
+        self.channel = "jlq_" + hashlib.sha256(physical.encode()).hexdigest()[:32]
 
     def _replace(self, match: re.Match) -> str:
         index, logical = match.groups()

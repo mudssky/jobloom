@@ -25,12 +25,14 @@ from .support import T0, Case, http
 pytestmark = pytest.mark.asyncio
 
 
-async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
+async def test_all_routes_and_detached_manual_execution(case: Case):
     token = secrets.token_urlsafe()
     app = JobLoom(case.store)
     admin = app.asgi(
         writes=True,
-        authorize=bearer_auth(token, ("ops:read", "ops:control", "ops:replay")),
+        authorize=bearer_auth(
+            token, ("ops:read", "ops:control", "ops:replay", "ops:maintenance")
+        ),
     )
     pending = await app.submit_run(
         "fetch", [{"item_key": "PRIVATE_ITEM"}], metadata_json={"data": "PRIVATE"}
@@ -156,8 +158,19 @@ async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
     del_raw = json.dumps(
         {"scope_type": "queue", "scope_id": "default", "namespace": "runtime"}
     ).encode()
-    assert (await call("configs/delete", body=del_raw, method="POST"))["deleted"] is True
-    assert seen == _READS.union(_WRITES) and len(seen) == 22
+    assert (await call("configs/delete", body=del_raw, method="POST"))[
+        "deleted"
+    ] is True
+    assert (await call("queues/pause", body=b'{"queue":"empty"}'))["paused"]
+    assert (await call("queues/pauses"))["pauses"][0]["queue"] == "empty"
+    assert not (await call("queues/resume", body=b'{"queue":"empty"}'))["paused"]
+    assert (await call("jobs/dead"))["jobs"] == []
+    replay = json.dumps({"targets": [{"id": j1.id, "fencing_token": "1"}]}).encode()
+    assert not (await call("jobs/replay", body=replay))["results"][0]["ok"]
+    assert await call("maintenance/expire", body=b"{}") == {"expired": 0}
+    assert (
+        seen == _READS.union(_WRITES) and len(seen) == 28
+    )  # GET and POST configs share a path
 
 
 async def test_independent_grants_before_resource_access():

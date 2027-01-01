@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import json
 import secrets
 import ssl
 from urllib.parse import urlsplit
@@ -17,12 +18,73 @@ from jobloom import (
 )
 from jobloom._redis.transport import _offline
 from jobloom.calendar import MAX_MS
+from jobloom.redis import RedisBackend
 
 from .redis_proxy import Proxy
 from .redis_support import RedisDatabase
 from .support import Case, http
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_C56_governance_redis_upgrade(redis_db: RedisDatabase):
+    """Build the 0001 hashes and ready entries without a new writer or an implicit migration."""
+    prefix = redis_db.prefix + ":v1/"
+    queue = prefix + "q:7:default:"
+    job = {
+        "id": "j",
+        "queue": "default",
+        "job_type": "t",
+        "status": "pending",
+        "payload_json": "{}",
+        "priority": 0,
+        "attempts": 0,
+        "max_attempts": 3,
+        "fencing_token": "9007199254740993",
+        "run_at": 1,
+        "created_at": 1,
+        "updated_at": 1,
+        "submission_id": "kept",
+    }
+    entry = f"{1:014}j"
+    async with redis_db.native() as client:
+        await client.set(prefix + "version", "0001")
+        await client.hset(prefix + "jobs", "j", json.dumps(job))
+        await client.hset(queue + "receipts", "kept", "j")
+        await client.hset(queue + "counts", "pending", "1")
+        await client.zadd(prefix + "queues", {"default": 0})
+        for kind in ("-", "1:t"):
+            await client.zadd(queue + "ready:" + kind, {entry: 0})
+            for scope in ("-", "7:default"):
+                for status in ("-", "7:pending"):
+                    await client.zadd(
+                        prefix + "list:" + scope + kind + status, {entry: 0}
+                    )
+        with pytest.raises(JobLoomError, match="invalid_state_transition"):
+            await redis_db.open(read_only=True)
+        assert await client.get(prefix + "version") == b"0001"
+        for final in (False, False, True):
+            assert (
+                await RedisBackend.upgrade_storage(
+                    redis_db.url, key_prefix=redis_db.prefix, limit=1
+                )
+                is final
+            )
+            if not final:
+                assert await client.get(prefix + "version") == b"0001"
+                with pytest.raises(JobLoomError, match="invalid_state_transition"):
+                    await redis_db.open()
+        assert await client.get(prefix + "version") == b"0002"
+        assert not await client.exists(prefix + "upgrade")
+    async with await redis_db.open() as store:
+        await store.pause_queue("default")
+        assert not await store.claim("w")
+        await store.resume_queue("default")
+        receipt = await store.enqueue(EnqueueRequest("t", submission_id="kept"))
+        assert receipt.deduplicated and receipt.job.id == "j"
+        (claim,) = await store.claim("w")
+        assert claim.job.execution_timeout_ms is claim.job.expires_at is None
+        assert claim.job.fencing_token == 9007199254740994 and claim.job.attempts == 1
 
 
 async def test_only_confirmed_link_loss_is_fallback_eligible():

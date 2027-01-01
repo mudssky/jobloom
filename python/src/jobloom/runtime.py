@@ -42,6 +42,7 @@ from .contracts import (
 )
 from .errors import JobLoomError, fail, require
 from .execution import Executor, JobHandler, ScheduleHandler, error_code
+from .governance import QueuePause, QueuePauseState, ReplayResult, ReplayTarget
 from .memory import MemoryBackend
 from .models import (
     ClaimedJob,
@@ -65,6 +66,7 @@ from .models import (
 )
 from .monitor import Monitor, _Registry
 from .progress import Observation
+from .retention import RetentionPolicy
 from .scheduler import Scheduler
 from .store import Backend
 
@@ -117,6 +119,8 @@ class JobLoom:
         scheduler_only: bool = False,
         observer: Callable[[Observation], None] | None = None,
         worker_metadata: Any = None,
+        maintenance_policy: RetentionPolicy | None = None,
+        maintenance_interval_ms: int | None = None,
     ):
         require(
             valid_text(service_name)
@@ -139,6 +143,24 @@ class JobLoom:
         self._queues = tuple(queues) if queues else ()
         self._rotation = 0
         self.backend = backend if backend is not None else MemoryBackend()
+        require((maintenance_policy is None) == (maintenance_interval_ms is None))
+        if maintenance_policy is not None:
+            require(isinstance(maintenance_policy, RetentionPolicy))
+            check_int(maintenance_interval_ms, maximum=86_400_000)
+            require(
+                getattr(self.backend, "governance_enabled", True),
+                "invalid_state_transition",
+            )
+            require(not getattr(self.backend, "read_only", False), "forbidden")
+            require(
+                all(
+                    callable(getattr(self.backend, method, None))
+                    for method in ("cleanup", "try_acquire", "renew", "release")
+                ),
+                "backend_unavailable",
+            )
+        self._maintenance_policy = maintenance_policy
+        self._maintenance_ms = maintenance_interval_ms
         default_poll, default_sched = _backend_default_intervals(self.backend)
         resolved_poll = default_poll if poll_interval_ms is None else poll_interval_ms
         resolved_sched = (
@@ -392,6 +414,67 @@ class JobLoom:
         """List all configured shared concurrency_key limits."""
         return await self.backend.list_resource_limits()
 
+    def _capability(self, method: str) -> Callable:
+        operation = getattr(self.backend, method, None)
+        require(callable(operation), "backend_unavailable")
+        return operation
+
+    async def pause_queue(self, queue: str) -> QueuePauseState:
+        """Pause starts without revoking leases or refusing admissions."""
+        return await self._capability("pause_queue")(queue)
+
+    async def resume_queue(self, queue: str) -> QueuePauseState:
+        """Remove only the queue-wide pause."""
+        return await self._capability("resume_queue")(queue)
+
+    async def pause_job_type(self, queue: str, job_type: str) -> QueuePauseState:
+        """Pause one type in the selected queue only."""
+        return await self._capability("pause_job_type")(queue, job_type)
+
+    async def resume_job_type(self, queue: str, job_type: str) -> QueuePauseState:
+        """Remove one type pause without overriding the queue pause."""
+        return await self._capability("resume_job_type")(queue, job_type)
+
+    async def list_queue_pauses(self, **filters: Any) -> list[QueuePause]:
+        """Page through active scopes by pause time and ID."""
+        return await self._capability("list_queue_pauses")(**filters)
+
+    async def cooldown_resource(self, resource_key: str, delay_ms: int) -> int:
+        """Explicitly extend a shared cooldown, independently of retries."""
+        return await self._capability("cooldown_resource")(resource_key, delay_ms)
+
+    async def expire_jobs(self, limit: int = 16) -> int:
+        """Settle one page of elapsed waiting Jobs without deleting history."""
+        return await self._capability("expire_jobs")(limit)
+
+    async def get_job_by_dedup_key(self, queue: str, dedup_key: str) -> Job | None:
+        """Resolve an active binding, not a retained submission receipt."""
+        return await self._capability("get_job_by_dedup_key")(queue, dedup_key)
+
+    async def cancel_by_dedup_key(
+        self,
+        queue: str,
+        dedup_key: str,
+        expected_job_id: str,
+        expected_fencing_token: int,
+    ) -> Job:
+        """Revoke only the exact Job and token previously observed."""
+        return await self._capability("cancel_by_dedup_key")(
+            queue, dedup_key, expected_job_id, expected_fencing_token
+        )
+
+    async def preview_dead_jobs(self, **filters: Any) -> list[Job]:
+        """Preview a filtered page of standalone deaths."""
+        return await self._capability("preview_dead_jobs")(**filters)
+
+    async def replay_dead_jobs(
+        self, targets: Sequence[ReplayTarget], *, max_per_second: int = 10
+    ) -> list[ReplayResult]:
+        """Requeue confirmed deaths with independent, paced outcomes."""
+        return await self._capability("replay_dead_jobs")(
+            targets, max_per_second=max_per_second
+        )
+
     async def _claim(self, queue: str | None, types: list[str]) -> ClaimedJob | None:
         queues = (queue,) if queue is not None else self._queues or (self.queue,)
         # Reserve a turn synchronously, before any I/O. Other free slots can
@@ -550,11 +633,45 @@ class JobLoom:
     async def _reconcile(self) -> None:
         count = len(await self.backend.rescue_expired_leases())
         try:
+            if hasattr(self.backend, "expire_jobs") and getattr(
+                self.backend, "governance_enabled", True
+            ):
+                await self.expire_jobs()
             if self._scheduler.available():
                 count += len(await self.backend.rescue_schedule_leases())
         finally:
             if count:
                 self._emit(Observation("rescued", count=count))
+
+    async def _maintenance_loop(self, stop: asyncio.Event) -> None:
+        """One pass per cadence, independent of scheduler leadership and rescue."""
+        guard = None
+        ttl = max(self._leader_ttl_ms, 3 * self._maintenance_ms)
+
+        async def maintain() -> None:
+            nonlocal guard
+            if guard is None:
+                guard = await self.backend.try_acquire(
+                    "maintenance", self.instance_id, ttl
+                )
+            elif guard.lost.is_set():
+                guard = None
+            else:
+                guard = await self.backend.renew(guard, ttl)
+            if guard is not None and not stop.is_set():
+                try:
+                    await self.backend.cleanup(self._maintenance_policy, guard=guard)
+                except JobLoomError as exc:
+                    if exc.code == "fencing_mismatch":
+                        guard.lost.set()
+                        guard = None
+                    raise
+
+        try:
+            await self._loop(maintain, self._maintenance_ms / 1000, stop)
+        finally:
+            if guard is not None and not guard.lost.is_set():
+                await self.backend.release(guard)
 
     async def _loop(
         self,
@@ -607,7 +724,11 @@ class JobLoom:
         st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
         reject_sensitive_config(updated_by)
         canonical = normalize_config_object(config)
-        schema = None if ns == RUNTIME_NAMESPACE else await self.backend.get_config_schema(ns)
+        schema = (
+            None
+            if ns == RUNTIME_NAMESPACE
+            else await self.backend.get_config_schema(ns)
+        )
         validate_config_write(st, sid, ns, canonical, schema)
         return await self.backend.upsert_config(
             st,
@@ -752,10 +873,14 @@ class JobLoom:
                 self._emit(Observation("error", code=error_code(exc)))
 
     @staticmethod
-    async def _wait_events(timeout: float | None, *events: asyncio.Event | None) -> None:
+    async def _wait_events(
+        timeout: float | None, *events: asyncio.Event | None
+    ) -> None:
         tasks = [asyncio.create_task(ev.wait()) for ev in events if ev is not None]
         try:
-            await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             for task in tasks:
                 task.cancel()
@@ -879,6 +1004,7 @@ class JobLoom:
     async def start(self, stop: asyncio.Event | None = None) -> None:
         """Run workers, scheduling and lease recovery until stop or cancellation."""
         require(self._stop is None and not self._stopping, "already_exists")
+        require(not getattr(self.backend, "read_only", False), "forbidden")
         stop = stop if stop is not None else asyncio.Event()
         require(isinstance(stop, asyncio.Event))
         self._stop = stop
@@ -906,6 +1032,8 @@ class JobLoom:
                 self._ensure_workers(stop)
             self._spawn(self._scheduler_loop(stop))
             self._spawn(self._loop(self._reconcile, self._rescue, stop))
+            if self._maintenance_policy is not None:
+                self._spawn(self._maintenance_loop(stop))
             await stop.wait()
         finally:
             stop.set()
@@ -932,7 +1060,11 @@ class JobLoom:
         async def wait_until_idle() -> None:
             # A pending admission can create a callback before it completes.
             # Resample the tracked tasks until no admitted work remains.
-            while active := {task for task in self._background if not task.done()}:
+            while active := {
+                task
+                for task in self._background | self._executor._cancelled
+                if not task.done()
+            }:
                 remaining = deadline - asyncio.get_running_loop().time()
                 _, pending = await asyncio.wait(active, timeout=max(0, remaining))
                 if pending:

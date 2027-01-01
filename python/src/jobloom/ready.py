@@ -1,11 +1,12 @@
-"""Memory queue: one independently skippable stream per (type, Run)."""
+"""Memory queue: merge eligible (type, Run, resource) streams by their heads."""
 
 from __future__ import annotations
 
 from collections import Counter
 from heapq import heappop, heappush
 
-from .errors import fail
+from . import transitions as tx
+from .errors import require
 from .models import MAX_TOKEN, Job, ResourceLimit, Run
 
 Rank = tuple[int, int, str]
@@ -49,15 +50,17 @@ class ReadyIndex:
     """Merge only eligible stream heads. No scan of retained terminal jobs."""
 
     def __init__(self):
-        self._queues: dict[str, dict[tuple[str, str | None], _Stream]] = {}
+        self._queues: dict[str, dict[tuple[str, str | None, str | None], _Stream]] = {}
 
     def push(self, job: Job) -> None:
         streams = self._queues.setdefault(job.queue, {})
-        streams.setdefault((job.job_type, job.run_id), _Stream()).push(job)
+        streams.setdefault(
+            (job.job_type, job.run_id, job.concurrency_key), _Stream()
+        ).push(job)
 
     def remove(self, job: Job) -> None:
         streams = self._queues[job.queue]
-        key = (job.job_type, job.run_id)
+        key = (job.job_type, job.run_id, job.concurrency_key)
         stream = streams[key]
         del stream.ranks[job.id]
         if not stream.ranks:
@@ -74,8 +77,9 @@ class ReadyIndex:
         now: int,
         limit: int,
         *,
-        limits: dict[str, ResourceLimit] | None = None,
-        running_by_key: Counter[str] | None = None,
+        limits: dict[str, ResourceLimit],
+        running_by_key: Counter[str],
+        pauses: dict,
     ) -> tuple[list[Job], dict[str, int]]:
         selected: list[Job] = []
         reserved: Counter[str] = Counter()
@@ -83,8 +87,15 @@ class ReadyIndex:
         key_next: dict[str, int] = {}
         allowed = set(types) if types is not None else None
         candidates: list[tuple[Rank, _Stream]] = []
-        for (kind, parent), stream in self._queues.get(queue, {}).items():
-            if allowed is not None and kind not in allowed:
+        for (kind, parent, key), stream in self._queues.get(queue, {}).items():
+            if (allowed is not None and kind not in allowed) or (queue, kind) in pauses:
+                continue
+            # One indexed gate check excludes the entire stream, however deep.
+            if (
+                key
+                and (rl := limits.get(key))
+                and not rl.allows_start(now, running_by_key[key])
+            ):
                 continue
             if parent is not None:
                 run = runs[parent]
@@ -96,52 +107,51 @@ class ReadyIndex:
             head = stream.head(now)
             if head is not None:
                 heappush(candidates, (head, stream))
-        scan_cap = max(limit * 16, 64)
+        scan_cap = min(4096, max(limit * 16, 256))
         scanned = 0
-        skipped: list[tuple[_Stream, Rank]] = []
+        popped: list[tuple[_Stream, Rank]] = []
+        consumed: set[str] = set()
         try:
             while candidates and len(selected) < limit and scanned < scan_cap:
                 scanned += 1
                 rank, stream = heappop(candidates)
                 job = jobs[rank[2]]
                 ck = job.concurrency_key
-                rl = limits.get(ck) if (ck and limits) else None
-                key_ok = True
-                if rl is not None:
-                    if rl.max_concurrency is not None:
-                        live = running_by_key[ck] if running_by_key is not None else 0
-                        if live + key_picked[ck] >= rl.max_concurrency:
-                            key_ok = False
-                    if key_ok and rl.min_interval_ms is not None:
-                        gate = key_next.get(ck, rl.next_allowed_at or 0)
-                        if gate > now:
-                            key_ok = False
-                if not key_ok:
-                    heappop(stream._ready)
-                    skipped.append((stream, rank))
-                    head = stream.head(now)
-                    if head is not None:
-                        heappush(candidates, (head, stream))
+                rl = limits.get(ck) if ck else None
+                if rl and (
+                    ck in key_next
+                    or not rl.allows_start(now, running_by_key[ck] + key_picked[ck])
+                ):
                     continue
-                if job.fencing_token == MAX_TOKEN or job.attempts >= job.max_attempts:
-                    for taken in selected:
-                        self.push(taken)
-                    fail("invalid_state_transition")
-                self.remove(job)
-                selected.append(job)
-                if rl is not None and ck is not None:
-                    key_picked[ck] += 1
-                    if rl.min_interval_ms is not None:
-                        key_next[ck] = now + rl.min_interval_ms
                 if job.run_id:
                     run = runs[job.run_id]
-                    reserved[run.id] += 1
                     if run.running_items + reserved[run.id] >= run.run_concurrency:
                         continue
+                popped.append((stream, heappop(stream._ready)))
+                if not tx.expired(job, now):
+                    require(
+                        job.fencing_token < MAX_TOKEN
+                        and job.attempts < job.max_attempts,
+                        tx.INVALID,
+                    )
+                    tx.execution_deadline(job, now)
+                    selected.append(job)
+                    if rl:
+                        key_picked[ck] += 1
+                        if rl.min_interval_ms:
+                            key_next[ck] = tx.deadline(now, rl.min_interval_ms)
+                    if job.run_id:
+                        reserved[job.run_id] += 1
                 head = stream.head(now)
                 if head is not None:
                     heappush(candidates, (head, stream))
+            consumed = {j.id for j in selected}
         finally:
-            for stream, rank in skipped:
-                heappush(stream._ready, rank)
+            # Validation of any later token/deadline may fail. Until then this
+            # pass owns no slots and the initial heaps must remain intact.
+            for stream, rank in popped:
+                if rank[2] not in consumed:
+                    heappush(stream._ready, rank)
+        for job in selected:
+            self.remove(job)
         return selected, key_next

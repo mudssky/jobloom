@@ -58,6 +58,13 @@ READS = frozenset(
         "list_workers",
         "get_resource_limit",
         "list_resource_limits",
+        "list_queue_pauses",
+        "get_job_by_dedup_key",
+        "preview_dead_jobs",
+        "list_configs",
+        "get_config",
+        "get_config_schema",
+        "list_config_schemas",
     }
 )
 _DOMAIN_ERRORS = {
@@ -90,6 +97,8 @@ def job_input(r: EnqueueRequest, *, member: bool = False) -> dict:
         "dedup_key": r.dedup_key,
         "concurrency_key": r.concurrency_key,
         "cache_key": r.cache_key,
+        "execution_timeout_ms": r.execution_timeout_ms,
+        "expires_at": r.expires_at,
     }
     if not member:
         result.update(
@@ -121,12 +130,22 @@ def cache(raw: str | None) -> CacheEntry | None:
 
 
 def cleanup(raw: dict) -> CleanupResult:
-    require(type(raw) is dict and raw.keys() == {"jobs", "runs", "schedule_runs"})
+    require(
+        type(raw) is dict and raw.keys() == {"jobs", "runs", "schedule_runs", "workers"}
+    )
     return CleanupResult(
         check_int(raw["jobs"], 0, 1088),
         check_int(raw["runs"], 0, 64),
         check_int(raw["schedule_runs"], 0, 64),
+        check_int(raw["workers"], 0, 64),
     )
+
+
+def upgraded(raw: dict) -> bool:
+    require(type(raw) is dict and type(raw.get("done")) is bool)
+    require(raw.get("version") == ("0002" if raw["done"] else "0001"))
+    check_int(raw["inspected"], 0, 64)
+    return raw["done"]
 
 
 @memoize
@@ -151,7 +170,8 @@ def row(model: type[T], data: dict) -> T:
         elif key == "mode":
             require(value in ("cas", "leader"))
         elif value is not None and (
-            key.endswith("_at") or key in ("locked_until", "scheduled_for")
+            key.endswith("_at")
+            or key in ("locked_until", "scheduled_for", "execution_deadline")
         ):
             instant(value)
         elif type(value) is bool:
@@ -231,6 +251,7 @@ _LIMIT_KEYS = frozenset(
         "max_concurrency",
         "min_interval_ms",
         "next_allowed_at",
+        "cooldown_until",
         "updated_at",
     }
 )
@@ -270,6 +291,7 @@ def resource_limit_required(raw: dict) -> ResourceLimit:
     mc = raw.get("max_concurrency")
     mi = raw.get("min_interval_ms")
     na = raw.get("next_allowed_at")
+    cooldown = raw.get("cooldown_until")
     if mc is not None:
         check_int(mc, 1, MAX_INT)
     if mi is not None:
@@ -280,6 +302,7 @@ def resource_limit_required(raw: dict) -> ResourceLimit:
         max_concurrency=mc,
         min_interval_ms=mi,
         next_allowed_at=instant(na) if na is not None else None,
+        cooldown_until=instant(cooldown) if cooldown is not None else None,
         updated_at=instant(raw["updated_at"]),
     )
 

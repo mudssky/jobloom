@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from ..errors import require
+from ..governance import check_maintenance
+from ..models import LeaderGuard
 from ..retention import CleanupResult, RetentionPolicy
-from ..transitions import INVALID
+from ..transitions import INVALID, STALE
+from .schedules import _term
 from .session import Session
 
 
@@ -82,8 +85,47 @@ async def _delete(q: Session, table: str, ids: list[tuple]) -> int:
     return count
 
 
-async def cleanup(q: Session, policy: RetentionPolicy) -> CleanupResult:
+async def _workers(q: Session, cutoff, limit: int) -> int:
+    if cutoff is None:
+        return 0
+    candidates = await q.rows(
+        f"""SELECT worker_id,started_at,last_heartbeat_at,expires_at,updated_at FROM {q.workers}
+            WHERE expires_at<=? ORDER BY expires_at,worker_id{q.collation} LIMIT ?""",
+        cutoff,
+        limit,
+    )
+    removed = 0
+    for observed in candidates:
+        rows = await q.rows(
+            f"""SELECT worker_id FROM {q.workers} WHERE worker_id=? AND started_at=?
+                AND last_heartbeat_at=? AND expires_at=? AND updated_at=? AND expires_at<=?
+                AND last_heartbeat_at<=expires_at"""
+            + q.lock(skip=True),
+            *observed,
+            cutoff,
+        )
+        if rows:
+            await q.change(f"DELETE FROM {q.workers} WHERE worker_id=?", observed[0])
+            removed += 1
+    return removed
+
+
+async def cleanup(
+    q: Session, policy: RetentionPolicy, guard: LeaderGuard | None
+) -> CleanupResult:
+    check_maintenance(guard)
+    await q.scope_lock(q.leaders, "maintenance")
+    term = await _term(q, "maintenance")
     now = await q.now()
+    if guard is None:
+        require(term is None or term[2] <= now, STALE)
+    else:
+        require(
+            term is not None
+            and term[:2] == (guard.holder_id, guard.generation)
+            and term[2] > now,
+            STALE,
+        )
 
     def cutoff(window: int):
         # A disabled or not-yet-representable cutoff never matches SQL <=.
@@ -118,4 +160,8 @@ async def cleanup(q: Session, policy: RetentionPolicy) -> CleanupResult:
             policy.limit,
         )
         history = await _delete(q, q.executions, rows)
-    return CleanupResult(jobs, runs, history)
+    workers = await _workers(q, cutoff(policy.workers_ms), policy.limit)
+    if guard is not None:
+        # Even a non-contended batch can outlive its lease. Roll back as one unit.
+        require(not guard.lost.is_set() and term[2] > await q.now(), STALE)
+    return CleanupResult(jobs, runs, history, workers)

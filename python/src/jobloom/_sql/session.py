@@ -11,15 +11,24 @@ from typing import Any, TypeVar
 
 from ..calendar import EPOCH, instant, wall_ms
 from ..errors import JobLoomError, fail, require
-from ..models import Attempt, Job, Run, ScheduleRun, ScheduleState, encode_json
+from ..models import (
+    Attempt,
+    Job,
+    ResourceLimit,
+    Run,
+    ScheduleRun,
+    ScheduleState,
+    encode_json,
+)
 from ..transitions import INVALID
 from .layout import SQLITE_CLOCK, Layout
 
 R = TypeVar("R")
-T = TypeVar("T", Job, Attempt, Run, ScheduleState, ScheduleRun)
+T = TypeVar("T", Job, Attempt, ResourceLimit, Run, ScheduleState, ScheduleRun)
 _TABLES = {
     Job: "jobs",
     Attempt: "attempts",
+    ResourceLimit: "resource_limits",
     Run: "runs",
     ScheduleState: "schedules",
     ScheduleRun: "schedule_runs",
@@ -93,7 +102,12 @@ def driver_error(exc: Exception, *, commit: bool = False) -> JobLoomError:
 
 
 def _time(name: str) -> bool:
-    return name.endswith("_at") or name in ("locked_until", "scheduled_for")
+    return name.endswith("_at") or name in (
+        "locked_until",
+        "scheduled_for",
+        "execution_deadline",
+        "cooldown_until",
+    )
 
 
 class Session:
@@ -114,21 +128,34 @@ class Session:
         self.cache = layout.tables["cache"]
         self.workers = layout.tables["workers"]
         self.resource_limits = layout.tables["resource_limits"]
+        self.pauses = layout.tables["queue_pauses"]
         self.configs = layout.tables["configs"]
         self.config_schemas = layout.tables["config_schemas"]
-        self.channel = layout.channel
-        self.notify = False
         self.woke = False
 
-    async def wake(self, *, config: bool = False) -> None:
+    async def wake(self) -> None:
+        """Polling-only writers still signal peers, and only on transaction commit."""
         self.woke = True
-        if self.pg and (self.notify or config):
-            await self.execute("SELECT pg_notify(?,'')", self.channel)
+        if self.pg:
+            await self.execute("SELECT pg_notify(?,'')", self.layout.channel)
 
     def lock(self, skip: bool = False) -> str:
         if not self.pg:
             return ""
         return " FOR UPDATE SKIP LOCKED" if skip else " FOR UPDATE"
+
+    async def scope_lock(
+        self, table: str, key: str | list[str], *, shared: bool = False
+    ) -> None:
+        """Fence absent rows too. Use the same physical-table identity across SDKs."""
+        if self.pg:
+            lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+            await self.execute(
+                f"""SELECT {lock}(hashtextextended(k,to_regclass(?)::oid::bigint))
+                    FROM (SELECT k FROM unnest(?::text[]) AS keys(k) ORDER BY k COLLATE "C") ordered""",
+                table,
+                [key] if isinstance(key, str) else key,
+            )
 
     def stamp(self, ms: int | None) -> Any:
         if ms is None:
@@ -258,8 +285,8 @@ class Session:
         columns: str,
         guard: str = "",
         *args: Any,
-        mismatch: str = INVALID,
-    ) -> None:
+        mismatch: str | None = INVALID,
+    ) -> bool:
         """Update only changed columns and recheck any ownership predicate in SQL."""
         keys = columns.split()
         model = type(record)
@@ -267,10 +294,12 @@ class Session:
         table = self.layout.tables[_TABLES[model]]
         sets = ",".join(k + "=?" for k in keys)
         values = [self.encode(k, getattr(record, k)) for k in keys]
-        await self.change(
+        changed = await self.execute(
             f"UPDATE {table} SET {sets} WHERE id=?" + guard,
             *values,
             record.id,
             *args,
-            mismatch=mismatch,
         )
+        if mismatch is not None:
+            require(changed == 1, mismatch)
+        return changed == 1

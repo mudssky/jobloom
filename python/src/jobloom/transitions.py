@@ -33,6 +33,38 @@ def deadline(now: int, lease_ms: int) -> int:
     return instant(now + check_int(lease_ms, maximum=MAX_TOKEN))
 
 
+def validate_start(request: EnqueueRequest, now: int, *, clone: bool = False) -> None:
+    """After receipt lookup, before changing even the first member of a batch."""
+    if request.expires_at is not None:
+        require(
+            request.expires_at > max(now, request.run_at or 0),
+            INVALID if clone else "invalid_argument",
+        )
+
+
+def expired(job: Job, now: int) -> bool:
+    return job.expires_at is not None and job.expires_at <= now
+
+
+def expire(job: Job, now: int) -> None:
+    """Expiry is not a manual cancellation: there is no new Attempt or token."""
+    job.status, job.finished_at, job.updated_at = "cancelled", now, now
+    job.last_error_code, job.last_error_message = "job_expired", None
+
+
+def execution_deadline(job: Job, now: int) -> int | None:
+    if job.execution_timeout_ms is not None:
+        return deadline(now, job.execution_timeout_ms)
+    return None
+
+
+def renew(job: Job, attempt: Attempt, now: int, lease_ms: int) -> None:
+    """A heartbeat extends only the renewable part of this Attempt."""
+    until = max(job.locked_until, deadline(now, lease_ms))
+    job.locked_until = min(until, attempt.execution_deadline or until)
+    job.updated_at = now
+
+
 def pending(request: EnqueueRequest, now: int, parent: str | None = None) -> Job:
     r = request
     return Job(
@@ -49,6 +81,8 @@ def pending(request: EnqueueRequest, now: int, parent: str | None = None) -> Job
         payload_json=r.payload_json,
         priority=r.priority,
         max_attempts=r.max_attempts,
+        execution_timeout_ms=r.execution_timeout_ms,
+        expires_at=r.expires_at,
         run_at=now if r.run_at is None else r.run_at,
         created_at=now,
         updated_at=now,
@@ -56,7 +90,11 @@ def pending(request: EnqueueRequest, now: int, parent: str | None = None) -> Job
 
 
 def bump(job: Job, request: EnqueueRequest, now: int) -> bool:
-    if job.status not in ("pending", "retry_wait") or request.priority <= job.priority:
+    if (
+        job.status not in ("pending", "retry_wait")
+        or expired(job, now)
+        or request.priority <= job.priority
+    ):
         return False
     job.priority, job.updated_at = request.priority, now
     if job.status == "pending":
@@ -117,12 +155,13 @@ def update_run(run: Run, previous: str, status: str, now: int) -> None:
 
 def assign(job: Job, worker_id: str, until: int, now: int) -> Attempt:
     require(job.fencing_token < MAX_TOKEN and job.attempts < job.max_attempts, INVALID)
+    cutoff = execution_deadline(job, now)
     job.fencing_token += 1
     job.attempts += 1
     job.active_attempt_id, job.locked_by, job.locked_until = (
         new_id("att"),
         worker_id,
-        until,
+        min(until, cutoff or until),
     )
     job.status, job.updated_at, job.phase = "running", now, None
     if job.started_at is None:
@@ -132,6 +171,7 @@ def assign(job: Job, worker_id: str, until: int, now: int) -> Attempt:
         job_id=job.id,
         worker_id=worker_id,
         started_at=now,
+        execution_deadline=cutoff,
         attempt_no=job.fencing_token,
         fencing_token=job.fencing_token,
     )
@@ -167,14 +207,21 @@ def finish(
         job.result_json = attempt.result_json = result_json
         job.status = "completed"
     else:
+        if outcome == "lost":
+            if attempt.execution_deadline == job.locked_until:
+                error_code, error_message = "execution_timeout", "execution timed out"
+            else:
+                error_code, error_message = "lease_expired", "worker lease expired"
         job.last_error_code = attempt.error_code = error_code
         job.last_error_message = attempt.error_message = error_message
-        if retry_at is not None and job.attempts < job.max_attempts:
+        if retry_at is None or job.attempts >= job.max_attempts:
+            job.status = "dead"
+        elif expired(job, now):
+            expire(job, now)
+        else:
             job.status, job.run_at = "retry_wait", retry_at
             if outcome != "lost":
                 outcome = "retry"
-        else:
-            job.status = "dead"
     attempt.status, attempt.finished_at = outcome, now
     job.active_attempt_id = job.locked_by = job.locked_until = None
     job.updated_at = now
@@ -189,6 +236,13 @@ def cancel(job: Job, attempt: Attempt | None, now: int) -> None:
     job.fencing_token = min(MAX_TOKEN, job.fencing_token + 1)
     job.active_attempt_id = job.locked_by = job.locked_until = None
     job.status, job.finished_at, job.updated_at = "cancelled", now, now
+
+
+def check_retry(job: Job, now: int, expected: int | None) -> None:
+    require(job.status == "dead" and not expired(job, now), INVALID)
+    if expected is not None:
+        check_int(expected, 0, MAX_TOKEN)
+        require(job.run_id is None and job.fencing_token == expected, INVALID)
 
 
 def retry_dead(job: Job, now: int) -> None:

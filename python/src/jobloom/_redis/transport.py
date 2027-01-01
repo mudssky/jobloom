@@ -158,8 +158,13 @@ class Link:
             self._monitor = asyncio.create_task(self._watch())
 
     async def _watch(self) -> None:
-        while True:
+        # A pending I/O future can finish at the same instant as cancellation
+        # (notably wait_for on Python 3.10). Closing is a durable stop condition,
+        # not just a one-shot signal the driver might consume.
+        while not self.closed:
             await asyncio.sleep(0.5)
+            if self.closed:
+                return
             with suppress(JobLoomError):
                 # Validate the layout as well as the socket, not just PING.
                 await self.call("time", {}, instant, probe=True)

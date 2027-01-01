@@ -2,34 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import MISSING
 from typing import Any
 
 from .. import transitions as tx
-from ..calendar import MAX_MS
-from ..errors import fail, require
+from ..errors import require
 from ..models import (
+    MAX_DURATION_MS,
     ResourceLimit,
     Worker,
     WorkerFilter,
     WorkerStatus,
     check_int,
     check_resource_limit,
-    check_worker_list,
     normalize_worker_filter,
-    normalize_worker_status,
-    snapshot_json,
     valid_id,
     valid_text,
 )
+from ..presence import worker_snapshot
 from .session import Session
 
 _WORKER_COLS = (
     "worker_id,service_name,queues_json,job_types_json,concurrency,"
     "metadata_json,status,started_at,last_heartbeat_at,expires_at,updated_at"
 )
-_LIMIT_COLS = "resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at"
+_LIMIT_COLS = "resource_key,max_concurrency,min_interval_ms,next_allowed_at,cooldown_until,updated_at"
 
 
 def _decode_worker(q: Session, row: tuple[Any, ...]) -> Worker:
@@ -48,7 +44,9 @@ def _decode_worker(q: Session, row: tuple[Any, ...]) -> Worker:
     ) = row
     queues = q.decode("queues_json", queues_raw)
     job_types = q.decode("job_types_json", job_types_raw)
-    require(isinstance(queues, list) and all(isinstance(v, str) for v in queues), tx.INVALID)
+    require(
+        isinstance(queues, list) and all(isinstance(v, str) for v in queues), tx.INVALID
+    )
     require(
         isinstance(job_types, list) and all(isinstance(v, str) for v in job_types),
         tx.INVALID,
@@ -68,132 +66,58 @@ def _decode_worker(q: Session, row: tuple[Any, ...]) -> Worker:
     )
 
 
-def _decode_limit(q: Session, row: tuple[Any, ...]) -> ResourceLimit:
-    resource_key, max_concurrency, min_interval_ms, next_allowed_at, updated_at = row
-    return ResourceLimit(
-        resource_key=resource_key,
-        max_concurrency=max_concurrency,
-        min_interval_ms=min_interval_ms,
-        next_allowed_at=q.decode("next_allowed_at", next_allowed_at),
-        updated_at=q.decode("updated_at", updated_at),
-    )
-
-
-async def upsert_worker(
-    q: Session,
-    worker_id: str,
-    service_name: str,
-    queues: Sequence[str],
-    job_types: Sequence[str],
-    concurrency: int,
-    metadata_json: Any,
-    status: str | WorkerStatus,
-    ttl_ms: int,
+async def save_worker(
+    q: Session, worker_id: str, ttl_ms: int, values: dict[str, Any], heartbeat: bool
 ) -> Worker:
-    require(valid_id(worker_id) and valid_text(service_name))
-    q_list = check_worker_list(queues, maximum=64)
-    t_list = check_worker_list(job_types, maximum=1024)
-    check_int(concurrency, 1, 4096)
-    st = normalize_worker_status(status)
-    check_int(ttl_ms, 1, MAX_MS)
-    meta = snapshot_json(metadata_json) if metadata_json is not None else None
+    """Lock the existing registration for a patch; never upsert a lost heartbeat."""
+    old = None
+    if heartbeat:
+        rows = await q.rows(
+            f"SELECT {_WORKER_COLS} FROM {q.workers} WHERE worker_id=?" + q.lock(),
+            worker_id,
+        )
+        require(bool(rows), "not_found")
+        old = _decode_worker(q, rows[0])
     now = await q.now()
-    expires_at = now if st == "offline" else tx.deadline(now, ttl_ms)
+    w = worker_snapshot(worker_id, ttl_ms, values, now, old)
+    capabilities = (
+        q.encode("queues_json", w.queues),
+        q.encode("job_types_json", w.job_types),
+        w.concurrency,
+        q.encode("metadata_json", w.metadata_json),
+        w.status,
+    )
+    timestamps = (q.stamp(now), q.stamp(w.expires_at), q.stamp(now))
+    if heartbeat:
+        await q.change(
+            f"""UPDATE {q.workers} SET queues_json=?,job_types_json=?,concurrency=?,
+                metadata_json=?,status=?,last_heartbeat_at=?,expires_at=?,updated_at=?
+                WHERE worker_id=?""",
+            *capabilities,
+            *timestamps,
+            worker_id,
+        )
+        return w
     await q.change(
         f"""INSERT INTO {q.workers} ({_WORKER_COLS})
         VALUES (?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(worker_id) DO UPDATE SET
-            service_name=excluded.service_name,
-            queues_json=excluded.queues_json,
-            job_types_json=excluded.job_types_json,
-            concurrency=excluded.concurrency,
-            metadata_json=excluded.metadata_json,
-            status=excluded.status,
-            last_heartbeat_at=excluded.last_heartbeat_at,
-            expires_at=excluded.expires_at,
+            service_name=excluded.service_name, queues_json=excluded.queues_json,
+            job_types_json=excluded.job_types_json, concurrency=excluded.concurrency,
+            metadata_json=excluded.metadata_json, status=excluded.status,
+            last_heartbeat_at=excluded.last_heartbeat_at, expires_at=excluded.expires_at,
             updated_at=excluded.updated_at""",
         worker_id,
-        service_name,
-        q.encode("queues_json", q_list),
-        q.encode("job_types_json", t_list),
-        concurrency,
-        q.encode("metadata_json", meta),
-        st,
+        w.service_name,
+        *capabilities,
         q.stamp(now),
-        q.stamp(now),
-        q.stamp(expires_at),
-        q.stamp(now),
+        *timestamps,
     )
     rows = await q.rows(
         f"SELECT {_WORKER_COLS} FROM {q.workers} WHERE worker_id=?", worker_id
     )
     require(bool(rows), tx.INVALID)
     return _decode_worker(q, rows[0])
-
-
-async def heartbeat_worker(
-    q: Session,
-    worker_id: str,
-    status: str | WorkerStatus | None,
-    ttl_ms: int,
-    queues: Sequence[str] | None,
-    job_types: Sequence[str] | None,
-    concurrency: int | None,
-    metadata_json: Any,
-) -> Worker:
-    require(valid_id(worker_id))
-    st = normalize_worker_status(status) if status is not None else None
-    check_int(ttl_ms, 1, MAX_MS)
-    q_list = check_worker_list(queues, maximum=64) if queues is not None else None
-    t_list = (
-        check_worker_list(job_types, maximum=1024) if job_types is not None else None
-    )
-    if concurrency is not None:
-        check_int(concurrency, 1, 4096)
-    meta = (
-        MISSING
-        if metadata_json is MISSING
-        else (snapshot_json(metadata_json) if metadata_json is not None else None)
-    )
-    rows = await q.rows(
-        f"SELECT {_WORKER_COLS} FROM {q.workers} WHERE worker_id=?" + q.lock(),
-        worker_id,
-    )
-    if not rows:
-        fail("not_found")
-    worker = _decode_worker(q, rows[0])
-    now = await q.now()
-    if st is not None:
-        worker.status = st
-    if q_list is not None:
-        worker.queues = q_list
-    if t_list is not None:
-        worker.job_types = t_list
-    if concurrency is not None:
-        worker.concurrency = concurrency
-    if meta is not MISSING:
-        worker.metadata_json = meta
-    worker.last_heartbeat_at = now
-    worker.expires_at = (
-        now if worker.status == "offline" else tx.deadline(now, ttl_ms)
-    )
-    worker.updated_at = now
-    await q.change(
-        f"""UPDATE {q.workers} SET
-            queues_json=?, job_types_json=?, concurrency=?, metadata_json=?,
-            status=?, last_heartbeat_at=?, expires_at=?, updated_at=?
-        WHERE worker_id=?""",
-        q.encode("queues_json", worker.queues),
-        q.encode("job_types_json", worker.job_types),
-        worker.concurrency,
-        q.encode("metadata_json", worker.metadata_json),
-        worker.status,
-        q.stamp(worker.last_heartbeat_at),
-        q.stamp(worker.expires_at),
-        q.stamp(worker.updated_at),
-        worker.worker_id,
-    )
-    return worker
 
 
 async def deregister_worker(q: Session, worker_id: str) -> bool:
@@ -242,13 +166,10 @@ async def find_resource_limit(
     resource_key: str,
     *,
     lock: bool = False,
-    skip: bool = False,
 ) -> ResourceLimit | None:
-    suffix = "WHERE resource_key=?" + (q.lock(skip) if lock else "")
-    rows = await q.rows(
-        f"SELECT {_LIMIT_COLS} FROM {q.resource_limits} {suffix}", resource_key
-    )
-    return _decode_limit(q, rows[0]) if rows else None
+    suffix = "WHERE resource_key=?" + (q.lock() if lock else "")
+    rows = await q.records(ResourceLimit, suffix, resource_key)
+    return rows[0] if rows else None
 
 
 async def set_resource_limit(
@@ -258,13 +179,16 @@ async def set_resource_limit(
     min_interval_ms: int | None,
 ) -> ResourceLimit:
     rk, mc, mi = check_resource_limit(resource_key, max_concurrency, min_interval_ms)
+    await q.scope_lock(q.resource_limits, rk)
     now = await q.now()
     await q.change(
         f"""INSERT INTO {q.resource_limits} ({_LIMIT_COLS})
-        VALUES (?,?,?,NULL,?)
+        VALUES (?,?,?,NULL,NULL,?)
         ON CONFLICT(resource_key) DO UPDATE SET
             max_concurrency=excluded.max_concurrency,
             min_interval_ms=excluded.min_interval_ms,
+            next_allowed_at=CASE WHEN excluded.min_interval_ms>0
+                THEN {q.resource_limits}.next_allowed_at ELSE NULL END,
             updated_at=excluded.updated_at""",
         rk,
         mc,
@@ -276,8 +200,32 @@ async def set_resource_limit(
     return row
 
 
+async def cooldown_resource(q: Session, resource_key: str, delay_ms: int) -> int:
+    require(valid_text(resource_key))
+    check_int(delay_ms, maximum=MAX_DURATION_MS)
+    await q.scope_lock(q.resource_limits, resource_key)
+    rl = await find_resource_limit(q, resource_key, lock=True)
+    now = await q.now()
+    until = tx.deadline(now, delay_ms)
+    require(rl is not None, "not_found")
+    if rl.cooldown_until is not None and rl.cooldown_until >= until:
+        return rl.cooldown_until
+    await q.change(
+        f"UPDATE {q.resource_limits} SET cooldown_until=?,updated_at=? WHERE resource_key=?",
+        q.stamp(until),
+        q.stamp(now),
+        resource_key,
+    )
+    return until
+
+
 async def delete_resource_limit(q: Session, resource_key: str) -> bool:
     require(valid_text(resource_key))
+    await q.scope_lock(q.resource_limits, resource_key)
+    rl = await find_resource_limit(q, resource_key, lock=True)
+    if rl is None:
+        return False
+    require((rl.cooldown_until or 0) <= await q.now(), tx.INVALID)
     changed = await q.execute(
         f"DELETE FROM {q.resource_limits} WHERE resource_key=?", resource_key
     )
@@ -290,7 +238,4 @@ async def get_resource_limit(q: Session, resource_key: str) -> ResourceLimit | N
 
 
 async def list_resource_limits(q: Session) -> list[ResourceLimit]:
-    rows = await q.rows(
-        f"SELECT {_LIMIT_COLS} FROM {q.resource_limits} ORDER BY resource_key{q.collation}"
-    )
-    return [_decode_limit(q, r) for r in rows]
+    return await q.records(ResourceLimit, f"ORDER BY resource_key{q.collation}")

@@ -299,6 +299,7 @@ class Executor:
         action: Callable[[], Awaitable[T]],
         *,
         on_cancel: Callable[[], None] | None = None,
+        stop_at: float | None = None,
     ) -> T:
         """Cancel on lease loss and join the final heartbeat before acknowledging.
 
@@ -318,11 +319,23 @@ class Executor:
                     except asyncio.TimeoutError:
                         fail("backend_unavailable")
 
+        loop = asyncio.get_running_loop()
+        if stop_at is not None and loop.time() >= stop_at:
+            if on_cancel:
+                on_cancel()
+            fail("fencing_mismatch")
         beat = asyncio.create_task(monitor())
         work = asyncio.create_task(action())
         try:
-            await asyncio.wait((work, beat), return_when=asyncio.FIRST_COMPLETED)
+            timeout = None if stop_at is None else max(0, stop_at - loop.time())
+            await asyncio.wait(
+                (work, beat), return_when=asyncio.FIRST_COMPLETED, timeout=timeout
+            )
             done.set()
+            if stop_at is not None and loop.time() >= stop_at:
+                if on_cancel:
+                    on_cancel()
+                fail("fencing_mismatch")
             if beat.done() and not work.done() and on_cancel is not None:
                 on_cancel()
             await beat
@@ -388,6 +401,13 @@ class Executor:
     ) -> Job:
         job, owner = claim.job, claim.owner
         loop = asyncio.get_running_loop()
+        stop_at = None
+        if claim.attempt.execution_deadline is not None:
+            # Charge time spent in transit and waiting for a local slot. This
+            # timer signals the handler; the store still fences *every* write.
+            observed = loop.time()
+            remaining = claim.attempt.execution_deadline - await self._now(job.id)
+            stop_at = observed + remaining / 1000
         ctx = HandlerContext(
             job=deepcopy(job),
             attempt=deepcopy(claim.attempt),
@@ -416,6 +436,9 @@ class Executor:
                 # instant; serialization cost must not eat the pacing gap.
                 snapshot = deepcopy(job)
                 await registration.gate.pace()
+                if stop_at is not None and loop.time() >= stop_at:
+                    ctx._mark_cancelled()
+                    fail("fencing_mismatch")
                 token = _CURRENT_CONTEXT.set(ctx)
                 try:
                     value = await invoke(registration.handler, snapshot)
@@ -456,7 +479,9 @@ class Executor:
                         "invalid handler result", error_code="invalid_argument"
                     ), False
 
-        result, hit = await self.leased(renew, execute, on_cancel=ctx._mark_cancelled)
+        result, hit = await self.leased(
+            renew, execute, on_cancel=ctx._mark_cancelled, stop_at=stop_at
+        )
         if result.status == "completed":
             settled = await self.backend.complete(*owner, result.result_json)
         else:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, TypeVar
 
 from ..errors import require
+from ..governance import DeadPage, QueuePause
 from ..models import (
     JOB_STATES,
     Attempt,
@@ -48,6 +49,52 @@ async def page(
     where = "WHERE " + " AND ".join(predicates) if predicates else ""
     suffix = where + f" ORDER BY {clock} DESC, id{q.collation} DESC LIMIT ?"
     return await q.records(model, suffix, *args, limit)
+
+
+async def pauses(
+    q: Session, queue: str | None, limit: int, before: Cursor | None
+) -> list[QueuePause]:
+    check_page(limit, before)
+    require(queue is None or valid_text(queue))
+    predicates, args = [], []
+    if queue is not None:
+        predicates.append("queue=?")
+        args.append(queue)
+    if before:
+        predicates.append("(paused_at,id)<(?,?)")
+        args.extend((q.stamp(before[0]), before[1]))
+    where = "WHERE " + " AND ".join(predicates) if predicates else ""
+    rows = await q.rows(
+        f"SELECT id,queue,paused_at,job_type FROM {q.pauses} {where} ORDER BY paused_at DESC,id DESC LIMIT ?",
+        *args,
+        limit,
+    )
+    return [
+        QueuePause(key, name, q.decode("paused_at", ms), kind)
+        for key, name, ms, kind in rows
+    ]
+
+
+async def dead_page(q: Session, query: DeadPage) -> list[Job]:
+    predicates = ["status='dead'", "run_id IS NULL", "finished_at IS NOT NULL"]
+    args = []
+    for condition, value in (
+        ("queue=?", query.queue),
+        ("job_type=?", query.job_type),
+        ("last_error_code=?", query.error_code),
+        ("finished_at>=?", q.stamp(query.finished_from)),
+        ("finished_at<?", q.stamp(query.finished_before)),
+    ):
+        if value is not None:
+            predicates.append(condition)
+            args.append(value)
+    if query.before:
+        predicates.append(f"(finished_at,id{q.collation})<(?,?)")
+        args.extend((q.stamp(query.before[0]), query.before[1]))
+    order = f" ORDER BY finished_at DESC,id{q.collation} DESC LIMIT ?"
+    return await q.records(
+        Job, "WHERE " + " AND ".join(predicates) + order, *args, query.limit
+    )
 
 
 async def stats(q: Session) -> list[QueueStats]:

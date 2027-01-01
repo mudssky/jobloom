@@ -97,7 +97,11 @@ if __name__ == "__main__":
   `schema` in `DatabaseNamingConfig` for namespace isolation. The bounded
   query pool defaults to four connections. Each active leader term has
   its own monitored connection; dispatch also checks the persisted
-  generation in the same transaction as the occurrence CAS. Workers poll.
+  generation in the same transaction as the occurrence CAS. Writable handles
+  on the same event loop share a dedicated LISTEN session for identical
+  connection settings, credentials and physical namespace. Wakeups coalesce;
+  workers still poll. Set `enable_listen_notify=False` for transaction pools
+  or polling only. Closing the last subscriber closes the listener.
 - `auto_migrate` is off by default. Enable it for controlled initialization
   or use the Go CLI's `db upgrade`. Both SDKs check the same revision and
   checksum. `SQLiteBackend.upgrade_sql(naming=names)` and its PostgreSQL
@@ -162,7 +166,9 @@ if __name__ == "__main__":
   `disposable=True` without a receipt. Only a known outage before submission
   can use Memory. Local jobs never touch shared caches or migrate to Redis.
   Process exit can lose them. Other processes have independent deduplication
-  and fencing. Prefer a durable outbox for work that must survive an outage.
+  and fencing. Use a separate prefix: all clients of a governed authority
+  must fail closed, including before send. Prefer a durable outbox for
+  work that must survive an outage.
 - Reconnection restores new Redis submissions and distributed scheduling
   while local attempts, delayed jobs and retries drain in place. Check
   `store.local_backlog` and `app.health()`; terminal local history stays
@@ -172,6 +178,44 @@ Run Redis tests with the `dev` and `redis` extras, `JOBLOOM_TEST_EPHEMERAL=1`
 and `JOBLOOM_TEST_REDIS_URL` pointing to an isolated, disposable plain RESP2
 service. Each test owns a random key prefix. Fault injection affects only
 the test's own loopback proxy, not the server or peer connections.
+
+## Claim controls and recovery
+
+Stop old writers before [upgrading](../spec/v1/README.md#governance-cutover)
+to SQL 0004 or Redis 0002. For Redis call
+`await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)`
+once per offline page until it returns True. Do not retry a lost response
+without inspecting the original [marker and cursor](../spec/v1/redis-model.md#governance-layout-0002-m8).
+
+```python
+from jobloom import ReplayTarget
+
+
+async def recover(app, confirmed):
+    await app.pause_job_type("bulk", "fetch")
+    try:
+        await app.set_resource_limit("origin", max_concurrency=2)
+        await app.cooldown_resource("origin", 30_000)
+        # Supply a reviewed selection from preview_dead_jobs, never its filters.
+        targets = [ReplayTarget(job.id, job.fencing_token) for job in confirmed]
+        return await app.replay_dead_jobs(targets, max_per_second=5)
+    finally:
+        await app.resume_job_type("bulk", "fetch")
+```
+
+Queue and type pauses compose. They allow enqueue and do not interrupt
+running handlers. Only resume a scope you intend to remove. A configured
+resource's cooldown only extends; disabling ordinary pacing does not clear it.
+Use `get_job_by_dedup_key(queue, key)` followed by
+`cancel_by_dedup_key(queue, key, job.id, job.fencing_token)` to revoke
+an observed binding without cancelling its replacement.
+
+On enqueue or a Run item, `expires_at` limits **new starts** and
+`execution_timeout_ms` (1–86400000) caps each Attempt from reservation.
+Check `current_context().cancelled` in async work or `cancel_event` in a
+thread. Losing the lease prevents settlement, not external side effects.
+The recovery loop calls `expire_jobs()` even without registered handlers;
+an explicit pass also works without starting a Worker.
 
 ## Host lifecycle
 
@@ -200,7 +244,8 @@ unauthenticated** by default. A separate `ASGIApp(reader, health=snapshot)`
 needs only read capabilities and a health callback. Use host authentication
 or `bearer_auth(token, scopes)` to protect reads. Enabling mutations requires
 `app.asgi(writes=True, authorize=...)` and the appropriate independent
-`ops:control` or `ops:replay` grant. Cookie-based hosts must enforce CSRF.
+`ops:control`, `ops:replay` or `ops:maintenance` grant. The last authorizes
+one expiry pass, never physical deletion. Cookie-based hosts must enforce CSRF.
 Accepted manual runs outlive the request; keep the loop alive and
 `await app.shutdown()` before closing the store.
 
@@ -248,15 +293,18 @@ async def maintain(store):
   chunk, default 256). Persist progress at the yield if needed. Earlier
   chunks stay committed on failure. Reconcile unknown outcomes at the
   original authority; the stream is not a transaction across chunks.
-- All four stores implement the optional `CleanupStore` protocol. No
-  maintenance runs automatically. Explicitly invoke one bounded pass on
-  a writable store. An omitted or zero window means **retain indefinitely**.
+- All four stores implement the optional `CleanupStore` protocol. Automatic
+  deletion is off by default. Run a bounded pass or configure
+  `JobLoom(store, maintenance_policy=policy, maintenance_interval_ms=60000)`.
+  The runtime holds the separate `maintenance` lease. A manual pass cannot
+  bypass that lease. An omitted or zero window means **retain indefinitely**.
   Use whole milliseconds up to 315360000000. Receipts require **both** the
   applicable Job and receipt windows to expire; removal ends idempotency.
   Never choose a window shorter than the reconciliation horizon.
-- `CleanupResult` reports confirmed `jobs` (including members), `runs` and
-  `schedule_runs`. The limit (1–64) applies separately to standalone Jobs,
-  terminal Run groups and finished schedule executions. Keep the whole
+- `CleanupResult` reports confirmed `jobs` (including members), `runs`,
+  `schedule_runs` and `workers`. The limit (1–64) applies separately to
+  standalone Jobs, terminal Run groups, finished schedule executions and
+  offline Workers (`workers_ms` measured from presence expiry). Keep the whole
   Run if any member is protected. At most 1024 members can be removed per
   pass; larger groups require offline maintenance. Active work and schedule
   cursors are not removed. An empty pass need not mean there is no more

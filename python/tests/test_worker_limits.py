@@ -51,19 +51,26 @@ async def test_upgrade_from_0001_preserves_existing_data(database: Database):
     """Verify that all subsequent migrations preserve the baseline job."""
     dialect = "postgres" if database.pg else "sqlite"
     driver = PostgresBackend if database.pg else SQLiteBackend
-    raw_0001 = files("jobloom").joinpath("assets").joinpath(f"{dialect}.sql").read_bytes()
-    raw_0002 = (
-        files("jobloom").joinpath("assets").joinpath(f"{dialect}_0002.sql").read_bytes()
-    )
-    raw_0003 = (
-        files("jobloom").joinpath("assets").joinpath(f"{dialect}_0003.sql").read_bytes()
-    )
-    sum_0001 = hashlib.sha256(raw_0001).hexdigest()
-    sum_0002 = hashlib.sha256(raw_0002).hexdigest()
-    sum_0003 = hashlib.sha256(raw_0003).hexdigest()
-
+    assets = files("jobloom").joinpath("assets")
+    ledger = []
+    for name in sorted(
+        p.name
+        for p in assets.iterdir()
+        if p.name.startswith(dialect) and p.name.endswith(".sql")
+    ):
+        version = (
+            name.removesuffix(".sql").removeprefix(dialect + "_")
+            if "_" in name
+            else "0001"
+        )
+        ledger.append(
+            (version, hashlib.sha256(assets.joinpath(name).read_bytes()).hexdigest())
+        )
+    assert [v for v, _ in ledger] == [f"{i:04}" for i in range(1, len(ledger) + 1)]
+    assert len(ledger) >= 4
+    sum_0001 = ledger[0][1]
     bootstrap = driver.upgrade_sql(naming=database.naming)
-    assert all(digest in bootstrap for digest in (sum_0001, sum_0002, sum_0003))
+    assert all(digest in bootstrap for _, digest in ledger)
     assert database.table("workers") in bootstrap
     assert database.table("resource_limits") in bootstrap
 
@@ -115,11 +122,13 @@ async def test_upgrade_from_0001_preserves_existing_data(database: Database):
 
     # Verify the entire ledger, including each original checksum.
     async with database.native() as conn:
-        assert await scalar(conn, f"SELECT count(*) FROM {revisions}") == 3
-        cur = await conn.execute(f"SELECT version, checksum FROM {revisions} ORDER BY version")
+        assert await scalar(conn, f"SELECT count(*) FROM {revisions}") == len(ledger)
+        cur = await conn.execute(
+            f"SELECT version, checksum FROM {revisions} ORDER BY version"
+        )
         rows = await cur.fetchall()
         await cur.close()
-        assert rows == [("0001", sum_0001), ("0002", sum_0002), ("0003", sum_0003)]
+        assert rows == ledger
 
     # Subsequent non-migrating and read-only opens now succeed.
     async with await database.open(auto_migrate=False) as store:
@@ -240,7 +249,11 @@ async def test_C32_shared_concurrency_key_cap(case: Case):
     store = case.store
     rl = await store.set_resource_limit("site:a", max_concurrency=1)
     assert isinstance(rl, ResourceLimit)
-    assert rl.resource_key == "site:a" and rl.max_concurrency == 1 and rl.min_interval_ms is None
+    assert (
+        rl.resource_key == "site:a"
+        and rl.max_concurrency == 1
+        and rl.min_interval_ms is None
+    )
 
     a1 = await case.enqueue("fetch", concurrency_key="site:a", priority=10)
     a2 = await case.enqueue("fetch", concurrency_key="site:a", priority=10)
@@ -434,7 +447,9 @@ async def test_C34_handler_phase_and_custom_error_code(case: Case):
     p_saved = await store.get_job(p_job.id)
     (p_att,) = await store.list_attempts(p_job.id)
     assert p_saved.status == "dead" and p_saved.attempts == 1
-    assert p_saved.phase == "page_3_of_10" and p_saved.last_error_code == "auth_required"
+    assert (
+        p_saved.phase == "page_3_of_10" and p_saved.last_error_code == "auth_required"
+    )
     assert p_att.status == "failed" and p_att.phase == "page_3_of_10"
     assert p_att.error_code == "auth_required"
 
@@ -631,7 +646,9 @@ async def test_asgi_workers_auth_filtering_and_query_validation():
 
     # Conjunctive filters.
     code, body, _ = await http(
-        read_app, "/api/v1/workers?queue=bulk&status=online&job_type=crawl.a", token=token
+        read_app,
+        "/api/v1/workers?queue=bulk&status=online&job_type=crawl.a",
+        token=token,
     )
     assert code == 200 and [w["worker_id"] for w in body["workers"]] == ["w_a"]
 
@@ -703,9 +720,7 @@ def test_redis_wire_codecs_for_workers_and_resource_limits():
     assert (
         wire.decode(b'{"data":null}', "get_resource_limit", wire.resource_limit) is None
     )
-    assert (
-        wire.decode(b'{"data":[]}', "list_workers", wire.many(wire.worker)) == []
-    )
+    assert wire.decode(b'{"data":[]}', "list_workers", wire.many(wire.worker)) == []
     with pytest.raises(JobLoomError, match="internal_error"):
         wire.decode(
             json.dumps({"data": {**raw_worker, "extra": 1}}).encode(),

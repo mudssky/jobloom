@@ -65,6 +65,8 @@ async def get_config(
 
 
 async def clamp_global_limit(q: Session, queue: str, limit: int) -> int:
+    await q.scope_lock(q.configs, "global:default", shared=True)
+    await q.scope_lock(q.configs, "queue:" + queue, shared=True)
     # Lock the cap rows themselves (global then queue) so an explicit
     # schema and an equivalent search_path cannot bypass each other.
     sql = (
@@ -109,6 +111,8 @@ async def upsert_config(
     if expected_revision is not None:
         check_int(expected_revision, minimum=0)
     canonical = normalize_config_object(config)
+    if ns == RUNTIME_NAMESPACE and st in ("global", "queue"):
+        await q.scope_lock(q.configs, f"{st}:{sid}")
     schema = None if ns == RUNTIME_NAMESPACE else await get_config_schema(q, ns)
     validate_config_write(st, sid, ns, canonical, schema)
     now = await q.now()
@@ -136,7 +140,7 @@ async def upsert_config(
     rows = await q.rows(sql + " RETURNING revision", *args)
     require(bool(rows), "invalid_state_transition")
     next_rev = int(rows[0][0])
-    await q.wake(config=True)
+    await q.wake()
     return ConfigEntry(
         scope_type=st,
         scope_id=sid,
@@ -155,6 +159,8 @@ async def delete_config(
     namespace: str = RUNTIME_NAMESPACE,
 ) -> bool:
     st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+    if ns == RUNTIME_NAMESPACE and st in ("global", "queue"):
+        await q.scope_lock(q.configs, f"{st}:{sid}")
     count = await q.execute(
         f"DELETE FROM {q.configs} WHERE scope_type=? AND scope_id=? AND namespace=?",
         st,
@@ -162,7 +168,7 @@ async def delete_config(
         ns,
     )
     if count > 0:
-        await q.wake(config=True)
+        await q.wake()
     return count > 0
 
 

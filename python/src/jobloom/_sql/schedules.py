@@ -35,6 +35,8 @@ async def acquire(
     q: Session, name: str, holder: str, ttl_ms: int
 ) -> LeaderGuard | None:
     require(valid_text(name) and valid_text(holder))
+    if name == "maintenance":
+        await q.scope_lock(q.leaders, name)
     seed = q.stamp(await q.now())
     inserted = await q.execute(
         f"""INSERT INTO {q.leaders}(lock_name,holder_id,generation,expires_at,updated_at)
@@ -66,6 +68,8 @@ async def acquire(
 async def change_term(
     q: Session, guard: LeaderGuard, ttl_ms: int | None
 ) -> LeaderGuard | None:
+    if guard.lock_name == "maintenance":
+        await q.scope_lock(q.leaders, guard.lock_name)
     term = await _term(q, guard.lock_name)
     now = await q.now()
     until = now if ttl_ms is None else tx.deadline(now, ttl_ms)

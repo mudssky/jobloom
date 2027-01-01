@@ -1,7 +1,6 @@
 """The same retention policy against the four real authorities."""
 
 import asyncio
-import json
 
 import pytest
 
@@ -16,9 +15,8 @@ from jobloom import (
 )
 from jobloom.models import MAX_TOKEN
 
-from .redis_support import RedisDatabase
 from .sql_support import Database, scalar
-from .support import Case, error
+from .support import Case, error, seed_token
 
 pytestmark = pytest.mark.asyncio
 ALL = RetentionPolicy(jobs_ms=1, dead_ms=1, receipts_ms=1, schedule_runs_ms=1)
@@ -142,28 +140,6 @@ async def test_cleanup_races_retry_without_detaching_members(case: Case):
         )
 
 
-async def _seed(case: Case, key: str, token: int):
-    """The harness alone can seed an untouched pending fixture's token."""
-    row = await case.store.get_job(key)
-    assert row.status == "pending" and row.fencing_token == row.attempts == 0
-    db = case.database
-    if db is None:
-        case.store._jobs[key].fencing_token = token
-    elif isinstance(db, RedisDatabase):
-        async with db.native() as client:
-            name = db.prefix + ":v1/jobs"
-            item = json.loads(await client.hget(name, key))
-            item["fencing_token"] = str(token)
-            assert await client.hset(name, key, json.dumps(item)) == 0
-    else:
-        sql = f"UPDATE {db.table('jobs')} SET fencing_token=? WHERE id=? AND fencing_token=0"
-        async with db.native() as connection:
-            cur = await connection.execute(
-                sql.replace("?", "%s") if db.pg else sql, (token, key)
-            )
-            assert cur.rowcount == 1
-
-
 async def test_token_ceiling_all_or_nothing_and_saturating_cancel(case: Case):
     store = case.store
     standalone = await case.enqueue(priority=100)
@@ -171,9 +147,9 @@ async def test_token_ceiling_all_or_nothing_and_saturating_cancel(case: Case):
         [{"priority": 10, "item_key": "first"}, {"item_key": "last"}], run_concurrency=2
     )
     keys = await case.members(parent.id)
-    await _seed(case, standalone.id, MAX_TOKEN - 1)
-    await _seed(case, keys["first"].id, MAX_TOKEN - 1)
-    await _seed(case, keys["last"].id, MAX_TOKEN)
+    await seed_token(case, standalone.id, MAX_TOKEN - 1)
+    await seed_token(case, keys["first"].id, MAX_TOKEN - 1)
+    await seed_token(case, keys["last"].id, MAX_TOKEN)
     original = await store.list_jobs()
     with pytest.raises(JobLoomError, match="invalid_state_transition"):
         await case.claim(limit=3)

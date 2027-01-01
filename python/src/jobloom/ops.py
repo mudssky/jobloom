@@ -6,19 +6,29 @@ import inspect
 import json
 import re
 from collections.abc import Awaitable, Callable, Collection
+from datetime import datetime
 from hmac import compare_digest
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote_to_bytes
 
 from . import views
+from .calendar import instant, stamp
 from .config import (
     CONFIG_SCOPE_TYPES,
     RUNTIME_NAMESPACE,
     builtin_runtime_config_schema,
     valid_config_namespace,
 )
-from .errors import JobLoomError, fail, require, safe_label
-from .models import JOB_STATES, RUN_STATES, WORKER_STATUSES, valid_id, valid_text
+from .errors import JobLoomError, fail, require, safe_label, validate_error_code
+from .governance import ReplayTarget
+from .models import (
+    JOB_STATES,
+    RUN_STATES,
+    WORKER_STATUSES,
+    check_int,
+    valid_id,
+    valid_text,
+)
 from .store import OpsReader
 
 if TYPE_CHECKING:
@@ -30,7 +40,15 @@ Receive = Callable[[], Awaitable[dict[str, Any]]]
 Send = Callable[[dict[str, Any]], Awaitable[None]]
 
 READ, CONTROL, REPLAY = "ops:read", "ops:control", "ops:replay"
+MAINTENANCE = "ops:maintenance"
 _LISTS = {
+    "queues/pauses": ("list_queue_pauses", "pause", "pauses", ("queue",)),
+    "jobs/dead": (
+        "preview_dead_jobs",
+        "dead",
+        "jobs",
+        ("queue", "job_type", "error_code", "finished_from", "finished_before"),
+    ),
     "jobs": ("list_jobs", "job", "jobs", ("queue", "job_type", "status", "run_id")),
     "runs": ("list_runs", "run", "runs", ("status",)),
     "jobs/{id}/attempts": ("list_attempts", "attempt", "attempts", ()),
@@ -46,6 +64,10 @@ _READS = {
     *_LISTS,
 }
 _WRITES = {
+    "queues/pause": (CONTROL, "pause", "pause_state", 200),
+    "queues/resume": (CONTROL, "resume", "pause_state", 200),
+    "jobs/replay": (REPLAY, "replay_dead_jobs", "batch", 200),
+    "maintenance/expire": (MAINTENANCE, "expire_jobs", "expired", 200),
     "jobs/{id}/cancel": (CONTROL, "cancel_job", "job", 200),
     "jobs/{id}/retry": (REPLAY, "retry_dead_job", "job", 200),
     "jobs/retry-batch": (REPLAY, "batch", "batch", 200),
@@ -75,7 +97,7 @@ def bearer_auth(token: str, scopes: Collection[str] = (READ,)) -> Authorize:
     )
     expected = token.encode("ascii")
     grants = frozenset(scopes)
-    require(grants <= {READ, CONTROL, REPLAY})
+    require(grants <= {READ, CONTROL, REPLAY, MAINTENANCE})
 
     def authorize(scope: Scope, permission: str) -> bool:
         headers = _headers(scope, b"authorization")
@@ -212,6 +234,43 @@ def _worker_query(raw: bytes) -> dict[str, str]:
     return params
 
 
+def _dead_filters(params: dict[str, Any], labels: frozenset[str]) -> None:
+    require(params["limit"] <= 101)
+    if "error_code" in params:
+        require(validate_error_code(params["error_code"]) in labels)
+    for name in ("finished_from", "finished_before"):
+        if name in params:
+            value = params[name]
+            require(
+                re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z",
+                    value,
+                )
+            )
+            try:
+                ms = instant(datetime.fromisoformat(value[:-1] + "+00:00"))
+            except (ValueError, OverflowError):
+                fail("invalid_argument")
+            require(stamp(ms) == value)
+            params[name] = ms
+    if "finished_from" in params and "finished_before" in params:
+        require(params["finished_from"] < params["finished_before"])
+
+
+def _selection(body: dict[str, Any]) -> tuple[list[ReplayTarget], int]:
+    require(body.keys() <= {"targets", "max_per_second"})
+    rows = body.get("targets")
+    require(isinstance(rows, list) and 1 <= len(rows) <= 100)
+    targets = []
+    for row in rows:
+        require(type(row) is dict and row.keys() == {"id", "fencing_token"})
+        proof = row["fencing_token"]
+        require(isinstance(proof, str) and re.fullmatch("0|[1-9][0-9]{0,18}", proof))
+        targets.append(ReplayTarget(row["id"], int(proof)))
+    require(len({t.id for t in targets}) == len(targets))
+    return targets, check_int(body.get("max_per_second", 10), maximum=100)
+
+
 def _config_query(raw: bytes) -> dict[str, str]:
     params = _fields(raw, {"namespace", "scope_type", "scope_id"})
     if "namespace" in params:
@@ -317,13 +376,24 @@ class ASGIApp:
         if path in _LISTS:
             method, view, name, filters = _LISTS[path]
             params = _query(query, filters)
+            if view == "dead":
+                _dead_filters(params, self.labels)
+            require(callable(getattr(self.reader, method, None)), "not_found")
             args = [] if resource is None else [resource]
             rows = await getattr(self.reader, method)(*args, **params)
             limit = params["limit"] - 1
             result = {name: [views.row(view, v, self.labels) for v in rows[:limit]]}
             if len(rows) > limit:
                 last = rows[limit - 1]
-                at = last.created_at if view in ("job", "run") else last.started_at
+                at = getattr(
+                    last,
+                    {
+                        "job": "created_at",
+                        "run": "created_at",
+                        "dead": "finished_at",
+                        "pause": "paused_at",
+                    }.get(view, "started_at"),
+                )
                 result["next_cursor"] = views.cursor(at, last.id)
             return result
         if path == "workers":
@@ -402,6 +472,35 @@ class ASGIApp:
         permission, operation, view, status = _WRITES[path]
         await self._allow(scope, permission)
         require(not query)
+        if view == "pause_state":
+            body = await _json_object_body(scope, receive)
+            require(
+                body.keys() <= {"queue", "job_type"} and valid_text(body.get("queue"))
+            )
+            if "job_type" in body:
+                require(valid_text(body["job_type"]))
+                op = operation + "_job_type"
+            else:
+                op = operation + "_queue"
+            result = await getattr(self.controller, op)(**body)
+            return status, views.row(view, result, self.labels)
+        if operation == "expire_jobs":
+            body = await _json_object_body(scope, receive)
+            require(body.keys() <= {"limit"})
+            limit = check_int(body.get("limit", 16), maximum=64)
+            return status, {"expired": await self.controller.expire_jobs(limit)}
+        if operation == "replay_dead_jobs":
+            targets, rate = _selection(await _json_object_body(scope, receive))
+            outcomes = await self.controller.replay_dead_jobs(
+                targets, max_per_second=rate
+            )
+            results = []
+            for outcome in outcomes:
+                item = {"id": outcome.id, "ok": outcome.ok}
+                if not outcome.ok:
+                    _, item["error"] = views.problem(JobLoomError(outcome.error))
+                results.append(item)
+            return status, {"results": results}
         if operation in ("upsert_config", "delete_config"):
             body = await _json_object_body(scope, receive)
             st, sid = body.get("scope_type"), body.get("scope_id")

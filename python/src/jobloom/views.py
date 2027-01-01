@@ -26,6 +26,9 @@ _FIELDS = {
             "running_items created_at started_at finished_at"
         ),
         "queue": "queue pending running retry_wait completed dead cancelled",
+        "pause": "id queue job_type paused_at",
+        "pause_state": "queue job_type paused",
+        "dead": "id queue job_type finished_at fencing_token",
         "schedule": (
             "id name cron_expr interval_seconds timezone mode allow_concurrent "
             "enabled paused running_run_id next_run_at last_run_at last_status "
@@ -37,7 +40,11 @@ _FIELDS = {
         ),
     }.items()
 }
-_LABELS = {"job": ("phase", "last_error_code"), "attempt": ("phase", "error_code")}
+_LABELS = {
+    "job": ("phase", "last_error_code"),
+    "attempt": ("phase", "error_code"),
+    "dead": ("last_error_code",),
+}
 
 
 def row(view: str, record: Any, labels: frozenset[str]) -> dict[str, Any]:

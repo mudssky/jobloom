@@ -18,6 +18,7 @@ from .errors import fail, require
 
 MAX_INT = 2**31 - 1
 MAX_TOKEN = 2**63 - 1
+MAX_DURATION_MS = 86_400_000
 JOB_STATES = ("pending", "running", "retry_wait", "completed", "dead", "cancelled")
 RUN_STATES = (
     "pending",
@@ -140,6 +141,8 @@ class EnqueueRequest:
     priority: int = 0
     max_attempts: int | None = None
     run_at: int | datetime | None = None
+    execution_timeout_ms: int | None = None
+    expires_at: int | datetime | None = None
 
     def normalized(self, default_attempts: int = 3) -> EnqueueRequest:
         require(
@@ -152,6 +155,8 @@ class EnqueueRequest:
             if isinstance(self.priority, Priority)
             else self.priority
         )
+        if self.execution_timeout_ms is not None:
+            check_int(self.execution_timeout_ms, maximum=MAX_DURATION_MS)
         return replace(
             self,
             priority=check_int(priority, -(2**31)),
@@ -159,6 +164,9 @@ class EnqueueRequest:
                 default_attempts if self.max_attempts is None else self.max_attempts
             ),
             run_at=instant(self.run_at) if self.run_at is not None else None,
+            expires_at=instant(self.expires_at)
+            if self.expires_at is not None
+            else None,
             item_key=optional(self.item_key),
             dedup_key=optional(self.dedup_key),
             concurrency_key=optional(self.concurrency_key),
@@ -180,6 +188,8 @@ class RunItem:
     priority: int = 0
     trace_parent: str | None = None
     cache_key: str | None = None
+    execution_timeout_ms: int | None = None
+    expires_at: int | datetime | None = None
 
     @classmethod
     def from_job(cls, job: Job) -> RunItem:
@@ -215,6 +225,8 @@ class SubmitRunRequest:
                     cache_key=item.cache_key,
                     trace_parent=item.trace_parent,
                     priority=item.priority,
+                    execution_timeout_ms=item.execution_timeout_ms,
+                    expires_at=item.expires_at,
                 )
                 for item in self.items
             ]
@@ -263,6 +275,8 @@ class Job:
     last_error_message: str | None = field(default=None, repr=False)
     started_at: int | None = None
     finished_at: int | None = None
+    execution_timeout_ms: int | None = None
+    expires_at: int | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -281,6 +295,7 @@ class Attempt:
     error_message: str | None = field(default=None, repr=False)
     result_json: Any = field(default=None, repr=False)
     finished_at: int | None = None
+    execution_deadline: int | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -484,7 +499,16 @@ class ResourceLimit:
     max_concurrency: int | None = None
     min_interval_ms: int | None = None
     next_allowed_at: int | None = None
+    cooldown_until: int | None = None
     updated_at: int
+
+    def allows_start(self, now: int, running: int) -> bool:
+        """Both start gates open at equality, independently of the quota."""
+        return (
+            (self.max_concurrency is None or running < self.max_concurrency)
+            and (self.cooldown_until is None or self.cooldown_until <= now)
+            and (self.next_allowed_at is None or self.next_allowed_at <= now)
+        )
 
 
 def check_resource_limit(

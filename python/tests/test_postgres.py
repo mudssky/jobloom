@@ -1,7 +1,9 @@
 """Only collected when both disposable-service variables are explicitly set."""
 
 import asyncio
+import os
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 
@@ -18,6 +20,147 @@ from .sql_support import namespace
 from .support import Case
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("driver", ["postgres"])
+async def test_C53_reverse_key_order(driver, tmp_path, monkeypatch):
+    from jobloom._sql import jobs
+
+    async with (
+        namespace(driver, tmp_path) as db,
+        await db.open(auto_migrate=True) as left,
+        await db.open() as right,
+    ):
+        for key in ("A", "B"):
+            await left.set_resource_limit(key, max_concurrency=1)
+        await left.enqueue_batch(
+            [
+                EnqueueRequest("t", queue=queue, concurrency_key=key, priority=priority)
+                for queue, keys in [("left", "AB"), ("right", "BA")]
+                for priority, key in zip([10, 0], keys, strict=True)
+            ]
+        )
+        participants = {}
+        both = asyncio.Event()
+        lock = jobs._lock_limits
+
+        async def synchronized(q, rows):
+            participants[q.connection.info.backend_pid] = "".join(
+                row[2] for row in rows
+            )
+            if len(participants) == 2:
+                both.set()
+            await both.wait()
+            return await lock(q, rows)
+
+        with monkeypatch.context() as m:
+            m.setattr(jobs, "_lock_limits", synchronized)
+            batches = await asyncio.wait_for(
+                asyncio.gather(
+                    left.claim("a", queue="left", limit=2),
+                    right.claim("b", queue="right", limit=2),
+                ),
+                5,
+            )
+        assert sorted(participants.values()) == ["AB", "BA"]
+        assert sorted(c.job.concurrency_key for batch in batches for c in batch) == [
+            "A",
+            "B",
+        ]
+        assert not await left.claim("a", queue="left", limit=2)
+        assert not await right.claim("b", queue="right", limit=2)
+        assert sum(j.attempts for j in await left.list_jobs()) == 2
+
+
+@pytest.mark.parametrize("driver", ["postgres"])
+async def test_C54_listener_reuse_and_recovery(driver, tmp_path):
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from jobloom.postgres import PostgresBackend
+
+    async with (
+        namespace(driver, tmp_path) as db,
+        db.native() as control,
+        await db.open(auto_migrate=True, enable_listen_notify=False) as writer,
+        await db.open() as a,
+        await db.open() as b,
+    ):
+        assert writer._listener is None
+        listener = a._listener
+        assert listener is b._listener and len(listener._events) == 2
+        original = listener.connection
+        pid = original.info.backend_pid
+        assert original is not None and a.wakeup_event is not b.wakeup_event
+        # Exercise a different effective principal on this disposable database.
+        role = "reader_" + uuid4().hex
+        principal, schema = sql.Identifier(role), sql.Identifier(db.naming.schema)
+        await control.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(principal))
+        try:
+            await control.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, principal)
+            )
+            await control.execute(
+                sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(
+                    schema, principal
+                )
+            )
+            as_role = make_conninfo(
+                os.environ["JOBLOOM_TEST_PG_DSN"], options="-c role=" + role
+            )
+            async with (
+                await PostgresBackend.open(as_role, naming=db.naming) as other_role,
+                namespace(driver, tmp_path) as ns,
+                await ns.open(auto_migrate=True) as other_ns,
+            ):
+                assert (
+                    len(
+                        {
+                            handle._listener.connection.info.backend_pid
+                            for handle in (a, b, other_role, other_ns)
+                        }
+                    )
+                    == 3
+                )
+        finally:
+            await control.execute(sql.SQL("DROP OWNED BY {}").format(principal))
+            await control.execute(sql.SQL("DROP ROLE {}").format(principal))
+        await control.execute("BEGIN")
+        await writer.enqueue_in_tx(control, EnqueueRequest("rollback"))
+        await control.rollback()
+        await asyncio.sleep(0.05)
+        assert not a.wakeup_event.is_set() and not b.wakeup_event.is_set()
+        assert not await writer.list_jobs()
+        assert pid != control.info.backend_pid
+        await control.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        job = await writer.enqueue(EnqueueRequest("poll"))
+        await writer.upsert_config("global", "default", {"local_limit": 2})
+        assert (await b.get_job(job.job.id)).status == "pending"
+        assert (await b.get_config("global", "default")).config_json == {
+            "local_limit": 2
+        }
+
+        async def reconnected():
+            while listener.connection is None or listener.connection is original:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(reconnected(), 5)
+        assert listener.connection.info.backend_pid != pid
+        for store in (a, b):
+            store.wakeup_event.clear()
+        await writer.cancel_job(job.job.id)
+        await asyncio.wait_for(
+            asyncio.gather(a.wakeup_event.wait(), b.wakeup_event.wait()), 2
+        )
+        assert (await a.get_job(job.job.id)).status == "cancelled"
+        await a.close()
+        assert len(listener._events) == 1 and not listener.connection.closed
+        await b.close()
+        assert (
+            listener.connection is None
+            and listener._task.done()
+            and not listener._events
+        )
 
 
 @pytest.mark.parametrize("driver", ["postgres"])
@@ -68,6 +211,34 @@ async def test_C24_stale_leader_after_disconnect(driver, tmp_path):
         assert live.instance_id == "b" and live.scheduled_for == due
         assert await first.list_schedule_runs("guarded") == [live]
         assert not current.lost.is_set() and await peer.release(current)
+
+
+async def test_locked_alternate_head_cannot_hide_higher_priority_sibling(tmp_path):
+    async with (
+        namespace("postgres", tmp_path) as db,
+        await db.open(auto_migrate=True) as store,
+        db.native() as lock,
+    ):
+        await store.set_resource_limit("A", max_concurrency=1)
+        await store.cooldown_resource("A", 60000)
+        await store.enqueue_batch(
+            [EnqueueRequest("t", concurrency_key="A", priority=100) for _ in range(260)]
+        )
+        head, sibling, lower = await store.enqueue_batch(
+            [
+                EnqueueRequest("t", concurrency_key=key, priority=rank)
+                for key, rank in (("B", 30), ("B", 20), ("C", 10))
+            ]
+        )
+        await lock.execute("BEGIN")
+        await lock.execute(
+            f"SELECT id FROM {db.table('jobs')} WHERE id=%s FOR UPDATE", (head.id,)
+        )
+        claims = await asyncio.wait_for(store.claim("w"), 2)
+        assert not claims or claims[0].job.id == sibling.id
+        assert (await store.get_job(lower.id)).attempts == 0
+        await lock.rollback()
+        assert (await store.claim("w"))[0].job.id == head.id
 
 
 async def test_skip_locked_priority_window_and_run_head(tmp_path):

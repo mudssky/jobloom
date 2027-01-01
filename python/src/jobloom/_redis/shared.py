@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
-from dataclasses import MISSING, asdict, replace
+from dataclasses import asdict, replace
 from typing import Any
 
 from .. import transitions as tx
@@ -23,6 +22,7 @@ from ..config import (
 )
 from ..contracts import ScheduleDef
 from ..errors import require
+from ..governance import Governance
 from ..models import (
     RUN_STATES,
     CacheEntry,
@@ -39,19 +39,18 @@ from ..models import (
     WorkerStatus,
     check_int,
     check_resource_limit,
-    check_worker_list,
     encode_json,
     new_id,
     normalize_worker_filter,
-    normalize_worker_status,
     valid_id,
     valid_text,
 )
+from ..presence import WorkerPresence
 from . import wire
 from .transport import Link
 
 
-class SharedStore:
+class SharedStore(Governance, WorkerPresence):
     """No shared operation ever falls through to an in-process delegate."""
 
     def __init__(
@@ -75,6 +74,11 @@ class SharedStore:
         require(isinstance(request, SubmitRunRequest))
         require(isinstance(request.items, (tuple, list)) and len(request.items) <= 1024)
         items = [wire.job_input(r, member=True) for r in request.prepare()]
+        if any(
+            v["execution_timeout_ms"] is not None or v["expires_at"] is not None
+            for v in items
+        ):
+            require(self.governance_enabled, "invalid_state_transition")
         return await self._link.call(
             "submit_run",
             {
@@ -391,66 +395,15 @@ class SharedStore:
             wire.boolean,
         )
 
-    async def upsert_worker(
-        self,
-        worker_id: str,
-        *,
-        service_name: str = "default",
-        queues: Sequence[str] = (),
-        job_types: Sequence[str] = (),
-        concurrency: int = 1,
-        metadata_json: Any = None,
-        status: str | WorkerStatus = WorkerStatus.ONLINE,
-        ttl_ms: int = 30000,
+    async def _save_worker(
+        self, worker_id: str, ttl_ms: int, values: dict[str, Any], *, heartbeat: bool
     ) -> Worker:
-        """Register or refresh a worker presence row on Redis."""
-        require(valid_id(worker_id) and valid_text(service_name))
-        q_list = check_worker_list(queues, maximum=64)
-        t_list = check_worker_list(job_types, maximum=1024)
-        check_int(concurrency, 1, 4096)
-        st = normalize_worker_status(status)
-        check_int(ttl_ms, 1, MAX_MS)
-        params: dict[str, Any] = {
-            "worker_id": worker_id,
-            "service_name": service_name,
-            "queues": q_list,
-            "job_types": t_list,
-            "concurrency": concurrency,
-            "status": st,
-            "ttl_ms": ttl_ms,
-        }
-        if metadata_json is not None:
-            params["metadata_json"] = encode_json(metadata_json)
-        return await self._link.call("upsert_worker", params, wire.worker)
-
-    async def heartbeat_worker(
-        self,
-        worker_id: str,
-        *,
-        status: str | WorkerStatus | None = None,
-        ttl_ms: int = 30000,
-        queues: Sequence[str] | None = None,
-        job_types: Sequence[str] | None = None,
-        concurrency: int | None = None,
-        metadata_json: Any = MISSING,
-    ) -> Worker:
-        """Renew an existing worker heartbeat and TTL on Redis."""
-        require(valid_id(worker_id))
-        check_int(ttl_ms, 1, MAX_MS)
-        params: dict[str, Any] = {"worker_id": worker_id, "ttl_ms": ttl_ms}
-        if status is not None:
-            params["status"] = normalize_worker_status(status)
-        if queues is not None:
-            params["queues"] = check_worker_list(queues, maximum=64)
-        if job_types is not None:
-            params["job_types"] = check_worker_list(job_types, maximum=1024)
-        if concurrency is not None:
-            params["concurrency"] = check_int(concurrency, 1, 4096)
-        if metadata_json is not MISSING:
-            params["metadata_json"] = (
-                "" if metadata_json is None else encode_json(metadata_json)
-            )
-        return await self._link.call("heartbeat_worker", params, wire.worker)
+        if "metadata_json" in values:
+            values["metadata_json"] = encode_json(values["metadata_json"])
+        op = "heartbeat_worker" if heartbeat else "upsert_worker"
+        return await self._link.call(
+            op, {"worker_id": worker_id, "ttl_ms": ttl_ms, **values}, wire.worker
+        )
 
     async def deregister_worker(self, worker_id: str) -> bool:
         """Mark an existing worker offline on Redis."""
@@ -484,7 +437,9 @@ class SharedStore:
         min_interval_ms: int | None = None,
     ) -> ResourceLimit:
         """Upsert a shared concurrency_key limit on Redis."""
-        rk, mc, mi = check_resource_limit(resource_key, max_concurrency, min_interval_ms)
+        rk, mc, mi = check_resource_limit(
+            resource_key, max_concurrency, min_interval_ms
+        )
         return await self._link.call(
             "upsert_resource_limit",
             {

@@ -11,21 +11,33 @@ from ._redis.shared import SharedStore
 from .calendar import MAX_MS, instant
 from .contracts import BackendMode, FallbackPolicy
 from .errors import require
+from .governance import (
+    DeadPage,
+    QueuePause,
+    QueuePauseState,
+    check_binding,
+    check_maintenance,
+)
 from .memory import MemoryBackend
 from .models import (
     ACTIVE,
     JOB_STATES,
+    MAX_DURATION_MS,
+    MAX_TOKEN,
     Attempt,
     ClaimedJob,
     Cursor,
     EnqueueOutcome,
     EnqueueRequest,
     Job,
+    LeaderGuard,
     QueueStats,
     check_claim,
     check_int,
     encode_json,
+    new_id,
     prepare_batch,
+    valid_text,
 )
 from .retention import _DISABLED, CleanupResult, RetentionPolicy
 from .store import CacheStore
@@ -55,6 +67,28 @@ class RedisBackend(SharedStore):
     """
 
     _local: _Local | None = None
+
+    @classmethod
+    async def upgrade_storage(
+        cls, url: str, *, key_prefix: str = "jobloom", limit: int = 16
+    ) -> bool:
+        """Run one offline 0001→0002 page; True means the final marker is installed.
+
+        Fence all old writers first. Never retry an ambiguous response without
+        reconciling the upgrade cursor and marker on the original authority.
+        """
+        require(
+            isinstance(key_prefix, str)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key_prefix)
+        )
+        check_int(limit, maximum=64)
+        async with cls(url, key_prefix, 100, False, 1) as backend:
+            return await backend._link.call(
+                "upgrade_storage",
+                {"from_version": "0001", "to_version": "0002", "limit": limit},
+                wire.upgraded,
+                probe=True,
+            )
 
     @classmethod
     async def open(
@@ -97,10 +131,123 @@ class RedisBackend(SharedStore):
         """Stop probing, retire leadership signals and close owned connections."""
         await self._link.close()
 
-    async def cleanup(self, policy: RetentionPolicy = _DISABLED) -> CleanupResult:
+    async def cleanup(
+        self, policy: RetentionPolicy = _DISABLED, *, guard: LeaderGuard | None = None
+    ) -> CleanupResult:
         """Use the Redis rolling pass. Never delete a local fallback Job instead."""
         require(isinstance(policy, RetentionPolicy))
-        return await self._link.call("cleanup", asdict(policy), wire.cleanup)
+        check_maintenance(guard)
+        if guard is not None or policy.workers_ms:
+            self._governed()
+        args = asdict(policy)
+        if guard is not None:
+            require(self._matches(guard), "fencing_mismatch")
+            args.update(
+                lock_name=guard.lock_name,
+                holder_id=guard.holder_id,
+                generation=str(guard.generation),
+            )
+        return await self._link.call("cleanup", args, wire.cleanup)
+
+    @property
+    def read_only(self) -> bool:
+        """Expose whether this handle can start a writable runtime."""
+        return self._link.read_only
+
+    @property
+    def governance_enabled(self) -> bool:
+        """A disposable fallback authority cannot participate in shared governance."""
+        return self._local is None
+
+    def _governed(self) -> None:
+        # A disconnected fallback authority cannot know a remote pause or
+        # cooldown. Disposable traffic belongs to a different namespace.
+        require(self.governance_enabled, "invalid_state_transition")
+
+    async def _set_pause(self, state: QueuePauseState) -> QueuePauseState:
+        self._governed()
+        op = ("pause_" if state.paused else "resume_") + (
+            "job_type" if state.job_type else "queue"
+        )
+        args = {"queue": state.queue, "job_type": state.job_type}
+        if state.paused:
+            args["id"] = new_id("pause")
+        return await self._link.call(
+            op, args, lambda raw: wire.row(QueuePauseState, raw)
+        )
+
+    async def list_queue_pauses(
+        self, *, queue: str | None = None, limit: int = 50, before: Cursor | None = None
+    ) -> list[QueuePause]:
+        """Read the remote active scopes. Never merge a local view."""
+        return await self._link.call(
+            "list_queue_pauses",
+            wire.page(limit, before, queue=queue),
+            wire.many(lambda raw: wire.row(QueuePause, raw)),
+        )
+
+    async def cooldown_resource(self, resource_key: str, delay_ms: int) -> int:
+        """Extend a shared cooldown once; a lost response is outcome_unknown."""
+        self._governed()
+        require(valid_text(resource_key))
+        check_int(delay_ms, maximum=MAX_DURATION_MS)
+        return await self._link.call(
+            "cooldown_resource",
+            {"resource_key": resource_key, "delay_ms": delay_ms},
+            instant,
+        )
+
+    async def expire_jobs(self, limit: int = 16) -> int:
+        """Settle waiting Jobs in one bounded pass on a fail-closed authority."""
+        self._governed()
+        check_int(limit, maximum=64)
+        return await self._link.call(
+            "expire_jobs", {"limit": limit}, lambda n: check_int(n, 0, limit)
+        )
+
+    async def get_job_by_dedup_key(self, queue: str, dedup_key: str) -> Job | None:
+        """Resolve the active remote binding, not a historical receipt."""
+        self._governed()
+        require(valid_text(queue) and valid_text(dedup_key))
+        return await self._link.call(
+            "get_job_by_dedup_key",
+            {"queue": queue, "dedup_key": dedup_key},
+            lambda raw: wire.job(raw) if raw is not None else None,
+        )
+
+    async def cancel_by_dedup_key(
+        self,
+        queue: str,
+        dedup_key: str,
+        expected_job_id: str,
+        expected_fencing_token: int,
+    ) -> Job:
+        """Cancel the observed binding atomically; never cancel a new occupant."""
+        self._governed()
+        check_binding(queue, dedup_key, expected_job_id, expected_fencing_token)
+        return await self._link.call(
+            "cancel_by_dedup_key",
+            {
+                "queue": queue,
+                "dedup_key": dedup_key,
+                "expected_job_id": expected_job_id,
+                "expected_fencing_token": str(expected_fencing_token),
+            },
+            wire.job,
+        )
+
+    async def _dead_page(self, query: DeadPage) -> list[Job]:
+        args = wire.page(
+            query.limit,
+            query.before,
+            queue=query.queue,
+            job_type=query.job_type,
+            error_code=query.error_code,
+        )
+        args.update(
+            finished_from=query.finished_from, finished_before=query.finished_before
+        )
+        return await self._link.call("preview_dead_jobs", args, wire.many(wire.job))
 
     @property
     def local_backlog(self) -> int:
@@ -134,6 +281,8 @@ class RedisBackend(SharedStore):
     async def enqueue(self, request: EnqueueRequest) -> EnqueueOutcome:
         """Choose Memory only *before* a send, never for a shared receipt."""
         r = request.normalized()
+        if r.execution_timeout_ms is not None or r.expires_at is not None:
+            self._governed()
         if self._local and self._link.offline and r.disposable and not r.submission_id:
             return await self._local.enqueue(r)
         return await self._link.call("enqueue", wire.job_input(r), wire.outcome)
@@ -142,6 +291,11 @@ class RedisBackend(SharedStore):
         """Admit exactly one bounded, strict batch on Redis."""
         require(isinstance(items, (tuple, list)) and len(items) <= 1024)
         rows = [wire.job_input(r) for r in prepare_batch(items)]
+        if any(
+            r.execution_timeout_ms is not None or r.expires_at is not None
+            for r in items
+        ):
+            self._governed()
         return await self._link.call(
             "enqueue_batch", {"items": rows}, wire.many(wire.job)
         )
@@ -254,8 +408,21 @@ class RedisBackend(SharedStore):
             wire.job,
         )
 
-    async def retry_dead_job(self, job_id: str) -> Job:
+    async def retry_dead_job(
+        self, job_id: str, *, expected_fencing_token: int | None = None
+    ) -> Job:
         """Reset the budget without switching authority or resetting fencing."""
+        if expected_fencing_token is not None:
+            self._governed()
+            check_int(expected_fencing_token, 0, MAX_TOKEN)
+            return await self._link.call(
+                "retry_dead_job",
+                {
+                    "job_id": job_id,
+                    "expected_fencing_token": str(expected_fencing_token),
+                },
+                wire.job,
+            )
         if local := self._owner(job_id):
             return await local.retry_dead_job(job_id)
         return await self._link.call("retry_dead_job", {"job_id": job_id}, wire.job)

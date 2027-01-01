@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import MISSING
 from typing import Any, TypeVar
 
 from .. import transitions as tx
 from ..config import RUNTIME_NAMESPACE, ConfigEntry, ConfigSchema
 from ..contracts import BackendMode, DatabaseNamingConfig, ScheduleDef
 from ..errors import require
+from ..governance import DeadPage, Governance, QueuePause, QueuePauseState
 from ..models import (
     JOB_STATES,
     RUN_STATES,
@@ -35,6 +35,7 @@ from ..models import (
     check_claim,
     prepare_batch,
 )
+from ..presence import WorkerPresence
 from ..retention import _DISABLED, CleanupResult, RetentionPolicy
 from . import cleanup, configs, jobs, read, schedules, workers
 from .layout import Layout
@@ -46,7 +47,7 @@ T = TypeVar("T")
 _DEFAULT_NAMES = DatabaseNamingConfig()
 
 
-class SQLStore:
+class SQLStore(Governance, WorkerPresence):
     """Shared SQLite and PostgreSQL capabilities, without a mandatory driver."""
 
     mode: BackendMode
@@ -60,6 +61,11 @@ class SQLStore:
 
     def _fire_wakeup(self) -> None:
         pass
+
+    @property
+    def read_only(self) -> bool:
+        """Read-only handles cannot own runtime or maintenance loops."""
+        return self._read_only
 
     def _session(self) -> AbstractAsyncContextManager[Session]:
         raise NotImplementedError
@@ -98,7 +104,6 @@ class SQLStore:
     ) -> T:
         self._writable()
         try:
-            q.notify = self._notify
             q.woke = False  # Pooled sessions must not replay a prior commit hint.
             await q.execute("BEGIN" if q.pg else "BEGIN IMMEDIATE")
             if q.pg:
@@ -134,13 +139,44 @@ class SQLStore:
         async with self._session() as q:
             return await q.now()
 
-    async def cleanup(self, policy: RetentionPolicy = _DISABLED) -> CleanupResult:
+    async def cleanup(
+        self, policy: RetentionPolicy = _DISABLED, *, guard: LeaderGuard | None = None
+    ) -> CleanupResult:
         """Return counts only after a confirmed commit in this SQL namespace."""
         self._writable()
         require(isinstance(policy, RetentionPolicy))
-        if not (policy.jobs_ms or policy.dead_ms or policy.schedule_runs_ms):
-            return CleanupResult()
-        return await self._write(cleanup.cleanup, policy)
+        return await self._write(cleanup.cleanup, policy, guard)
+
+    async def _set_pause(self, state: QueuePauseState) -> QueuePauseState:
+        return await self._write(jobs.set_pause, state)
+
+    async def list_queue_pauses(
+        self, *, queue: str | None = None, limit: int = 50, before: Cursor | None = None
+    ) -> list[QueuePause]:
+        """List active scopes by pause time and ID, newest first."""
+        async with self._session() as q:
+            return await read.pauses(q, queue, limit, before)
+
+    async def _dead_page(self, query: DeadPage) -> list[Job]:
+        async with self._session() as q:
+            return await read.dead_page(q, query)
+
+    async def get_job_by_dedup_key(self, queue: str, dedup_key: str) -> Job | None:
+        """Return the current active binding, if any."""
+        async with self._session() as q:
+            return await jobs.bound_job(q, queue, dedup_key)
+
+    async def cancel_by_dedup_key(
+        self,
+        queue: str,
+        dedup_key: str,
+        expected_job_id: str,
+        expected_fencing_token: int,
+    ) -> Job:
+        """Cancel only the observed active owner, never its replacement."""
+        return await self._write(
+            jobs.cancel_bound, queue, dedup_key, expected_job_id, expected_fencing_token
+        )
 
     async def enqueue_in_tx(
         self, connection: Any, request: EnqueueRequest
@@ -150,7 +186,6 @@ class SQLStore:
         require(self._has_transaction(connection))
         q = Session(connection, self._layout)
         # pg_notify is transactional: the host still owns commit or rollback.
-        q.notify = self._notify
         return await jobs.admit(q, request.normalized())
 
     async def enqueue(self, request: EnqueueRequest) -> EnqueueOutcome:
@@ -224,9 +259,15 @@ class SQLStore:
             retry_at=retry_at,
         )
 
-    async def retry_dead_job(self, job_id: str) -> Job:
+    async def retry_dead_job(
+        self, job_id: str, *, expected_fencing_token: int | None = None
+    ) -> Job:
         """Reopen a dead job without resetting its lifetime attempt identity."""
-        return await self._write(jobs.retry_dead, job_id)
+        return await self._write(jobs.retry_dead, job_id, expected_fencing_token)
+
+    async def expire_jobs(self, limit: int = 16) -> int:
+        """Settle a bounded page of elapsed waiting Jobs across all queues."""
+        return await self._write(jobs.expire, limit)
 
     async def cancel_job(self, job_id: str) -> Job:
         """Revoke unfinished work in one transaction."""
@@ -433,52 +474,11 @@ class SQLStore:
         guard.lost.set()
         return current is not None
 
-    async def upsert_worker(
-        self,
-        worker_id: str,
-        *,
-        service_name: str = "default",
-        queues: Sequence[str] = (),
-        job_types: Sequence[str] = (),
-        concurrency: int = 1,
-        metadata_json: Any = None,
-        status: str | WorkerStatus = WorkerStatus.ONLINE,
-        ttl_ms: int = 30000,
+    async def _save_worker(
+        self, worker_id: str, ttl_ms: int, values: dict[str, Any], *, heartbeat: bool
     ) -> Worker:
-        """Register or refresh a worker presence row, preserving started_at."""
         return await self._write(
-            workers.upsert_worker,
-            worker_id,
-            service_name,
-            queues,
-            job_types,
-            concurrency,
-            metadata_json,
-            status,
-            ttl_ms,
-        )
-
-    async def heartbeat_worker(
-        self,
-        worker_id: str,
-        *,
-        status: str | WorkerStatus | None = None,
-        ttl_ms: int = 30000,
-        queues: Sequence[str] | None = None,
-        job_types: Sequence[str] | None = None,
-        concurrency: int | None = None,
-        metadata_json: Any = MISSING,
-    ) -> Worker:
-        """Renew an existing worker heartbeat and expiry TTL."""
-        return await self._write(
-            workers.heartbeat_worker,
-            worker_id,
-            status,
-            ttl_ms,
-            queues,
-            job_types,
-            concurrency,
-            metadata_json,
+            workers.save_worker, worker_id, ttl_ms, values, heartbeat
         )
 
     async def deregister_worker(self, worker_id: str) -> bool:
@@ -505,10 +505,14 @@ class SQLStore:
         max_concurrency: int | None = None,
         min_interval_ms: int | None = None,
     ) -> ResourceLimit:
-        """Upsert a shared concurrency_key limit while preserving next_allowed_at."""
+        """Replace the quota; retain an outstanding cooldown independently."""
         return await self._write(
             workers.set_resource_limit, resource_key, max_concurrency, min_interval_ms
         )
+
+    async def cooldown_resource(self, resource_key: str, delay_ms: int) -> int:
+        """Extend a configured resource's shared not-before instant."""
+        return await self._write(workers.cooldown_resource, resource_key, delay_ms)
 
     async def delete_resource_limit(self, resource_key: str) -> bool:
         """Remove a shared resource limit if configured."""

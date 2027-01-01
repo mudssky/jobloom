@@ -20,6 +20,7 @@ from .contracts import (
 )
 from .errors import JobLoomError, PermanentError, RetryAfterError
 from .execution import HandlerContext, current_context, set_phase
+from .governance import QueuePause, QueuePauseState, ReplayResult, ReplayTarget
 from .memory import MemoryBackend
 from .models import (
     Attempt,
@@ -92,9 +93,13 @@ __all__ = [
     "PermanentError",
     "Priority",
     "ProgressReporter",
+    "QueuePause",
+    "QueuePauseState",
     "QueueStats",
     "QueueStore",
     "RateLimitPolicy",
+    "ReplayResult",
+    "ReplayTarget",
     "ResourceLimit",
     "ResourceLimitStore",
     "RetentionPolicy",
