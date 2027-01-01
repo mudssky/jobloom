@@ -23,6 +23,9 @@ type EnqueueRequest struct {
 	Priority       Priority
 	MaxAttempts    int
 	RunAt          time.Time
+	// ExecutionTimeout is per Attempt; ExpiresAt bars new starts only.
+	ExecutionTimeout *time.Duration
+	ExpiresAt        *time.Time
 }
 
 // EnqueueOutcome describes a fresh admission or reuse of an existing job.
@@ -77,13 +80,15 @@ type RunFilter struct {
 
 // SubmitRunItem is one independent input in an atomic batch.
 type SubmitRunItem struct {
-	ItemKey        string
-	DedupKey       string
-	ConcurrencyKey string
-	Payload        json.RawMessage
-	Priority       Priority
-	TraceParent    string
-	CacheKey       string
+	ItemKey          string
+	DedupKey         string
+	ConcurrencyKey   string
+	Payload          json.RawMessage
+	Priority         Priority
+	TraceParent      string
+	CacheKey         string
+	ExecutionTimeout *time.Duration
+	ExpiresAt        *time.Time
 }
 
 // SubmitRunRequest describes a nonempty batch with a single queue and type.

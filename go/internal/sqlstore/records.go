@@ -14,12 +14,12 @@ const jobFields = `id,coalesce(run_id,''),queue,job_type,coalesce(item_key,''),c
     coalesce(concurrency_key,''),coalesce(submission_id,''),coalesce(cache_key,''),coalesce(trace_parent,''),priority,status,payload_json,
     result_json,coalesce(phase,''),attempts,max_attempts,fencing_token,coalesce(active_attempt_id,''),
     coalesce(locked_by,''),locked_until,run_at,coalesce(last_error_code,''),coalesce(last_error_message,''),
-    created_at,started_at,finished_at,updated_at`
+    created_at,started_at,finished_at,updated_at,execution_timeout_ms,expires_at`
 const runFields = `id,task_type,queue,status,control_status,coalesce(parent_run_id,''),coalesce(rerun_kind,''),
     coalesce(rerun_reason,''),run_concurrency,running_items,total_items,completed_items,failed_items,
     cancelled_items,metadata_json,created_at,started_at,finished_at,updated_at`
 const attemptFields = `id,job_id,attempt_no,fencing_token,worker_id,status,coalesce(phase,''),
-    coalesce(error_code,''),coalesce(error_message,''),result_json,started_at,finished_at`
+    coalesce(error_code,''),coalesce(error_message,''),result_json,started_at,finished_at,execution_deadline`
 const scheduleFields = `id,name,coalesce(description,''),coalesce(cron_expr,''),coalesce(interval_seconds,0),
     timezone,mode,allow_concurrent,enabled,paused,revision,coalesce(running_run_id,''),next_run_at,last_run_at,
     coalesce(last_status,''),last_duration_ms,coalesce(last_summary,''),coalesce(last_error,''),consecutive_failures,updated_at`
@@ -27,7 +27,7 @@ const executionFields = `id,schedule_id,scheduled_for,locked_until,trigger_sourc
     coalesce(error_message,''),started_at,finished_at,duration_ms`
 const workerFields = `worker_id,service_name,queues_json,job_types_json,concurrency,metadata_json,
     status,started_at,last_heartbeat_at,expires_at,updated_at`
-const resourceLimitFields = `resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at`
+const resourceLimitFields = `resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at,cooldown_until`
 
 // The SQLite driver returns int64 UTC milliseconds, pgx returns time.Time.
 // A null timestamp and the Unix epoch are different domain values.
@@ -68,10 +68,15 @@ func (dst timestamp) Scan(v any) error {
 
 func scanJob(row Row) (jl.Job, error) {
 	var j jl.Job
+	var timeout *int64
 	err := row.Scan(&j.ID, &j.RunID, &j.Queue, &j.JobType, &j.ItemKey, &j.DedupKey, &j.ConcurrencyKey, &j.SubmissionID, &j.CacheKey, &j.TraceParent,
 		&j.Priority, &j.Status, (*[]byte)(&j.Payload), (*[]byte)(&j.Result), &j.Phase, &j.Attempts, &j.MaxAttempts,
 		&j.FencingToken, &j.ActiveAttemptID, &j.LockedBy, nullable(&j.LockedUntil), required(&j.RunAt), &j.LastErrorCode,
-		&j.LastErrorMessage, required(&j.CreatedAt), nullable(&j.StartedAt), nullable(&j.FinishedAt), required(&j.UpdatedAt))
+		&j.LastErrorMessage, required(&j.CreatedAt), nullable(&j.StartedAt), nullable(&j.FinishedAt), required(&j.UpdatedAt), &timeout, nullable(&j.ExpiresAt))
+	if timeout != nil {
+		d := time.Duration(*timeout) * time.Millisecond
+		j.ExecutionTimeout = &d
+	}
 	return j, dbError(err)
 }
 func scanRun(row Row) (jl.Run, error) {
@@ -84,7 +89,7 @@ func scanRun(row Row) (jl.Run, error) {
 func scanAttempt(row Row) (jl.Attempt, error) {
 	var a jl.Attempt
 	err := row.Scan(&a.ID, &a.JobID, &a.AttemptNo, &a.FencingToken, &a.WorkerID, &a.Status, &a.Phase, &a.ErrorCode,
-		&a.ErrorMessage, (*[]byte)(&a.Result), required(&a.StartedAt), nullable(&a.FinishedAt))
+		&a.ErrorMessage, (*[]byte)(&a.Result), required(&a.StartedAt), nullable(&a.FinishedAt), nullable(&a.ExecutionDeadline))
 	return a, dbError(err)
 }
 func scanSchedule(row Row) (jl.ScheduleState, error) {
@@ -116,7 +121,7 @@ func scanWorker(row Row) (jl.Worker, error) {
 	}
 	w.Queues = jl.CloneStrings(w.Queues)
 	w.JobTypes = jl.CloneStrings(w.JobTypes)
-	if len(metaRaw) > 0 {
+	if len(metaRaw) > 0 && string(metaRaw) != "null" {
 		w.Metadata = bytes.Clone(metaRaw)
 	}
 	return w, nil
@@ -124,7 +129,7 @@ func scanWorker(row Row) (jl.Worker, error) {
 func scanResourceLimit(row Row) (jl.ResourceLimit, error) {
 	var rl jl.ResourceLimit
 	var minIntervalMs *int64
-	err := row.Scan(&rl.ResourceKey, &rl.MaxConcurrency, &minIntervalMs, nullable(&rl.NextAllowedAt), required(&rl.UpdatedAt))
+	err := row.Scan(&rl.ResourceKey, &rl.MaxConcurrency, &minIntervalMs, nullable(&rl.NextAllowedAt), required(&rl.UpdatedAt), nullable(&rl.CooldownUntil))
 	if err != nil {
 		return jl.ResourceLimit{}, dbError(err)
 	}

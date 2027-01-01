@@ -2,6 +2,7 @@ package sqlstore
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,17 +15,26 @@ var _ jl.RetentionStore = (*Store)(nil)
 // skipped in its entirety. Attempts are owned by Jobs via ON DELETE CASCADE;
 // child Runs are independent and retain their parent_run_id provenance.
 func (s *Store) Cleanup(ctx context.Context, p jl.RetentionPolicy) (jl.CleanupReport, error) {
+	return s.cleanup(ctx, p, nil)
+}
+
+// CleanupGuarded validates an independent maintenance term under the deletion lock.
+func (s *Store) CleanupGuarded(ctx context.Context, p jl.RetentionPolicy, guard jl.LeaderGuard) (jl.CleanupReport, error) {
+	return s.cleanup(ctx, p, &guard)
+}
+
+func (s *Store) cleanup(ctx context.Context, p jl.RetentionPolicy, guard *jl.LeaderGuard) (jl.CleanupReport, error) {
 	p, err := p.Normalize()
 	if err != nil {
 		return jl.CleanupReport{}, err
 	}
-	if s.cfg.ReadOnly {
-		return jl.CleanupReport{}, jl.ErrForbidden
-	}
-	if p.Jobs == 0 && p.Dead == 0 && p.ScheduleRuns == 0 {
-		return jl.CleanupReport{}, ctx.Err()
-	}
 	return atomic(ctx, s, func(q session) (jl.CleanupReport, error) {
+		if err := q.guard(q.leaders, jl.MaintenanceLock, false); err != nil {
+			return jl.CleanupReport{}, err
+		}
+		if err := q.checkMaintenance(guard); err != nil {
+			return jl.CleanupReport{}, err
+		}
 		now, err := q.now()
 		if err != nil {
 			return jl.CleanupReport{}, err
@@ -53,8 +63,73 @@ func (s *Store) Cleanup(ctx context.Context, p jl.RetentionPolicy) (jl.CleanupRe
 			}
 			report.ScheduleRuns = int(n)
 		}
+		if p.Workers > 0 {
+			report.Workers, err = q.purgeWorkers(p, now)
+			if err != nil {
+				return jl.CleanupReport{}, err
+			}
+		}
+		// An unexpectedly slow batch must roll back if the term elapsed.
+		if guard != nil {
+			if err := q.checkMaintenance(guard); err != nil {
+				return jl.CleanupReport{}, err
+			}
+		}
 		return report, nil
 	})
+}
+
+func (q session) checkMaintenance(guard *jl.LeaderGuard) error {
+	g, err := q.leader(jl.MaintenanceLock, true)
+	if errors.Is(err, jl.ErrNotFound) {
+		if guard != nil {
+			return jl.ErrFencingMismatch
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now, err := q.now()
+	if err != nil {
+		return err
+	}
+	live := g.ExpiresAt.After(now)
+	if guard == nil && live || guard != nil && (!live || lost(*guard) || guard.LockName != g.LockName ||
+		guard.HolderID != g.HolderID || guard.Generation != g.Generation) {
+		return jl.ErrFencingMismatch
+	}
+	return nil
+}
+
+func (q session) purgeWorkers(p jl.RetentionPolicy, now time.Time) (int, error) {
+	type observed struct {
+		id                            string
+		start, beat, expires, updated time.Time
+	}
+	cutoff := q.stamp(now.Add(-p.Workers))
+	rows, err := query(q, func(row Row) (observed, error) {
+		var w observed
+		err := row.Scan(&w.id, required(&w.start), required(&w.beat), required(&w.expires), required(&w.updated))
+		return w, err
+	}, "SELECT worker_id,started_at,last_heartbeat_at,expires_at,updated_at FROM "+q.workers+
+		" WHERE expires_at<=$1 ORDER BY expires_at,worker_id"+q.collation+" LIMIT $2", cutoff, p.Limit)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, w := range rows {
+		// Avoid waiting for a replacement. Compare the original heartbeat
+		// and expiry as well as identity: upsert preserves started_at.
+		n, err := q.exec("DELETE FROM "+q.workers+" WHERE worker_id IN (SELECT worker_id FROM "+q.workers+
+			" WHERE worker_id=$1 AND started_at=$2 AND last_heartbeat_at=$3 AND expires_at=$4 AND updated_at=$5 AND expires_at<=$6"+q.lock(true)+")",
+			w.id, q.stamp(w.start), q.stamp(w.beat), q.stamp(w.expires), q.stamp(w.updated), cutoff)
+		if err != nil {
+			return 0, err
+		}
+		count += int(n)
+	}
+	return count, nil
 }
 
 func (q session) purgeJobs(p jl.RetentionPolicy, now time.Time) (int64, error) {

@@ -30,8 +30,12 @@ func check(t *testing.T, err error) {
 
 func invoke(t *testing.T, environment map[string]string, args ...string) string {
 	t.Helper()
+	return invokeWithInput(t, environment, "", args...)
+}
+func invokeWithInput(t *testing.T, environment map[string]string, in string, args ...string) string {
+	t.Helper()
 	var out, fail bytes.Buffer
-	code := Run(t.Context(), args, env(environment), &out, &fail)
+	code := RunWithInput(t.Context(), args, env(environment), strings.NewReader(in), &out, &fail)
 	if code != 0 || fail.Len() != 0 || out.Len() == 0 {
 		t.Fatalf("command %q failed: exit %d, %s", args[0], code, fail.String())
 	}
@@ -93,6 +97,9 @@ func TestEveryOpsCommand(t *testing.T) {
 			_, err = app.Enqueue(ctx, "fetch", "INPUT_SENTINEL")
 			check(t, err)
 			second := fail()
+			_, err = app.Enqueue(ctx, "fetch", "INPUT_SENTINEL")
+			check(t, err)
+			third := fail()
 			active, err := app.SubmitRun(ctx, req)
 			check(t, err)
 			h := app.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
@@ -111,6 +118,11 @@ func TestEveryOpsCommand(t *testing.T) {
 			}{
 				{[]string{"health"}, "backend_mode"},
 				{[]string{"queue", "stats"}, "queues"},
+				{[]string{"queue", "pause", "--queue", "bulk", "--job-type", "fetch"}, "paused"},
+				{[]string{"queue", "pauses", "--queue", "bulk", "--limit", "1"}, "pauses"},
+				{[]string{"queue", "resume", "--queue", "bulk", "--job-type", "fetch"}, "paused"},
+				{[]string{"job", "dead", "--queue", "default", "--job-type", "fetch", "--limit", "1", "--finished-from", "2026-01-01T00:00:00.000Z"}, "jobs"},
+				{[]string{"job", "replay"}, "results"},
 				{[]string{"worker", "list", "--status", "online", "--queue", "default"}, "workers"},
 				{[]string{"schedule", "list"}, "schedules"},
 				{[]string{"schedule", "pause", "--id", schedule}, "paused"},
@@ -137,7 +149,11 @@ func TestEveryOpsCommand(t *testing.T) {
 				if machine {
 					args = append(args, "--json")
 				}
-				v := invoke(t, vars, args...)
+				input := ""
+				if tc.args[0] == "job" && tc.args[1] == "replay" {
+					input = `{"targets":[{"id":"` + third + `","fencing_token":"1"},{"id":"missing","fencing_token":"2"}],"max_per_second":100}`
+				}
+				v := invokeWithInput(t, vars, input, args...)
 				if machine {
 					var obj map[string]json.RawMessage
 					check(t, json.Unmarshal([]byte(v), &obj))
@@ -173,7 +189,7 @@ func TestMigrationAndDirectCommands(t *testing.T) {
 		raw := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix, "--json")
 		var v map[string]string
 		check(t, json.Unmarshal([]byte(raw), &v))
-		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0003" ||
+		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0004" ||
 			!strings.Contains(out, "VALUES ('"+v["version"]+"',") {
 			t.Fatal("inconsistent SQL modes")
 		}

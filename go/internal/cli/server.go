@@ -77,7 +77,7 @@ func (a application) ui(ctx context.Context, c command) error {
 	defer listener.Close()
 	live := listener.Addr().String()
 	web := &http.Server{Handler: localOnly(live, webui.Gateway(handler)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second,
-		WriteTimeout: 40 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10, ErrorLog: log.New(io.Discard, "", 0)}
+		WriteTimeout: 130 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10, ErrorLog: log.New(io.Discard, "", 0)}
 	meta := map[string]string{"mode": mode, "address": live, "inventory": "/services"}
 	if !a.machine {
 		meta["console"] = "http://" + live + "/"

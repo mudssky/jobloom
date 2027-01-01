@@ -19,6 +19,7 @@ func (l ResourceLimit) snapshot() ResourceLimit {
 	l.MaxConcurrency = clonePtr(l.MaxConcurrency)
 	l.MinInterval = clonePtr(l.MinInterval)
 	l.NextAllowedAt = clonePtr(l.NextAllowedAt)
+	l.CooldownUntil = clonePtr(l.CooldownUntil)
 	return l
 }
 
@@ -54,6 +55,7 @@ func (m *MemoryBackend) UpsertWorker(ctx context.Context, reg WorkerRegistration
 			UpdatedAt:       now,
 		}
 		m.workers[w.WorkerID] = w
+		m.workerExpiry.set(w.WorkerID, w.ExpiresAt)
 		return w.snapshot(), nil
 	})
 }
@@ -91,10 +93,14 @@ func (m *MemoryBackend) HeartbeatWorker(ctx context.Context, reg WorkerRegistrat
 		}
 		if reg.Metadata != nil {
 			w.Metadata = bytes.Clone(reg.Metadata)
+			if string(w.Metadata) == "null" {
+				w.Metadata = nil
+			}
 		}
 		w.Status = status
 		w.LastHeartbeatAt = now
 		w.ExpiresAt = expires
+		m.workerExpiry.set(w.WorkerID, w.ExpiresAt)
 		w.UpdatedAt = now
 		return w.snapshot(), nil
 	})
@@ -112,6 +118,7 @@ func (m *MemoryBackend) DeregisterWorker(ctx context.Context, workerID string) (
 		}
 		w.Status = WorkerStatusOffline
 		w.ExpiresAt = now
+		m.workerExpiry.set(w.WorkerID, w.ExpiresAt)
 		w.UpdatedAt = now
 		return true, nil
 	})
@@ -147,26 +154,22 @@ func (m *MemoryBackend) ListWorkers(ctx context.Context, filter WorkerFilter) ([
 	})
 }
 
-// SetResourceLimit creates or updates a shared resource limit while preserving next_allowed_at.
+// SetResourceLimit replaces ordinary pacing without changing a cooldown.
 func (m *MemoryBackend) SetResourceLimit(ctx context.Context, limit ResourceLimit) (ResourceLimit, error) {
 	limit, err := limit.Normalize()
 	if err != nil {
 		return ResourceLimit{}, err
 	}
 	return locked(m, ctx, func(now time.Time) (ResourceLimit, error) {
-		var next *time.Time
 		if prev := m.resourceLimits[limit.ResourceKey]; prev != nil {
-			next = clonePtr(prev.NextAllowedAt)
+			limit.CooldownUntil = prev.CooldownUntil
+			if limit.MinInterval != nil && *limit.MinInterval > 0 {
+				limit.NextAllowedAt = prev.NextAllowedAt
+			}
 		}
-		rl := &ResourceLimit{
-			ResourceKey:    limit.ResourceKey,
-			MaxConcurrency: clonePtr(limit.MaxConcurrency),
-			MinInterval:    clonePtr(limit.MinInterval),
-			NextAllowedAt:  next,
-			UpdatedAt:      now,
-		}
-		m.resourceLimits[rl.ResourceKey] = rl
-		return rl.snapshot(), nil
+		limit.UpdatedAt = now
+		m.resourceLimits[limit.ResourceKey] = &limit
+		return limit.snapshot(), nil
 	})
 }
 
@@ -175,9 +178,13 @@ func (m *MemoryBackend) DeleteResourceLimit(ctx context.Context, resourceKey str
 	if !validName(resourceKey) {
 		return false, ErrInvalidArgument
 	}
-	return locked(m, ctx, func(time.Time) (bool, error) {
-		if _, ok := m.resourceLimits[resourceKey]; !ok {
+	return locked(m, ctx, func(now time.Time) (bool, error) {
+		rl := m.resourceLimits[resourceKey]
+		if rl == nil {
 			return false, nil
+		}
+		if rl.CooldownUntil != nil && rl.CooldownUntil.After(now) {
+			return false, ErrInvalidTransition
 		}
 		delete(m.resourceLimits, resourceKey)
 		return true, nil

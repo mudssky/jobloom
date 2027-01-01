@@ -242,8 +242,8 @@ func TestConcurrentFirstWALStartup(t *testing.T) {
 	b := open(t, cfg)
 	var entries int
 	must(t, b.DB().QueryRow("SELECT count(*) FROM jobloom_schema_migrations").Scan(&entries))
-	if entries != 3 {
-		t.Fatalf("concurrent initialization migration count: got %d, want 3", entries)
+	if entries != 4 {
+		t.Fatalf("concurrent initialization migration count: got %d, want 4", entries)
 	}
 }
 
@@ -287,7 +287,10 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0001'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0002'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0003'",
-		"INSERT INTO custom_schema_migrations VALUES ('0004','unknown',0)",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0004'",
+		"INSERT INTO custom_schema_migrations VALUES ('0005','unknown',0)",
+		"DROP TABLE custom_queue_pauses",
+		"DELETE FROM custom_schema_migrations WHERE version='0004'",
 		"DROP TABLE custom_schedule_runs",
 		"DROP TABLE custom_workers",
 		"DROP TABLE custom_configs",
@@ -327,7 +330,7 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	}
 }
 
-func TestUpgradeFrom0001To0002(t *testing.T) {
+func TestUpgradeFrom0001To0004(t *testing.T) {
 	ctx := t.Context()
 	cfg := config(t)
 	db := raw(t, cfg.DSN)
@@ -343,13 +346,13 @@ func TestUpgradeFrom0001To0002(t *testing.T) {
 		t.Fatalf("expected ErrInvalidTransition on 0001 DB without AutoMigrate, got %v", err)
 	}
 
-	// Opening with AutoMigrate must cleanly apply 0002 while preserving 0001 data and checksum.
+	// Opening with AutoMigrate must cleanly apply through 0004 while preserving 0001 data and checksum.
 	cfg.AutoMigrate = true
 	upgraded := open(t, cfg)
 	var count int
 	must(t, upgraded.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
-	if count != 3 {
-		t.Fatalf("expected 3 migration rows after 0001->0003 upgrade, got %d", count)
+	if count != 4 {
+		t.Fatalf("expected 4 migration rows after 0001->0004 upgrade, got %d", count)
 	}
 	legacy, err := upgraded.GetJob(ctx, "job_legacy")
 	must(t, err)
@@ -471,4 +474,44 @@ func TestBusyCommitDoesNotPoisonPooledConnection(t *testing.T) {
 	if n != 1 {
 		t.Fatal("subsequent retry did not commit")
 	}
+}
+
+func TestC56SQLiteGovernanceCutover(t *testing.T) {
+	cfg := config(t)
+	db := raw(t, cfg.DSN)
+	for i, source := range []string{contracts.SQLite, contracts.SQLite0002, contracts.SQLite0003} {
+		execute(t, db, source)
+		execute(t, db, "INSERT INTO jobloom_schema_migrations(version,checksum,applied_at) VALUES(?,?,1000)", fmt.Sprintf("%04d", i+1), sha256Hex(source))
+	}
+	execute(t, db, `INSERT INTO jobloom_jobs(id,queue,job_type,status,submission_id,priority,payload_json,attempts,max_attempts,fencing_token,run_at,created_at,updated_at)
+		VALUES('j','default','fetch','pending','kept',0,'{}',0,3,9007199254740993,1000,1000,1000)`)
+	execute(t, db, `INSERT INTO jobloom_resource_limits(resource_key,max_concurrency,next_allowed_at,updated_at) VALUES('A',1,99999999999999,1000)`)
+	must(t, db.Close())
+	old := func() error {
+		legacy, err := sql.Open("sqlite", cfg.DSN)
+		if err != nil {
+			return jl.ErrBackendUnavailable
+		}
+		defer legacy.Close()
+		rows, err := legacy.QueryContext(t.Context(), "SELECT version,checksum FROM jobloom_schema_migrations ORDER BY version LIMIT 4")
+		if err != nil {
+			return jl.ErrBackendUnavailable
+		}
+		defer rows.Close()
+		return conformance.LegacyWriterCheck(rows, false)
+	}
+	conformance.RunSQLCutover(t, old, func(readOnly bool) (jl.Backend, error) {
+		cfg.ReadOnly, cfg.AutoMigrate = readOnly, !readOnly
+		b, err := sqlite.Open(t.Context(), cfg)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		var latest string
+		must(t, b.DB().QueryRow("SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest))
+		if latest != "0004" {
+			t.Fatal("missing governance revision")
+		}
+		return b, nil
+	})
 }

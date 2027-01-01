@@ -33,7 +33,8 @@ func open(t *testing.T, cfg Config) *Backend {
 func factory(t *testing.T) conformance.Fixture {
 	t.Helper()
 	cfg := config(t)
-	return conformance.Fixture{Store: open(t, cfg), Peer: open(t, cfg)}
+	b := open(t, cfg)
+	return conformance.Fixture{Store: b, Peer: open(t, cfg), SeedToken: seedToken(t, b), ObserveClaim: observeClaim(t, b)}
 }
 
 func TestBackend(t *testing.T) { t.Parallel(); conformance.RunBackendConformance(t, factory) }

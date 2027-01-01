@@ -63,10 +63,17 @@ func (r EnqueueRequest) Normalize() (EnqueueRequest, error) {
 	}
 	if !validName(r.JobType) || !validName(r.Queue) || r.MaxAttempts < 1 || r.MaxAttempts > math.MaxInt32 ||
 		!validJSON(r.Payload) || !r.RunAt.IsZero() && !ValidInstant(r.RunAt) ||
-		r.ConcurrencyKey != "" && !validName(r.ConcurrencyKey) {
+		r.ConcurrencyKey != "" && !validName(r.ConcurrencyKey) ||
+		r.ExecutionTimeout != nil && !ValidGovernanceDelay(*r.ExecutionTimeout) ||
+		r.ExpiresAt != nil && !exactInstant(*r.ExpiresAt) {
 		return EnqueueRequest{}, ErrInvalidArgument
 	}
 	r.RunAt = instant(r.RunAt)
+	r.ExecutionTimeout = clonePtr(r.ExecutionTimeout)
+	if r.ExpiresAt != nil {
+		t := r.ExpiresAt.UTC()
+		r.ExpiresAt = &t
+	}
 	return r, nil
 }
 
@@ -107,7 +114,7 @@ func (r SubmitRunRequest) Normalize() (SubmitRunRequest, error) {
 			return SubmitRunRequest{}, ErrAlreadyExists
 		}
 		keys[item.DedupKey] = true
-		item.Payload = input.Payload
+		item.Payload, item.ExecutionTimeout, item.ExpiresAt = input.Payload, input.ExecutionTimeout, input.ExpiresAt
 		items[i] = item
 	}
 	r.Items = items
@@ -118,7 +125,7 @@ func (r SubmitRunRequest) Normalize() (SubmitRunRequest, error) {
 func (i SubmitRunItem) Request(r SubmitRunRequest) EnqueueRequest {
 	return EnqueueRequest{Queue: r.Queue, JobType: r.TaskType, MaxAttempts: r.MaxAttempts,
 		ItemKey: i.ItemKey, DedupKey: i.DedupKey, ConcurrencyKey: i.ConcurrencyKey, Priority: i.Priority, Payload: i.Payload,
-		TraceParent: i.TraceParent, CacheKey: i.CacheKey}
+		TraceParent: i.TraceParent, CacheKey: i.CacheKey, ExecutionTimeout: i.ExecutionTimeout, ExpiresAt: i.ExpiresAt}
 }
 
 // Normalize validates common scheduling fields before storing a definition.
@@ -216,6 +223,9 @@ func (r WorkerRegistration) NormalizeUpsert() (WorkerRegistration, error) {
 	if r.JobTypes, err = validateNameList(r.JobTypes, 1024); err != nil {
 		return WorkerRegistration{}, err
 	}
+	if bytes.Equal(bytes.TrimSpace(r.Metadata), []byte("null")) {
+		r.Metadata = nil
+	}
 	return r.normalizeMetadataAndTTL()
 }
 
@@ -246,11 +256,14 @@ func (r WorkerRegistration) NormalizeHeartbeat() (WorkerRegistration, error) {
 }
 
 func (r WorkerRegistration) normalizeMetadataAndTTL() (WorkerRegistration, error) {
+	if r.TTL%time.Millisecond != 0 {
+		return WorkerRegistration{}, ErrInvalidArgument
+	}
 	if len(r.Metadata) > 0 {
 		if !validJSON(r.Metadata) {
 			return WorkerRegistration{}, ErrInvalidArgument
 		}
-		r.Metadata = bytes.Clone(r.Metadata)
+		r.Metadata = bytes.Clone(bytes.TrimSpace(r.Metadata))
 	} else {
 		r.Metadata = nil
 	}

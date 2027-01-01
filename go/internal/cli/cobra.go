@@ -158,7 +158,7 @@ func (a application) rootCommand() *cobra.Command {
 		"job":      "Inspect jobs, cancel work or replay dead jobs",
 		"run":      "Inspect and control batch runs",
 		"schedule": "Inspect and control scheduled work",
-		"queue":    "Inspect queue depth",
+		"queue":    "Inspect queue depth and control new starts",
 		"worker":   "Inspect registered workers",
 		"db":       "Initialize or verify SQL storage",
 	} {
@@ -201,7 +201,11 @@ func (a application) dispatch(ctx context.Context, c command) error {
 	if c.name == "ui" {
 		err = a.ui(ctx, c)
 	} else {
-		op, stop := context.WithTimeout(ctx, 30*time.Second)
+		timeout := 30 * time.Second
+		if c.name == "job replay" {
+			timeout = 2 * time.Minute
+		}
+		op, stop := context.WithTimeout(ctx, timeout)
 		defer stop()
 		err = a.execute(op, c)
 	}
@@ -282,7 +286,11 @@ func registerOptions(cmd *cobra.Command, name string, r route, single bool) {
 			flags.String("id", "", "Resource ID instead of a positional argument")
 		}
 		for _, key := range strings.Fields(r.filters) {
-			flags.String(key, "", filterHelp[key])
+			help := filterHelp[key]
+			if name == "job dead" && key == "limit" {
+				help = "Page size: 1–100 (default 50)"
+			}
+			flags.String(key, "", help)
 		}
 	}
 	if remote != "" {
@@ -294,18 +302,24 @@ func registerOptions(cmd *cobra.Command, name string, r route, single bool) {
 }
 
 var filterHelp = map[string]string{
-	"limit":    "Page size: 1–200 (default 50)",
-	"cursor":   "Opaque next_cursor from the same query",
-	"queue":    "Exact queue name",
-	"status":   "Exact lifecycle status",
-	"job-type": "Exact job type",
-	"run-id":   "Parent Run ID",
+	"error-code":      "Reviewed error code",
+	"finished-from":   "Inclusive finished time (UTC, millisecond precision)",
+	"finished-before": "Exclusive finished time (UTC, millisecond precision)",
+	"limit":           "Page size: 1–200 (default 50)",
+	"cursor":          "Opaque next_cursor from the same query",
+	"queue":           "Exact queue name",
+	"status":          "Exact lifecycle status",
+	"job-type":        "Exact job type",
+	"run-id":          "Parent Run ID",
 }
 
 func (c command) validateFilters() error {
+	if (c.name == "queue pause" || c.name == "queue resume") && !opswire.ValidText(c.flags["queue"]) {
+		return jl.ErrInvalidArgument
+	}
 	if raw := c.flags["limit"]; raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 200 || strconv.Itoa(n) != raw {
+		if err != nil || n < 1 || n > 200 || c.name == "job dead" && n > 100 || strconv.Itoa(n) != raw {
 			return jl.ErrInvalidArgument
 		}
 	}

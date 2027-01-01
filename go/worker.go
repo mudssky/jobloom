@@ -160,6 +160,23 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 		monitor.record(&monitor.counters.wait, c.Job.RunAt, c.Attempt.StartedAt)
 	}
 	id, attempt, token := c.Job.ID, c.Attempt.ID, c.Job.FencingToken
+	if deadline := c.Attempt.ExecutionDeadline; deadline != nil {
+		// Anchor the hint to a fresh authority sample, not host wall time.
+		// Charge transit time conservatively; only the fenced store write
+		// proves settlement, even when a handler ignores cancellation.
+		start := time.Now()
+		now, err := l.jobNow(ctx, id)
+		if err != nil {
+			return err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadlineCause(ctx, start.Add(deadline.Sub(now)), ErrFencingMismatch)
+		defer cancel()
+	}
+	// A rejected progress heartbeat is ownership loss too. Do not wait
+	// for the next automatic renewal to signal the handler.
+	ctx, lose := context.WithCancelCause(ctx)
+	defer lose(context.Canceled)
 	cache := l.jobCache(c.Job, reg)
 	var handlerErr error
 	var entered, hit bool
@@ -212,7 +229,11 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 			return err
 		}
 		handlerCtx := context.WithValue(active, phaseUpdaterKey{}, phaseUpdater(func(callCtx context.Context, phase string) error {
-			return l.backend.Heartbeat(callCtx, id, attempt, token, l.options.LeaseDuration, phase)
+			err := l.backend.Heartbeat(callCtx, id, attempt, token, l.options.LeaseDuration, phase)
+			if errors.Is(err, ErrFencingMismatch) || errors.Is(err, ErrNotFound) {
+				lose(err)
+			}
+			return err
 		}))
 		handlerErr = callJob(handlerCtx, reg.handler, &job)
 		return nil

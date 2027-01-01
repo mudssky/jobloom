@@ -11,7 +11,7 @@ import (
 	"github.com/mudssky/jobloom/go/internal/contracts"
 )
 
-func TestSQLiteUpgradeFrom0002To0003AndConfigStore(t *testing.T) {
+func TestSQLiteUpgradeFrom0002To0004AndConfigStore(t *testing.T) {
 	ctx := t.Context()
 	cfg := config(t)
 	db := raw(t, cfg.DSN)
@@ -28,13 +28,13 @@ func TestSQLiteUpgradeFrom0002To0003AndConfigStore(t *testing.T) {
 		t.Fatalf("expected ErrInvalidTransition on 0002 DB without AutoMigrate, got %v", err)
 	}
 
-	// AutoMigrate upgrades cleanly to 0003.
+	// AutoMigrate upgrades cleanly to 0004.
 	cfg.AutoMigrate = true
 	store := open(t, cfg)
 	var count int
 	must(t, store.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
-	if count != 3 {
-		t.Fatalf("expected 3 migration rows after 0002->0003 upgrade, got %d", count)
+	if count != 4 {
+		t.Fatalf("expected 4 migration rows after 0002->0004 upgrade, got %d", count)
 	}
 
 	// Verify backend-aware defaults for SQLite.

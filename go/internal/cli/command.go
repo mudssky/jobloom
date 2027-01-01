@@ -15,6 +15,7 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/cli/relay"
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 // Release archives inject buildVersion; go install records the module version
@@ -41,6 +42,11 @@ type route struct {
 }
 
 var routes = map[string]route{
+	"queue pauses":     {"GET", "queues/pauses", "limit cursor queue", "List active queue and type pauses"},
+	"queue pause":      {"POST", "queues/pause", "queue job-type", "Pause new starts on --queue, optionally scoped to --job-type"},
+	"queue resume":     {"POST", "queues/resume", "queue job-type", "Remove only the selected --queue or --job-type pause"},
+	"job dead":         {"GET", "jobs/dead", "limit cursor queue job-type error-code finished-from finished-before", "Preview standalone deaths for guarded replay (limit 1–100)"},
+	"job replay":       {"POST", "jobs/replay", "", "Replay a reviewed JSON selection from stdin with targets of id and decimal fencing_token, and optional max_per_second"},
 	"health":           {"GET", "health", "", "Show service, leadership and backend health"},
 	"queue stats":      {"GET", "queues/stats", "", "Count retained jobs by queue and status"},
 	"worker list":      {"GET", "workers", "status queue job-type", "List registered workers"},
@@ -70,6 +76,7 @@ type command struct {
 
 type application struct {
 	getenv  func(string) string
+	in      io.Reader
 	out     io.Writer
 	machine bool
 }
@@ -77,9 +84,15 @@ type application struct {
 // Run parses one invocation and returns its process exit code. The only
 // externally visible errors are stable machine codes and public messages.
 func Run(ctx context.Context, argv []string, getenv func(string) string, out, stderr io.Writer) int {
+	return RunWithInput(ctx, argv, getenv, nil, out, stderr)
+}
+
+// RunWithInput also accepts the reviewed JSON selection for job replay.
+// No other operation consumes input, including every direct database read.
+func RunWithInput(ctx context.Context, argv []string, getenv func(string) string, in io.Reader, out, stderr io.Writer) int {
 	// Even errors before the JSON flag (e.g. an unknown command) must use
 	// the requested wire format. Cobra still validates the flag itself.
-	app := application{getenv: getenv, out: out, machine: slices.Contains(argv, "--json")}
+	app := application{getenv: getenv, in: in, out: out, machine: slices.Contains(argv, "--json")}
 	err := app.run(ctx, argv)
 	if err == nil {
 		return 0
@@ -120,7 +133,9 @@ func (a application) execute(ctx context.Context, c command) error {
 	r := routes[c.name]
 	path := "/api/v1/" + r.path
 	var body []byte
-	if c.name == "job retry-batch" {
+	if c.name == "queue pause" || c.name == "queue resume" {
+		body, _ = json.Marshal(opswire.PauseTarget{Queue: c.flags["queue"], JobType: c.flags["job-type"]})
+	} else if c.name == "job retry-batch" {
 		body, _ = json.Marshal(map[string][]string{"job_ids": c.args})
 		if len(body) > 64<<10 {
 			return jl.ErrInvalidArgument
@@ -130,7 +145,7 @@ func (a application) execute(ctx context.Context, c command) error {
 	}
 	query := url.Values{}
 	for _, key := range strings.Fields(r.filters) {
-		if value := c.flags[key]; value != "" {
+		if value := c.flags[key]; r.method == http.MethodGet && value != "" {
 			query.Set(strings.ReplaceAll(key, "-", "_"), value)
 		}
 	}
@@ -138,6 +153,18 @@ func (a application) execute(ctx context.Context, c command) error {
 		remote, err := relay.NewClient(base, a.getenv("JOBLOOM_TOKEN"))
 		if err != nil {
 			return err
+		}
+		if c.name == "job replay" {
+			if a.getenv("JOBLOOM_TOKEN") == "" {
+				return jl.ErrUnauthorized
+			}
+			if a.in == nil {
+				return jl.ErrInvalidArgument
+			}
+			body, err = io.ReadAll(io.LimitReader(a.in, (64<<10)+1))
+			if err != nil || len(body) > 64<<10 {
+				return jl.ErrInvalidArgument
+			}
 		}
 		_, payload, err := remote.Do(ctx, r.method, path, query, body)
 		if err != nil {

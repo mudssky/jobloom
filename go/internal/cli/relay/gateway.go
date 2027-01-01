@@ -26,7 +26,7 @@ func permissions(raw string) (grants, bool) {
 	g := make(grants)
 	for _, s := range strings.Split(raw, ",") {
 		p := jl.Permission(strings.TrimSpace(s))
-		if g[p] || p != jl.OpsRead && p != jl.OpsControl && p != jl.OpsReplay {
+		if g[p] || p != jl.OpsRead && p != jl.OpsControl && p != jl.OpsReplay && p != jl.OpsMaintenance {
 			return nil, false
 		}
 		g[p] = true
@@ -137,7 +137,7 @@ func (g *gateway) inventory() []byte {
 	rows := make([]entry, 0, len(g.services))
 	for _, s := range g.services {
 		hints := []jl.Permission{}
-		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay} {
+		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance} {
 			if g.allowsCaller(p) && (g.reader != nil && p == jl.OpsRead || g.targets[s.ID].allows(p)) {
 				hints = append(hints, p)
 			}
@@ -173,15 +173,14 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 		return failure(jl.ErrUnauthorized)
 	}
 	path := r.URL.EscapedPath()
-	if r.URL.IsAbs() || r.URL.Host != "" || len(path)+len(r.URL.RawQuery) > maxURI ||
-		r.Header.Get("Content-Encoding") != "" || r.ContentLength > maxBody {
+	if r.URL.IsAbs() || r.URL.Host != "" || len(path)+len(r.URL.RawQuery) > maxURI {
 		return failure(jl.ErrInvalidArgument)
 	}
 	if path == "/services" && r.Method == http.MethodGet {
 		if !g.caller[jl.OpsRead] {
 			return failure(jl.ErrForbidden)
 		}
-		if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		if r.Header.Get("Content-Encoding") != "" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 			return failure(jl.ErrInvalidArgument)
 		}
 		if r.URL.RawQuery == "permissions=1" {
@@ -222,10 +221,13 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 			return failure(jl.ErrForbidden)
 		}
 	}
+	if r.Header.Get("Content-Encoding") != "" || r.ContentLength > maxBody {
+		return failure(jl.ErrInvalidArgument)
+	}
 	// Reject raw separators before ParseQuery drops them. Config writes
 	// never take a target or a revision from the query string.
-	if r.URL.RawQuery != "" && !op.paged {
-		if op.list != "workers" && op.list != "configs" {
+	if r.URL.RawQuery != "" {
+		if !op.paged && op.list != "workers" && op.list != "configs" {
 			return failure(jl.ErrInvalidArgument)
 		}
 		for _, seg := range strings.Split(r.URL.RawQuery, "&") {

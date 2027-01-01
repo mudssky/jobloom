@@ -81,10 +81,16 @@ func openTest(t *testing.T, cfg Config) *Backend {
 
 func fixture(t *testing.T) conformance.Fixture {
 	t.Helper()
-	cfg, _ := namespace(t)
+	cfg, c := namespace(t)
 	a := openTest(t, cfg)
 	cfg.AutoMigrate = false
-	return conformance.Fixture{Store: a, Peer: openTest(t, cfg)}
+	return conformance.Fixture{Store: a, Peer: openTest(t, cfg), SeedToken: func(id string, token int64) {
+		jobs, _ := cfg.Naming.Table(jl.BackendModePostgres, "jobs")
+		tag, err := c.Exec(t.Context(), "UPDATE "+jobs+" SET fencing_token=$1 WHERE status='pending' AND id=$2", token, id)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatal("could not seed pending token")
+		}
+	}}
 }
 
 func TestPostgres(t *testing.T) {
@@ -364,19 +370,15 @@ func TestCleanupSkipsLockedRowsAndWholeGroups(t *testing.T) {
 
 func TestListenerReconnect(t *testing.T) {
 	cfg, c := namespace(t)
+	cfg.EnableListenNotify = true
 	b := openTest(t, cfg)
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	listener, err := b.listen(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// Terminate exactly the dedicated listener in this isolated namespace.
+	var killed bool
+	if err := c.QueryRow(ctx, "SELECT pg_terminate_backend($1)", int32(b.listener.pid.Load())).Scan(&killed); err != nil || !killed {
+		t.Fatal("could not drop listener")
 	}
-	// Drop only our unpooled session before handing it to the loop. No
-	// process lookup or termination of another PostgreSQL session is needed.
-	closeSession(listener)
-	b.wakeups = make(chan struct{}, 1)
-	b.wg.Add(1)
-	go b.notifications(listener)
 	for {
 		select {
 		case <-b.Wakeups():

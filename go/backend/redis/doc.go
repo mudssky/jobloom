@@ -1,6 +1,8 @@
 // Package redis provides JobLoom's standalone Redis 7+ backend. All remote
 // state transitions use the shared v1 Lua dispatcher. FallbackMemory is a
 // process-local availability tradeoff, not a second durable authority.
+// Use FailClosed on all clients of a governed namespace; keep disposable
+// fallback traffic on a separate prefix. Upgrade old prefixes offline.
 package redis
 
 import jl "github.com/mudssky/jobloom/go"

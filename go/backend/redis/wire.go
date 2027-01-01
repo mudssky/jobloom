@@ -101,6 +101,8 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			Started  *stamp `json:"started_at"`
 			Finished *stamp `json:"finished_at"`
 			Locked   *stamp `json:"locked_until"`
+			Expiry   *stamp `json:"expires_at"`
+			Timeout  *int64 `json:"execution_timeout_ms"`
 		}{Job: dst}
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return err
@@ -111,6 +113,14 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 		}
 		dst.CreatedAt, dst.UpdatedAt, dst.RunAt = v.Created.Time, v.Updated.Time, v.Run.Time
 		dst.StartedAt, dst.FinishedAt, dst.LockedUntil = v.Started.ptr(), v.Finished.ptr(), v.Locked.ptr()
+		dst.ExpiresAt = v.Expiry.ptr()
+		if v.Timeout != nil {
+			if *v.Timeout < 1 || *v.Timeout > 86400000 {
+				return jl.ErrInternal
+			}
+			d := time.Duration(*v.Timeout) * time.Millisecond
+			dst.ExecutionTimeout = &d
+		}
 		if err := unwrap(&dst.Payload); err != nil {
 			return err
 		}
@@ -120,6 +130,7 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			*jl.Attempt
 			Started  stamp  `json:"started_at"`
 			Finished *stamp `json:"finished_at"`
+			Deadline *stamp `json:"execution_deadline"`
 		}{Attempt: dst}
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return err
@@ -128,6 +139,7 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			return jl.ErrInternal
 		}
 		dst.StartedAt, dst.FinishedAt = v.Started.Time, v.Finished.ptr()
+		dst.ExecutionDeadline = v.Deadline.ptr()
 		return unwrap(&dst.Result)
 	case *jl.Run:
 		v := struct {
@@ -253,6 +265,7 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			*jl.ResourceLimit
 			MinIntervalMs *int64 `json:"min_interval_ms"`
 			NextAllowed   *stamp `json:"next_allowed_at"`
+			Cooldown      *stamp `json:"cooldown_until"`
 			Updated       stamp  `json:"updated_at"`
 		}{ResourceLimit: dst}
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -269,7 +282,35 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			dst.MinInterval = &d
 		}
 		dst.NextAllowedAt = v.NextAllowed.ptr()
+		dst.CooldownUntil = v.Cooldown.ptr()
 		dst.UpdatedAt = v.Updated.Time
+	case *jl.QueuePause:
+		var v struct {
+			ID      string `json:"id"`
+			Queue   string `json:"queue"`
+			JobType string `json:"job_type"`
+			At      stamp  `json:"paused_at"`
+		}
+		if err := json.Unmarshal(raw, &v); err != nil || v.ID == "" || v.Queue == "" || v.At.IsZero() {
+			return jl.ErrInternal
+		}
+		*dst = jl.QueuePause{ID: v.ID, Queue: v.Queue, JobType: v.JobType, PausedAt: v.At.Time}
+	case *jl.DeadJob:
+		var v struct {
+			ID            string       `json:"id"`
+			Queue         string       `json:"queue"`
+			JobType       string       `json:"job_type"`
+			LastErrorCode string       `json:"last_error_code"`
+			Finished      stamp        `json:"finished_at"`
+			Token         *int64       `json:"fencing_token,string"`
+			Status        jl.JobStatus `json:"status"`
+			RunID         string       `json:"run_id"`
+		}
+		if err := json.Unmarshal(raw, &v); err != nil || v.ID == "" || v.Queue == "" || v.JobType == "" || v.Finished.IsZero() ||
+			v.Token == nil || *v.Token < 0 || v.RunID != "" || v.Status != jl.JobStatusDead {
+			return jl.ErrInternal
+		}
+		*dst = jl.DeadJob{ID: v.ID, Queue: v.Queue, JobType: v.JobType, LastErrorCode: v.LastErrorCode, FinishedAt: v.Finished.Time, FencingToken: *v.Token}
 	case *jl.ConfigEntry:
 		v := struct {
 			*jl.ConfigEntry

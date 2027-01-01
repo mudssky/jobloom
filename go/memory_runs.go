@@ -53,6 +53,12 @@ func (m *MemoryBackend) insertRun(req SubmitRunRequest, parent, kind, reason str
 		return Run{}, ErrInvalidArgument
 	}
 	for _, item := range req.Items {
+		if !item.Request(req).ValidAdmissionTime(now) {
+			if parent != "" {
+				return Run{}, ErrInvalidTransition
+			}
+			return Run{}, ErrInvalidArgument
+		}
 		if m.active[queueKey{req.Queue, item.DedupKey}] != nil {
 			return Run{}, ErrAlreadyExists
 		}
@@ -149,7 +155,7 @@ func (m *MemoryBackend) copyRun(ctx context.Context, id, kind, reason string) (R
 			req.MaxAttempts = j.MaxAttempts
 			req.Items = append(req.Items, SubmitRunItem{
 				Payload: j.Payload, Priority: j.Priority, ItemKey: j.ItemKey, DedupKey: j.DedupKey,
-				ConcurrencyKey: j.ConcurrencyKey, TraceParent: j.TraceParent, CacheKey: j.CacheKey,
+				ConcurrencyKey: j.ConcurrencyKey, TraceParent: j.TraceParent, CacheKey: j.CacheKey, ExecutionTimeout: j.ExecutionTimeout, ExpiresAt: j.ExpiresAt,
 			})
 		}
 		return m.insertRun(req, id, kind, reason, now)

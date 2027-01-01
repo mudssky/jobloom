@@ -110,6 +110,9 @@ func (b *Backend) grant(ctx context.Context, op string, p args, ttl time.Duratio
 
 // TryAcquire issues a new generation, or returns nil on contention.
 func (b *Backend) TryAcquire(ctx context.Context, name, holder string, ttl time.Duration) (*jl.LeaderGuard, error) {
+	if name == jl.MaintenanceLock && b.local != nil {
+		return nil, jl.ErrInvalidTransition
+	}
 	return b.grant(ctx, "try_acquire", args{"lock_name": name, "holder_id": holder}, ttl, nil)
 }
 

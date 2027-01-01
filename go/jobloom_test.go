@@ -19,7 +19,8 @@ func TestMemoryConformance(t *testing.T) {
 		var ms atomic.Int64
 		ms.Store(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
 		clock := func() time.Time { return time.UnixMilli(ms.Load()).UTC() }
-		return conformance.Fixture{Store: jobloom.NewMemoryBackendWithClock(clock), AdvanceTo: func(v time.Time) { ms.Store(v.UnixMilli()) }}
+		m := jobloom.NewMemoryBackendWithClock(clock)
+		return conformance.Fixture{Store: m, SeedToken: m.SeedTestToken, AdvanceTo: func(v time.Time) { ms.Store(v.UnixMilli()) }}
 	}
 	conformance.RunBackendConformance(t, factory)
 	conformance.RunStorageChecks(t, factory)

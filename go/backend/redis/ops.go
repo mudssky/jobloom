@@ -161,6 +161,10 @@ func (b *Backend) SubmitRun(ctx context.Context, req jl.SubmitRunRequest) (jl.Ru
 	for i, item := range req.Items {
 		items[i] = args{"item_key": item.ItemKey, "dedup_key": item.DedupKey, "concurrency_key": item.ConcurrencyKey, "priority": item.Priority,
 			"payload_json": string(item.Payload), "trace_parent": item.TraceParent, "cache_key": item.CacheKey}
+		if b.local != nil && (item.ExecutionTimeout != nil || item.ExpiresAt != nil) {
+			return jl.Run{}, jl.ErrInvalidTransition
+		}
+		items[i].bounds(item.ExecutionTimeout, item.ExpiresAt)
 	}
 	return one[jl.Run](ctx, b, "submit_run", args{
 		"id": newID("run"), "task_type": req.TaskType, "queue": req.Queue, "max_attempts": req.MaxAttempts,

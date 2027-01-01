@@ -40,6 +40,10 @@ func page[T any](q session, p jl.Page, scan func(Row) (T, error), fields, table,
 			stmt += " AND " + f.column + "=" + args.bind(f.value)
 		}
 	}
+	return pageQuery(q, p, scan, stmt, args, at)
+}
+
+func pageQuery[T any](q session, p jl.Page, scan func(Row) (T, error), stmt string, args params, at string) ([]T, error) {
 	if cur := p.Before; cur != nil {
 		when := args.bind(q.stamp(cur.Time))
 		id := args.bind(cur.ID)

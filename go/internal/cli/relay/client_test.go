@@ -129,6 +129,15 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	do("GET health", "", nil, "")
 	do("GET schedules", "", nil, "")
 	do("GET queues/stats", "", nil, "")
+	do("POST queues/pause", "", nil, `{"queue":"bulk","job_type":"fetch"}`)
+	do("GET queues/pauses", "", url.Values{"queue": {"bulk"}}, "")
+	do("POST queues/resume", "", nil, `{"queue":"bulk","job_type":"fetch"}`)
+	do("POST maintenance/expire", "", nil, "{}")
+	deaths := do("GET jobs/dead", "", url.Values{"queue": {"fail"}, "limit": {"1"}}, "")
+	if len(deaths["jobs"].([]any)) != 1 || deaths["next_cursor"] == nil {
+		t.Fatal("missing filtered dead page")
+	}
+	do("POST jobs/replay", "", nil, `{"targets":[{"id":"missing","fencing_token":"9007199254740993"}]}`)
 	workersResp := do("GET workers", "", url.Values{"status": {"online"}, "queue": {"default"}}, "")
 	if len(workersResp["workers"].([]any)) != 1 {
 		t.Fatal("expected projected worker")
@@ -164,7 +173,7 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	do("GET configs", "", url.Values{"namespace": {"runtime"}, "scope_type": {"queue"}, "scope_id": {"a & b"}}, "")
 	do("GET config-schemas", "", nil, "")
 	do("POST configs/delete", "", nil, `{"scope_type":"queue","scope_id":"a & b"}`)
-	if len(seen) != 23 || len(routes) != 23 {
+	if len(seen) != 29 || len(routes) != 29 {
 		t.Fatal("missing v1 route")
 	}
 }

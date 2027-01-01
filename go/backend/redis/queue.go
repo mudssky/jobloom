@@ -75,7 +75,17 @@ func input(r jl.EnqueueRequest) args {
 	if !r.RunAt.IsZero() {
 		values["run_at"] = r.RunAt.UnixMilli()
 	}
+	values.bounds(r.ExecutionTimeout, r.ExpiresAt)
 	return values
+}
+
+func (a args) bounds(timeout *time.Duration, expiry *time.Time) {
+	if timeout != nil {
+		a["execution_timeout_ms"] = timeout.Milliseconds()
+	}
+	if expiry != nil {
+		a["expires_at"] = expiry.UnixMilli()
+	}
 }
 
 // Enqueue is the only admission decision that may choose Memory. Even a
@@ -85,6 +95,9 @@ func (b *Backend) Enqueue(ctx context.Context, req jl.EnqueueRequest) (jl.Enqueu
 	req, err := req.Normalize()
 	if err != nil {
 		return jl.EnqueueOutcome{}, err
+	}
+	if b.local != nil && (req.ExecutionTimeout != nil || req.ExpiresAt != nil) {
+		return jl.EnqueueOutcome{}, jl.ErrInvalidTransition
 	}
 	if f := b.local; f != nil && req.Disposable && req.SubmissionID == "" && b.status() == unreachable {
 		f.mu.Lock()
@@ -111,6 +124,9 @@ func (b *Backend) EnqueueBatch(ctx context.Context, items []jl.EnqueueRequest) (
 		normalized, err := item.Normalize()
 		if err != nil {
 			return nil, err
+		}
+		if b.local != nil && (item.ExecutionTimeout != nil || item.ExpiresAt != nil) {
+			return nil, jl.ErrInvalidTransition
 		}
 		rows[i] = input(normalized)
 	}

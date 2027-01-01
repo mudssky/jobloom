@@ -20,6 +20,7 @@ type Backend struct {
 	leaders  string
 	readOnly bool
 	wakeups  chan struct{}
+	listener *sharedListener
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -76,14 +77,10 @@ func Open(ctx context.Context, cfg Config) (*Backend, error) {
 		ctx: life, cancel: cancel, terms: make(map[string]*leaderSession)}
 	if cfg.EnableListenNotify {
 		// Register synchronously; a caller may commit work immediately after Open.
-		listener, err := b.listen(ctx)
-		if err != nil {
+		if err := b.subscribe(ctx); err != nil {
 			_ = b.Close()
 			return nil, err
 		}
-		b.wakeups = make(chan struct{}, 1)
-		b.wg.Add(1)
-		go b.notifications(listener)
 	}
 	return b, nil
 }
@@ -94,6 +91,7 @@ func (b *Backend) Close() error {
 		b.mu.Lock()
 		b.cancel()
 		b.mu.Unlock()
+		b.unsubscribe()
 		b.wg.Wait()
 		b.pool.Close()
 	})
@@ -163,7 +161,7 @@ type database struct {
 func (d database) Begin(ctx context.Context) (sqlstore.Tx, error) {
 	// Bound waits for locks in JobLoom-owned transactions, keeping any
 	// stricter host policy. BEGIN and the local setting share a round trip.
-	const begin = `BEGIN;
+	const begin = `BEGIN ISOLATION LEVEL READ COMMITTED;
 		SELECT set_config('lock_timeout','5s',true)
 		WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '5 s'`
 	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})

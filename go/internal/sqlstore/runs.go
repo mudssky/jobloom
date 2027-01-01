@@ -23,6 +23,14 @@ func (q session) createRun(req jl.SubmitRunRequest, parent, kind, reason string)
 	if err != nil {
 		return jl.Run{}, err
 	}
+	for _, item := range req.Items {
+		if !item.Request(req).ValidAdmissionTime(now) {
+			if parent != "" {
+				return jl.Run{}, jl.ErrInvalidTransition
+			}
+			return jl.Run{}, jl.ErrInvalidArgument
+		}
+	}
 	r := jl.Run{ID: newID("run"), TaskType: req.TaskType, Queue: req.Queue, Status: jl.RunStatusPending, ControlStatus: jl.RunControlActive,
 		RunConcurrency: req.RunConcurrency, TotalItems: int64(len(req.Items)), Metadata: bytes.Clone(req.Metadata),
 		ParentRunID: parent, RerunKind: kind, RerunReason: reason, CreatedAt: now, UpdatedAt: now}
@@ -80,7 +88,7 @@ func (s *Store) child(ctx context.Context, id, kind, reason string) (jl.Run, err
 				return jl.Run{}, jl.ErrInvalidTransition
 			}
 			req.Items[i] = jl.SubmitRunItem{ItemKey: j.ItemKey, DedupKey: j.DedupKey, ConcurrencyKey: j.ConcurrencyKey, Priority: j.Priority,
-				Payload: j.Payload, TraceParent: j.TraceParent, CacheKey: j.CacheKey}
+				Payload: j.Payload, TraceParent: j.TraceParent, CacheKey: j.CacheKey, ExecutionTimeout: j.ExecutionTimeout, ExpiresAt: j.ExpiresAt}
 		}
 		return q.createRun(req, id, kind, reason)
 	})
@@ -142,7 +150,7 @@ func (s *Store) control(ctx context.Context, id string, target jl.RunControlStat
 		if err := q.saveRun(&r); err != nil {
 			return jl.Run{}, err
 		}
-		if target == jl.RunControlActive {
+		if target == jl.RunControlActive || target == jl.RunControlCancelled {
 			return r, q.wake()
 		}
 		return r, nil

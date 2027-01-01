@@ -1,14 +1,12 @@
 package relay
 
 import (
-	"bytes"
 	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/opswire"
@@ -16,59 +14,7 @@ import (
 
 type object = map[string]any
 
-// A regular map unmarshal silently accepts duplicate keys. Parse just the
-// shallow Ops envelopes, retaining integer lexemes and exact field names.
-func parseObject(raw []byte) (object, bool) {
-	if !utf8.Valid(raw) || !json.Valid(raw) {
-		return nil, false
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	value, ok := parseValue(d, 0)
-	o, isObject := value.(object)
-	return o, ok && isObject
-}
-
-func parseValue(d *json.Decoder, depth int) (any, bool) {
-	if depth > 8 {
-		return nil, false
-	}
-	token, err := d.Token()
-	if err != nil {
-		return nil, false
-	}
-	switch token {
-	case json.Delim('{'):
-		o := make(object)
-		for d.More() {
-			k, _ := d.Token()
-			name, ok := k.(string)
-			if _, duplicate := o[name]; !ok || duplicate || len(o) >= 128 {
-				return nil, false
-			}
-			v, ok := parseValue(d, depth+1)
-			if !ok {
-				return nil, false
-			}
-			o[name] = v
-		}
-		end, err := d.Token()
-		return o, err == nil && end == json.Delim('}')
-	case json.Delim('['):
-		a := make([]any, 0)
-		for d.More() {
-			v, ok := parseValue(d, depth+1)
-			if !ok || len(a) >= 8192 {
-				return nil, false
-			}
-			a = append(a, v)
-		}
-		end, err := d.Token()
-		return a, err == nil && end == json.Delim(']')
-	default:
-		return token, true
-	}
-}
+func parseObject(raw []byte) (object, bool) { return opswire.ParseObject(raw) }
 
 // Only the two config views allow nested non-sensitive JSON. Other views
 // remain limited to reviewed scalars and explicit lists.
@@ -156,6 +102,11 @@ var count = integer(0, math.MaxInt64)
 var positive = integer(1, math.MaxInt64)
 
 var views = map[string]schema{
+	"pause":      {required: fields{"id": id, "queue": text, "paused_at": instant}, optional: fields{"job_type": text}},
+	"pauseState": {required: fields{"queue": text, "paused": flag}, optional: fields{"job_type": text}},
+	"expiry":     {required: fields{"expired": integer(0, 64)}},
+	"death": {required: fields{"id": id, "queue": text, "job_type": text, "finished_at": instant, "fencing_token": ordinal},
+		optional: fields{"last_error_code": nil}},
 	"health": {
 		required: fields{"service_name": text, "instance_id": text, "backend_mode": oneOf("memory", "sqlite", "postgres", "redis", "redis_memory_fallback"),
 			"degraded": flag, "leadership": oneOf("single", "leader", "standby", "unavailable"), "spec_version": oneOf("v1"), "timestamp": instant},
@@ -228,6 +179,9 @@ func (op operation) row(src object, token string) (object, bool) {
 		if !known && op.permission != jl.OpsRead {
 			return nil, false
 		}
+		if val == nil && (op.view == "pauseState" || op.view == "pause") && known {
+			return nil, false
+		}
 		if val == nil || !known {
 			continue
 		}
@@ -253,6 +207,24 @@ func (op operation) row(src object, token string) (object, bool) {
 		}
 	}
 	switch op.view {
+	case "pause", "death":
+		for _, key := range []string{"queue", "job_type"} {
+			if value := op.filters.Get(key); value != "" && out[key] != value {
+				return nil, false
+			}
+		}
+		if op.view == "death" {
+			from, before, _ := opswire.DeadWindow(op.filters)
+			at, _ := time.Parse(time.RFC3339Nano, out["finished_at"].(string))
+			if from != nil && at.Before(*from) || before != nil && !at.Before(*before) {
+				return nil, false
+			}
+			// The relay has no independent error-label allowlist. Never
+			// disclose a new label, even if the upstream includes one.
+			if code := op.filters.Get("error_code"); code != "" && src["last_error_code"] != nil && src["last_error_code"] != code {
+				return nil, false
+			}
+		}
 	case "config":
 		for key, values := range op.filters {
 			if out[key] != values[0] {
@@ -282,6 +254,12 @@ func (op operation) row(src object, token string) (object, bool) {
 // A well-shaped success for a different resource cannot acknowledge a write.
 func (op operation) receipt(row object) bool {
 	switch op.key {
+	case "queues/pause", "queues/resume":
+		typ, _ := row["job_type"].(string)
+		return op.pause != nil && row["queue"] == op.pause.Queue && typ == op.pause.JobType && row["paused"] == (op.key == "queues/pause")
+	case "maintenance/expire":
+		n, _ := row["expired"].(json.Number).Int64()
+		return op.expiryLimit > 0 && n <= int64(op.expiryLimit)
 	case "configs":
 		target := op.config
 		if target == nil || row["scope_type"] != target.ScopeType || row["scope_id"] != target.ScopeID || row["namespace"] != target.Namespace {
@@ -379,8 +357,13 @@ func (op operation) project(data object, token string) (object, bool) {
 			return nil, false
 		}
 		field := "created_at"
-		if op.view == "execution" || op.view == "attempt" {
+		switch op.view {
+		case "execution", "attempt":
 			field = "started_at"
+		case "death":
+			field = "finished_at"
+		case "pause":
+			field = "paused_at"
 		}
 		last := rows[len(rows)-1]
 		t, _ := time.Parse(time.RFC3339Nano, last[field].(string))

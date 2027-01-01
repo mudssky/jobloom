@@ -78,7 +78,7 @@ func (m *MemoryBackend) forget(j *Job) {
 	}
 	delete(m.attempts, j.ID)
 	delete(m.jobs, j.ID)
-	if len(m.queues[j.Queue]) == 0 {
+	if q := m.queues[j.Queue]; q != nil && len(q.resources) == 0 && q.delayed.Len() == 0 {
 		delete(m.queues, j.Queue)
 	}
 }
@@ -104,12 +104,48 @@ func (m *MemoryBackend) expiredGroup(r *Run, p RetentionPolicy, now time.Time) b
 // Cleanup rechecks eligibility and removes whole groups while holding the
 // same guard as claim, retry and cancellation.
 func (m *MemoryBackend) Cleanup(ctx context.Context, p RetentionPolicy) (CleanupReport, error) {
+	return m.cleanup(ctx, p, nil)
+}
+
+// CleanupGuarded requires the independent maintenance generation for every pass.
+func (m *MemoryBackend) CleanupGuarded(ctx context.Context, p RetentionPolicy, guard LeaderGuard) (CleanupReport, error) {
+	return m.cleanup(ctx, p, &guard)
+}
+
+func (m *MemoryBackend) cleanup(ctx context.Context, p RetentionPolicy, guard *LeaderGuard) (CleanupReport, error) {
 	p, err := p.Normalize()
 	if err != nil {
 		return CleanupReport{}, err
 	}
 	return locked(m, ctx, func(now time.Time) (CleanupReport, error) {
 		var report CleanupReport
+		current := m.leaders[MaintenanceLock]
+		if guard == nil && current != nil && m.ownsLeader(current.guard, now) ||
+			guard != nil && (guard.LockName != MaintenanceLock || !m.ownsLeader(*guard, now)) {
+			return report, ErrFencingMismatch
+		}
+		// The heap, registration and heartbeat updates share this lock.
+		// No previously observed Worker ID is carried across passes.
+		if p.Workers > 0 {
+			cutoff := now.Add(-p.Workers)
+			for range p.Limit {
+				id := m.workerExpiry.due(cutoff)
+				if id == "" {
+					break
+				}
+				w := m.workers[id]
+				m.workerExpiry.remove(id)
+				if w == nil {
+					continue
+				}
+				if w.ExpiresAt.After(cutoff) {
+					m.workerExpiry.set(id, w.ExpiresAt)
+					continue
+				}
+				delete(m.workers, id)
+				report.Workers++
+			}
+		}
 		if p.Jobs > 0 || p.Dead > 0 {
 			report.Jobs = m.standaloneSweep.pass(p.Limit, func(j *Job) disposition {
 				if j.RunID != "" || !p.eligible(j, now, nil) {

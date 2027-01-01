@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+// SeedTestToken prepares only an unclaimed test record, without a public
+// production mutation capable of bypassing the fencing transition.
+func (m *MemoryBackend) SeedTestToken(id string, token int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.jobs[id].FencingToken = token
+}
+
 func TestMemorySnapshots(t *testing.T) {
 	ctx := t.Context()
 	m := NewMemoryBackend()

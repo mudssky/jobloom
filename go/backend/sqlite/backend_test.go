@@ -28,7 +28,9 @@ func fixture(t *testing.T) conformance.Fixture {
 	cfg := sqlite.Config{DSN: filepath.Join(t.TempDir(), "queue.db"), Naming: jl.DatabaseNamingConfig{TablePrefix: "tenant_"}, AutoMigrate: true}
 	a := open(t, cfg)
 	cfg.AutoMigrate = false
-	return conformance.Fixture{Store: a, Peer: open(t, cfg)}
+	return conformance.Fixture{Store: a, Peer: open(t, cfg), SeedToken: func(id string, token int64) {
+		execute(t, a.DB(), "UPDATE tenant_jobs SET fencing_token=? WHERE status='pending' AND id=?", token, id)
+	}}
 }
 func TestConformance(t *testing.T) {
 	t.Parallel()

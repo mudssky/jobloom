@@ -12,15 +12,18 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/claimstats"
 )
 
 // Fixture owns a fresh namespace per subtest. Peer may use an independent
 // connection to the same authority. AdvanceTo is for deterministic clocks only;
 // live tests wait on the server clock, never a client-supplied write timestamp.
 type Fixture struct {
-	Store     jl.Backend
-	Peer      jl.Backend
-	AdvanceTo func(time.Time)
+	Store        jl.Backend
+	Peer         jl.Backend
+	AdvanceTo    func(time.Time)
+	SeedToken    func(id string, token int64)
+	ObserveClaim func() func() claimstats.Counts
 }
 
 // Factory must register cleanup with t.Cleanup before returning.
@@ -47,6 +50,18 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		{"C33", sharedConcurrencyMinInterval}, {"C34", handlerPhaseAndCustomErrorCode},
 		{"C35", layeredConfig}, {"C36", configSchema}, {"C37", runtimeLimit}, {"C38", runtimeDefaults},
 		{"C39", handlerPhaseBoundaries},
+		{"C40_queue_and_type_intersection", pauseIntersection},
+		{"C41_pause_claim_serialization", pauseClaimRace},
+		{"C43_resource_limit_replacement", replaceLimits},
+		{"C44_explicit_cooldown", explicitCooldown},
+		{"C45_attempt_deadline", attemptDeadline},
+		{"C46_expiry_without_consumers", expiryPass},
+		{"C47_running_expiry", runningExpiry},
+		{"C48_conditional_key_cancel", keyCancel},
+		{"C49_dead_preview", deadPreview},
+		{"C50_confirmed_dead_replay", confirmedReplay},
+		{"C51_governance_permissions", governancePermissions},
+		{"C52_offline_worker_retention", workerRetention},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := factory(t)
@@ -56,6 +71,7 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 			tc.run(&scenario{t, f, t.Context()})
 		})
 	}
+	t.Run("C42_bounded_key_progress", func(t *testing.T) { claimWindows(t, factory) })
 }
 
 func (s *scenario) check(err error) {

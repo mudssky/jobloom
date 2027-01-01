@@ -87,7 +87,7 @@ func (b *Backend) ListWorkers(ctx context.Context, filter jl.WorkerFilter) ([]jl
 	return many[jl.Worker](ctx, b, "list_workers", p)
 }
 
-// SetResourceLimit creates or updates a shared resource limit in Redis while preserving next_allowed_at.
+// SetResourceLimit creates or updates a shared resource limit in Redis while preserving explicit cooldown.
 func (b *Backend) SetResourceLimit(ctx context.Context, limit jl.ResourceLimit) (jl.ResourceLimit, error) {
 	limit, err := limit.Normalize()
 	if err != nil {

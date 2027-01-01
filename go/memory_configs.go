@@ -28,13 +28,7 @@ func (s ConfigSchema) snapshot() ConfigSchema {
 func (m *MemoryBackend) clampGlobalLimit(queue string, limit int) int {
 	if row := m.configs[configKey{ConfigNamespaceRuntime, ConfigScopeQueue, queue}]; row != nil {
 		if capLimit, ok := ExtractRuntimeGlobalLimit(row.Config); ok {
-			running := 0
-			for _, j := range m.running {
-				if j.Queue == queue {
-					running++
-				}
-			}
-			rem := capLimit - running
+			rem := capLimit - m.runningByQueue[queue]
 			if rem <= 0 {
 				return 0
 			}

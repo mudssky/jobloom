@@ -44,7 +44,7 @@ func (a application) printJSON(raw []byte) error {
 		}
 	}
 	table := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	for _, list := range []string{"jobs", "runs", "attempts", "schedules", "queues", "workers", "results"} {
+	for _, list := range []string{"jobs", "runs", "attempts", "schedules", "queues", "pauses", "workers", "results"} {
 		if rows, ok := view[list].([]any); ok {
 			if err := printTable(table, rows); err != nil {
 				return err
@@ -93,7 +93,7 @@ func printTable(w io.Writer, rows []any) error {
 	}
 	fields := []string{}
 	for _, k := range []string{"id", "worker_id", "service_name", "name", "queue", "job_type", "task_type", "status", "control_status", "enabled", "paused", "concurrency", "next_run_at",
-		"attempts", "attempt_no", "priority", "phase", "trigger_source", "started_at", "last_heartbeat_at", "expires_at", "total_items", "completed_items", "failed_items",
+		"attempts", "attempt_no", "fencing_token", "priority", "phase", "trigger_source", "paused_at", "finished_at", "last_error_code", "started_at", "last_heartbeat_at", "expires_at", "total_items", "completed_items", "failed_items",
 		"running_items", "pending", "running", "retry_wait", "dead", "completed", "cancelled", "ok", "error"} {
 		if present[k] {
 			fields = append(fields, k)

@@ -104,6 +104,9 @@ func (s *Store) HeartbeatWorker(ctx context.Context, reg jl.WorkerRegistration) 
 		metadata := cur.Metadata
 		if reg.Metadata != nil {
 			metadata = reg.Metadata
+			if string(metadata) == "null" {
+				metadata = nil
+			}
 		}
 		queuesJSON, err := encodeStrings(queues)
 		if err != nil {
@@ -137,6 +140,16 @@ func (s *Store) DeregisterWorker(ctx context.Context, workerID string) (bool, er
 		return false, jl.ErrInvalidArgument
 	}
 	return atomic(ctx, s, func(q session) (bool, error) {
+		if q.pg {
+			var id string
+			err := dbError(q.row("SELECT worker_id FROM "+q.workers+" WHERE worker_id=$1"+q.lock(false), workerID).Scan(&id))
+			if errors.Is(err, jl.ErrNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+		}
 		now, err := q.now()
 		if err != nil {
 			return false, err
@@ -196,7 +209,7 @@ func (q session) lockResourceLimit(resourceKey string) (*jl.ResourceLimit, error
 	return &rl, nil
 }
 
-// SetResourceLimit creates or updates a shared resource limit while preserving next_allowed_at.
+// SetResourceLimit replaces ordinary pacing without clearing an explicit cooldown.
 func (s *Store) SetResourceLimit(ctx context.Context, limit jl.ResourceLimit) (jl.ResourceLimit, error) {
 	limit, err := limit.Normalize()
 	if err != nil {
@@ -211,15 +224,19 @@ func (s *Store) SetResourceLimit(ctx context.Context, limit jl.ResourceLimit) (j
 		maxConc = *limit.MaxConcurrency
 	}
 	return atomic(ctx, s, func(q session) (jl.ResourceLimit, error) {
+		if err := q.guard(q.resourceLimits, limit.ResourceKey, false); err != nil {
+			return jl.ResourceLimit{}, err
+		}
 		now, err := q.now()
 		if err != nil {
 			return jl.ResourceLimit{}, err
 		}
-		_, err = q.exec("INSERT INTO "+q.resourceLimits+` (resource_key,max_concurrency,min_interval_ms,updated_at)
+		_, err = q.exec("INSERT INTO "+q.resourceLimits+` AS rl (resource_key,max_concurrency,min_interval_ms,updated_at)
             VALUES ($1,$2,$3,$4)
             ON CONFLICT(resource_key) DO UPDATE SET
                 max_concurrency=excluded.max_concurrency,
                 min_interval_ms=excluded.min_interval_ms,
+                next_allowed_at=CASE WHEN excluded.min_interval_ms>0 THEN rl.next_allowed_at ELSE NULL END,
                 updated_at=excluded.updated_at`,
 			limit.ResourceKey, maxConc, minIntervalMs, q.stamp(now))
 		if err != nil {
@@ -235,6 +252,20 @@ func (s *Store) DeleteResourceLimit(ctx context.Context, resourceKey string) (bo
 		return false, jl.ErrInvalidArgument
 	}
 	return atomic(ctx, s, func(q session) (bool, error) {
+		if err := q.guard(q.resourceLimits, resourceKey, false); err != nil {
+			return false, err
+		}
+		rl, err := q.lockResourceLimit(resourceKey)
+		if err != nil || rl == nil {
+			return false, err
+		}
+		now, err := q.now()
+		if err != nil {
+			return false, err
+		}
+		if rl.CooldownUntil != nil && rl.CooldownUntil.After(now) {
+			return false, jl.ErrInvalidTransition
+		}
 		n, err := q.exec("DELETE FROM "+q.resourceLimits+" WHERE resource_key=$1", resourceKey)
 		if err != nil {
 			return false, err

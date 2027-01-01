@@ -75,7 +75,7 @@ func TestStaticPathsAreNotRedirectsOrSPAFallbacks(t *testing.T) {
 
 func TestNestedOpsAndHintsNeverGrantAccess(t *testing.T) {
 	loom := jl.New(jl.WithServiceName("nested"))
-	for _, hints := range [][]jl.Permission{nil, {jl.OpsControl, jl.OpsControl, "unknown"}, {jl.OpsReplay}} {
+	for _, hints := range [][]jl.Permission{nil, {jl.OpsControl, jl.OpsControl, "unknown"}, {jl.OpsReplay}, {jl.OpsMaintenance}} {
 		mux := http.NewServeMux()
 		mux.Handle("/nested/ops/", http.StripPrefix("/nested/ops", Handler(loom.HTTPHandler(), hints...)))
 		server := httptest.NewServer(mux)

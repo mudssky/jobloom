@@ -2,15 +2,24 @@ package jobloom
 
 import (
 	"container/heap"
+	"github.com/mudssky/jobloom/go/internal/claimstats"
 	"math"
 	"slices"
 	"time"
 )
 
-// A stream is either one Run or the standalone jobs of one type. Paused
-// or saturated Runs are skipped in O(1), not scanned one member at a time.
+// A queue merges resource heads. Each resource merges one ready heap
+// per Run/type. Hiding a blocked key therefore costs one heap removal,
+// even when thousands of its members precede the first eligible Job.
 type streamKey struct{ typ, runID string }
-type jobStream struct{ ready, delayed jobHeap }
+type resourceStream struct {
+	streams map[streamKey]*jobHeap
+	heads   jobHeap
+}
+type memoryQueue struct {
+	resources      map[string]*resourceStream
+	ready, delayed jobHeap
+}
 
 type jobHeap struct {
 	byTime bool
@@ -51,152 +60,173 @@ func precedes(a, b *Job, byTime bool) bool {
 	return a.ID < b.ID
 }
 
-func (m *MemoryBackend) push(j *Job, now time.Time) {
+func (h *jobHeap) head() *Job {
+	if h.Len() == 0 {
+		return nil
+	}
+	return h.rows[0]
+}
+
+func (h *jobHeap) replace(old, next *Job) {
+	if old == next {
+		return
+	}
+	if old != nil {
+		heap.Remove(h, h.pos[old.ID])
+	}
+	if next != nil {
+		heap.Push(h, next)
+	}
+}
+
+func (q *memoryQueue) publish(group *resourceStream, old, next *Job) {
+	head := group.heads.head()
+	group.heads.replace(old, next)
+	q.ready.replace(head, group.heads.head())
+}
+
+func (q *memoryQueue) addReady(j *Job) {
+	g := q.resources[j.ConcurrencyKey]
+	if g == nil {
+		g = &resourceStream{streams: make(map[streamKey]*jobHeap)}
+		q.resources[j.ConcurrencyKey] = g
+	}
 	k := streamKey{j.JobType, j.RunID}
+	h := g.streams[k]
+	if h == nil {
+		h = &jobHeap{}
+		g.streams[k] = h
+	}
+	prev := h.head()
+	heap.Push(h, j)
+	q.publish(g, prev, h.head())
+}
+
+func (m *MemoryBackend) push(j *Job, now time.Time) {
 	q := m.queues[j.Queue]
 	if q == nil {
-		q = make(map[streamKey]*jobStream)
+		q = &memoryQueue{resources: make(map[string]*resourceStream), delayed: jobHeap{byTime: true}}
 		m.queues[j.Queue] = q
 	}
-	stream := q[k]
-	if stream == nil {
-		stream = &jobStream{delayed: jobHeap{byTime: true}}
-		q[k] = stream
+	if j.ExpiresAt != nil {
+		m.expiry.set(j.ID, *j.ExpiresAt)
 	}
 	if j.RunAt.After(now) {
-		heap.Push(&stream.delayed, j)
+		heap.Push(&q.delayed, j)
 	} else {
-		heap.Push(&stream.ready, j)
+		q.addReady(j)
 	}
 }
 
 func (m *MemoryBackend) removeWaiting(j *Job) {
+	m.expiry.remove(j.ID)
 	q := m.queues[j.Queue]
+	if i, ok := q.delayed.pos[j.ID]; ok {
+		heap.Remove(&q.delayed, i)
+		return
+	}
+	g := q.resources[j.ConcurrencyKey]
 	k := streamKey{j.JobType, j.RunID}
-	stream := q[k]
-	if i, ok := stream.ready.pos[j.ID]; ok {
-		heap.Remove(&stream.ready, i)
-	} else {
-		heap.Remove(&stream.delayed, stream.delayed.pos[j.ID])
-	}
-	if stream.ready.Len()+stream.delayed.Len() == 0 {
-		delete(q, k)
-	}
-}
-
-func (s *jobStream) peek(now time.Time) *Job {
-	for s.delayed.Len() > 0 && !s.delayed.rows[0].RunAt.After(now) {
-		heap.Push(&s.ready, heap.Pop(&s.delayed))
-	}
-	// A wall clock can step backwards. Do not issue a not-yet-due lease.
-	for s.ready.Len() > 0 && s.ready.rows[0].RunAt.After(now) {
-		heap.Push(&s.delayed, heap.Pop(&s.ready))
-	}
-	if s.ready.Len() == 0 {
-		return nil
-	}
-	return s.ready.rows[0]
-}
-
-// take plans the complete multi-claim before changing any execution state.
-// Only the chosen heap heads are removed. Saturated concurrency_key entries
-// are temporarily deferred within a bounded scan window so unrelated keys are
-// not starved. Never wrap an exhausted token.
-func (m *MemoryBackend) take(req ClaimRequest, now time.Time) ([]*Job, error) {
-	q := m.queues[req.Queue]
-	reserved := map[string]int{}
-	hasLimits := len(m.resourceLimits) > 0
-	var runningByKey map[string]int
-	var pickedByKey map[string]int
-	var nextAllowed map[string]time.Time
-	if hasLimits {
-		runningByKey = make(map[string]int)
-		for _, rj := range m.running {
-			if rj.ConcurrencyKey != "" {
-				runningByKey[rj.ConcurrencyKey]++
-			}
+	h := g.streams[k]
+	prev := h.head()
+	heap.Remove(h, h.pos[j.ID])
+	q.publish(g, prev, h.head())
+	if h.Len() == 0 {
+		delete(g.streams, k)
+		if len(g.streams) == 0 {
+			delete(q.resources, j.ConcurrencyKey)
 		}
-		pickedByKey = make(map[string]int)
-		nextAllowed = make(map[string]time.Time)
 	}
-	scanCap := max(req.Limit*16, 64)
-	var taken, deferred []*Job
-	restore := func(jobs []*Job) {
-		for _, j := range jobs {
+}
+
+// Promote a separate bounded page before inspecting candidates. If more
+// Jobs became due, yield rather than awarding a lower-priority reservation.
+func (q *memoryQueue) promote(now time.Time, stats *claimstats.Counts) bool {
+	for n := 0; q.delayed.Len() > 0 && !q.delayed.head().RunAt.After(now); n++ {
+		if n == 512 {
+			return false
+		}
+		q.addReady(heap.Pop(&q.delayed).(*Job))
+		stats.Add(0, 0, 1)
+	}
+	return true
+}
+
+// Plan all reservations before publishing any. Temporary exclusions are
+// strictly local to this claim: reopening a gate restores original priority.
+func (m *MemoryBackend) take(req ClaimRequest, now time.Time, stats *claimstats.Counts) ([]*Job, error) {
+	q := m.queues[req.Queue]
+	if q == nil || m.pauses[queueKey{req.Queue, ""}] != nil || !q.promote(now, stats) {
+		return nil, nil
+	}
+	var taken, hiddenKeys, hiddenStreams, expired []*Job
+	reserved := map[string]int{}
+	picked := map[string]int{}
+	paced := map[string]time.Time{}
+	committed := false
+	defer func() {
+		for _, j := range hiddenKeys {
+			heap.Push(&q.ready, j)
+		}
+		for _, j := range hiddenStreams {
+			q.publish(q.resources[j.ConcurrencyKey], nil, j)
+		}
+		for _, j := range expired {
 			m.push(j, now)
 		}
-	}
-	for scanned := 0; len(taken) < req.Limit && scanned < scanCap; scanned++ {
-		var best *Job
-		for k, s := range q {
-			if req.AcceptedJobTypes != nil && !slices.Contains(req.AcceptedJobTypes, k.typ) {
-				continue
-			}
-			if k.runID != "" {
-				r := m.runs[k.runID]
-				if r.ControlStatus != RunControlActive || int(r.RunningItems)+reserved[k.runID] >= r.RunConcurrency {
-					continue
-				}
-			}
-			if j := s.peek(now); j != nil && (best == nil || precedes(j, best, false)) {
-				best = j
+		if !committed {
+			for _, j := range taken {
+				m.push(j, now)
 			}
 		}
-		if best == nil {
-			break
+	}()
+	budget := min(4096, max(256, min(req.Limit, 256)*16))
+	for ; budget > 0 && len(taken) < req.Limit && q.ready.Len() > 0; budget-- {
+		stats.Add(1, 1, 0)
+		j := q.ready.head()
+		key := j.ConcurrencyKey
+		rl := m.resourceLimits[key]
+		if rl != nil && (rl.Blocked(now, m.runningByKey[key]+picked[key]) || paced[key].After(now)) {
+			hiddenKeys = append(hiddenKeys, heap.Pop(&q.ready).(*Job))
+			continue
 		}
-		if hasLimits && best.ConcurrencyKey != "" {
-			if rl := m.resourceLimits[best.ConcurrencyKey]; rl != nil {
-				blocked := false
-				if rl.MaxConcurrency != nil && runningByKey[best.ConcurrencyKey]+pickedByKey[best.ConcurrencyKey] >= *rl.MaxConcurrency {
-					blocked = true
-				}
-				if !blocked && rl.MinInterval != nil {
-					if next, ok := nextAllowed[best.ConcurrencyKey]; ok {
-						if next.After(now) {
-							blocked = true
-						}
-					} else if rl.NextAllowedAt != nil && rl.NextAllowedAt.After(now) {
-						blocked = true
-					}
-				}
-				if blocked {
-					m.removeWaiting(best)
-					deferred = append(deferred, best)
-					continue
-				}
-			}
+		r := m.runs[j.RunID]
+		if req.AcceptedJobTypes != nil && !slices.Contains(req.AcceptedJobTypes, j.JobType) ||
+			m.pauses[queueKey{j.Queue, j.JobType}] != nil ||
+			r != nil && (r.ControlStatus != RunControlActive || r.FinishedAt != nil || int(r.RunningItems)+reserved[j.RunID] >= r.RunConcurrency) {
+			q.publish(q.resources[key], j, nil)
+			hiddenStreams = append(hiddenStreams, j)
+			continue
 		}
-		if best.FencingToken == math.MaxInt64 {
-			restore(taken)
-			restore(deferred)
+		if j.Expired(now) || j.RunAt.After(now) {
+			// Clock reversal or elapsed start expiry. Only a separate expiry
+			// pass may settle the latter; no claim-time budget charge.
+			m.removeWaiting(j)
+			expired = append(expired, j)
+			continue
+		}
+		if j.FencingToken == math.MaxInt64 || j.Attempts >= j.MaxAttempts {
 			return nil, ErrInvalidTransition
 		}
-		if hasLimits && best.ConcurrencyKey != "" {
-			if rl := m.resourceLimits[best.ConcurrencyKey]; rl != nil && rl.MinInterval != nil {
-				next := now.Add(*rl.MinInterval)
-				if !ValidInstant(next) {
-					restore(taken)
-					restore(deferred)
-					return nil, ErrInvalidArgument
-				}
-				nextAllowed[best.ConcurrencyKey] = next
+		if _, err := j.ExecutionDeadline(now); err != nil {
+			return nil, err
+		}
+		if rl != nil && rl.MinInterval != nil && *rl.MinInterval > 0 {
+			next := now.Add(*rl.MinInterval)
+			if !ValidInstant(next) {
+				return nil, ErrInvalidArgument
 			}
+			paced[key] = next
 		}
-		m.removeWaiting(best)
-		reserved[best.RunID]++
-		if hasLimits && best.ConcurrencyKey != "" && m.resourceLimits[best.ConcurrencyKey] != nil {
-			pickedByKey[best.ConcurrencyKey]++
-		}
-		taken = append(taken, best)
+		m.removeWaiting(j)
+		reserved[j.RunID]++
+		picked[key]++
+		taken = append(taken, j)
 	}
-	restore(deferred)
-	for ck, next := range nextAllowed {
-		if rl := m.resourceLimits[ck]; rl != nil {
-			t := next
-			rl.NextAllowedAt = &t
-			rl.UpdatedAt = now
-		}
+	for key, t := range paced {
+		rl := m.resourceLimits[key]
+		rl.NextAllowedAt, rl.UpdatedAt = &t, now
 	}
+	committed = true
 	return taken, nil
 }

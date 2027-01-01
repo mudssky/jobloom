@@ -62,12 +62,74 @@ From the Go module directory, run `CGO_ENABLED=0 go run ./cmd/jobloom help`.
 In the full checkout see the [Go and CLI guide (中文)](../docs/go.md)
 and [Ops contract](../spec/v1/ops.md).
 
+## Claim protection and recovery (checkout)
+
+The APIs below are in this checkout, **not** in the v0.1.0 installation
+example. Upgrade a quiescent namespace, not one live writer at a time.
+Stop admission and old processes, drain or fence in-flight work, reconcile
+uncertain acknowledgements and take a backup. Upgrade SQL to **0004**
+with `db upgrade` or an explicitly auto-migrating writer. For a legacy
+Redis **0001** prefix, call `redis.UpgradeStorage(ctx, cfg, 16)` once per
+confirmed page until `Done` is true and `Version` is **0002**. An empty
+page is not completion. Never repeat a page after a lost response without
+checking the original authority. Readers never migrate. Follow the
+[cutover and rollback rules](../spec/v1/README.md#governance-cutover).
+
+- `loom.PauseQueue(ctx, "bulk")` and
+  `loom.PauseJobType(ctx, "bulk", "fetch")` block future claims, not
+  admission or active attempts. Resume both scopes independently.
+  `ListQueuePauses` includes empty queues. A Run pause or drain is separate.
+- `loom.CooldownResource(ctx, key, 30*time.Second)` extends a configured
+  key's gate using the store clock. A zero or omitted replacement interval
+  disables ordinary pacing but never shortens a cooldown. `RetryAfter` is
+  per Job. Use **FailClosed on every Redis client** in a governed namespace;
+  keep disposable fallback on a separate prefix. A lost write receipt may
+  mean the write already committed: reconcile, do not resend.
+- `WithExecutionTimeout` limits each Attempt from reservation, including
+  local permit and cache waits. `WithExpiresAt` prevents new starts, not
+  completion of running work. For batches or Run items use pointers in
+  `ExecutionTimeout` and `ExpiresAt`; durations are whole milliseconds
+  (1 ms–24 h), absolute expiry is a UTC millisecond strictly after now and
+  run time. Timeouts signal cancellation and fence writes, not external I/O.
+  The rescue loop also settles elapsed waiting Jobs without a registry.
+  `loom.ExpireJobs(ctx, 16)` performs one such pass without deleting history.
+- Use `GetJobByDedupKey` then `CancelByDedupKey` with the exact observed
+  ID **and** token. Do not resolve a replacement on conflict. Keep raw
+  dedup and resource keys out of the public API.
+- PostgreSQL writers send empty commit-only wakeups even when polling.
+  `EnableListenNotify` shares a dedicated session among compatible
+  handles per database, credentials, security settings and namespace.
+  Use session-affine connections; keep polling and heartbeats enabled.
+
+The CLI supports `queue pauses`, `queue pause|resume --queue NAME`
+(optionally `--job-type TYPE`), `job dead` and `job replay`. Read the
+standalone preview with `--json`; review the service, filters, IDs and
+decimal tokens before submitting a **fixed selection** on stdin:
+
+```sh
+jobloom job dead --endpoint "$OPS_BASE" --queue bulk --job-type fetch --limit 10 --json
+jobloom job replay --endpoint "$OPS_BASE" --json < reviewed-selection.json
+```
+
+Example selection: `{"targets":[{"id":"job_example","fencing_token":"3"}],"max_per_second":5}`.
+Use `JOBLOOM_TOKEN` for endpoint authentication. Direct database access is
+read-only. Control, replay and `ops:maintenance` (one bounded expiry pass)
+require separate explicit permissions on both sides of federation. Error
+code filters must be reviewed by the service via `WithPublicLabels`.
+Inspect every result: requeued does not mean completed. See
+[governance Ops](../spec/v1/ops.md#governance-operations-m8).
+
 ## Bounded work and maintenance
 
 All four stores support optional retention. **Nothing is deleted by default.**
 Call `loom.Cleanup(ctx, policy)` for a bounded pass or supervise
 `loom.RunCleanup(ctx, interval, policy)` separately from the workers. The loop
-stops on the first error; do not automatically retry an ambiguous deletion.
+acquires and renews a separate `maintenance` lease and stops on loss or
+error. Alternatively pass `jl.WithMaintenance(interval, policy)` to `jl.New`
+to run it under `Start`. Do not automatically retry an ambiguous deletion.
+An explicit pass cannot bypass an active maintainer. Set `Workers` to a
+positive window to remove deregistered and heartbeat-expired records;
+`CleanupReport.Workers` is independent of Job or Attempt counts.
 
 ```go
 policy := jl.RetentionPolicy{

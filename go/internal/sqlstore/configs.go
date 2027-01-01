@@ -64,6 +64,11 @@ func (q session) getConfig(scopeType jl.ConfigScopeType, scopeID, namespace stri
 // schema names and search_path may refer to the same PostgreSQL tables.
 // SQLite already holds the writer reservation from BEGIN IMMEDIATE.
 func (q session) clampGlobalLimit(queue string, limit int) (int, error) {
+	for _, key := range []string{"global:default", "queue:" + queue} {
+		if err := q.guard(q.configs, key, true); err != nil {
+			return 0, err
+		}
+	}
 	stmt := "SELECT scope_type,config_json FROM " + q.configs +
 		" WHERE namespace=$1 AND ((scope_type='global' AND scope_id=$2) OR (scope_type='queue' AND scope_id=$3))"
 	if q.pg {
@@ -103,13 +108,11 @@ func (q session) clampGlobalLimit(queue string, limit int) (int, error) {
 	return limit, nil
 }
 
-// A polling writer can share this namespace with listening workers.
-func (q session) wakeConfig() error {
-	if !q.pg {
-		return q.wake()
+func (q session) lockCap(namespace string, scope jl.ConfigScopeType, id string) error {
+	if namespace == jl.ConfigNamespaceRuntime && (scope == jl.ConfigScopeGlobal || scope == jl.ConfigScopeQueue) {
+		return q.guard(q.configs, string(scope)+":"+id, false)
 	}
-	_, err := q.exec("SELECT pg_notify($1,'')", q.channel)
-	return err
+	return nil
 }
 
 // UpsertConfig creates or updates a dynamic config entry with optional optimistic CAS revision checking.
@@ -119,6 +122,9 @@ func (s *Store) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) (j
 		return jl.ConfigEntry{}, err
 	}
 	return atomic(ctx, s, func(q session) (jl.ConfigEntry, error) {
+		if err := q.lockCap(req.Namespace, req.ScopeType, req.ScopeID); err != nil {
+			return jl.ConfigEntry{}, err
+		}
 		now, err := q.now()
 		if err != nil {
 			return jl.ConfigEntry{}, err
@@ -159,7 +165,7 @@ func (s *Store) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) (j
 		if err != nil {
 			return jl.ConfigEntry{}, err
 		}
-		if err := q.wakeConfig(); err != nil {
+		if err := q.wake(); err != nil {
 			return jl.ConfigEntry{}, err
 		}
 		return jl.ConfigEntry{
@@ -192,6 +198,9 @@ func (s *Store) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, 
 		return false, jl.ErrInvalidArgument
 	}
 	return atomic(ctx, s, func(q session) (bool, error) {
+		if err := q.lockCap(namespace, scopeType, scopeID); err != nil {
+			return false, err
+		}
 		n, err := q.exec(
 			"DELETE FROM "+q.configs+" WHERE scope_type=$1 AND scope_id=$2 AND namespace=$3",
 			string(scopeType), scopeID, namespace,
@@ -200,7 +209,7 @@ func (s *Store) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, 
 			return false, err
 		}
 		if n > 0 {
-			if err := q.wakeConfig(); err != nil {
+			if err := q.wake(); err != nil {
 				return false, err
 			}
 		}

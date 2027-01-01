@@ -23,6 +23,20 @@ func (p ownership) valid(j jl.Job, now time.Time) bool {
 		j.LockedUntil != nil && j.LockedUntil.After(now)
 }
 
+func (q session) attemptDeadline(j jl.Job) (*time.Time, error) {
+	if j.ExecutionTimeout == nil {
+		return nil, nil
+	}
+	var at time.Time
+	err := q.row("SELECT execution_deadline FROM "+q.attempts+
+		" WHERE id=$1 AND job_id=$2 AND fencing_token=$3 AND status='running'"+q.lock(false),
+		j.ActiveAttemptID, j.ID, j.FencingToken).Scan(required(&at))
+	if errors.Is(dbError(err), jl.ErrNotFound) {
+		return nil, jl.ErrFencingMismatch
+	}
+	return &at, dbError(err)
+}
+
 // Heartbeat extends only a live matching attempt, without shortening its lease.
 func (s *Store) Heartbeat(ctx context.Context, id, attempt string, token int64, lease time.Duration, phase string) error {
 	lease, err := jl.NormalizeLease(lease)
@@ -32,6 +46,13 @@ func (s *Store) Heartbeat(ctx context.Context, id, attempt string, token int64, 
 	_, err = atomic(ctx, s, func(q session) (struct{}, error) {
 		var ok struct{}
 		j, _, err := q.lookup(id)
+		if err != nil {
+			return ok, err
+		}
+		if j.Status != jl.JobStatusRunning || j.ActiveAttemptID != attempt || j.FencingToken != token {
+			return ok, jl.ErrFencingMismatch
+		}
+		cutoff, err := q.attemptDeadline(j)
 		if err != nil {
 			return ok, err
 		}
@@ -48,6 +69,9 @@ func (s *Store) Heartbeat(ctx context.Context, id, attempt string, token int64, 
 		}
 		if j.LockedUntil.After(until) {
 			until = *j.LockedUntil
+		}
+		if cutoff != nil && cutoff.Before(until) {
+			until = *cutoff
 		}
 		err = q.change(jl.ErrFencingMismatch, "UPDATE "+q.jobs+` SET locked_until=$1,updated_at=$2,phase=coalesce($3,phase)
          WHERE id=$4 AND status='running' AND active_attempt_id=$5 AND fencing_token=$6 AND locked_until>`+q.live("$2"),
@@ -119,7 +143,9 @@ func (q session) settle(j jl.Job, r *jl.Run, o outcome, now time.Time) (jl.Job, 
 		}
 		// At saturation, closing the state and clearing the live proof still
 		// revokes the attempt. Only a new claim needs a strictly newer token.
-		if token < math.MaxInt64 {
+		if o.code == "job_expired" {
+			j.LastErrorCode, j.LastErrorMessage = o.code, ""
+		} else if token < math.MaxInt64 {
 			j.FencingToken++
 		}
 	case jl.JobStatusCompleted:
@@ -130,7 +156,9 @@ func (q session) settle(j jl.Job, r *jl.Run, o outcome, now time.Time) (jl.Job, 
 		if o.proof != nil {
 			state = jl.AttemptStatusFailed
 		}
-		if o.retryAt != nil && j.Attempts < j.MaxAttempts {
+		if o.retryAt != nil && j.Attempts < j.MaxAttempts && j.Expired(now) {
+			j.Status, j.LastErrorCode, j.LastErrorMessage = jl.JobStatusCancelled, "job_expired", ""
+		} else if o.retryAt != nil && j.Attempts < j.MaxAttempts {
 			j.Status, j.RunAt, j.FinishedAt = jl.JobStatusRetryWait, instant(*o.retryAt), nil
 			if o.proof != nil {
 				state = jl.AttemptStatusRetry
@@ -168,7 +196,7 @@ func (q session) settle(j jl.Job, r *jl.Run, o outcome, now time.Time) (jl.Job, 
 	if err := q.transition(r, old, j.Status, now); err != nil {
 		return zero, err
 	}
-	if j.Status == jl.JobStatusRetryWait {
+	if j.Status == jl.JobStatusRetryWait || j.Status == jl.JobStatusCancelled {
 		return j, q.wake()
 	}
 	return j, nil
@@ -176,23 +204,30 @@ func (q session) settle(j jl.Job, r *jl.Run, o outcome, now time.Time) (jl.Job, 
 
 // RetryDeadJob resets the retry budget without reusing a lifetime fencing token.
 func (s *Store) RetryDeadJob(ctx context.Context, id string) (jl.Job, error) {
+	return s.retryDead(ctx, id, nil)
+}
+
+func (s *Store) retryDead(ctx context.Context, id string, token *int64) (jl.Job, error) {
 	return atomic(ctx, s, func(q session) (jl.Job, error) {
 		j, r, err := q.lookup(id)
 		if err != nil {
 			return jl.Job{}, err
 		}
-		if j.Status != jl.JobStatusDead || r != nil && r.ControlStatus == jl.RunControlCancelled {
+		if j.Status != jl.JobStatusDead || token != nil && (r != nil || j.FencingToken != *token) || r != nil && r.ControlStatus == jl.RunControlCancelled {
 			return jl.Job{}, jl.ErrInvalidTransition
 		}
 		now, err := q.now()
 		if err != nil {
 			return jl.Job{}, err
 		}
+		if j.Expired(now) {
+			return jl.Job{}, jl.ErrInvalidTransition
+		}
 		// The active-key partial index rejects a conflicting replay. Lifetime
 		// attempts and fencing_token are never reset when reopening the budget.
 		err = q.change(jl.ErrInvalidTransition, "UPDATE "+q.jobs+` SET status='pending',attempts=0,run_at=$1,
             updated_at=$1,finished_at=NULL,phase=NULL,result_json=NULL,last_error_code=NULL,last_error_message=NULL
-            WHERE id=$2 AND status='dead'`, q.stamp(now), id)
+            WHERE id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>`+q.live("$1")+")", q.stamp(now), id)
 		if err != nil {
 			return jl.Job{}, err
 		}
@@ -249,6 +284,10 @@ func (s *Store) RescueExpiredLeases(ctx context.Context) ([]string, error) {
 			if j.Status != jl.JobStatusRunning || j.LockedUntil.After(cutoff) {
 				continue
 			}
+			deadline, err := q.attemptDeadline(j)
+			if err != nil {
+				return nil, err
+			}
 			now, err := q.now()
 			if err != nil {
 				return nil, err
@@ -256,7 +295,11 @@ func (s *Store) RescueExpiredLeases(ctx context.Context) ([]string, error) {
 			if j.LockedUntil.After(now) {
 				continue
 			}
-			_, err = q.settle(j, r, outcome{status: jl.JobStatusDead, code: "lease_expired", message: "worker lease expired", retryAt: &now}, now)
+			code, msg := "lease_expired", "worker lease expired"
+			if deadline != nil && deadline.Equal(*j.LockedUntil) {
+				code, msg = "execution_timeout", "execution timed out"
+			}
+			_, err = q.settle(j, r, outcome{status: jl.JobStatusDead, code: code, message: msg, retryAt: &now}, now)
 			if err != nil {
 				return nil, err
 			}

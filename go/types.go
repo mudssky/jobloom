@@ -208,6 +208,8 @@ type Job struct {
 	FencingToken     int64           `json:"fencing_token,string"`
 	ActiveAttemptID  string          `json:"active_attempt_id,omitempty"`
 	LockedBy         string          `json:"locked_by,omitempty"`
+	ExecutionTimeout *time.Duration  `json:"execution_timeout,omitempty"`
+	ExpiresAt        *time.Time      `json:"expires_at,omitempty"`
 	LockedUntil      *time.Time      `json:"locked_until,omitempty"`
 	RunAt            time.Time       `json:"run_at"`
 	LastErrorCode    string          `json:"last_error_code,omitempty"`
@@ -220,18 +222,19 @@ type Job struct {
 
 // Attempt records one lifetime execution of a Job.
 type Attempt struct {
-	ID           string          `json:"id"`
-	JobID        string          `json:"job_id"`
-	AttemptNo    int64           `json:"attempt_no,string"`
-	FencingToken int64           `json:"fencing_token,string"`
-	WorkerID     string          `json:"worker_id"`
-	Status       AttemptStatus   `json:"status"`
-	Phase        string          `json:"phase,omitempty"`
-	ErrorCode    string          `json:"error_code,omitempty"`
-	ErrorMessage string          `json:"error_message,omitempty"`
-	Result       json.RawMessage `json:"result_json,omitempty"`
-	StartedAt    time.Time       `json:"started_at"`
-	FinishedAt   *time.Time      `json:"finished_at,omitempty"`
+	ID                string          `json:"id"`
+	JobID             string          `json:"job_id"`
+	AttemptNo         int64           `json:"attempt_no,string"`
+	FencingToken      int64           `json:"fencing_token,string"`
+	WorkerID          string          `json:"worker_id"`
+	Status            AttemptStatus   `json:"status"`
+	Phase             string          `json:"phase,omitempty"`
+	ErrorCode         string          `json:"error_code,omitempty"`
+	ErrorMessage      string          `json:"error_message,omitempty"`
+	Result            json.RawMessage `json:"result_json,omitempty"`
+	ExecutionDeadline *time.Time      `json:"execution_deadline,omitempty"`
+	StartedAt         time.Time       `json:"started_at"`
+	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
 }
 
 // ScheduleDef declares one interval or cron schedule.
@@ -351,6 +354,7 @@ type ResourceLimit struct {
 	ResourceKey    string         `json:"resource_key"`
 	MaxConcurrency *int           `json:"max_concurrency,omitempty"`
 	MinInterval    *time.Duration `json:"min_interval,omitempty"`
+	CooldownUntil  *time.Time     `json:"cooldown_until,omitempty"`
 	NextAllowedAt  *time.Time     `json:"next_allowed_at,omitempty"`
 	UpdatedAt      time.Time      `json:"updated_at"`
 }

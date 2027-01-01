@@ -61,6 +61,7 @@ type Loom struct {
 	monitor     atomic.Pointer[monitorState]
 	queues      *queueRotation
 	fills       cacheFills
+	maintenance *maintenanceOptions
 
 	mu                sync.RWMutex
 	leadership        LeadershipState
@@ -219,6 +220,16 @@ func WithMaxAttempts(n int) EnqueueOption { return func(r *EnqueueRequest) { r.M
 
 // WithRunAt defers eligibility until at least the provided instant.
 func WithRunAt(t time.Time) EnqueueOption { return func(r *EnqueueRequest) { r.RunAt = t } }
+
+// WithExecutionTimeout caps each Attempt, starting when storage assigns it.
+func WithExecutionTimeout(d time.Duration) EnqueueOption {
+	return func(r *EnqueueRequest) { r.ExecutionTimeout = &d }
+}
+
+// WithExpiresAt bars new starts at or after t without revoking a running Attempt.
+func WithExpiresAt(t time.Time) EnqueueOption {
+	return func(r *EnqueueRequest) { r.ExpiresAt = &t }
+}
 
 func (l *Loom) budget(typ string, override int) int {
 	if override != 0 {

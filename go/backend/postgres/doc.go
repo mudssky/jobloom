@@ -7,8 +7,8 @@ import jobloom "github.com/mudssky/jobloom/go"
 
 // Config selects a database and an isolated namespace. AutoMigrate is opt-in.
 // ReadOnly requires an existing schema and excludes migration and LISTEN.
-// Each listener and active leadership term uses a separate connection beyond
-// the configured query pool's size.
+// Compatible handles share a dedicated listener outside their query pools.
+// Each active leadership term also owns an independent session.
 type Config struct {
 	DSN                string `json:"-"`
 	Naming             jobloom.DatabaseNamingConfig

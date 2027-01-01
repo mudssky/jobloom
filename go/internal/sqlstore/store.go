@@ -17,14 +17,17 @@ import (
 	jl "github.com/mudssky/jobloom/go"
 )
 
-// Store contains immutable layout and connection settings, never job state.
-// It uses the same SQL protocol on native pgx and database/sql SQLite.
+// Store shares a SQL protocol across native pgx and database/sql SQLite.
+// Local cursors are bounded discovery hints, never authority for a claim.
 type Store struct {
-	db                                                                                                                       DB
-	cfg                                                                                                                      Config
-	pg                                                                                                                       bool
-	jobs, runs, attempts, schedules, executions, leaders, cache, migrations, workers, resourceLimits, configs, configSchemas string
-	collation, channel                                                                                                       string
+	scans                                          claimScans
+	db                                             DB
+	cfg                                            Config
+	pg                                             bool
+	jobs, runs, attempts, schedules, executions    string
+	leaders, cache, migrations, workers            string
+	resourceLimits, configs, configSchemas, pauses string
+	collation, channel                             string
 }
 
 var (
@@ -35,6 +38,8 @@ var (
 	_ jl.WorkerStore        = (*Store)(nil)
 	_ jl.ResourceLimitStore = (*Store)(nil)
 	_ jl.ConfigStore        = (*Store)(nil)
+	_ jl.GovernanceStore    = (*Store)(nil)
+	_ jl.MaintenanceStore   = (*Store)(nil)
 
 	// ErrBusySnapshot requires rollback of the complete caller-owned transaction.
 	ErrBusySnapshot = fmt.Errorf("%w: stale SQLite snapshot; restart the transaction", jl.ErrBackendUnavailable)
@@ -53,7 +58,7 @@ func layout(cfg Config) (*Store, error) {
 		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
 		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
 		"workers": &s.workers, "resource_limits": &s.resourceLimits,
-		"configs": &s.configs, "config_schemas": &s.configSchemas,
+		"configs": &s.configs, "config_schemas": &s.configSchemas, "queue_pauses": &s.pauses,
 	} {
 		*dest, err = names.Table(cfg.Mode, logical)
 		if err != nil {
@@ -83,6 +88,15 @@ func Open(ctx context.Context, db DB, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.pg && s.cfg.Naming.Schema == "" {
+		// A default search path and an explicit schema naming the same
+		// namespace must receive precisely the same committed hints.
+		var schema string
+		if err := s.read(ctx).row("SELECT current_schema()").Scan(&schema); err != nil {
+			return nil, dbError(err)
+		}
+		s.channel = "jlq_" + checksum(schema + ":" + s.cfg.Naming.TablePrefix)[:32]
+	}
 	return s, nil
 }
 
@@ -91,6 +105,9 @@ func (s *Store) Channel() string { return s.channel }
 
 // Namespace is the normalized schema/prefix pair used for locks and hints.
 func (s *Store) Namespace() string { return s.cfg.Naming.Schema + ":" + s.cfg.Naming.TablePrefix }
+
+// ReadOnly reports whether this handle is restricted to inspection.
+func (s *Store) ReadOnly() bool { return s.cfg.ReadOnly }
 
 // Mode identifies the fixed SQL authority used by this handle.
 func (s *Store) Mode() jl.BackendMode { return s.cfg.Mode }
@@ -259,12 +276,27 @@ func (q session) wake() error {
 	if q.woke != nil {
 		*q.woke = true
 	}
-	if !q.pg || !q.cfg.Notify {
+	if !q.pg {
 		return nil
 	}
 	_, err := q.exec("SELECT pg_notify($1,'')", q.channel)
 	return err
 }
+
+// Serialize changes even before the first row exists. The table OID,
+// not the spelling of its schema, seeds the cross-SDK advisory key.
+func (q session) guard(table, value string, shared bool) error {
+	if !q.pg {
+		return nil
+	}
+	fn := "pg_advisory_xact_lock"
+	if shared {
+		fn += "_shared"
+	}
+	_, err := q.exec("SELECT "+fn+"(hashtextextended($1,to_regclass($2)::oid::bigint))", value, table)
+	return err
+}
+
 func (q session) lock(skip bool) string {
 	if !q.pg {
 		return ""

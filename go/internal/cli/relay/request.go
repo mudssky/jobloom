@@ -27,6 +27,12 @@ type route struct {
 }
 
 var routes = map[string]route{
+	"GET queues/pauses":           {jl.OpsRead, 200, "pause", "pauses", true},
+	"POST queues/pause":           {jl.OpsControl, 200, "pauseState", "", false},
+	"POST queues/resume":          {jl.OpsControl, 200, "pauseState", "", false},
+	"GET jobs/dead":               {jl.OpsRead, 200, "death", "jobs", true},
+	"POST jobs/replay":            {jl.OpsReplay, 200, "batch", "", false},
+	"POST maintenance/expire":     {jl.OpsMaintenance, 200, "expiry", "", false},
 	"GET configs":                 {jl.OpsRead, 200, "config", "configs", false},
 	"GET config-schemas":          {jl.OpsRead, 200, "configSchema", "schemas", false},
 	"POST configs":                {jl.OpsControl, 200, "config", "", false},
@@ -58,6 +64,8 @@ type operation struct {
 	limit         int
 	ids           []string
 	config        *opswire.ConfigAction
+	pause         *opswire.PauseTarget
+	expiryLimit   int
 	filters       url.Values
 }
 
@@ -102,7 +110,12 @@ func (op *operation) query(values url.Values) bool {
 	if !op.paged && op.list != "workers" && op.list != "configs" {
 		return false
 	}
-	if op.list == "configs" {
+	if op.view == "death" {
+		if _, _, ok := opswire.DeadWindow(values); !ok {
+			return false
+		}
+	}
+	if op.list == "configs" || op.view == "death" || op.view == "pause" {
 		op.filters = values
 	}
 	for k, items := range values {
@@ -131,6 +144,9 @@ func (op *operation) query(values url.Values) bool {
 			if !ok {
 				return false
 			}
+			if op.view == "death" && n > 100 {
+				return false
+			}
 			op.limit = n
 		case "status":
 			if !(op.key == "jobs" && jl.JobStatus(v).Valid() ||
@@ -138,8 +154,12 @@ func (op *operation) query(values url.Values) bool {
 				op.key == "workers" && jl.WorkerStatus(v).Valid()) {
 				return false
 			}
+		case "error_code", "finished_from", "finished_before":
+			if op.view != "death" {
+				return false
+			}
 		case "queue", "job_type":
-			if op.key != "jobs" && op.key != "workers" {
+			if op.key != "jobs" && op.key != "workers" && op.view != "death" && !(op.view == "pause" && k == "queue") {
 				return false
 			}
 		case "run_id":
@@ -155,7 +175,7 @@ func (op *operation) query(values url.Values) bool {
 }
 
 func (op operation) acceptsBody() bool {
-	return op.view == "batch" || op.permission == jl.OpsControl && (op.key == "configs" || op.key == "configs/delete")
+	return op.view == "pauseState" || op.view == "expiry" || op.view == "batch" || op.permission == jl.OpsControl && (op.key == "configs" || op.key == "configs/delete")
 }
 
 // Rebuild a checked envelope; never forward an arbitrary browser body.
@@ -165,6 +185,34 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 	}
 	if len(raw) > maxBody {
 		return nil, false
+	}
+	switch op.key {
+	case "queues/pause", "queues/resume":
+		action, ok := opswire.DecodePauseTarget(raw)
+		if !ok {
+			return nil, false
+		}
+		op.pause = &action
+		return checkedBody(action)
+	case "maintenance/expire":
+		action, ok := opswire.DecodeExpire(raw)
+		if !ok {
+			return nil, false
+		}
+		op.expiryLimit = action.Limit
+		if op.expiryLimit == 0 {
+			op.expiryLimit = 16
+		}
+		return checkedBody(action)
+	case "jobs/replay":
+		action, ok := opswire.DecodeReplay(raw)
+		if !ok {
+			return nil, false
+		}
+		for _, target := range action.Targets {
+			op.ids = append(op.ids, target.ID)
+		}
+		return checkedBody(action)
 	}
 	if op.view != "batch" {
 		deleting := op.view == "configDelete"
@@ -188,8 +236,7 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 			action.Config = normalized.Config
 		}
 		op.config = &action
-		body, err := json.Marshal(action)
-		return body, err == nil && len(body) <= maxBody
+		return checkedBody(action)
 	}
 	data, ok := parseObject(raw)
 	items, array := data["job_ids"].([]any)
@@ -205,6 +252,10 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 		seen[id] = true
 		op.ids = append(op.ids, id)
 	}
-	body, err := json.Marshal(map[string][]string{"job_ids": op.ids})
+	return checkedBody(map[string][]string{"job_ids": op.ids})
+}
+
+func checkedBody(action any) ([]byte, bool) {
+	body, err := json.Marshal(action)
 	return body, err == nil && len(body) <= maxBody
 }

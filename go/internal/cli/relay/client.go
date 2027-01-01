@@ -63,8 +63,8 @@ func endpoint(raw string) (string, bool) {
 
 // Client appends a validated operation to a single immutable service mount.
 type Client struct {
-	base, token   string
-	reads, writes *http.Transport
+	base, token            string
+	reads, writes, replays *http.Transport
 }
 
 // String redacts both credentials and internal endpoints.
@@ -94,7 +94,11 @@ func NewClient(baseURL, token string) (*Client, error) {
 	// (but not its connections) also bounds concurrent writes per service.
 	writes := reads.Clone()
 	writes.DisableKeepAlives = true
-	return &Client{base: base, token: token, reads: reads, writes: writes}, nil
+	// A 100-target confirmation at one start/second legitimately takes
+	// 99 seconds before storage latency. Keep ordinary controls short.
+	replays := writes.Clone()
+	replays.ResponseHeaderTimeout = 2 * time.Minute
+	return &Client{base: base, token: token, reads: reads, writes: writes, replays: replays}, nil
 }
 
 // Do validates a v1 operation, with one PathEscape per resource ID and
@@ -115,14 +119,19 @@ func (c *Client) send(ctx context.Context, op operation, query url.Values, raw [
 	if !ok || !op.query(query) {
 		return failure(jl.ErrInvalidArgument)
 	}
-	ctx, stop := context.WithTimeout(ctx, 15*time.Second)
-	defer stop()
+	timeout := 15 * time.Second
 	method := http.MethodGet
 	transport := c.reads
 	if op.permission != jl.OpsRead {
 		method = http.MethodPost
 		transport = c.writes
+		if op.key == "jobs/replay" {
+			timeout = 2 * time.Minute
+			transport = c.replays
+		}
 	}
+	ctx, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
 	req, err := http.NewRequestWithContext(ctx, method, c.base+op.path, bytes.NewReader(body))
 	if err != nil {
 		return failure(jl.ErrInvalidArgument)

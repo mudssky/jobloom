@@ -115,8 +115,12 @@ func TestReaderUsesOnlyReadOnlyScripts(t *testing.T) {
 func TestCancellationAtTokenCeiling(t *testing.T) {
 	cfg := config(t)
 	b := open(t, cfg)
-	conformance.RunTokenBoundary(t, b, func(id string, token int64) {
-		key := cfg.KeyPrefix + ":v1/jobs"
+	conformance.RunTokenBoundary(t, b, seedToken(t, b))
+}
+
+func seedToken(t *testing.T, b *Backend) func(string, int64) {
+	return func(id string, token int64) {
+		key := b.prefix + ":v1/jobs"
 		raw, err := b.client.HGet(t.Context(), key, id).Bytes()
 		if err != nil {
 			t.Fatal("cannot read fixture")
@@ -129,7 +133,7 @@ func TestCancellationAtTokenCeiling(t *testing.T) {
 		if err = b.client.HSet(t.Context(), key, id, raw).Err(); err != nil {
 			t.Fatal("cannot seed fixture")
 		}
-	})
+	}
 }
 
 // Record command names only; arguments could contain credentials or payloads.

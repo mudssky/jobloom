@@ -20,9 +20,10 @@ import (
 type Permission string
 
 const (
-	OpsRead    Permission = "ops:read"
-	OpsControl Permission = "ops:control"
-	OpsReplay  Permission = "ops:replay"
+	OpsRead        Permission = "ops:read"
+	OpsControl     Permission = "ops:control"
+	OpsReplay      Permission = "ops:replay"
+	OpsMaintenance Permission = "ops:maintenance"
 )
 
 // HTTPOption configures one mount independently of other handlers.
@@ -139,6 +140,15 @@ func (o *ops) allowed(r *http.Request, p Permission) error {
 
 type action func(*http.Request) (any, error)
 
+func allowsJSON(pattern string) bool {
+	switch pattern {
+	case "POST /api/v1/jobs/retry-batch", "POST /api/v1/configs", "POST /api/v1/configs/delete",
+		"POST /api/v1/queues/pause", "POST /api/v1/queues/resume", "POST /api/v1/jobs/replay", "POST /api/v1/maintenance/expire":
+		return true
+	}
+	return false
+}
+
 func (o *ops) routes(options []HTTPOption) http.Handler {
 	o.labels = make(map[string]bool)
 	for _, opt := range options {
@@ -155,11 +165,7 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 				writeErr(w, ErrInvalidArgument)
 				return
 			}
-			if r.Method == http.MethodPost &&
-				pattern != "POST /api/v1/jobs/retry-batch" &&
-				pattern != "POST /api/v1/configs" &&
-				pattern != "POST /api/v1/configs/delete" &&
-				r.ContentLength != 0 {
+			if r.Method == http.MethodPost && !allowsJSON(pattern) && r.ContentLength != 0 {
 				writeErr(w, ErrInvalidArgument)
 				return
 			}
@@ -206,6 +212,8 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 		return map[string]any{"schedules": project(items, scheduleDTO)}, err
 	})
 	mount("GET /api/v1/schedules/{id}/runs", OpsRead, 200, o.listExecutions)
+	mount("GET /api/v1/queues/pauses", OpsRead, 200, o.listQueuePauses)
+	mount("GET /api/v1/jobs/dead", OpsRead, 200, o.previewDeadJobs)
 	mount("GET /api/v1/jobs", OpsRead, 200, o.listJobs)
 	mount("GET /api/v1/jobs/{id}/attempts", OpsRead, 200, o.listAttempts)
 	mount("GET /api/v1/runs", OpsRead, 200, o.listRuns)
@@ -215,6 +223,10 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 
 	// Handlers stay registered even on a read-only mount so a forbidden
 	// operation returns the same JSON response regardless of resource ID.
+	mount("POST /api/v1/queues/pause", OpsControl, 200, o.setPause(true))
+	mount("POST /api/v1/queues/resume", OpsControl, 200, o.setPause(false))
+	mount("POST /api/v1/jobs/replay", OpsReplay, 200, o.replayDeadJobs)
+	mount("POST /api/v1/maintenance/expire", OpsMaintenance, 200, o.expireJobs)
 	mount("POST /api/v1/configs", OpsControl, 200, o.upsertConfig)
 	mount("POST /api/v1/configs/delete", OpsControl, 200, o.deleteConfig)
 	mount("POST /api/v1/schedules/{id}/run", OpsControl, 202, o.runNow)
@@ -264,6 +276,9 @@ func (o *ops) runNow(r *http.Request) (any, error) {
 }
 
 func queryPage(r *http.Request, filters ...string) (Page, url.Values, error) {
+	if r.URL.RawQuery != "" && slices.Contains(strings.Split(r.URL.RawQuery, "&"), "") {
+		return Page{}, nil, ErrInvalidArgument
+	}
 	v, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return Page{}, nil, ErrInvalidArgument

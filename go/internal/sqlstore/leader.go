@@ -67,6 +67,11 @@ func (s *Store) TryAcquire(ctx context.Context, name, holder string, ttl time.Du
 		return nil, jl.ErrInvalidArgument
 	}
 	return atomic(ctx, s, func(q session) (*jl.LeaderGuard, error) {
+		if name == jl.MaintenanceLock {
+			if err := q.guard(q.leaders, name, false); err != nil {
+				return nil, err
+			}
+		}
 		start, err := q.now()
 		if err != nil {
 			return nil, err
@@ -119,6 +124,11 @@ func (s *Store) Release(ctx context.Context, g jl.LeaderGuard) (bool, error) {
 
 func (s *Store) updateGuard(ctx context.Context, guard jl.LeaderGuard, ttl time.Duration) (*jl.LeaderGuard, error) {
 	return atomic(ctx, s, func(q session) (*jl.LeaderGuard, error) {
+		if guard.LockName == jl.MaintenanceLock {
+			if err := q.guard(q.leaders, guard.LockName, false); err != nil {
+				return nil, err
+			}
+		}
 		live, err := q.owned(guard, true)
 		if err != nil || live == nil {
 			return nil, err

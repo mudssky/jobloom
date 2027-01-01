@@ -202,11 +202,19 @@ func (g *runGroup) launch(f func()) {
 // ErrBackendUnavailable. Handlers must honor context cancellation: Go cannot
 // forcibly interrupt host code. Unacknowledged work is recovered by lease.
 func (l *Loom) Start(ctx context.Context) error {
+	if reader, ok := l.backend.(interface{ ReadOnly() bool }); ok && reader.ReadOnly() {
+		return ErrForbidden
+	}
 	if !l.queues.valid() {
 		return ErrInvalidArgument
 	}
 	if err := l.options.validate(); err != nil {
 		return err
+	}
+	if m := l.maintenance; m != nil {
+		if _, err := l.validateMaintenance(m.interval, m.policy); err != nil {
+			return err
+		}
 	}
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
@@ -265,6 +273,13 @@ func (l *Loom) Start(ctx context.Context) error {
 	}
 	g.launch(func() { l.scheduler(g) })
 	g.launch(func() { l.reconciler(g) })
+	if m := l.maintenance; m != nil {
+		g.launch(func() {
+			if err := l.RunCleanup(ctx, m.interval, m.policy); err != nil && ctx.Err() == nil {
+				l.observeError(err)
+			}
+		})
+	}
 	<-ctx.Done()
 	l.mu.Lock()
 	g.stopping = true
@@ -322,7 +337,7 @@ func (l *Loom) workerRegistration(g *runGroup) WorkerRegistration {
 		Concurrency: conc,
 		Metadata:    bytes.Clone(l.options.WorkerMetadata),
 		Status:      status,
-		TTL:         l.options.LeaseDuration,
+		TTL:         l.options.LeaseDuration.Truncate(time.Millisecond),
 	}
 }
 
@@ -566,6 +581,11 @@ func (l *Loom) reconciler(g *runGroup) {
 		jobs, err := l.backend.RescueExpiredLeases(g.admit)
 		if err != nil && g.admit.Err() == nil {
 			l.observeError(err)
+		}
+		if store, ok := l.backend.(JobExpirer); ok && g.admit.Err() == nil && l.governanceEnabled() {
+			if _, err := store.ExpireJobs(g.admit, 0); err != nil && g.admit.Err() == nil {
+				l.observeError(err)
+			}
 		}
 		var schedules []string
 		if g.admit.Err() == nil && l.scheduleAvailable() {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/mudssky/jobloom/go/internal/claimstats"
 	"math"
 	"slices"
 	"strings"
@@ -35,14 +36,17 @@ type MemoryBackend struct {
 	mode           BackendMode
 	degradedReason string
 
-	jobs     map[string]*Job
-	attempts map[string][]*Attempt
-	active   map[queueKey]*Job
-	receipts map[queueKey]*Job
-	queues   map[string]map[streamKey]*jobStream
-	running  map[string]*Job
-	runs     map[string]*Run
-	members  map[string][]*Job
+	jobs                         map[string]*Job
+	attempts                     map[string][]*Attempt
+	active                       map[queueKey]*Job
+	receipts                     map[queueKey]*Job
+	queues                       map[string]*memoryQueue
+	pauses                       map[queueKey]*QueuePause
+	expiry, leases, workerExpiry dueIndex
+	runningByKey, runningByQueue map[string]int
+	running                      map[string]*Job
+	runs                         map[string]*Run
+	members                      map[string][]*Job
 
 	schedules       map[string]*ScheduleState
 	history         map[string]map[string]*ScheduleRun
@@ -61,6 +65,8 @@ type MemoryBackend struct {
 
 var (
 	_ Backend            = (*MemoryBackend)(nil)
+	_ GovernanceStore    = (*MemoryBackend)(nil)
+	_ MaintenanceStore   = (*MemoryBackend)(nil)
 	_ LeaderLock         = (*MemoryBackend)(nil)
 	_ CacheStore         = (*MemoryBackend)(nil)
 	_ BatchEnqueuer      = (*MemoryBackend)(nil)
@@ -80,7 +86,8 @@ func NewMemoryBackendWithClock(clock func() time.Time) *MemoryBackend {
 		clock: clock, mode: BackendModeMemory,
 		jobs: make(map[string]*Job), attempts: make(map[string][]*Attempt),
 		active: make(map[queueKey]*Job), receipts: make(map[queueKey]*Job),
-		queues: make(map[string]map[streamKey]*jobStream), running: make(map[string]*Job),
+		queues: make(map[string]*memoryQueue), pauses: make(map[queueKey]*QueuePause),
+		runningByKey: make(map[string]int), runningByQueue: make(map[string]int), running: make(map[string]*Job),
 		runs: make(map[string]*Run), members: make(map[string][]*Job),
 		schedules: make(map[string]*ScheduleState), history: make(map[string]map[string]*ScheduleRun),
 		live: make(map[string]*ScheduleRun), occurrences: make(map[string]map[int64]bool),
@@ -130,12 +137,15 @@ func (j Job) snapshot() Job {
 	j.Payload = bytes.Clone(j.Payload)
 	j.Result = bytes.Clone(j.Result)
 	j.LockedUntil = clonePtr(j.LockedUntil)
+	j.ExpiresAt = clonePtr(j.ExpiresAt)
+	j.ExecutionTimeout = clonePtr(j.ExecutionTimeout)
 	j.StartedAt = clonePtr(j.StartedAt)
 	j.FinishedAt = clonePtr(j.FinishedAt)
 	return j
 }
 func (a Attempt) snapshot() Attempt {
 	a.Result = bytes.Clone(a.Result)
+	a.ExecutionDeadline = clonePtr(a.ExecutionDeadline)
 	a.FinishedAt = clonePtr(a.FinishedAt)
 	return a
 }
@@ -155,6 +165,7 @@ func (m *MemoryBackend) insert(req EnqueueRequest, runID string, now time.Time) 
 		DedupKey: req.DedupKey, ConcurrencyKey: req.ConcurrencyKey, SubmissionID: req.SubmissionID, TraceParent: req.TraceParent,
 		CacheKey: req.CacheKey, Priority: req.Priority, Status: JobStatusPending,
 		Payload: bytes.Clone(req.Payload), MaxAttempts: req.MaxAttempts, RunAt: req.RunAt,
+		ExecutionTimeout: clonePtr(req.ExecutionTimeout), ExpiresAt: clonePtr(req.ExpiresAt),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	m.jobs[j.ID] = j
@@ -182,6 +193,9 @@ func (m *MemoryBackend) Enqueue(ctx context.Context, req EnqueueRequest) (Enqueu
 		if j := m.receipts[queueKey{req.Queue, req.SubmissionID}]; j != nil {
 			return EnqueueOutcome{Job: j.snapshot(), Deduplicated: true}, nil
 		}
+		if !req.ValidAdmissionTime(now) {
+			return EnqueueOutcome{}, ErrInvalidArgument
+		}
 		j := m.active[queueKey{req.Queue, req.DedupKey}]
 		if j == nil {
 			return EnqueueOutcome{Job: m.insert(req, "", now).snapshot()}, nil
@@ -189,7 +203,7 @@ func (m *MemoryBackend) Enqueue(ctx context.Context, req EnqueueRequest) (Enqueu
 		if req.SubmissionID != "" {
 			return EnqueueOutcome{}, ErrAlreadyExists
 		}
-		bump := j.Status != JobStatusRunning && req.Priority > j.Priority
+		bump := j.Status != JobStatusRunning && !j.Expired(now) && req.Priority > j.Priority
 		if bump {
 			m.removeWaiting(j)
 			j.Priority = req.Priority
@@ -226,6 +240,11 @@ func (m *MemoryBackend) EnqueueBatch(ctx context.Context, items []EnqueueRequest
 		keys[key], receipts[receipt] = true, true
 	}
 	return locked(m, ctx, func(now time.Time) ([]Job, error) {
+		for _, req := range prepared {
+			if !req.ValidAdmissionTime(now) {
+				return nil, ErrInvalidArgument
+			}
+		}
 		for k := range keys {
 			if m.active[k] != nil {
 				return nil, ErrAlreadyExists
@@ -258,7 +277,7 @@ func (m *MemoryBackend) Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJ
 		if req.Limit <= 0 {
 			return []ClaimedJob{}, nil
 		}
-		jobs, err := m.take(req, now)
+		jobs, err := m.take(req, now, claimstats.From(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -269,7 +288,15 @@ func (m *MemoryBackend) Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJ
 			a := &Attempt{ID: newID("att"), JobID: j.ID, AttemptNo: j.FencingToken,
 				FencingToken: j.FencingToken, WorkerID: req.WorkerID, Status: AttemptStatusRunning, StartedAt: now}
 			m.attempts[j.ID] = append(m.attempts[j.ID], a)
-			j.ActiveAttemptID, j.LockedBy, j.LockedUntil = a.ID, req.WorkerID, &until
+			a.ExecutionDeadline, _ = j.ExecutionDeadline(now) // validated for the whole batch by take
+			deadline := until
+			if a.ExecutionDeadline != nil && a.ExecutionDeadline.Before(until) {
+				deadline = *a.ExecutionDeadline
+			}
+			j.ActiveAttemptID, j.LockedBy, j.LockedUntil = a.ID, req.WorkerID, &deadline
+			m.leases.set(j.ID, deadline)
+			m.runningByKey[j.ConcurrencyKey]++
+			m.runningByQueue[j.Queue]++
 			j.Phase = ""
 			if j.StartedAt == nil {
 				j.StartedAt = &now
@@ -311,7 +338,11 @@ func (m *MemoryBackend) Heartbeat(ctx context.Context, id, attempt string, token
 		if until := now.Add(lease); !ValidInstant(until) {
 			return struct{}{}, ErrInvalidArgument
 		} else if until.After(*j.LockedUntil) {
+			if bound := m.latest(j).ExecutionDeadline; bound != nil && bound.Before(until) {
+				until = *bound
+			}
 			j.LockedUntil = &until
+			m.leases.set(j.ID, until)
 		}
 		if phase != "" {
 			j.Phase = phase
@@ -323,11 +354,21 @@ func (m *MemoryBackend) Heartbeat(ctx context.Context, id, attempt string, token
 	return err
 }
 
+func decrement(counts map[string]int, key string) {
+	counts[key]--
+	if counts[key] == 0 {
+		delete(counts, key)
+	}
+}
+
 // finish closes one owned attempt and releases its slot in the same section.
 func (m *MemoryBackend) finish(j *Job, state JobStatus, outcome AttemptStatus, now time.Time) {
 	a := m.latest(j)
 	a.Status, a.FinishedAt = outcome, &now
 	delete(m.running, j.ID)
+	m.leases.remove(j.ID)
+	decrement(m.runningByKey, j.ConcurrencyKey)
+	decrement(m.runningByQueue, j.Queue)
 	j.ActiveAttemptID, j.LockedBy, j.LockedUntil = "", "", nil
 	m.transition(j, state, now)
 }
@@ -360,7 +401,10 @@ func (m *MemoryBackend) FailOrRetry(ctx context.Context, id, attempt string, tok
 		a := m.latest(j)
 		j.LastErrorCode, j.LastErrorMessage = code, message
 		a.ErrorCode, a.ErrorMessage = code, message
-		if retryAt != nil && j.Attempts < j.MaxAttempts {
+		if retryAt != nil && j.Attempts < j.MaxAttempts && j.Expired(now) {
+			j.LastErrorCode, j.LastErrorMessage = "job_expired", ""
+			m.finish(j, JobStatusCancelled, AttemptStatusFailed, now)
+		} else if retryAt != nil && j.Attempts < j.MaxAttempts {
 			j.RunAt = instant(*retryAt)
 			m.finish(j, JobStatusRetryWait, AttemptStatusRetry, now)
 		} else {
@@ -373,16 +417,23 @@ func (m *MemoryBackend) FailOrRetry(ctx context.Context, id, attempt string, tok
 func (m *MemoryBackend) RescueExpiredLeases(ctx context.Context) ([]string, error) {
 	return locked(m, ctx, func(now time.Time) ([]string, error) {
 		ids := []string{}
-		for _, j := range m.running {
-			if j.LockedUntil.After(now) {
-				continue
+		for range 256 {
+			id := m.leases.due(now)
+			if id == "" {
+				break
 			}
-			j.LastErrorCode = "lease_expired"
-			j.LastErrorMessage = "worker lease expired before completion"
+			j := m.running[id]
 			a := m.latest(j)
+			j.LastErrorCode, j.LastErrorMessage = "lease_expired", "worker lease expired"
+			if a.ExecutionDeadline != nil && a.ExecutionDeadline.Equal(*j.LockedUntil) {
+				j.LastErrorCode, j.LastErrorMessage = "execution_timeout", "execution timed out"
+			}
 			a.ErrorCode, a.ErrorMessage = j.LastErrorCode, j.LastErrorMessage
 			state := JobStatusDead
-			if j.Attempts < j.MaxAttempts {
+			if j.Attempts < j.MaxAttempts && j.Expired(now) {
+				j.LastErrorCode, j.LastErrorMessage = "job_expired", ""
+				state = JobStatusCancelled
+			} else if j.Attempts < j.MaxAttempts {
 				state = JobStatusRetryWait
 				j.RunAt = now
 			}
@@ -395,12 +446,17 @@ func (m *MemoryBackend) RescueExpiredLeases(ctx context.Context) ([]string, erro
 }
 
 func (m *MemoryBackend) RetryDeadJob(ctx context.Context, id string) (Job, error) {
+	return m.retryDead(ctx, id, nil)
+}
+
+func (m *MemoryBackend) retryDead(ctx context.Context, id string, token *int64) (Job, error) {
 	return locked(m, ctx, func(now time.Time) (Job, error) {
 		j := m.jobs[id]
 		if j == nil {
 			return Job{}, ErrNotFound
 		}
-		if j.Status != JobStatusDead || j.RunID != "" && m.runs[j.RunID].ControlStatus == RunControlCancelled {
+		if j.Status != JobStatusDead || j.Expired(now) ||
+			token != nil && (j.RunID != "" || *token != j.FencingToken) || j.RunID != "" && m.runs[j.RunID].ControlStatus == RunControlCancelled {
 			return Job{}, ErrInvalidTransition
 		}
 		if j.DedupKey != "" {

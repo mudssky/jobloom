@@ -219,6 +219,9 @@ func isTransport(err error) bool {
 		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE)
 }
 
+// ReadOnly reports whether this handle is restricted to inspection.
+func (b *Backend) ReadOnly() bool { return b.readOnly }
+
 // Mode stays degraded during drain, even though the scheduler may already
 // be able to reach its original Redis authority.
 func (b *Backend) Mode() jl.BackendMode {
