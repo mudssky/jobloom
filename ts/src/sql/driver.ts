@@ -36,6 +36,7 @@ const revisions = [
   { version: '0003', tables: ['configs', 'config_schemas'] },
   { version: '0004', tables: ['queue_pauses'] },
   { version: '0005', tables: ['run_finishes'] },
+  { version: '0006', tables: ['job_steps'] },
 ] as const
 const suffixes = revisions.map(r => r.tables).flat()
 type Logical = typeof suffixes[number]

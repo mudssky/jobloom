@@ -21,7 +21,8 @@ import { marks } from './driver.js'
 import type { Session, Value } from './driver.js'
 import * as records from './records.js'
 import { jsonText } from './records.js'
-import { SqlRuns, transition } from './runs.js'
+import { transition } from './runs.js'
+import { SqlSteps } from './steps.js'
 
 async function lockAttempt(q: Session, job: Job) {
   const row = await q.one('SELECT execution_deadline FROM ' + q.t.attempts +
@@ -113,7 +114,7 @@ async function settle(q: Session, { job, parent }: Pair, now: number, outcome: O
   return job
 }
 
-export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueuer, RetentionStore, GovernanceStore, DispatchStore {
+export abstract class SqlBackend extends SqlSteps implements Backend, BatchEnqueuer, RetentionStore, GovernanceStore, DispatchStore {
   /** Explicit terminal maintenance; report only confirmed transaction results. */
   async cleanup(policy: RetentionPolicy = {}, guard?: LeaderGuard) {
     const plan = retention(policy)

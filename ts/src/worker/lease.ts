@@ -29,7 +29,8 @@ function createContextStore<T>(): ContextStore<T> {
   }
 }
 
-const activeContext = createContextStore<JobContext>()
+type LeaseContext = Omit<JobContext, 'step'>
+const activeContext = createContextStore<LeaseContext>()
 
 /** Update the active attempt phase from anywhere inside an executing job handler. */
 export async function setPhase(phase: string): Promise<void> {
@@ -44,7 +45,7 @@ export async function leased<T>(
   parent: AbortSignal,
   leaseMs: number,
   renew: (phase?: string) => Promise<void>,
-  work: (context: JobContext) => Promise<T>,
+  work: (context: LeaseContext) => Promise<T>,
   remainingMs?: number,
   hints?: Wakeup,
 ): Promise<T> {
@@ -103,7 +104,7 @@ export async function leased<T>(
     unsubscribe?.()
   }
   signal.addEventListener('abort', stop, { once: true })
-  const context: JobContext = {
+  const context: LeaseContext = {
     signal,
     heartbeat: async phase => heartbeat(phase === undefined ? undefined : phaseLabel(phase)),
     setPhase: updatePhase,

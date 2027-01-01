@@ -1,5 +1,6 @@
 import { isOrdinal } from '../ordinal.js'
 import { calendarView } from '../timezone.js'
+import type { JobStep } from '../worker/steps.js'
 import type { ConfigScopeType } from '../types.js'
 import { validConfigNamespace, validScopeType } from '../worker/config.js'
 import type {
@@ -13,8 +14,9 @@ import type { CleanupReport } from '../worker/retention.js'
 import { check, instant, integer, jobStatuses, newId, page, runStatuses, text, workerStatuses } from '../worker/validation.js'
 import type { Input } from '../worker/validation.js'
 
-const ordinals = new Set(['fencing_token', 'attempt_no', 'generation', 'terminal_generation'])
+const ordinals = new Set(['fencing_token', 'attempt_no', 'generation', 'terminal_generation', 'committed_attempt', 'reused_attempt'])
 const numbers = new Set([
+  'ordinal', 'size_bytes',
   'attempts', 'max_attempts', 'running_items', 'total_items', 'completed_items', 'failed_items',
   'cancelled_items', 'run_concurrency', 'interval_seconds', 'revision', 'last_duration_ms',
   'consecutive_failures', 'duration_ms', 'concurrency', 'max_concurrency', 'min_interval_ms', 'execution_timeout_ms',
@@ -78,6 +80,10 @@ export function job(value: unknown) {
   check(j.id && jobStatuses.includes(j.status) && j.maxAttempts > 0 && j.attempts <= j.maxAttempts)
   if (j.status === 'running') check(j.activeAttemptId && j.lockedBy && j.lockedUntil !== undefined)
   return j
+}
+
+export function step(value: unknown) {
+  return record<JobStep>(value, 'ordinal size_bytes committed_attempt committed_at', 'label reused_attempt reused_at')
 }
 
 export function attempt(value: unknown) {

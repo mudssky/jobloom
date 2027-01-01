@@ -1,3 +1,4 @@
+import { parseUniqueJson } from '../strict-json.js'
 import { errorCodes } from '../types.js'
 import type { BatchRetryItem, ErrorCode, HealthSnapshot } from '../types.js'
 import {
@@ -10,9 +11,10 @@ import * as dispatch from './dispatch-fetch.js'
 import { deadFilter, selection as replaySelection } from './governance.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
+import type { StepReader } from './steps.js'
 import { check, compare, instant, integer, jobStatuses, phaseLabel, resource, runStatuses, text, workerStatuses } from './validation.js'
 import {
-  attemptView, configSchemaView, configView, deadView, executionView, healthView, jobView, pauseView, runView, scheduleView,
+  attemptView, configSchemaView, configView, deadView, executionView, healthView, jobStepsView, jobView, pauseView, runView, scheduleView,
   statsView, workerView,
 } from './views.js'
 
@@ -26,7 +28,7 @@ export interface FetchOptions {
   /** Verify credentials and check the specific capability. Return 'unauthorized'
    * for missing or invalid authentication; false for a valid but denied caller. */
   authorize?: (request: Request, permission: Permission) => Awaitable<boolean | 'unauthorized'>
-  /** Only these reviewed phase/error labels may appear on public rows. */
+  /** Only these reviewed phase, step and error labels may appear on public rows. */
   publicLabels?: readonly string[]
 }
 
@@ -37,7 +39,7 @@ const status: Record<ErrorCode, number> = {
 }
 
 const routes = new Map<string, Permission>()
-for (const path of ['health', 'jobs', 'jobs/dead', 'jobs/:id/attempts', 'runs', 'schedules', 'schedules/:id/runs',
+for (const path of ['health', 'jobs', 'jobs/dead', 'jobs/:id/attempts', 'jobs/:id/steps', 'runs', 'schedules', 'schedules/:id/runs',
   'schedules/definitions', 'schedules/:id/deliveries', 'runs/:id/finishes',
   'queues/stats', 'queues/pauses', 'workers', 'configs', 'config-schemas']) {
   routes.set('GET ' + path, 'ops:read')
@@ -182,20 +184,8 @@ async function jsonBody(request: Request, original?: { text: string }) {
       used += part.value.byteLength
     }
     const raw = decoder.decode(bytes.subarray(0, used))
-    // Each object member contributes one colon outside string literals.
-    // JSON.parse collapses duplicates, including escaped spellings of a key.
-    let fields = 0
-    const body: unknown = JSON.parse(raw, (_, value: unknown) => {
-      if (configObject(value)) fields += Object.keys(value).length
-      return value
-    })
-    let quoted = false, separators = 0
-    for (let i = 0; i < raw.length; i++) {
-      if (quoted && raw[i] === '\\') i++
-      else if (raw[i] === '"') quoted = !quoted
-      else if (!quoted && raw[i] === ':') separators++
-    }
-    check(configObject(body) && separators === fields)
+    const body = parseUniqueJson(raw)
+    check(configObject(body))
     if (original) original.text = raw
     return body
   } catch {
@@ -219,7 +209,7 @@ function configName(value: unknown): string {
   return value
 }
 
-type Reader = OpsReader & Partial<GovernanceReader & DispatchReader>
+type Reader = OpsReader & Partial<GovernanceReader & DispatchReader & StepReader>
 
 function mount(reader: Reader, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
   app?: JobLoom): FetchHandler {
@@ -284,6 +274,11 @@ function mount(reader: Reader, health: () => Awaitable<HealthSnapshot>, options:
               runId: args.get('run_id') ?? undefined, status: statusFilter(args, jobStatuses),
             })
             return respond(projectPage('jobs', rows, limit, j => jobView(j, labels), j => j.createdAt))
+          }
+          case 'jobs/:id/steps': {
+            check(!url.search)
+            check(reader.listJobSteps, 'not_found')
+            return respond(jobStepsView(await reader.listJobSteps(id), id, labels))
           }
           case 'jobs/:id/attempts': {
             const { page, limit } = query(url)

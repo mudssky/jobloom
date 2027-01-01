@@ -91,6 +91,7 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
   assert.equal(inventory.jobs[0].id, single)
   assert.equal(inventory.jobs[0].last_error_code, undefined)
   assert.equal((await client.listAttempts(single)).attempts[0].attempt_no, '1')
+  assert.deepEqual(await client.listJobSteps(single), { job_id: single, present: true, steps: [] })
   assert.equal((await client.retryJob(single)).attempts, 0)
   assert.equal((await client.cancelJob(single)).status, 'cancelled')
   const results = (await client.retryJobs(['absent', batch, c.job.id])).results
@@ -111,7 +112,7 @@ test('Fetch: real Ops client covers every OpenAPI route, grant, success status a
   assert.deepEqual(await client.replayDeadJobs({ targets: [{ id: item.id, fencing_token: item.fencing_token }] }),
     { results: [{ id: candidate, ok: true }] })
   assert.deepEqual(await client.expireJobs(), { expired: 0 })
-  assert.equal(success.size, 25)
+  assert.equal(success.size, 26)
 })
 
 test('Fetch: explicit independent grants precede storage, lookup, and body parsing', async () => {
@@ -187,10 +188,12 @@ test('Fetch: unpaged reads reject nonempty queries after authorization and befor
 
   let reads = 0
   const unexpected = () => { reads++; throw new Error('unexpected read') }
-  const guarded = createReadOnlyHandler({ queueStats: unexpected, listSchedules: unexpected }, unexpected, { mount })
+  const guarded = createReadOnlyHandler({
+    queueStats: unexpected, listSchedules: unexpected, listJobSteps: unexpected,
+  }, unexpected, { mount })
   const unauthorized = createFetchHandler(app, { mount, authorize: () => 'unauthorized' })
   const forbidden = createFetchHandler(app, { mount, authorize: () => false })
-  for (const route of ['health', 'queues/stats', 'schedules']) {
+  for (const route of ['health', 'queues/stats', 'schedules', 'jobs/any/steps']) {
     assert.equal((await get(serve, route + '?')).status, 200)
     assert.equal((await get(unauthorized, route + '?limit=5')).status, 401)
     assert.equal((await get(forbidden, route + '?limit=5')).status, 403)

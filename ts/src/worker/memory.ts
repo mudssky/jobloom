@@ -12,6 +12,9 @@ import type {
 } from './domain.js'
 import { MemorySchedules } from './memory-schedules.js'
 import { MemoryFinishes } from './memory-finishes.js'
+import { MemorySteps } from './memory-steps.js'
+import { stepIdentity, stepOwner, stepValue } from './steps.js'
+import type { StepReader, StepStore } from './steps.js'
 import { finishHistory } from './dispatch.js'
 import type { DispatchStore, ScheduleDelivery, StoredTarget } from './dispatch.js'
 import {
@@ -40,7 +43,7 @@ const scoped = (queue: string, key: string) => queue + '\0' + key
 /** Isolated volatile store. Each transition is one synchronous event-loop
  * turn: no awaits, handlers or observers between preflight and publication. */
 export class MemoryBackend extends MemorySchedules implements Backend, CacheStore, BatchEnqueuer, RetentionStore,
-  ConfigStore, GovernanceStore, DispatchStore {
+  ConfigStore, GovernanceStore, DispatchStore, StepReader, StepStore {
   readonly mode = 'memory' as const
   readonly dispatchNamespace = newId('memory')
   readonly degraded = false
@@ -51,6 +54,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   readonly #jobs = new Map<string, Job>()
   readonly #queueRunning = new Map<string, number>()
   readonly #attempts = new Map<string, Attempt[]>()
+  readonly #steps = new MemorySteps()
   readonly #receipts = new Map<string, Job>()
   readonly #active = new Map<string, Job>()
   readonly #runs = new Map<string, Run>()
@@ -251,6 +255,36 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
     check(j.status === 'running' && j.activeAttemptId === o.attemptId && j.fencingToken === o.fencingToken &&
       j.lockedUntil! > now, 'fencing_mismatch')
     return j
+  }
+
+  #stepProof(owner: JobOwner) {
+    const proof = stepOwner(owner), now = this.time()
+    const job = this.#owned(proof, now), attempt = this.#latest(job)
+    check(attempt && attempt.id === proof.attemptId && attempt.jobId === job.id &&
+      attempt.status === 'running' && attempt.fencingToken === proof.fencingToken &&
+      (attempt.executionDeadline === undefined || attempt.executionDeadline > now), 'fencing_mismatch')
+    return { id: job.id, attempt: attempt.attemptNo, now }
+  }
+
+  /** Authenticate even a miss; record reuse only once per later Attempt. */
+  async loadStep(owner: JobOwner, key: string) {
+    stepIdentity(key)
+    const { id, attempt, now } = this.#stepProof(owner)
+    return this.#steps.load(id, attempt, key, now)
+  }
+
+  /** Save the validated bytes without changing the owner's lease or retry count. */
+  async commitStep(owner: JobOwner, key: string, resultJson: string, label?: string) {
+    stepIdentity(key, label)
+    const { sizeBytes } = stepValue(resultJson)
+    const { id, attempt, now } = this.#stepProof(owner)
+    this.#steps.commit(id, attempt, key, now, resultJson, sizeBytes, label)
+  }
+
+  /** Return a detached snapshot without exposing the private archive. */
+  async listJobSteps(jobId: string) {
+    text(jobId)
+    return { jobId, present: this.#jobs.has(jobId), steps: this.#steps.list(jobId) }
   }
 
   async heartbeat(owner: JobOwner, leaseMs?: number, phase?: string) {
@@ -520,6 +554,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   #forget(j: Job) {
     this.#jobs.delete(j.id)
     this.#attempts.delete(j.id)
+    this.#steps.remove(j.id)
     this.#finishedJobs.delete(j)
     // The active dedup index may already point to a newer Job.
     if (j.submissionId) {

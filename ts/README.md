@@ -90,6 +90,14 @@ does not follow redirects or retry writes. On an `outcome_unknown` error inspect
 the original service before repeating the action. Treat tokens and attempt
 ordinals as decimal strings.
 
+Use `await ops.listJobSteps(jobId)` for a read-only, unpaged timeline.
+`present: false` means absent or cleaned; `present: true, steps: []` means
+the Job is retained but has no checkpoints. A 404 may mean an older host.
+A reuse receipt marks a stored hit, not successful completion. Only
+allowlisted labels, ordinals, byte counts, attempt numbers and timestamps
+are visible, never keys or results. The client rejects malformed,
+oversized or cross-Job replies rather than rendering partial data.
+
 For governed services, use `listQueuePauses({ queue })`,
 `pauseClaims({ queue, job_type })` and `resumeClaims(...)`. Omit `job_type`
 for the queue itself. `previewDeadJobs` lists only standalone deaths; its
@@ -176,6 +184,60 @@ const batch = await app.submitRun({
   exact decimal-string fencing tokens. A selected Job already at the signed
   64-bit maximum rejects the whole claim. Cancellation still revokes ownership
   and marks the active Attempt lost, without wrapping that token.
+
+### Checkpoint one Job across attempts
+
+Use `context.step(key, fn, options?)` for expensive work whose result fits
+in a small JSON value. Pass a **function**, not an already running Promise.
+The following example simulates a retry after one successful step:
+
+```ts
+let calls = 0
+app.registerJob('index', async (job, context) => {
+  const summary = await context.step('summarize@v1', async () => {
+    context.signal.throwIfAborted()
+    calls++
+    return { words: 420 } // replace with your expensive operation
+  }, { label: 'Summary' })
+  if (job.attempts === 1) throw new RetryAfter(0)
+  return summary
+})
+const { job } = await app.enqueue('index')
+await app.runOnce({ limit: 2 })
+const timeline = await app.listJobSteps(job.id) // calls === 1 on an otherwise empty queue
+```
+
+- Choose a stable, case-sensitive key such as `summarize@v1`: an ASCII
+  letter, up to 47 letters, digits, dots, hyphens or underscores, then
+  `@v` and 1–9 decimal digits without a leading zero. Change the version
+  when inputs, meaning or the output type change. Both versions count.
+  Await each step. Recursive or overlapping calls with one key in the same
+  handler fail immediately. A hit returns a fresh decoding without calling
+  the function. Never keep the context after the handler returns.
+- A saved `null` is a hit. Return portable JSON (depth ≤16, root 0,
+  well-formed strings and safe integers only); use strings for decimals
+  and large IDs. `undefined`, cycles and executable objects are invalid.
+  Never store credentials. Limits: 32 keys per Job, 4096 UTF-8 bytes per
+  result and 16384 total, including JSON quoting. Invalid values fail with
+  `invalid_argument`; a full archive fails with `invalid_state_transition`.
+  These are storage limits, **not** a bound on callback invocations.
+- A failed or cancelled callback does not commit. A crash after an external
+  effect but before commit can repeat that effect: send a downstream
+  idempotency key derived from Job ID and versioned step key. A lost commit
+  reply is `outcome_unknown`, not permission to retry the effect. Reconcile
+  by calling the same step on the original authority under a live lease.
+  Uncaught store failures are not converted to ordinary handler retries.
+- Same-Job retry, rescue and in-place dead replay preserve confirmed results.
+  Clones, failed-item reruns and other new Jobs start empty. Checkpoints have
+  no separate TTL; [cleanup](#explicit-retention) removes them with the Job.
+  Memory is process-local. Use SQLite, PostgreSQL or fail-closed Redis for
+  durable handoff. An explicit `fallback_memory` handle rejects all step
+  operations, even while online.
+- Ordinary handlers do not access step storage. Third-party adapters may
+  implement `StepReader` independently of `StepStore`. Both owner methods
+  (`loadStep` and `commitStep`) are required before a callback can run;
+  reads of private results also need a valid writer lease because they
+  record reuse. Do not expose either owner operation over HTTP.
 
 ### Declarative schedules and independent finish Jobs
 
@@ -367,7 +429,7 @@ Omitting a window or specifying zero retains that class indefinitely.
 Enabled windows are integer milliseconds up to 315360000000. Receipted
 Jobs require **both** windows to expire; choose a receipt window longer than
 any retry or reconciliation horizon. Deletion ends submission idempotency.
-Cleanup removes standalone terminal Jobs with their Attempts, eligible whole
+Cleanup removes terminal Jobs with their Attempts and checkpoints, eligible whole
 Runs with their members, and finished schedule history independently. Run
 members age from the later of Job and Run finish times. A protected member
 keeps the entire group. Cloned children are independent. The per-class
@@ -408,7 +470,10 @@ missing/invalid credentials, or `false` for insufficient scope.
 POST additionally requires `writes: true` and an explicit authorizer. Check
 `ops:read`, `ops:control`, `ops:replay`, `ops:maintenance` and `ops:dispatch` independently; cookie-authenticated
 hosts must enforce CSRF protection. Phase and error labels are omitted unless
-explicitly reviewed and included in `publicLabels`. Run Now accepts a manual
+explicitly reviewed and included in `publicLabels`. A step label also needs
+this allowlist; otherwise the timeline returns `label: null`. Only
+`GET /api/v1/jobs/{id}/steps` is supported (`ops:read`, no query).
+Run Now accepts a manual
 execution (HTTP 202); keep the host event loop alive and poll the schedule
 history for its terminal result. A successful batch retry response contains
 one outcome **per ID**, not a promise that every job succeeded.
@@ -473,11 +538,15 @@ the v1 tables, exact decimal-string ordinals, migration checksums and UTC
 timestamps with the other SDKs. Always await `close()` **after** draining
 workers. Opening without `autoMigrate` verifies an existing namespace.
 Setting `autoMigrate: true` permits initialization or an additive upgrade
-through SQL 0005; unversioned tables, unknown revisions and checksum drift
-are not adopted. This is a [namespace cutover](../spec/v1/README.md#dispatch-cutover-m9),
+through SQL 0006; unversioned tables, unknown revisions and checksum drift
+are not adopted. This is a [namespace cutover](../spec/v1/README.md#step-cutover-m10),
 not a rolling upgrade. Drain and stop **all** old writers, fence their
 connections, reconcile uncertain operations and back up before upgrading.
 An opening-time check cannot evict an already connected legacy worker.
+Verify prior history and compatible handlers before resuming. No steps
+are synthesized for old Jobs. For rollback stop all writers again and
+restore a matched backup, reconciling admissions and external effects
+since that backup. Disabling a handler does not undo the migration.
 
 ### SQLite — `jobloom/sqlite`
 
@@ -581,11 +650,11 @@ try {
 }
 ```
 
-- Governed and dispatch prefixes require `fail_closed` on **every** client. Use a fresh
-  prefix or follow the [offline barrier](../spec/v1/redis-model.md#dispatch-layout-0003-m9)
-  for layout 0001 or 0002: with writers fenced, call
+- Governed, dispatch and step prefixes require `fail_closed` on **every** client. Use a fresh
+  prefix or follow the [offline barrier](../spec/v1/redis-model.md#step-layout-0004-m10)
+  for layouts 0001–0003: with writers fenced, call
   `await RedisBackend.upgradeStorage(options, 16)` for one bounded page.
-  Repeat confirmed pages until `done` is true and `version` is `0003`;
+  Repeat confirmed pages until `done` is true and `version` is `0004`;
   zero inspected is not completion. Reconcile a lost reply before resuming.
   A normal open, including read-only, never upgrades a legacy prefix.
 - Remote operations use the packaged Lua dispatcher. An atomic Run or batch
@@ -600,8 +669,8 @@ try {
   `submissionId`; do not submit another copy elsewhere.
 - Explicit `fallback: 'fallback_memory'` is for **disposable work only**
   on a separate authority. It cannot offer governance, time bounds,
-  declarative dispatch, Run finishes or automatic maintenance. Never point
-  it at a governed or dispatch-enabled prefix.
+  declarative dispatch, Run finishes, steps or automatic maintenance. Never
+  point it at a governed, dispatch-enabled or step-enabled prefix.
   Only unsent standalone jobs with `{ disposable: true }` and no receipt may
   enter Memory after a detected connection outage. Local work can be lost
   on process exit. Neither deduplication nor the cache spans authorities.
@@ -633,7 +702,8 @@ The isolated C42 Redis probe counts per-namespace Lua operations without
 retaining command frames. To additionally exercise the original 0001
 dispatcher in C56, set `JOBLOOM_TEST_REDIS_0001_SCRIPT` to the local
 pre-governance file. Likewise set `JOBLOOM_TEST_REDIS_0002_SCRIPT` to
-the pre-dispatch file for C76. Tests check both digests before use.
+the pre-dispatch file for C76 and `JOBLOOM_TEST_REDIS_0003_SCRIPT` to the
+pre-step file for C88. Tests verify the supplied digests before use.
 
 To check real monitoring wire samples, set `JOBLOOM_MONITOR_EVIDENCE` to a
 new empty directory for one test run. The suite stores only `metrics.txt`,

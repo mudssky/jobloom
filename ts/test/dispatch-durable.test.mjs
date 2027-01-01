@@ -7,42 +7,9 @@ import { Session } from '../dist/sql/driver.js'
 import { declare, dispatch, finish, fire, forbidden, seedDue } from './dispatch-fixture.mjs'
 import { changed, controls } from './governance-fixture.mjs'
 import { legacySql } from './legacy-sql.mjs'
+import { loseReply } from './lose-reply.mjs'
 import { config, fixtureClient, open } from './redis-fixture.mjs'
 import { proxy } from './redis-proxy.mjs'
-
-const unknown = { code: 'outcome_unknown' }
-
-// Lose the response *after* the actual driver commit. The adapter must
-// classify it as ambiguous, not roll forward with a retry on another writer.
-async function loseReply(t, f, operation, send) {
-  if (f.name === 'redis') {
-    const { link, options } = await proxy(t, f.opts)
-    const writer = await open(t, options)
-    const flag = operation === 'dispatch' ? 'dropDelivery' : 'dropSettlement'
-    link[flag] = true
-    await assert.rejects(send(writer), unknown)
-    assert.equal(link[flag], false)
-    assert.equal(writer.localBacklog, 0)
-    await writer.close()
-    return
-  }
-  const writer = await f.open()
-  const [proto, method] = f.name === 'sqlite' ? [Session.prototype, 'exec'] : [(await import('pg')).Client.prototype, 'query']
-  const original = proto[method]
-  let commits = 0
-  const hook = t.mock.method(proto, method, function (...args) {
-    const pending = original.apply(this, args)
-    if (args[0] !== 'COMMIT') return pending
-    return pending.then(() => { commits++; throw new Error('lost committed reply') })
-  })
-  try {
-    await assert.rejects(send(writer), unknown)
-    assert.equal(commits, 1)
-  } finally {
-    hook.mock.restore()
-    await writer.close()
-  }
-}
 
 dispatch('C75', async (t, f) => {
   const { store, peer } = f
@@ -148,7 +115,7 @@ async function oldSql(t, name) {
   await assert.rejects(f.open({ naming }), changed)
   assert.equal(await version(), '0004')
   const operator = await f.open({ naming, autoMigrate: true })
-  assert.equal(await version(), '0005')
+  assert.equal(await version(), '0006')
   return {
     next, operator, inspect: () => f.open({ naming, readOnly: true }),
     async barred() {
@@ -235,8 +202,11 @@ async function oldRedis(t) {
   assert.equal(page.done, false)
   assert.equal(await version(), '0002')
   await assert.rejects(RedisBackend.open(opts), changed)
-  assert.equal((await RedisBackend.upgradeStorage(opts, 1)).done, true)
+  assert.equal((await RedisBackend.upgradeStorage(opts, 1)).done, false)
   assert.equal(await version(), '0003')
+  await assert.rejects(RedisBackend.open(opts), changed)
+  assert.equal((await RedisBackend.upgradeStorage(opts, 1)).done, true)
+  assert.equal(await version(), '0004')
   return {
     next, operator: await open(t, opts), inspect: () => open(t, { ...opts, readOnly: true }),
     async barred() {
@@ -263,6 +233,7 @@ dispatch('C76', async (t, name) => {
   assert.deepEqual(await reader.listRunFinishes('r'), { finishes: [], truncated: false })
   assert.equal((await reader.getRun('r')).completedItems, 1)
   assert.equal((await reader.getJob('r_j_0001')).status, 'completed')
+  assert.deepEqual(await reader.listJobSteps('r_j_0001'), { jobId: 'r_j_0001', present: true, steps: [] })
   if (name === 'redis') {
     assert.deepEqual((await reader.listDueSchedules({ cutoff: await reader.now() })).map(row => row.id), ['live'])
   }

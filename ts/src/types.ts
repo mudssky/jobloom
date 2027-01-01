@@ -349,3 +349,22 @@ export type ScheduleDeliveryPage = Page<'deliveries', ScheduleDelivery>
 export type ScheduleDefinitionView = ScheduleDefinition
 export type ScheduleDeliveryView = ScheduleDelivery
 export type RunFinishView = RunFinish
+
+/** Reviewed checkpoint metadata only. A reuse marks a stored hit, not
+ * delivery of the reply or successful completion of any external work. */
+export interface JobStepView {
+  ordinal: number
+  label: string | null
+  size_bytes: number
+  committed_attempt: string
+  committed_at: string
+  reused_attempt: string | null
+  reused_at: string | null
+}
+
+/** A missing or cleaned Job differs from a retained Job with no steps. */
+export interface JobSteps {
+  job_id: string
+  present: boolean
+  steps: JobStepView[]
+}

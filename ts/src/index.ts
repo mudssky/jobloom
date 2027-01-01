@@ -3,13 +3,15 @@ import {
 } from './dispatch-wire.js'
 import type { DispatchWrite } from './dispatch-wire.js'
 import { isOrdinal } from './ordinal.js'
+import { validJobSteps } from './step-wire.js'
+import { readStepJson } from './strict-json.js'
 import { calendarView, normalizeTimezone } from './timezone.js'
 import { errorCodes } from './types.js'
 import type {
   DeclareScheduleRequest, DispatchScheduleRequest, RunFinishHistory, ScheduleDefinition, ScheduleDefinitionQuery,
   ScheduleDefinitions, ScheduleDelivery, ScheduleDeliveryPage, SetSchedulePausedRequest, UnregisterScheduleRequest,
   AttemptView, BatchRetryItem, ConfigList, ConfigQuery, ConfigSchemaList, ConfigView,
-  DeadJobQuery, DeadJobView, ExpireJobsRequest, QueuePauseQuery, QueuePauseState, QueuePauseTarget,
+  DeadJobQuery, DeadJobView, ExpireJobsRequest, JobSteps, QueuePauseQuery, QueuePauseState, QueuePauseTarget,
   QueuePauseView, ReplayDeadJobsRequest,
   DeleteConfigRequest, DeleteConfigResponse, ErrorCode, HealthSnapshot, JobQuery, JobView,
   Page, PageQuery, QueueStatsView, RunQuery, RunView, ScheduleRunView, ScheduleView,
@@ -19,6 +21,7 @@ import type {
 export * from './types.js'
 export { normalizeTimezone, scheduleTimezones } from './timezone.js'
 export { validDispatchInputShape } from './dispatch-wire.js'
+export { validJobSteps } from './step-wire.js'
 
 /** An API or transport failure without the upstream's untrusted response body. */
 export class JobLoomApiError extends Error {
@@ -132,7 +135,7 @@ export class JobLoomOpsClient {
   }
 
   async #request<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: string,
-    validate?: (reply: T) => boolean): Promise<T> {
+    validate?: (reply: T) => boolean, decode?: (response: Response) => Promise<unknown>): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' }
     if (this.#options.token) headers.Authorization = 'Bearer ' + this.#options.token
     if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -152,7 +155,7 @@ export class JobLoomOpsClient {
     )
     let value: unknown
     try {
-      value = await response.json()
+      value = await (decode ? decode(response) : response.json())
     } catch {
       throw invalid()
     }
@@ -303,6 +306,12 @@ export class JobLoomOpsClient {
   /** Inspect the retained attempt history without result or payload data. */
   listAttempts(id: string, query: PageQuery = {}): Promise<Page<'attempts', AttemptView>> {
     return this.#request(`/jobs/${segment(id)}/attempts` + search(query))
+  }
+
+  /** Inspect up to 32 checkpoint decisions, never their private keys or results. */
+  listJobSteps(id: string): Promise<JobSteps> {
+    return this.#request<JobSteps>('/jobs/' + segment(id) + '/steps', 'GET', undefined,
+      timeline => validJobSteps(timeline, id), readStepJson)
   }
 
   /** Reset the retry budget of a dead job. */

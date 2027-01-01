@@ -46,14 +46,14 @@ for (const name of postgresEnabled ? ['sqlite', 'postgres'] : ['sqlite']) {
     await assert.rejects(f.open({ naming, readOnly: true }), changed)
     await assert.rejects(f.open({ naming }), changed)
     assert.equal((await withConnection(ledger)).at(-1).version, '0003')
-    // Exercise the historical 0004 barrier independently of the new 0005 gate.
+    // Exercise the historical 0004 barrier before proceeding to the current layout.
     await migrate('0004')
     assert.equal((await withConnection(ledger)).at(-1).version, '0004')
     await assert.rejects(legacy(q => q.rows('SELECT id FROM ' + q.t.jobs)), changed)
     await assert.rejects(f.open({ naming, readOnly: true }), changed)
     const operator = await f.open({ naming, autoMigrate: true })
     const worker = await f.open({ naming })
-    assert.equal((await withConnection(ledger)).at(-1).version, '0005')
+    assert.equal((await withConnection(ledger)).at(-1).version, '0006')
     assert.equal((await worker.getResourceLimit('resource')).nextAllowedAt, undefined)
     await afterCutover(operator, worker, 'legacy_j', () =>
       assert.rejects(legacy(q => q.rows('SELECT id FROM ' + q.t.jobs +
@@ -122,10 +122,10 @@ if (redisEnabled) {
     await assert.rejects(RedisBackend.open({ ...opts, fallback: 'fallback_memory' }), changed)
     await assert.rejects(RedisBackend.upgradeStorage({ ...opts, readOnly: true }), { code: 'forbidden' })
     assert.equal(await marker(), '0001')
-    for (let n = 1; n <= 4; n++) {
+    for (let n = 1; n <= 5; n++) {
       const result = await RedisBackend.upgradeStorage(opts, 1)
-      assert.equal(result.done, n === 4)
-      assert.equal(result.version, n === 4 ? '0003' : n === 3 ? '0002' : '0001')
+      assert.equal(result.done, n === 5)
+      assert.equal(result.version, ['0001', '0001', '0002', '0003', '0004'][n - 1])
       if (n === 3) {
         const legacy = await fixtureClient(t, opts)
         const old = await legacy.eval(dispatch || markerProbe, {

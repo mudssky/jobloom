@@ -1,4 +1,5 @@
 import type { CacheStore, Job, JsonValue, ScheduleRun } from './domain.js'
+import type { StepOptions } from './steps.js'
 import { check, customErrorCode, integer, text } from './validation.js'
 
 export type Awaitable<T> = T | PromiseLike<T>
@@ -9,6 +10,9 @@ export interface JobContext {
   heartbeat(phase?: string): Promise<void>
   /** Update the active attempt phase via a fenced heartbeat (safe label <= 64 chars). */
   setPhase(phase: string): Promise<void>
+  /** Reuse a confirmed result or lazily compute and fence a new one.
+   * Change the @vN suffix when the meaning or result type changes. */
+  step<T extends JsonValue>(key: string, fn: () => T | Promise<T>, options?: StepOptions): Promise<T>
 }
 
 export interface ScheduleContext {

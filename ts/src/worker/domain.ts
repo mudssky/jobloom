@@ -1,5 +1,6 @@
 import type { BackendMode, BatchRetryItem, ConfigScopeType, ErrorCode, JobStatus, QueueStatsView, RunStatus, WorkerStatus } from '../types.js'
 import type { DispatchStore, FinishTarget } from './dispatch.js'
+import type { StepReader, StepStore } from './steps.js'
 
 /** Values accepted by the durable JSON boundary. Use strings for large identifiers. */
 export type JsonValue = null | string | number | boolean | JsonValue[] | { [key: string]: JsonValue }
@@ -562,7 +563,7 @@ export interface BackendInfo {
 
 /** Required storage capabilities. A host owns its adapter's lifetime. */
 export interface Backend extends BackendInfo, OpsReader, QueueStore, RunStore, ScheduleStore, WorkerStore, ResourceLimitStore,
-  Partial<GovernanceStore>, Partial<DispatchStore> {
+  Partial<GovernanceStore>, Partial<DispatchStore>, Partial<StepReader>, Partial<StepStore> {
   enqueueBatch?: BatchEnqueuer['enqueueBatch']
   cache?: CacheStore
   leader?: LeaderLock

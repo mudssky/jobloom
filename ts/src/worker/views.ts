@@ -1,10 +1,13 @@
+import { exact } from '../dispatch-wire.js'
 import { isOrdinal } from '../ordinal.js'
+import { MAX_STEPS, validJobSteps } from '../step-wire.js'
 import { normalizeTimezone } from '../timezone.js'
 import type {
-  AttemptView, ConfigSchemaView, ConfigView, DeadJobView, HealthSnapshot, JobView, QueuePauseView, QueueStatsView, RunView,
-  ScheduleRunView, ScheduleView, WorkerView,
+  AttemptView, ConfigSchemaView, ConfigView, DeadJobView, HealthSnapshot, JobSteps as JobStepsView, JobView, QueuePauseView,
+  QueueStatsView, RunView, ScheduleRunView, ScheduleView, WorkerView,
 } from '../types.js'
 import type { Attempt, ConfigEntry, ConfigSchema, DeadJob, Job, QueuePause, QueueStats, Run, ScheduleRun, ScheduleState, Worker } from './domain.js'
+import type { JobSteps } from './steps.js'
 import { check, instant } from './validation.js'
 
 function stamp(ms: number): string {
@@ -49,6 +52,27 @@ export function attemptView(a: Attempt, labels: ReadonlySet<string>): AttemptVie
     phase: a.phase && labels.has(a.phase) ? a.phase : undefined,
     error_code: a.errorCode && labels.has(a.errorCode) ? a.errorCode : undefined,
   }
+}
+
+const stepFields = ['ordinal', 'label', 'sizeBytes', 'committedAttempt', 'committedAt', 'reusedAttempt', 'reusedAt']
+
+/** Reject mismatched or overexposed adapters before emitting any part of the
+ * timeline. Labels require both a valid shape and an explicit host grant. */
+export function jobStepsView(value: JobSteps, id: string, labels: ReadonlySet<string>): JobStepsView {
+  check(exact(value, ['jobId', 'present', 'steps']) && Array.isArray(value.steps) && value.steps.length <= MAX_STEPS,
+    'internal_error')
+  const steps = value.steps.map(row => {
+    check(exact(row, stepFields), 'internal_error')
+    return {
+      ordinal: row.ordinal, size_bytes: row.sizeBytes, label: row.label ?? null,
+      committed_attempt: row.committedAttempt, committed_at: stamp(row.committedAt),
+      reused_attempt: row.reusedAttempt ?? null, reused_at: optional(row.reusedAt) ?? null,
+    }
+  })
+  const view = { job_id: value.jobId, present: value.present, steps }
+  check(validJobSteps(view, id), 'internal_error')
+  for (const row of steps) if (row.label !== null && !labels.has(row.label)) row.label = null
+  return view
 }
 
 export function runView(r: Run): RunView {

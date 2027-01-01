@@ -13,6 +13,8 @@ import type {
 import { deadFilter, death, pauseFilter, replay, validateProof } from './worker/governance.js'
 import type { DispatchStore } from './worker/dispatch.js'
 import { finishHistory } from './worker/dispatch.js'
+import { stepIdentity, stepOwner, stepValue } from './worker/steps.js'
+import type { StepReader, StepStore } from './worker/steps.js'
 import { retention } from './worker/retention.js'
 import type { RetentionPolicy, RetentionStore } from './worker/retention.js'
 import {
@@ -30,7 +32,8 @@ export type { FallbackPolicy, RedisOptions } from './redis/transport.js'
 
 /** A Redis connection and optional explicitly non-durable local delegate.
  * Remote writes always use the shared versioned Lua dispatcher. */
-export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore, GovernanceStore, DispatchStore {
+export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueuer, CacheStore, RetentionStore, ConfigStore,
+  GovernanceStore, DispatchStore, StepReader, StepStore {
   readonly #local?: Local
 
   private constructor(remote: Remote, fallback: boolean) {
@@ -45,7 +48,7 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     return new RedisBackend(await Remote.open(config), config.fallback === 'fallback_memory')
   }
 
-  /** Advance one bounded page of a fenced, offline 0001/0002 namespace to 0003. Keep all
+  /** Advance one bounded page of a fenced, offline 0001–0003 namespace to 0004. Keep all
    * writers stopped until done; reconcile unknown outcomes before resuming. */
   static upgradeStorage(options: RedisOptions, limit = 16) {
     return Remote.upgrade({ ...options }, limit)
@@ -146,6 +149,38 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     await this.remote.call('heartbeat', {
       ...wire.owner(proof), lease_duration_ms: lease(leaseMs), phase: label,
     }, wire.ack)
+  }
+
+  /** A hit can update reuse metadata. Never redirect an owner proof to
+   * disposable memory, even after that connection has recovered. */
+  async loadStep(owner: JobOwner, key: string) {
+    check(!this.#local, 'backend_unavailable')
+    stepIdentity(key)
+    const value = await this.remote.call('load_step', {
+      ...wire.owner(stepOwner(owner)), step_key: key,
+    }, raw => raw)
+    if (value === null) return undefined
+    check(typeof value === 'string', 'invalid_state_transition')
+    stepValue(value, true)
+    return value
+  }
+
+  /** Validate portable JSON locally and preserve its exact bytes in Lua. */
+  async commitStep(owner: JobOwner, key: string, resultJson: string, label?: string) {
+    check(!this.#local, 'backend_unavailable')
+    stepIdentity(key, label)
+    stepValue(resultJson)
+    await this.remote.call('commit_step', {
+      ...wire.owner(stepOwner(owner)), step_key: key, result_json: resultJson, label,
+    }, wire.ack)
+  }
+
+  /** Inspect one remote metadata timeline on a fail-closed handle. */
+  async listJobSteps(jobId: string) {
+    check(!this.#local, 'backend_unavailable')
+    const rows = await this.remote.call('list_job_steps', { job_id: text(jobId) },
+      value => value === null ? undefined : wire.list(wire.step)(value))
+    return { jobId, present: rows !== undefined, steps: rows ?? [] }
   }
 
   async complete(owner: JobOwner, result?: JsonValue) {

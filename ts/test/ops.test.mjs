@@ -40,6 +40,7 @@ test('every operationId reaches the declared method + path, preserving mount and
     if (url.endsWith('/schedules/dispatch')) return Response.json(receipt)
     if (url.endsWith('/deliveries')) return Response.json({ deliveries: [receipt] })
     if (url.endsWith('/finishes')) return Response.json({ finishes: [], truncated: false })
+    if (url.endsWith('/steps')) return Response.json({ job_id: id, present: true, steps: [] })
     if (url.endsWith('/queues/pauses')) return Response.json({ pauses: [] })
     if (url.endsWith('/queues/pause') || url.endsWith('/queues/resume')) {
       return Response.json({ ...JSON.parse(init.body), paused: url.endsWith('/pause') })
@@ -86,7 +87,7 @@ test('every operationId reaches the declared method + path, preserving mount and
       if (op.requestBody) assert.deepEqual(JSON.parse(call.body), expectedBody)
     }
   }
-  assert.equal(n, 36)
+  assert.equal(n, 37)
   assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
 })
 

@@ -16,7 +16,7 @@ export async function legacySql(t, name, count) {
     const bytes = readFileSync(new URL('../contracts/' + name + suffix + '.sql', import.meta.url))
     return { version, checksum: digest(bytes), sql: layout.render(bytes.toString()) }
   }
-  const catalog = ['0001', '0002', '0003', '0004'].slice(0, count).map(load)
+  const catalog = ['0001', '0002', '0003', '0004', '0005'].slice(0, count).map(load)
   const withConnection = async run => {
     if (name === 'postgres') {
       const client = await f.pool.connect()
@@ -28,7 +28,7 @@ export async function legacySql(t, name, count) {
     try { return await run(new Session(layout, nativeConnection(db))) }
     finally { db.close() }
   }
-  const ledger = q => q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 5')
+  const ledger = q => q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 6')
   // Exercise the real SDK ledger verifier with the historical catalog,
   // on a fresh connection both before admission and after cutover.
   const legacy = fn => withConnection(async q => {

@@ -15,6 +15,8 @@ export async function proxy(t, options, online = true) {
     dropCleanup: false,
     cooldowns: 0,
     dropCooldown: false,
+    dropStep: false,
+    stepCommits: 0,
     dropDelivery: false,
     dropSettlement: false,
     readScript: false,
@@ -43,6 +45,7 @@ export async function proxy(t, options, online = true) {
     client.on('data', bytes => {
       if (bytes.includes('\r\nEVAL_RO\r\n')) state.readScript = true
       if (bytes.includes('\r\nEVAL\r\n') || bytes.includes('\r\nEVALSHA\r\n')) state.writeScript = true
+      if (bytes.includes('\r\ncommit_step\r\n')) state.stepCommits++
       if (bytes.includes('\r\ncooldown_resource\r\n')) state.cooldowns++
     })
     client.pipe(upstream)
@@ -62,6 +65,11 @@ export async function proxy(t, options, online = true) {
             if (end > incoming.length) return
             let reply
             try { reply = JSON.parse(incoming.toString('utf8', from, from + length)) } catch { /* not a dispatcher reply */ }
+            if (state.dropStep && state.stepCommits && reply?.data === true) {
+              state.dropStep = false
+              stop()
+              return
+            }
             if (state.dropDelivery && reply?.data?.outcome === 'enqueued' && reply.data.schedule_id) {
               state.dropDelivery = false
               stop()

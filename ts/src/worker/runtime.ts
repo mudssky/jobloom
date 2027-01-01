@@ -17,6 +17,7 @@ import type { DispatchOptions, ScheduleDeclaration } from './dispatch.js'
 import { QueueSelector } from './queue-policy.js'
 import type { QueuePolicy } from './queue-policy.js'
 import { leased } from './lease.js'
+import { invokeHandler, StepStorageError } from './step-context.js'
 import { MemoryBackend } from './memory.js'
 import { registry } from './monitor.js'
 import type { Monitor } from './monitor.js'
@@ -317,6 +318,12 @@ export class JobLoom {
     return this.backend.listRunFinishes(id)
   }
 
+  /** Inspect committed step metadata without loading keys or private output. */
+  async listJobSteps(id: string) {
+    check(this.backend.listJobSteps, 'backend_unavailable')
+    return this.backend.listJobSteps(id)
+  }
+
   #budget(type: string, override?: number) {
     return override ?? this.#handlers.get(type)?.retry.maxAttempts ?? 3
   }
@@ -467,12 +474,13 @@ export class JobLoom {
         }
         context.signal.throwIfAborted()
         try {
-          const run = () => handler(job, context)
+          const run = () => invokeHandler(this.backend, owner, context, handler, job)
           const value = await (gate ? gate.invoke(context.signal, run) : run())
           if (value !== undefined) {
             try { result = json(value) } catch { throw new PermanentFailure('invalid result') }
           }
         } catch (error) {
+          if (error instanceof StepStorageError) throw error
           failure = { error }
         }
       }, remaining, this.backend.mode === 'postgres' ? localWakeups.get(this.backend) : undefined)

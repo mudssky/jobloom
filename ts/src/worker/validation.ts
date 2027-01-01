@@ -1,5 +1,6 @@
 import type { ErrorCode, JobStatus, RunStatus, WorkerStatus } from '../types.js'
 import { JobLoomError } from './domain.js'
+import { validPhaseLabel } from '../step-wire.js'
 import { targetFields } from './dispatch.js'
 import type {
   ClaimRequest, EnqueueRequest, JobFilter, JsonValue, ResourceLimitInput, RunFilter, StorePage,
@@ -55,9 +56,7 @@ export function customErrorCode(value: string): string {
 }
 
 export function phaseLabel(value: string): string {
-  // Unicode White_Space is not the same set as JavaScript trim().
-  check(typeof value === 'string' && value.length > 0 && value.length <= 128 &&
-    !/^[\p{White_Space}]|[\p{White_Space}]$|[\p{Cc}\p{Cs}]/u.test(value) && [...value].length <= 64)
+  check(validPhaseLabel(value))
   return value
 }
 
@@ -74,22 +73,27 @@ export function compare(a: string, b: string): number {
 
 /** Validate the actual data, not a toJSON result. Reject cycles, accessors,
  * holes, exotic objects and nonfinite numbers instead of silently losing them. */
-export function json(value: JsonValue): JsonValue {
+export function json(value: JsonValue, maxDepth = 256, budget = Infinity): JsonValue {
   const parents = new Set<object>()
   function visit(v: unknown, depth: number): void {
-    check(depth <= 256)
+    // A shared subtree expands once per reference in JSON. Charge a lower
+    // bound in wire bytes during traversal, before cloning or stringifying.
+    if (budget !== Infinity) budget -= typeof v === 'string' ? v.length + 2 : 1
+    check(depth <= maxDepth && budget >= 0)
     if (v === null || typeof v === 'boolean' || typeof v === 'string') return
     if (typeof v === 'number') { check(Number.isFinite(v)); return }
     check(typeof v === 'object' && !parents.has(v))
     const prototype = Object.getPrototypeOf(v)
     const array = Array.isArray(v)
     check(array ? prototype === Array.prototype : prototype === null || prototype === Object.prototype)
+    if (array) check(v.length <= budget)
     const keys = Reflect.ownKeys(v)
     if (array) check(keys.length === v.length + 1)
     parents.add(v)
     for (const key of keys) {
       if (array && key === 'length') continue
       check(typeof key === 'string' && (!array || (/^(0|[1-9]\d*)$/.test(key) && Number(key) < v.length)))
+      if (!array && budget !== Infinity) budget -= key.length + 3
       const prop = Object.getOwnPropertyDescriptor(v, key)
       check(prop && prop.enumerable && 'value' in prop)
       visit(prop.value, depth + 1)
