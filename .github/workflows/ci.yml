@@ -68,7 +68,9 @@ jobs:
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             revision="$BASE..HEAD"
           fi
-          "$RUNNER_TEMP/betterleaks" git --redact --no-banner --no-color --revision="$revision" .
+          set -- git --redact --no-banner --no-color --revision="$revision"
+          [ -f .betterleaksignore ] && set -- "$@" --ignore-file .betterleaksignore
+          "$RUNNER_TEMP/betterleaks" "$@" .
 
   contract:
     runs-on: ubuntu-latest

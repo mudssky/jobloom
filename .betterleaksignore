@@ -1,0 +1,5 @@
+# Synthetic negative-test placeholder DSN ("postgres://user:pass@localhost/db") in
+# historical commits a195f115 (python/tests/test_dynamic_config.py) and db344223
+# (rust/tests/config.rs), verifying that dynamic config rejects credential URIs.
+# Already rewritten to example.invalid placeholders on HEAD.
+d74ff0ee8da3b9806b18c877dbf29bbde50b5bd8e4dad7a3a725000feb82e8f1
