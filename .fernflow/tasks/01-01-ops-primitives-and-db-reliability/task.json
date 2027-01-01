@@ -1,0 +1,37 @@
+{
+  "id": "ops-primitives-and-db-reliability",
+  "name": "ops-primitives-and-db-reliability",
+  "title": "M9 规划：运维控制原语、调度语义增强与数据库工程加固",
+  "description": "队列/类型级暂停、批量 DLQ 治理、按 dedup_key 反查取消、execution_timeout 与取消广播、expires_at、debounce 防抖合并、自动维护循环、PG LISTEN 复用与 enqueue_and_wait",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-9-ops-primitives-and-reliability"
+    }
+  }
+}

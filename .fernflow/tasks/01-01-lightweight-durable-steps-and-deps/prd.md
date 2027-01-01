@@ -21,9 +21,12 @@
    - 允许入队时声明前置任务 ID 列表（`depends_on: [jobA, jobB, ...]`）；所有前置达到 `completed` 时由存储层原子解除阻塞，将下游任务转为可领取；
    - 解决 85% 的扇出/汇聚协调需求，将计数、幂等与竞态收口至框架层。
 
-### 第二档（按需评估）：挂起与外部信号唤醒 `Wait / Signal`
-- 仅在真正出现「等待人类审批数小时 / 跨天休眠且等待期间必须释放 Worker 并发槽位」场景时开启；
-- 引入 `waiting` 挂起状态与 `jobloom_signals` 表：Handler 调用 `wait_for_signal(event_name)` 或长休眠后立即释放 Worker 槽位；外部调用 `signal(job_id, event_name, payload)` 或定时器到期后任务重新变为 `pending`，配合第一档 `Step Checkpoint` 快进至挂起点继续执行。
+### 第二档（按需评估）：挂起与外部信号唤醒 `Wait / Signal`（兼顾 Agent 场景）
+- 仅在真正出现「等待人类审批数小时 / 跨天休眠且等待期间必须释放 Worker 并发槽位」或 Agent 交互式运行场景时开启；
+- 引入 `waiting` 挂起状态与 `jobloom_signals` 表：Handler 调用 `wait_for_signal(event_name)` 或长休眠后立即释放 Worker 槽位；外部调用 `signal(job_id, event_name, payload)` 或定时器到期后任务重新变为 `pending`，配合第一档 `Step Checkpoint` 快进至挂起点继续执行；
+- **运行中热转向（Active Job Steering / Inbox）**：将 `signal` 语义自然扩展至 `running` 态任务——允许在任务执行中途向该 Job 的轻量收件箱投递外部指令，Handler（如 Agent ReAct 循环每轮开始前）通过非阻塞 `poll_signals()` 读取新指令实现动态转向，避免整单取消重跑浪费既有步骤与 Token；
+- **步骤/轨迹级可续传事件流（可选 `jobloom_job_events`）**：在 `set_phase`（覆盖式短标签）之外，提供可选的只追加事件表 `(job_id, seq, kind, data_json, created_at)` 与 `Last-Event-ID` SSE 断点续传（随 Job 留存策略自动清理），用于记录 Agent 工具调用、中间阶段结论等里程碑事件（明确不做逐 token 高频落库）；
+- **步数护栏（`max_steps`）**：为单个 Job 提供可选的 Checkpoint 最大步数上限，防止 Agent 陷入工具调用死循环无限写入存档。
 
 ## 明确非目标与边界
 

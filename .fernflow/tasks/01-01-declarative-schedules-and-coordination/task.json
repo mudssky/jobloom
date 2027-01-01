@@ -1,8 +1,8 @@
 {
-  "id": "backend-aware-runtime-defaults",
-  "name": "backend-aware-runtime-defaults",
-  "title": "按存储后端区分运行时默认轮询与调度间隔（SQLite vs PostgreSQL）",
-  "description": "当前各语言 SDK 对所有后端统一默认 PollInterval=250ms、SchedulerInterval=1s。PostgreSQL 开启 LISTEN/NOTIFY 时可放宽兜底轮询至 2s-5s 降低空载查询，Python PG 后端可补齐 LISTEN 唤醒；SQLite 单写者锁模型应区分默认轮询与同进程唤醒或空闲退避。",
+  "id": "declarative-schedules-and-coordination",
+  "name": "declarative-schedules-and-coordination",
+  "title": "M10 规划：声明式跨语言定时派发、批终态回调与分布式协调原语",
+  "description": "纯数据驱动 Enqueue 型 Schedule 与动态注销、通用分布式租约/互斥锁原语、Run 终态汇总任务回调、多队列加权消费与多租户防饿死",
   "status": "planning",
   "dev_type": null,
   "scope": null,
@@ -31,7 +31,7 @@
         }
       ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-7-runtime-config-defaults"
+      "milestone": "v0-10-declarative-schedules-and-coordination"
     }
   }
 }

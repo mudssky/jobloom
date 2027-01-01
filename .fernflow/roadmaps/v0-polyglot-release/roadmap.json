@@ -140,6 +140,28 @@
       "tasks": [
         "01-01-lightweight-durable-steps-and-deps"
       ]
+    },
+    {
+      "id": "v0-9-ops-primitives-and-reliability",
+      "title": "M9 · 运维控制原语、调度语义增强与数据库工程加固",
+      "target_version": "v0.5.0",
+      "acceptance": "补齐队列/任务类型级熔断暂停、批量 DLQ 治理、按 dedup_key 反查取消、单次执行硬超时与取消广播、任务过期作废、防抖合并（debounce/replace）、Leader-only 自动留存清理、PG LISTEN 连接复用与同步等待结果原语，均保持 spec/v1 契约与四语言一致。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-ops-primitives-and-db-reliability"
+      ]
+    },
+    {
+      "id": "v0-10-declarative-schedules-and-coordination",
+      "title": "M10 · 声明式跨语言定时派发、批终态回调与分布式协调原语",
+      "target_version": "v0.6.0",
+      "acceptance": "支持纯数据驱动 Enqueue 型 Schedule 与动态注销、暴露带 generation fencing 的通用分布式租约/互斥锁原语、支持 Run 终态原子触发汇总回调任务，以及多队列加权消费与单队列多租户公平防饿死。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-declarative-schedules-and-coordination"
+      ]
     }
   ]
 }
