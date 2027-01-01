@@ -29,11 +29,17 @@ const choices = zh ? [
 <p>{zh?'必须一起成功时，在同一 SQL 数据库的同一事务中更新业务数据并入队，由宿主决定提交或回滚。跨数据库时先写入业务 Outbox，再由转发器携带稳定的 submission_id 投递。':
   'For all-or-nothing changes, enqueue within the business transaction on the same SQL database. The host decides whether to commit. Across databases, use a transactional outbox and forward with a stable submission_id.'}</p>
 <h2>{zh?'超时与重复执行':'Timeouts and retries'}</h2>
+<p>{zh?'execution_timeout_ms 从每次预占开始计时，超时后旧尝试不能再续租或提交。expires_at 限制新的开始，不中断已运行的尝试。无人领取时，仍可通过有界作废处理到期的等待任务。':
+  'execution_timeout_ms starts at each reservation and bounds renewal and settlement. expires_at blocks new starts without interrupting running attempts. Bounded expiry passes settle elapsed waiting jobs even without a consumer.'}</p>
+<p>{zh?'遇到 429 时，RetryAfter 只延迟当前任务。要让其他语言的 Worker 也等待，先配置共享资源，再显式延长该资源的冷却。较短冷却不会缩短较长冷却，不同资源仍能推进。':
+  'On HTTP 429, RetryAfter delays just one job. To coordinate workers across languages, configure the shared resource and explicitly extend its cooldown. A shorter request cannot shorten a live cooldown; unrelated resources can still progress.'}</p>
 <p>{zh?'租约失效后，旧 Worker 不能覆盖新尝试，但已发送的邮件或写入的文件不会撤销。在重试预算内按至少一次投递设计，用业务幂等键保护外部操作。':
   'An expired worker cannot overwrite a new attempt, but a sent email or a saved file cannot be undone. Design for at-least-once delivery within the retry budget. Protect external effects with a business idempotency key.'}</p>
 <p>{zh?'收到 outcome_unknown 时先核对原后端的提交回执，不要切换后端补投。删除回执后，相同的 submission_id 不再保证复用原任务。':
   'If you receive outcome_unknown, reconcile the submission on its original store before retrying. Never switch stores to resubmit it. A deleted receipt can no longer prevent a duplicate admission.'}</p>
 <h2>{zh?'迁移前的检查':'Before migrating'}</h2>
+<p>{zh?'本页描述当前源码，不能从已安装包的 v1 标识推断已支持治理。SQL 0004 和 Redis 0002 要求整个命名空间一起切换。停写、排空、隔离旧进程并做好备份后再升级。旧 Redis 前缀必须显式逐页升级。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
+  'This guide describes the source tree. A v1 label alone does not imply governance support. SQL 0004 and Redis 0002 require a namespace-wide cutover: stop writes, drain, fence legacy processes and back up. Upgrade an old Redis prefix explicitly in bounded pages. Keep all governed clients on FailClosed; use another prefix for disposable fallback traffic.'}</p>
 <p>{zh?'先停止旧库的生产者和自动调度，排空或显式迁移待处理任务，核对延迟重试、死信、回执和调度游标，再启用新库。改连接字符串不会自动搬迁数据。':
   'Stop admission and automatic scheduling on the old store. Drain or explicitly migrate work, reconcile delayed retries, dead letters, receipts and schedule cursors, then start the new store. Changing a connection string moves no data.'}</p>
-<a href={repository + '/tree/main/spec/v1'}>{zh?'查看存储契约':'Storage contracts'} ↗</a>
+<a href={repository + '/blob/main/docs/polyglot-workers.md#5-upgrading-the-shared-store'}>{zh?'升级与回滚步骤':'Cutover and rollback'} ↗</a>

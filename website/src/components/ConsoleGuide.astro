@@ -23,6 +23,12 @@ const descriptions: Record<string,string> = {
   upsertConfig: '新增或热更新动态配置（强制拦截敏感键并校验 Schema）',
   deleteConfig: '删除动态配置条目',
   listConfigSchemas: '列出已注册的配置 Schema（含内置 runtime）',
+  listQueuePauses: '按队列分页查看整队列与类型暂停，包括空队列',
+  pauseClaims: '暂停整条队列或队列内一种类型的新领取',
+  resumeClaims: '只解除指定暂停，不覆盖其他限制',
+  previewDeadJobs: '按条件预览独立死信，不锁定记录',
+  replayDeadJobs: '按原 ID 与十进制令牌逐条限速重放',
+  expireJobs: '单次限量作废到期等待任务，不删除历史',
 }
 const operations = Object.entries(document.paths).flatMap(([path,item]) => Object.entries(item).map(([method,op]) => {
   const label = zh ? descriptions[op.operationId] : op.summary
@@ -55,9 +61,14 @@ const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme
 <Snippet locale={locale} title="HTML" syntax="html" text={embed}/>
 <p>{zh?'只读不等于已鉴权。宿主必须验证访问者，并为 Cookie 鉴权的写请求做 CSRF 防护。角色、语言或主题参数都不能授予权限。':
   'Read-only does not mean authenticated. Verify the caller and protect cookie-authenticated writes against CSRF. A layout, language or theme cannot grant access.'}</p>
+<h2>{zh?'暂停领取和重放死信':'Pausing claims and replaying dead jobs'}</h2>
+<p>{zh?'队列治理只影响新领取，不阻止入队或中断在途尝试。整队列与类型暂停可同时存在；解除一项后，另一项、批次暂停和资源上限仍可能阻止领取。Worker 排空也独立生效。':
+  'Pausing claims does not block admission or interrupt active attempts. A queue and a type within it can both be paused. Resuming one does not override the other, a paused Run, Worker draining or a resource limit.'}</p>
+<p>{zh?'死信箱只预览独立任务。核对服务、筛选和时间窗，再从当前页选取至多 100 条，默认每秒启动 10 条重放。确认绑定原 ID 和令牌；入队不代表执行成功，结果未知时先查原服务。旧服务缺少接口时不会降级成仅凭 ID 重试。':
+  'Dead letters previews standalone jobs only. Verify the service, filters and time window before selecting up to 100 entries on one page. Replay uses the reviewed IDs and tokens, with 10 starts/s by default. Requeued does not mean completed. Resolve unknown outcomes on the original service; never substitute ID-only retries on a legacy host.'}</p>
 <h2 id="api">{zh?'接口与授权':'Operations and access'}</h2>
-<p>{zh?`以下 ${operations.length} 个接口相对于宿主挂载点解析。读取、控制和重放分别授权。收到 202 只表示受理，请继续查询执行历史。`:
-  `These ${operations.length} paths resolve beneath your mount. Grant read, control and replay separately. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
+<p>{zh?`以下 ${operations.length} 个操作相对于宿主挂载点解析。读取、控制、重放和维护分别授权。维护仅允许单次作废过期任务，不开放清理历史。收到 202 只表示受理，请继续查询执行历史。`:
+  `These ${operations.length} operations resolve beneath your mount. Grant read, control, replay and maintenance separately. Maintenance allows one expiry pass, never physical deletion. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
 <a href={base+'files/openapi.yaml'} download="openapi.yaml">{zh?'下载 OpenAPI 契约':'Download OpenAPI'} ↓</a>
 <dl class="route-list">
   {operations.map(op=>

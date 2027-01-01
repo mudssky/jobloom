@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import test from 'node:test'
 import { strFromU8, unzipSync } from 'fflate'
@@ -72,6 +72,29 @@ test('each download supplies exactly the standalone sources shown, in both langu
     }
     check('guide/' + host + '/', 'publish')
     check('guide/' + host + '/', 'index_article')
+  }
+})
+
+test('downloads contain every canonical migration and the same embedded console', () => {
+  const schema = '../spec/v1/schema'
+  const sql = readdirSync(schema).filter(file => file.endsWith('.sql'))
+  const consoleRoot = '../rust/webui'
+  const assets = readdirSync(consoleRoot, { recursive: true })
+    .filter(file => statSync(join(consoleRoot, file)).isFile())
+  for (const host of hosts) {
+    const name = 'jobloom-' + host
+    const archive = unzipSync(readFileSync(join(out, 'files', name + '.zip')))
+    const contracts = { go: 'internal/contracts', python: 'src/jobloom/assets' }[host] ?? 'contracts'
+    const prefix = name + '/' + contracts + '/'
+    const expected = new Map(sql.map(file => [prefix + file, join(schema, file)]))
+    expected.set(prefix + 'dispatch.lua', '../spec/v1/redis/dispatch.lua')
+    const ui = name + (host === 'go' ? '/webui/assets/' : '/webui/')
+    if (host === 'go' || host === 'rust') {
+      for (const file of assets) expected.set(ui + file.replaceAll('\\', '/'), join(consoleRoot, file))
+    }
+    const files = Object.keys(archive).filter(file => /\.(sql|lua)$/.test(file) || file.startsWith(ui))
+    assert.deepEqual(files.sort(), [...expected.keys()].sort())
+    for (const [file, source] of expected) assert.ok(readFileSync(source).equals(archive[file]), file)
   }
 })
 

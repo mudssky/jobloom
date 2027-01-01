@@ -14,9 +14,12 @@ const scenes = [
   ['schedules', zh?'定时调度':'Schedules', zh?
     '查看下次触发时间和连续失败次数。手动触发一次任务，不会改变下一次自动运行的时间。':
     'Inspect upcoming triggers and consecutive failures. A manual run leaves the next scheduled occurrence intact.'],
+  ['queues', zh?'队列治理':'Queue controls', zh?
+    '整条队列和其中一种类型可以同时暂停。恢复只解除选中的那一项，不会打断正在执行的任务。':
+    'Pause a queue, a type in that queue, or both. Resume one scope at a time without interrupting active attempts.'],
   ['dlq', zh?'死信箱':'Dead letters', zh?
-    '先核对所属服务和失败记录，再用独立的重放权限重试。一次批量操作只针对一个服务。':
-    'Check the service and attempt history before replay. Retries require a separate permission and stay within one service.'],
+    '先预览独立死信，再核对服务、选择数量和速率。确认只重放所选记录，重新入队不代表执行成功。':
+    'Preview standalone dead jobs. Confirm one service, the selected items and the rate. Requeued does not mean completed.'],
 ]
 const photo = (key:string) => `${base}screens/${locale}-${key}.webp`
 const movie = `${base}screens/${locale}-runs.mp4`
