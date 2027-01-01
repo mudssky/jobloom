@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
 // Cobra mutates its command and flag sets on execution. Construct a fresh
@@ -243,7 +244,7 @@ func (a application) leaf(name string, r route) *cobra.Command {
 		}
 		seen := make(map[string]bool, len(args))
 		for _, id := range args {
-			if !validID(id) || seen[id] {
+			if !opswire.ValidID(id) || seen[id] {
 				return jl.ErrInvalidArgument
 			}
 			seen[id] = true

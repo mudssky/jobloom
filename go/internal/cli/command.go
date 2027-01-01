@@ -12,8 +12,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/cli/relay"
@@ -68,11 +66,6 @@ type command struct {
 	name  string
 	args  []string
 	flags map[string]string
-}
-
-func validID(id string) bool {
-	return utf8.ValidString(id) && strings.TrimSpace(id) != "" && id != "." && id != ".." &&
-		!strings.ContainsAny(id, "/\\") && strings.IndexFunc(id, unicode.IsControl) < 0
 }
 
 type application struct {

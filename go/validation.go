@@ -211,18 +211,7 @@ func (r WorkerRegistration) NormalizeUpsert() (WorkerRegistration, error) {
 	if r.JobTypes, err = validateNameList(r.JobTypes, 1024); err != nil {
 		return WorkerRegistration{}, err
 	}
-	if len(r.Metadata) > 0 {
-		if !validJSON(r.Metadata) {
-			return WorkerRegistration{}, ErrInvalidArgument
-		}
-		r.Metadata = bytes.Clone(r.Metadata)
-	} else {
-		r.Metadata = nil
-	}
-	if r.TTL, err = NormalizeLease(r.TTL); err != nil {
-		return WorkerRegistration{}, err
-	}
-	return r, nil
+	return r.normalizeMetadataAndTTL()
 }
 
 // NormalizeHeartbeat validates a worker heartbeat refresh without overwriting
@@ -248,6 +237,10 @@ func (r WorkerRegistration) NormalizeHeartbeat() (WorkerRegistration, error) {
 			return WorkerRegistration{}, err
 		}
 	}
+	return r.normalizeMetadataAndTTL()
+}
+
+func (r WorkerRegistration) normalizeMetadataAndTTL() (WorkerRegistration, error) {
 	if len(r.Metadata) > 0 {
 		if !validJSON(r.Metadata) {
 			return WorkerRegistration{}, ErrInvalidArgument
@@ -256,9 +249,11 @@ func (r WorkerRegistration) NormalizeHeartbeat() (WorkerRegistration, error) {
 	} else {
 		r.Metadata = nil
 	}
-	if r.TTL, err = NormalizeLease(r.TTL); err != nil {
+	ttl, err := NormalizeLease(r.TTL)
+	if err != nil {
 		return WorkerRegistration{}, err
 	}
+	r.TTL = ttl
 	return r, nil
 }
 

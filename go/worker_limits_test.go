@@ -12,6 +12,32 @@ import (
 	"time"
 )
 
+func TestWorkerRegistrationNormalization(t *testing.T) {
+	r := WorkerRegistration{WorkerID: "worker", JobTypes: []string{}, Metadata: json.RawMessage(`{"n":1}`)}
+	upsert, err := r.NormalizeUpsert()
+	checked(t, err)
+	beat, err := r.NormalizeHeartbeat()
+	checked(t, err)
+	if upsert.Queues == nil || beat.Queues != nil || beat.JobTypes == nil || upsert.Concurrency != 1 || beat.Concurrency != 0 {
+		t.Fatal("only upsert may default omitted fields; explicit empty lists must survive")
+	}
+	r.Metadata[5] = '2'
+	for _, got := range []WorkerRegistration{upsert, beat} {
+		if string(got.Metadata) != `{"n":1}` || got.TTL != DefaultLease {
+			t.Fatal("expected a metadata snapshot and a default lease")
+		}
+	}
+	for _, invalid := range []WorkerRegistration{
+		{WorkerID: "worker", TTL: -1}, {WorkerID: "worker", Metadata: json.RawMessage("{")},
+	} {
+		_, upsertErr := invalid.NormalizeUpsert()
+		_, beatErr := invalid.NormalizeHeartbeat()
+		if !errors.Is(upsertErr, ErrInvalidArgument) || !errors.Is(beatErr, ErrInvalidArgument) {
+			t.Fatal("both registration paths must reject invalid metadata and TTL")
+		}
+	}
+}
+
 func TestWorkersHTTPAPI(t *testing.T) {
 	ctx := t.Context()
 	store, advance := controlledStore()
