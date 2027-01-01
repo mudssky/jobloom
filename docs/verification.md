@@ -19,6 +19,7 @@ scripts/test-services.sh python3 scripts/check-redis.py
 scripts/test-services.sh python3 scripts/check-retention.py
 
 (cd rust && cargo fmt --all --check && cargo test --locked --all-targets)
+(cd rust && cargo test --locked --features serde_json/arbitrary_precision --lib steps::codec) # 宿主依赖可能合并该特性
 (cd rust && cargo test --locked --all-targets --features sqlite,axum && cargo test --locked --all-features --doc)
 (cd rust && cargo clippy --locked --all-targets --all-features -- -D warnings)
 RUSTFLAGS="-D warnings" scripts/test-services.sh python3 scripts/check-native.py rust --monitor
@@ -59,7 +60,8 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 - **静态与原生**：向量检查只验证 C01–C88 的契约。每种 SDK 必须实跑 C01–C29、C31–C88 共 320 个适用组合、47 份套件报告（Memory 74、SQLite 80、PostgreSQL 82、Redis 84），含 [78 项派发检查](../spec/v1/conformance/README.md#m9-dispatch-inventory)和 [46 项步骤检查](../spec/v1/conformance/README.md#m10-step-inventory)。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。
 - **升级与互操作**：`check-interop.py` 先执行 40 组历史 SQL 升级（5 个旧修订 × 2 种 SQL × 4 个 SDK）。随后分别执行 C30、[队列治理](../spec/v1/conformance/README.md#governance-exchanges)、[定时入队与收尾](../spec/v1/conformance/README.md#dispatch-integration-acceptance)、[步骤接管](../spec/v1/conformance/README.md#step-integration-acceptance) 各 36 个有向组合。治理另有 6 对语言的 PostgreSQL 反向资源锁检验。只跑 `--backend sqlite` 时四类各 12 个方向，仍需四语言工具链。
 - **派发与收尾**：调度端自动派发，异语言 Worker 重试至死信；同一批次失败后原地重开，第二次终结产生另一个独立收尾任务。每个存储另测两个进程跨同一时间戳分页竞争、旧 Leader 回归、回调、注销重建、提交后丢回复、最后两个成员并发结算、取消、过期与租约回收。三种队列策略分别核对探测顺序、领取分布、故障停止和单槽并发。选用 `--webui` 时 Chromium 直接检查该次 Go → Python 的真实服务视图，不用模拟数据。
-- **步骤接管**：首个进程在处理器内提交第一步后直接退出，不结算 Job。另一语言等存储时钟达到租约截止，回收并处理同一 Job。核对跨语言 JSON、第一步回调未再次执行、第二步恰好执行一次、两次尝试和 CLI 读取的脱敏时间线。
+- **步骤接管**：首个进程在处理器内提交第一步后直接退出，不结算 Job。另一语言等存储时钟达到租约截止，回收并处理同一 Job。核对跨语言 JSON（含序列化库内部同名键的嵌套对象）、第一步回调未再次执行、第二步恰好执行一次、两次尝试和 CLI 读取的脱敏时间线。
+- **步骤负例**：C78 不能用同一个有损解码器生成期望结果；C80 区分低层拒写、未处理的明确提交拒绝与同码业务异常；C86 同时检查尚未启动就取消的回调、SQL 修改步骤后到提交前跨越截止的回滚。新增断言归入原场景，不单独算作新组合。
 - **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发、跨进程竞争和步骤接管分别看 `m8.json`、`m9.json`、`m9-barriers.json` 和 `m10.json`；浏览器模式每个存储另存派发、尝试、收尾和步骤四张截图。未选 `--webui` 不算验证过真实跨语言界面。
 - **升级保护**：C56、C76、C88 覆盖三次存储切换，验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。将本地已核对的历史 Lua 路径分别通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT`、`JOBLOOM_TEST_REDIS_0002_SCRIPT`、`JOBLOOM_TEST_REDIS_0003_SCRIPT` 传给 TS 门禁可额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](best-practices.md#6-启用队列治理与回滚)，不能由新连接测试推断老进程已被驱逐。
 - **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。

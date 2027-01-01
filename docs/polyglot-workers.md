@@ -264,6 +264,10 @@ between Jobs. Both handlers must agree on the inputs and the JSON format.
    ±9007199254740991. Store at most 32 results, 4096 UTF-8 bytes each and
    16384 total, including JSON quotes. Keep large objects elsewhere. An
    overflow can be detected after work runs; no older result is evicted.
+   Propagating a confirmed commit refusal (capacity or conflict) fails
+   the Job permanently. A failed lookup or uncertain write does not
+   settle the Job. In Rust, propagate with `?` from a handler returning
+   `jobloom::Result<ExecutionResult>` instead of retrying every error.
 3. **Protect effects separately.** The worker checks ownership on both
    lookup and commit, not during the external call. A crash after an
    index update but before commit can repeat that update. Use a stable

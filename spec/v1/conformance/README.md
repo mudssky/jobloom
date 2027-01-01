@@ -240,11 +240,18 @@ happy path is evidence of a cross-language transfer.
   reject another layer. A JSON string of 1364 copies of 界 and two ASCII
   bytes is 4096 bytes including quotes. One more byte must fail. Test
   malformed stored input or a typed mismatch, not just invalid writes.
+  Treat serializer-reserved names in objects as literal keys, including
+  nested objects. Expected values must not be decoded by the same lossy
+  conversion under test.
 - **C79–C81.** Expire without rescue first, then transfer ownership and
   submit a late write. Exercise the last count slot and, separately, the
   final aggregate byte with two simultaneous contenders. Try different
   bytes on one identity, identical retries, same-key local recursion and
   cancellation. Assert exact sizes and order in storage, not just errors.
+  For C80 also use fresh Jobs with three attempts available: fill 32
+  entries or four 4096-byte values, then propagate a further refusal
+  out of the handler. Expect one failed Attempt, a dead Job and no extra
+  row. A callback raising that same code instead follows its retry policy.
 - **C82–C83.** Force a real dead Run member, clone and rerun failed
   members before reopening it. Check the new IDs and original archive.
   Race standalone replay with cleanup on two handles, then clean an
@@ -256,7 +263,10 @@ happy path is evidence of a cross-language transfer.
 - **C85–C86.** Count owner operations on ordinary execution, inject a
   missing or unavailable capability before a lazy callback, and confirm
   no eager work. Check timeout despite heartbeat, cancellation, context
-  lifetime and unchanged ownership on rejected submissions.
+  lifetime and unchanged ownership on rejected submissions. Cancel waiting
+  callbacks before their first instruction, including a queued thread.
+  On SQL force time to pass inside an INSERT and a reuse UPDATE; expiry
+  must roll back both, not just fail the next owner check.
 - **C87–C88.** Drop a response after a real successful commit, read
   back via a distinct handle without a second effect or automatic write.
   Exercise offline upgrades from M9, replay the C56 and C76 paths through

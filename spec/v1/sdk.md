@@ -215,6 +215,15 @@ not submit late results. A storage error is not a callback exception to
 silently retry. Preserve the existing shutdown, lease renewal and final
 settlement protocol.
 
+Distinguish the source of a propagated step error. A confirmed commit
+refusal with `invalid_state_transition` is a permanent handler failure.
+An unavailable store, an unconfirmed write, a rejected lookup or a lost
+lease instead surfaces to the worker without a business settlement. A
+callback failure uses the ordinary handler policy. Explicitly handling
+a step error inside a handler still lets the handler choose its outcome.
+In Rust return `jobloom::Result<ExecutionResult>` to propagate with `?`;
+returning an explicit `ExecutionResult` still selects the outcome.
+
 Owner-only `load_step(proof, step_key)` returns a miss or the exact
 private `result_json` text. `commit_step(proof, step_key, result_json,
 label?)` confirms the insert or identical replay. Never expose these on

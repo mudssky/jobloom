@@ -2,10 +2,10 @@
   "limits": {"max_steps": 32, "max_result_bytes": 4096, "max_total_bytes": 16384, "max_depth": 16},
   "valid_keys": ["x@v1", "decode-page@v2", "A.B_9@v999999999", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV@v1"],
   "invalid_keys": ["", "x", "x@1", "1@v1", "x@v0", "x@v01", "x@v1000000000", "x@V1", "x/y@v1", " x@v1", "x@v1\n", "标题@v1", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW@v1"],
-  "valid_json": ["null", "true", "false", "0", "9007199254740991", "-9007199254740991", "\"结果🌱\"", "[]", "{}", "{\"a\":[null,true,3],\"id\":\"9007199254740993\"}"],
+  "valid_json": ["null", "true", "false", "0", "9007199254740991", "-9007199254740991", "\"结果🌱\"", "[]", "{}", "{\"a\":[null,true,3],\"id\":\"9007199254740993\"}", "{\"$serde_json::private::RawValue\":\"42\"}", "[{\"$serde_json::private::RawValue\":\"null\"}]"],
   "invalid_json": ["", "undefined", "NaN", "Infinity", "1.5", "1e2", "9007199254740992", "-9007199254740992", "null null", "{\"a\":1,\"\\u0061\":2}", "\"\\ud800\""],
   "handoff": {
     "first_key": "parse@v1", "second_key": "save@v1",
-    "value": {"text": "跨语言🌱", "items": [null, 3, true], "opaque_id": "9007199254740993"}
+    "value": {"text": "跨语言🌱", "items": [null, 3, true], "opaque_id": "9007199254740993", "literal": {"$serde_json::private::RawValue": "42"}}
   }
 }

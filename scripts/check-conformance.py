@@ -359,22 +359,35 @@ def check_step_cases(case, code, scenarios):
                             == (kind == "valid") for k in keys), "step spelling drift")
         require("null" in fixture["valid_json"] and "1.5" in fixture["invalid_json"]
                 and "9007199254740992" in fixture["invalid_json"], "step codec drift")
+        literal = {"$serde_json::private::RawValue": "42"}
+        require(literal in [json.loads(raw) for raw in fixture["valid_json"]]
+                and fixture["handoff"]["value"]["literal"] == literal, "step literal key drift")
         calls = [s for s in steps if s["op"] == "step"]
         require([(s["step_key"], s["expect"]["calls"]) for s in calls] ==
                 [("parse@v1", 1), ("parse@v1", 0), ("parse@v2", 1)]
                 and calls[1]["expect"]["result_json"] == "null", "C77: null hit or version drift")
     elif code == "C78":
-        require(state["fixture"] == "steps.json" and expected["incompatible"] == "invalid_state_transition"
+        require(state["fixture"] == "steps.json" and expected["literal_object_keys"] is True
+                and expected["incompatible"] == "invalid_state_transition"
                 and expected["silent_recomputations"] == expected["invalid_writes"] == 0,
                 "C78: missing incompatible-data guard")
     elif code in ("C79", "C86"):
         require(sum(s.get("expect", {}).get("error") == "fencing_mismatch" for s in steps) == 2,
                 f"{code}: both ownership windows required")
+        if code == "C86":
+            require(expected["cancelled_queued_starts"] == expected["expired_sql_mutations"] == 0,
+                    "C86: queued work or expired mutation allowed")
     elif code in ("C80", "C81"):
         commits = [s for s in steps if s["op"] == "commit_step"]
         require(len({s["attempt"] for s in commits}) == 1 and
                 len({s["step_key"] for s in commits}) == (2 if code == "C80" else 1),
                 f"{code}: invalid competing identities")
+        if code == "C80":
+            require(expected["ownership_changed"] is False and expected["automatic_retries"] == 0
+                    and [s["expect"] for s in steps if s["op"] == "run_once"
+                         and s["fixture"] == "full_archive" and s["max_attempts"] == 3]
+                    == [{"status": "dead", "attempts": 1, "error_code": "invalid_state_transition"}],
+                    "C80: missing propagated commit refusal")
     elif code == "C82":
         require({"clone_run", "rerun_failed", "retry_dead_job"} <= {s["op"] for s in steps},
                 "C82: new and original Jobs must be compared")

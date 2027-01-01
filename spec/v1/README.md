@@ -581,6 +581,8 @@ data, not a log. Never persist credentials. Memory has process lifetime only.
   values, non-finite numbers and excess depth (root 0, maximum 16,
   counting each array element or object value). Never silently coerce a
   missing result, executable object or unrepresentable number into null.
+  All object names are literal data, including names used internally by
+  a JSON library. A typed round trip must not turn an object into a scalar.
 - Bound by **32 steps**, **4096 bytes per value** and **16384 bytes per
   Job**, inclusive. Count the actual stored JSON text including quotes,
   not decoded characters, envelope escapes, labels or database overhead.
@@ -602,8 +604,11 @@ data, not a log. Never persist credentials. Memory has process lifetime only.
    matching Job and token, and store time strictly before the renewable
    deadline **and** any execution deadline. A missing Job is `not_found`;
    otherwise a lost/expired proof is `fencing_mismatch`, even on a hit or
-   duplicate commit. Recheck after lock waits and before mutation. Neither
-   operation renews a lease, changes a Job/Attempt or charges a retry.
+   duplicate commit. Recheck after lock waits and before mutation. SQL
+   statements can also wait *during* an insert or reuse update. With the
+   owner rows still locked, recheck store time after each such statement
+   and roll the transaction back on expiry, before submitting COMMIT.
+   Neither operation renews a lease, changes a Job/Attempt or charges a retry.
 3. A hit returns a fresh decoding of the committed value without calling
    the function. Missing and the text `null` are distinct. On the first
    successful stored hit by a later Attempt, record its lifetime number
@@ -614,13 +619,22 @@ data, not a log. Never persist credentials. Memory has process lifetime only.
    never a miss or permission to overwrite.
 4. Only a confirmed miss may invoke the function. Propagate its failure;
    no checkpoint for a failed or cancelled call. Check cancellation before
-   work and submission. The handler's usual retry policy still applies.
+   work and submission, including when queued work actually starts. A
+   cancelled or detached call must not start waiting user code. Work
+   already running may need cooperative cancellation. The handler's
+   usual retry policy still applies to callback failures.
    Commit assigns immutable ordinal `count+1`, bytes, optional label,
    committing lifetime Attempt number and time. Serialize count, byte
    budget and insert with the ownership check. Concurrent commits of the
    same key: first wins; identical bytes and label give idempotent success,
    a different result or label gives `invalid_state_transition`. A hit
    never changes the original label. No implicit compare by JSON equality.
+   A definite `invalid_state_transition` **from commit** (full archive
+   or conflicting result) cannot be fixed by retrying the same call.
+   If propagated out of the handler, settle the still-owned Job as
+   `dead` with that code even if retry budget remains. This is a separate
+   fenced failure, not a change to the low-level step operation. Do not
+   apply this rule to an exception from user code with the same code.
 5. Do not retry an uncertain write or call the function again to produce
    its result. Report `outcome_unknown` for a lost commit acknowledgement;
    subsequent invocations first reconcile by loading the same key on the

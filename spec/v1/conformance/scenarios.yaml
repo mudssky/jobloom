@@ -1926,7 +1926,7 @@ scenarios:
       - {at_ms: 1, actor: worker, op: step, attempt: a, step_key: bad, expect: {error: invalid_argument, calls: 0}}
       - {at_ms: 2, actor: worker, op: commit_step, attempt: a, step_key: x@v1, result_json: '1.5', expect: {error: invalid_argument}}
       - {at_ms: 3, actor: worker, op: inspect, fixture: steps.json, expect: {max_depth: 16, max_result_bytes: 4096}}
-    expected: {invalid_writes: 0, incompatible: invalid_state_transition, silent_recomputations: 0}
+    expected: {invalid_writes: 0, incompatible: invalid_state_transition, silent_recomputations: 0, literal_object_keys: true}
 
   - id: C79_step_takeover_fences_old_owner
     category: recovery
@@ -1958,7 +1958,8 @@ scenarios:
       - {at_ms: 0, actor: left, op: claim, as: a}
       - {at_ms: 1, actor: left, op: commit_step, attempt: a, step_key: x@v1, result_json: '1', race: last}
       - {at_ms: 1, actor: right, op: commit_step, attempt: a, step_key: y@v1, result_json: '2', race: last}
-    expected: {races: {last: {accepted: 1, rejected: invalid_state_transition}}, max_steps: 32, max_total_bytes: 16384, ownership_changed: false}
+      - {at_ms: 2, actor: left, op: run_once, fixture: full_archive, max_attempts: 3, expect: {status: dead, attempts: 1, error_code: invalid_state_transition}}
+    expected: {races: {last: {accepted: 1, rejected: invalid_state_transition}}, max_steps: 32, max_total_bytes: 16384, ownership_changed: false, automatic_retries: 0}
 
   - id: C81_step_same_key_and_recursion
     category: concurrency
@@ -2051,7 +2052,7 @@ scenarios:
       - {at_ms: 101, actor: worker, op: claim, as: b}
       - {at_ms: 102, actor: operator, op: cancel_job, job: k}
       - {at_ms: 103, actor: worker, op: commit_step, attempt: b, step_key: y@v1, result_json: '0', expect: {error: fencing_mismatch}}
-    expected: {late_writes: 0, leaked_local_guards: 0}
+    expected: {late_writes: 0, leaked_local_guards: 0, cancelled_queued_starts: 0, expired_sql_mutations: 0}
 
   - id: C87_step_lost_acknowledgement
     category: recovery
