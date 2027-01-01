@@ -363,6 +363,40 @@ class Governance:
         self.assertEqual(self.query("SELECT count(*) FROM jobloom_run_finishes").fetchone(), (0,))
         self.assertEqual(self.query("SELECT id,run_id FROM jobloom_jobs").fetchone(), ("j", None))
 
+    def test_step_upgrade_identity_size_and_cascade(self):
+        self.upgrade("0004", "0005")
+        t = self.stamp
+        self.query("""INSERT INTO jobloom_jobs (id,job_type,run_at,created_at,updated_at)
+            VALUES ('j','t',?,?,?), ('other','t',?,?,?)""", *([t(0)]*6))
+        self.query("CREATE TABLE jobloom_job_steps (host INTEGER)")
+        with self.assertRaises(self.collision):
+            self.upgrade("0006")
+        self.query("DROP TABLE jobloom_job_steps")
+        self.upgrade("0006")
+        self.assertEqual(self.query("SELECT count(*) FROM jobloom_job_steps").fetchone(), (0,))
+        insert = """INSERT INTO jobloom_job_steps (job_id,step_key,ordinal,label,result_json,size_bytes,
+            committed_attempt,committed_at,reused_attempt,reused_at) VALUES (?,?,?,?,?,?,?,?,?,?)"""
+        wide = 9007199254740993
+        values = ["j", "a@v1", 1, "🌱"*64, '"🌱"', 6, wide, t(1), None, None]
+        for i, invalid in ((0, "gone"), (2, 0), (2, 33), (3, "a@v1"), (3, "x"*65), (5, 3),
+                           (6, 0), (7, t(-1)), (8, wide+1), (9, t(2))):
+            with self.assertRaises(self.integrity_error):
+                self.query(insert, *values[:i], invalid, *values[i+1:])
+        for invalid in (["j", "a@v1", 1, None, '"'+"x"*4095+'"', 4097, *values[6:]],
+                        [*values[:8], wide, t(2)]):
+            with self.assertRaises(self.integrity_error):
+                self.query(insert, *invalid)
+        self.query(insert, *values)
+        self.query(insert, "other", *values[1:])
+        self.query(insert, "j", "A@v1", 2, *values[3:8], wide+1, t(0))
+        for key, pos in (("a@v1", 3), ("a@v2", 1)):
+            with self.assertRaises(self.integrity_error):
+                self.query(insert, "j", key, pos, *values[3:])
+        self.assertEqual(self.query("""SELECT ordinal,committed_attempt,reused_attempt FROM jobloom_job_steps
+            WHERE job_id='j' ORDER BY ordinal""").fetchall(), [(1, wide, None), (2, wide, wide+1)])
+        self.query("DELETE FROM jobloom_jobs WHERE id='j'")
+        self.assertEqual(self.query("SELECT job_id FROM jobloom_job_steps").fetchall(), [("other",)])
+
     def test_governance_bounds(self):
         self.upgrade("0004")
         t = self.stamp
@@ -495,6 +529,28 @@ class PostgresProbes(Governance):
         seek, = explain["Plans"]
         self.assertEqual(seek.get("Index Name"), "idx_" + PREFIX + "schedules_seek")
         self.assertEqual(seek.get("Rows Removed by Filter", 0), 0)
+
+    def test_last_step_slot_in_fresh_snapshot(self):
+        self.upgrade("0004", "0005", "0006")
+        self.query("INSERT INTO jobloom_jobs (id,job_type) VALUES ('j','t')")
+        self.query("""INSERT INTO jobloom_job_steps
+            (job_id,step_key,ordinal,result_json,size_bytes,committed_attempt,committed_at)
+            SELECT 'j','s'||i||'@v1',i,'null',4,1,clock_timestamp() FROM generate_series(1,31) i""")
+        ready = Barrier(2, timeout=5)
+
+        def reserve(key, db):
+            with db.transaction():
+                ready.wait()
+                self.query("SELECT id FROM jobloom_jobs WHERE id='j' FOR UPDATE", db=db)
+                used, = self.query("SELECT count(*) FROM jobloom_job_steps WHERE job_id='j'", db=db).fetchone()
+                if used < 32:
+                    self.query("""INSERT INTO jobloom_job_steps
+                        (job_id,step_key,ordinal,result_json,size_bytes,committed_attempt,committed_at)
+                        VALUES ('j',?,?,'null',4,1,clock_timestamp())""", key, used+1, db=db)
+                return used
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(reserve, ["a@v1", "b@v1"], [self.db, self.connect()]), [31, 32])
 
     def test_first_pause_serializes_with_claim(self):
         self.upgrade("0004")

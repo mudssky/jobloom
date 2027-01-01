@@ -527,13 +527,13 @@ class Governance(RedisFixture):
         self.assertIsNone(self.db.cmd("GET", marker))
         self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
         self.call("upsert_worker", worker_id="w")
-        self.assertEqual(self.db.cmd("GET", marker), "0003")
+        self.assertEqual(self.db.cmd("GET", marker), "0004")
         self.db.cmd("DEL", marker, self.namespace + "initialized")
         self.reject("invalid_state_transition", "pause_queue", queue="q", id="p")
         self.assertIsNone(self.db.cmd("GET", marker))
-        self.db.cmd("SET", marker, "0004")
+        self.db.cmd("SET", marker, "0005")
         self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
-        self.assertEqual(self.db.cmd("GET", marker), "0004")
+        self.assertEqual(self.db.cmd("GET", marker), "0005")
 
     def test_offline_upgrade_is_paged_and_preserves_proofs(self):
         p = self.namespace
@@ -572,6 +572,8 @@ class Governance(RedisFixture):
         self.assertEqual(self.call("upgrade_storage", **upgrade), {"version": "0002", "done": True, "inspected": 0})
         self.reject("invalid_state_transition", "time")
         self.assertTrue(self.call("upgrade_storage", from_version="0002", to_version="0003")["done"])
+        self.reject("invalid_state_transition", "time")
+        self.assertTrue(self.call("upgrade_storage", from_version="0003", to_version="0004")["done"])
         self.assertEqual([r.get("next_allowed_at") for r in self.call("list_resource_limits")], [None, None, 200])
         self.assertEqual(len(self.call("preview_dead_jobs", error_code="busy")), 3)
         self.assertEqual(self.call("cleanup", workers_ms=1)["workers"], 3)
@@ -892,6 +894,102 @@ class Governance(RedisFixture):
         self.assertEqual(self.call("preview_dead_jobs", **filters), [])
 
 
+class Steps(RedisFixture):
+    def start(self, **options):
+        self.clock(100)
+        job = self.call("enqueue", id="j", job_type="t", max_attempts=3, **options)["job"]
+        job["fencing_token"] = "9007199254740992"
+        self.db.cmd("HSET", self.namespace + "jobs", "j", json.dumps(job))
+        claim, = self.call("claim", worker_id="a", lease_duration_ms=100)
+        return owner(claim)
+
+    def test_no_backfill_or_intermediate_activation(self):
+        proof = self.start()
+        marker = self.namespace + "version"
+        self.db.cmd("SET", marker, "0001")
+        upgrade = dict(from_version="0001", to_version="0004", limit=1)
+        for version in ("0001", "0001", "0002", "0003", "0004", "0004"):
+            if self.db.cmd("GET", marker) != "0004":
+                self.reject("invalid_state_transition", "list_job_steps", job_id="j")
+                self.reject("invalid_state_transition", "complete", **proof)
+            self.assertEqual(self.call("upgrade_storage", **upgrade),
+                             dict(version=version, done=version == "0004", inspected=0))
+        self.reject("invalid_state_transition", "upgrade_storage", from_version="0002", to_version="0003")
+        self.assertIsNone(self.call("list_job_steps", job_id="none"))
+        self.assertEqual(self.call("list_job_steps", job_id="j"), [])
+        self.call("complete", **proof)
+        self.assertEqual(self.db.cmd("EXISTS", self.namespace + "steps:j"), 0)
+
+    def test_lost_reply_null_reuse_and_execution_cutoff(self):
+        proof = self.start(execution_timeout_ms=10)
+        key = dict(step_key="secret@v1")
+        self.assertIsNone(self.call("load_step", **proof, **key))
+        write = dict(result_json="null", label="download", **key)
+        with Connection() as client:
+            client.send("EVALSHA", self.sha, 1, self.prefix, "commit_step", json.dumps({**proof, **write}))
+            until = time.monotonic() + 5
+            while self.call("load_step", **proof, **key) is None:
+                self.assertLess(time.monotonic(), until)
+        self.assertEqual(self.call("load_step", **proof, **key), "null")
+        self.assertTrue(self.call("commit_step", **proof, **write))
+        self.assertEqual(self.db.cmd("PTTL", self.namespace + "steps:j"), -1)
+        self.reject("invalid_state_transition", "commit_step", **proof, **key, result_json="null")
+        row = dict(ordinal=1, label="download", committed_at=100, committed_attempt="9007199254740993", size_bytes=4)
+        self.assertEqual(self.call("list_job_steps", job_id="j"), [row])
+        # Check the independent Attempt cutoff, even with a stale longer Job lease.
+        job = self.call("get_job", job_id="j")
+        self.db.cmd("HSET", self.namespace+"jobs", "j", json.dumps(dict(job, locked_until=200)))
+        self.clock(110)
+        self.reject("fencing_mismatch", "load_step", **proof, **key)
+        self.reject("fencing_mismatch", "commit_step", **proof, **write)
+        self.db.cmd("HSET", self.namespace+"jobs", "j", json.dumps(job))
+        self.assertEqual(self.call("rescue_expired_leases"), ["j"])
+        next_claim, = self.call("claim", worker_id="b", attempt_limit=1)
+        self.reject("fencing_mismatch", "commit_step", **proof, **write)
+        for ms in (110, 111):
+            self.clock(ms)
+            self.assertEqual(self.call("load_step", **owner(next_claim), **key), "null")
+        self.assertEqual(self.call("list_job_steps", job_id="j"),
+                         [dict(row, reused_attempt="9007199254740994", reused_at=110)])
+
+    def test_codec_and_conflicting_replies(self):
+        proof = self.start()
+        corpus = json.loads((Path(__file__).resolve().parents[1] / "spec/v1/conformance/steps.json").read_text())
+        for key in corpus["invalid_keys"]:
+            self.reject("invalid_argument", "commit_step", **proof, step_key=key, result_json="0")
+        for label in ("", "x@v1", "a"*65, " spaces", "x\ny"):
+            self.reject("invalid_argument", "commit_step", **proof, step_key="x@v1", label=label, result_json="0")
+        for raw in ("", "no", "null null", '"'+"a"*4095+'"'):
+            self.reject("invalid_argument", "commit_step", **proof, step_key="x@v1", result_json=raw)
+        self.assertEqual(self.db.cmd("EXISTS", self.namespace+"steps:j"), 0)
+        for i, raw in enumerate(corpus["valid_json"]):
+            key = dict(step_key=f"r{i}@v1")
+            self.assertTrue(self.call("commit_step", **proof, **key, result_json=raw, label="🌱"*64))
+            self.assertEqual(self.call("load_step", **proof, **key), raw)
+        replies = self.race("commit_step", **proof, step_key="x@v1", result_json=str)
+        self.assertEqual(replies.count({"data": True}), 1)
+        self.assertEqual(replies.count({"error": "invalid_state_transition"}), 7)
+        self.assertEqual(self.call("load_step", **proof, step_key="x@v1"), str(replies.index({"data": True})))
+
+    def capacity(self, values):
+        proof = self.start()
+        for i, value in enumerate(values):
+            self.call("commit_step", **proof, step_key=f"k{i}@v1", result_json=value)
+        replies = self.race("commit_step", **proof, step_key=lambda i: f"win{i}@v2", result_json="1")
+        self.assertEqual(replies.count({"data": True}), 1)
+        self.assertEqual(replies.count({"error": "invalid_state_transition"}), 7)
+        rows = self.call("list_job_steps", job_id="j")
+        self.assertEqual([r["ordinal"] for r in rows], list(range(1, len(values)+2)))
+        self.assertEqual([r["size_bytes"] for r in rows], [len(s.encode()) for s in values]+[1])
+        self.call("complete", **proof)
+
+    def test_last_slot(self):
+        self.capacity(["1"] * 31)
+
+    def test_last_byte(self):
+        self.capacity(['"' + "🌱" * 1023 + 'aa"'] * 3 + ['"' + "b" * 4093 + '"'])
+
+
 class Dispatch(RedisFixture):
     target = {"queue": "bulk", "job_type": "fetch", "payload_json": '{"v":9007199254740993}'}
     automatic = {"schedule_id": "s", "instance_id": "a", "trigger_source": "schedule",
@@ -975,6 +1073,7 @@ class Dispatch(RedisFixture):
             result = self.call("upgrade_storage", **params)
             self.assertEqual((result["inspected"], result["done"]), (16 if i < 4 else 6, i == 4))
         self.assertEqual(self.call("upgrade_storage", **params)["inspected"], 0)
+        self.assertTrue(self.call("upgrade_storage", from_version="0003", to_version="0004")["done"])
         self.clock(10)
         page = self.call("list_due_schedules", cutoff=10)
         self.assertEqual((len(page), page[-1]["id"]), (64, "k63"))

@@ -1,3 +1,24 @@
+# Step storage, revision 0006
+
+Apply the [offline barrier](../README.md#2-storage-and-migration-boundary).
+Add only `job_steps` to the table allowlist. No backfill or second
+retention clock. Keep the original JSON text (not JSONB), validated by
+the SDK against the [step codec](../README.md#110-job-step-checkpoints-m10).
+The two Job-first indexes support point lookup, ordered metadata and
+bounded deletion through the foreign key. No reference to an Attempt
+row: the attempt history can rotate before the Job is removed.
+
+Use a short write transaction per lookup or commit. In PostgreSQL take
+the Job row lock first, **then** read the matching running Attempt and
+steps in fresh READ COMMITTED statements. SQLite uses BEGIN IMMEDIATE.
+Validate both proofs and sample live store time after waits and before
+writing. Never use PostgreSQL transaction start time. On a later hit
+change only the latest reuse pair. For a new key, check count and sum of
+`size_bytes` under that same lock and insert at count + 1. Never hold
+the transaction across application code or retry a lost acknowledgment.
+Read the Ops timeline in one snapshot (Job LEFT JOIN metadata, ordered
+by ordinal), without selecting `result_json` or `step_key`.
+
 # Dispatch storage, revision 0005
 
 Apply [the offline barrier](../README.md#dispatch-cutover-m9) and

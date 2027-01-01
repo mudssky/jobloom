@@ -1,4 +1,4 @@
--- JobLoom Redis 0003: EVALSHA sha 1 prefix operation request_json.
+-- JobLoom Redis 0004: EVALSHA sha 1 prefix operation request_json.
 -- Standalone only. See ../redis-model.md for layout, wire types and limits.
 -- Validate application inputs before writes: Redis scripts do not roll back.
 local call, encode, decode = redis.call, cjson.encode, cjson.decode
@@ -82,7 +82,7 @@ local function begin_write()
     if not writing then
         writing = true
         -- Keep evidence of initialization even for a cache-only namespace.
-        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0003') end
+        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0004') end
     end
 end
 
@@ -851,6 +851,89 @@ local function owner()
     check(j.status == 'running' and j.locked_until > now and j.fencing_token == expected
           and j.active_attempt_id == req.attempt_id, 'fencing_mismatch')
     return j, current(j)
+end
+
+-- One bounded hash per participating Job. Keep the result as text so
+-- neither cjson's numeric precision nor its empty-array encoding can leak
+-- into the application codec. The SDK checks portable JSON before EVAL.
+do
+    local conflict = 'invalid_state_transition'
+
+    local function step_owner()
+        local key = text(req.step_key)
+        local name, version = key:match('^([A-Za-z][A-Za-z0-9_.-]*)@v([1-9][0-9]*)$')
+        check(name and #name <= 48 and #version <= 9)
+        local j, a = owner()
+        check(a.job_id == j.id and (not a.execution_deadline or a.execution_deadline > now),
+              'fencing_mismatch')
+        check(token(a.attempt_no) ~= '0', conflict)
+        return 'steps:' .. j.id, key, a.attempt_no
+    end
+
+    local function entries(kind)
+        check(call('HLEN', p .. kind) <= 32, conflict)
+        return call('HVALS', p .. kind)
+    end
+
+    local function save(kind, key, row)
+        local data = encode(row)
+        begin_write()
+        call('HSET', p .. kind, key, data)
+        return true
+    end
+
+    function handlers.load_step()
+        local kind, key, attempt = step_owner()
+        local row = fetch(kind, key)
+        if not row then return cjson.null end
+        check(type(row.result_json) == 'string' and #row.result_json == row.size_bytes
+              and row.size_bytes <= 4096 and pcall(decode, row.result_json), conflict)
+        local previous = row.reused_attempt or row.committed_attempt
+        if previous ~= attempt then
+            check(#previous < #attempt or (#previous == #attempt and previous < attempt), conflict)
+            row.reused_attempt, row.reused_at = attempt, now
+            save(kind, key, row)
+        end
+        return row.result_json
+    end
+
+    function handlers.commit_step()
+        local kind, key, attempt = step_owner()
+        local raw_result, label = text(req.result_json), req.label
+        check(#raw_result <= 4096 and pcall(decode, raw_result))
+        if label ~= nil then
+            -- Full Unicode label validation is also required in each SDK.
+            check(#text(label) <= 256 and label ~= key and not label:find('%c')
+                  and not label:find('^%s') and not label:find('%s$'))
+            local _, length = label:gsub('[^\128-\191]', '')
+            check(length >= 1 and length <= 64)
+        end
+        local previous = fetch(kind, key)
+        if previous then
+            check(previous.result_json == raw_result and previous.label == label, conflict)
+            return true
+        end
+        local rows, used = entries(kind), #raw_result
+        check(#rows < 32, conflict)
+        for _, row in ipairs(rows) do used = used + decode(row).size_bytes end
+        check(used <= 16384, conflict)
+        return save(kind, key, {ordinal=#rows+1, result_json=raw_result, label=label,
+                    size_bytes=#raw_result, committed_attempt=attempt, committed_at=now})
+    end
+
+    function handlers.list_job_steps()
+        local job = text(req.job_id)
+        if call('HEXISTS', p .. 'jobs', job) == 0 then return cjson.null end
+        local out = {}
+        for i, data in ipairs(entries('steps:' .. job)) do
+            local row = decode(data)
+            out[i] = {ordinal=row.ordinal, label=row.label, size_bytes=row.size_bytes,
+                      committed_attempt=row.committed_attempt, committed_at=row.committed_at,
+                      reused_attempt=row.reused_attempt, reused_at=row.reused_at}
+        end
+        table.sort(out, function(a, b) return a.ordinal < b.ordinal end)
+        return out, true
+    end
 end
 
 function handlers.heartbeat()
@@ -1745,7 +1828,7 @@ local function delete_job(j)
     call('ZREM', q .. ':delayed', j.id)
     call('ZREM', q .. ':dlq', j.id)
     call('ZREM', p .. 'leases', j.id)
-    call('UNLINK', attempts(j.id))
+    call('UNLINK', attempts(j.id), p .. 'steps:' .. j.id)
     call('HDEL', p .. 'jobs', j.id)
 end
 
@@ -2203,8 +2286,16 @@ function handlers.upgrade_storage()
     local source, target = req.from_version, req.to_version
     local limit = number(req.limit, 1, 64, 16)
     if target == '0002' and source == '0001' then return upgrade_governance(limit) end
-    check(target == '0003' and (source == '0001' or source == '0002'))
-    if revision == '0003' then return {version=revision, done=true, inspected=0} end
+    check((target == '0003' or target == '0004') and
+          (source == '0001' or source == '0002' or (target == '0004' and source == '0003')))
+    if revision == target then return {version=revision, done=true, inspected=0} end
+    check(revision and revision >= source and revision < target, 'invalid_state_transition')
+    if revision == '0003' then
+        -- No step data to backfill. Keep the offline cutover explicit.
+        begin_write()
+        call('MSET', p .. 'initialized', '1', p .. 'version', '0004')
+        return {version='0004', done=true, inspected=0}
+    end
     if revision == '0001' and source == '0001' then
         local page = upgrade_governance(limit)
         page.done = false
@@ -2234,7 +2325,7 @@ function handlers.upgrade_storage()
     end
     call('DEL', p .. 'upgrade')
     call('MSET', p .. 'initialized', '1', p .. 'version', '0003')
-    return {version='0003', done=true, inspected=#batch}
+    return {version='0003', done=target == '0003', inspected=#batch}
 end
 
 local function dispatch()
@@ -2242,8 +2333,8 @@ local function dispatch()
     check(#ARGV == 2 and handlers[op] and #raw <= 8388608 and raw:match('^%s*{'))
     p = KEYS[1] .. ':v1/'
     revision = call('GET', p .. 'version')
-    check(not revision or revision == '0003' or
-          (op == 'upgrade_storage' and (revision == '0001' or revision == '0002')),
+    check(not revision or revision == '0004' or
+          (op == 'upgrade_storage' and (revision == '0001' or revision == '0002' or revision == '0003')),
           'invalid_state_transition')
     if not revision then
         -- A missing marker alongside persistent rows must not silently

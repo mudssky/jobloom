@@ -245,6 +245,41 @@ end}
                                      self.namespace + "leases"), 0)
         self.assertEqual(self.call("rescue_expired_leases"), [])
 
+    def test_step_checkpoint_follows_replay_and_whole_group_deletion(self):
+        self.clock(100)
+        self.call("enqueue", id="j", job_type="t")
+        claim, = self.call("claim", worker_id="a")
+        self.call("commit_step", **owner(claim), step_key="one@v1", result_json="null")
+        self.call("fail_or_retry", **owner(claim), error_message="err")
+        self.clock(101)
+        self.clean(dead_ms=2)
+        self.call("retry_dead_job", job_id="j")
+        replay, = self.call("claim", worker_id="b")
+        self.assertEqual(self.call("load_step", **owner(replay), step_key="one@v1"), "null")
+        self.call("complete", **owner(replay))
+        self.call("submit_run", id="parent", task_type="f", run_concurrency=2, items=[{}, {}])
+        members = self.call("claim", worker_id="c", limit=2)
+        self.assertEqual(len(members), 2)
+        jobs = [item["job"]["id"] for item in members]
+        for item in members:
+            self.call("commit_step", **owner(item), step_key="one@v1", result_json="1")
+        self.call("complete", **owner(members[0]))
+        self.clock(102)
+        self.clean(jobs=1, jobs_ms=1)
+        self.assertIsNone(self.call("list_job_steps", job_id="j"))
+        self.assertEqual(self.db.cmd("EXISTS", self.namespace+"steps:j"), 0)
+        hashes = [self.namespace + "steps:" + j for j in jobs]
+        self.assertEqual(self.db.cmd("EXISTS", *hashes), 2)
+        self.call("complete", **owner(members[1]))
+        self.clock(103)
+        cleaned, late = self.simultaneous([
+            ("cleanup", {"jobs_ms": 1}),
+            ("commit_step", dict(**owner(members[1]), step_key="two@v1", result_json="1")),
+        ])
+        self.assertEqual(cleaned["data"], dict(ZERO, jobs=2, runs=1))
+        self.assertIn(late["error"], ("not_found", "fencing_mismatch"))
+        self.assertEqual(self.db.cmd("EXISTS", *hashes), 0)
+
     def test_run_uses_later_finish_and_preserves_active_child(self):
         self.call("submit_run", id="parent", task_type="f", items=[{"priority": 3}, {}, {}])
         c, = self.call("claim", worker_id="a")
