@@ -11,7 +11,8 @@ import (
 var (
 	tables0001 = []string{"schema_migrations", "jobs", "runs", "attempts", "schedules", "schedule_runs", "leader_leases", "cache"}
 	tables0002 = []string{"workers", "resource_limits"}
-	allTables  = append(append([]string(nil), tables0001...), tables0002...)
+	tables0003 = []string{"configs", "config_schemas"}
+	allTables  = append(append(append([]string(nil), tables0001...), tables0002...), tables0003...)
 	identifier = regexp.MustCompile(`\b(idx_|uq_)?jobloom_[a-z0-9_]+\b`)
 )
 
@@ -27,6 +28,13 @@ func (s *Store) source0002() string {
 		return contracts.Postgres0002
 	}
 	return contracts.SQLite0002
+}
+
+func (s *Store) source0003() string {
+	if s.pg {
+		return contracts.Postgres0003
+	}
+	return contracts.SQLite0003
 }
 
 // Only tokens from the embedded immutable revisions are substituted. Table
@@ -65,7 +73,7 @@ func (s *Store) schemaSQL() string {
 }
 
 // UpgradeSQL emits a complete, fail-fast bootstrap for an EMPTY namespace
-// covering revisions 0001 and 0002. This deliberately fails on existing tables.
+// covering revisions 0001, 0002 and 0003. This deliberately fails on existing tables.
 // Use Open(AutoMigrate) to verify or upgrade an existing installation instead
 // of blindly stamping it.
 func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, error) {
@@ -81,10 +89,14 @@ func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, er
 	if err != nil {
 		return "", err
 	}
+	body3, err := s.render(s.source0003())
+	if err != nil {
+		return "", err
+	}
 	var sql strings.Builder
 	// These literals contain only normalized identifiers and hex digests,
 	// never a supplied value or an interpolated connection string.
-	sql.WriteString("-- JobLoom 0002. Empty namespace only. Stop on the first error.\n")
+	sql.WriteString("-- JobLoom 0003. Empty namespace only. Stop on the first error.\n")
 	now := "CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER)"
 	if s.pg {
 		sql.WriteString("BEGIN;\nSELECT pg_advisory_xact_lock(hashtextextended('jobloom:migrate:" + s.Namespace() + "',0));\n")
@@ -98,7 +110,9 @@ func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, er
 	sql.WriteString(body1)
 	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0001','" + checksum(s.source0001()) + "'," + now + ");\n")
 	sql.WriteString(body2)
-	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0002','" + checksum(s.source0002()) + "'," + now + ");\nCOMMIT;\n")
+	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0002','" + checksum(s.source0002()) + "'," + now + ");\n")
+	sql.WriteString(body3)
+	sql.WriteString("\nINSERT INTO " + s.migrations + " (version,checksum,applied_at) VALUES ('0003','" + checksum(s.source0003()) + "'," + now + ");\nCOMMIT;\n")
 	return sql.String(), nil
 }
 
@@ -164,7 +178,7 @@ func (q session) prepare(migrate bool) error {
 	if err != nil {
 		return err
 	}
-	sum1, sum2 := checksum(q.source0001()), checksum(q.source0002())
+	sum1, sum2, sum3 := checksum(q.source0001()), checksum(q.source0002()), checksum(q.source0003())
 	if len(existing) == 0 {
 		if !migrate {
 			return jl.ErrInvalidTransition
@@ -172,7 +186,10 @@ func (q session) prepare(migrate bool) error {
 		if err := q.applyRevision("0001", q.source0001()); err != nil {
 			return err
 		}
-		return q.applyRevision("0002", q.source0002())
+		if err := q.applyRevision("0002", q.source0002()); err != nil {
+			return err
+		}
+		return q.applyRevision("0003", q.source0003())
 	}
 	if !existing[q.cfg.Naming.TablePrefix+"schema_migrations"] {
 		return jl.ErrInvalidTransition
@@ -185,7 +202,7 @@ func (q session) prepare(migrate bool) error {
 	if err != nil {
 		return err
 	}
-	var has1, has2 bool
+	var has1, has2, has3 bool
 	for _, r := range revs {
 		switch r.version {
 		case "0001":
@@ -198,21 +215,41 @@ func (q session) prepare(migrate bool) error {
 				return jl.ErrInvalidTransition
 			}
 			has2 = true
+		case "0003":
+			if r.sum != sum3 || has3 {
+				return jl.ErrInvalidTransition
+			}
+			has3 = true
 		default:
 			return jl.ErrInvalidTransition
 		}
 	}
-	if !has1 {
+	if !has1 || (has3 && !has2) {
 		return jl.ErrInvalidTransition
 	}
-	if has2 {
+	if has3 {
 		if len(existing) != len(allTables) {
 			return jl.ErrInvalidTransition
 		}
 		return nil
 	}
-	// Existing 0001 installation: verify all baseline tables exist and no 0002
-	// tables pre-exist before applying additive revision 0002.
+	if has2 {
+		expectedCount := len(tables0001) + len(tables0002)
+		if len(existing) != expectedCount {
+			return jl.ErrInvalidTransition
+		}
+		for _, logical := range append(append([]string(nil), tables0001...), tables0002...) {
+			if !existing[q.cfg.Naming.TablePrefix+logical] {
+				return jl.ErrInvalidTransition
+			}
+		}
+		if !migrate {
+			return jl.ErrInvalidTransition
+		}
+		return q.applyRevision("0003", q.source0003())
+	}
+	// Existing 0001 installation: verify all baseline tables exist and no 0002/0003
+	// tables pre-exist before applying additive revisions 0002 and 0003.
 	if len(existing) != len(tables0001) {
 		return jl.ErrInvalidTransition
 	}
@@ -224,5 +261,8 @@ func (q session) prepare(migrate bool) error {
 	if !migrate {
 		return jl.ErrInvalidTransition
 	}
-	return q.applyRevision("0002", q.source0002())
+	if err := q.applyRevision("0002", q.source0002()); err != nil {
+		return err
+	}
+	return q.applyRevision("0003", q.source0003())
 }

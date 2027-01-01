@@ -121,8 +121,6 @@ defaults (explicit caller overrides always take precedence):
 - `postgres` without `LISTEN/NOTIFY`: `poll_interval = 1s`,
   `scheduler_interval = 2s`.
 - `redis`: `poll_interval = 500ms`, `scheduler_interval = 2s`.
-If a caller sets a smaller `leader_ttl` without setting `scheduler_interval`,
-clamp the default `scheduler_interval` to `min(default, leader_ttl/3)`.
 
 ### 1.4 Schedule and ScheduleRun
 

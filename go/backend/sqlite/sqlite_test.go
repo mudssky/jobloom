@@ -242,8 +242,8 @@ func TestConcurrentFirstWALStartup(t *testing.T) {
 	b := open(t, cfg)
 	var entries int
 	must(t, b.DB().QueryRow("SELECT count(*) FROM jobloom_schema_migrations").Scan(&entries))
-	if entries != 2 {
-		t.Fatalf("concurrent initialization migration count: got %d, want 2", entries)
+	if entries != 3 {
+		t.Fatalf("concurrent initialization migration count: got %d, want 3", entries)
 	}
 }
 
@@ -286,9 +286,11 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	for _, corruption := range []string{
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0001'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0002'",
-		"INSERT INTO custom_schema_migrations VALUES ('0003','unknown',0)",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0003'",
+		"INSERT INTO custom_schema_migrations VALUES ('0004','unknown',0)",
 		"DROP TABLE custom_schedule_runs",
 		"DROP TABLE custom_workers",
+		"DROP TABLE custom_configs",
 	} {
 		cfg := config(t)
 		cfg.Naming.TablePrefix = "custom_"
@@ -342,8 +344,8 @@ func TestUpgradeFrom0001To0002(t *testing.T) {
 	upgraded := open(t, cfg)
 	var count int
 	must(t, upgraded.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
-	if count != 2 {
-		t.Fatalf("expected 2 migration rows after 0001->0002 upgrade, got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 migration rows after 0001->0003 upgrade, got %d", count)
 	}
 	legacy, err := upgraded.GetJob(ctx, "job_legacy")
 	must(t, err)

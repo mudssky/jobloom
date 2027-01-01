@@ -101,6 +101,23 @@ type workerView struct {
 	ExpiresAt       string       `json:"expires_at"`
 }
 
+type configView struct {
+	ScopeType ConfigScopeType `json:"scope_type"`
+	ScopeID   string          `json:"scope_id"`
+	Namespace string          `json:"namespace"`
+	Config    json.RawMessage `json:"config"`
+	Revision  int64           `json:"revision"`
+	UpdatedBy *string         `json:"updated_by,omitempty"`
+	UpdatedAt string          `json:"updated_at"`
+}
+
+type configSchemaView struct {
+	Namespace   string          `json:"namespace"`
+	Schema      json.RawMessage `json:"schema"`
+	Description *string         `json:"description,omitempty"`
+	UpdatedAt   string          `json:"updated_at"`
+}
+
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
 // MarshalJSON keeps the v1 UTC millisecond wire form even at an exact
@@ -178,6 +195,41 @@ func workerDTO(w Worker) workerView {
 		StartedAt:       stamp(w.StartedAt),
 		LastHeartbeatAt: stamp(w.LastHeartbeatAt),
 		ExpiresAt:       stamp(w.ExpiresAt),
+	}
+}
+
+func configDTO(c ConfigEntry) configView {
+	var updatedBy *string
+	if c.UpdatedBy != "" {
+		v := c.UpdatedBy
+		updatedBy = &v
+	}
+	cfg := c.Config
+	if len(cfg) == 0 {
+		cfg = json.RawMessage(`{}`)
+	}
+	return configView{
+		ScopeType: c.ScopeType,
+		ScopeID:   c.ScopeID,
+		Namespace: c.Namespace,
+		Config:    cfg,
+		Revision:  c.Revision,
+		UpdatedBy: updatedBy,
+		UpdatedAt: stamp(c.UpdatedAt),
+	}
+}
+
+func configSchemaDTO(s ConfigSchema) configSchemaView {
+	var desc *string
+	if s.Description != "" {
+		v := s.Description
+		desc = &v
+	}
+	return configSchemaView{
+		Namespace:   s.Namespace,
+		Schema:      s.Schema,
+		Description: desc,
+		UpdatedAt:   stamp(s.UpdatedAt),
 	}
 }
 

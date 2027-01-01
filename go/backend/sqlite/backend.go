@@ -21,14 +21,21 @@ var ErrBusySnapshot = sqlstore.ErrBusySnapshot
 // Backend owns its pool. Close it after all workers have drained.
 type Backend struct {
 	*sqlstore.Store
-	db *sql.DB
+	db      *sql.DB
+	wakeups chan struct{}
 }
 
 var (
 	_ jl.Backend            = (*Backend)(nil)
 	_ jl.WorkerStore        = (*Backend)(nil)
 	_ jl.ResourceLimitStore = (*Backend)(nil)
+	_ jl.ConfigStore        = (*Backend)(nil)
+	_ jl.WakeupSource       = (*Backend)(nil)
 )
+
+// Wakeups returns coalesced in-process wakeup hints fired after local SQLite
+// commits so workers avoid aggressive polling without starving same-process enqueues.
+func (b *Backend) Wakeups() <-chan struct{} { return b.wakeups }
 
 // Open validates the namespace and migration history before returning a store.
 func Open(ctx context.Context, cfg Config) (*Backend, error) {
@@ -64,13 +71,24 @@ func Open(ctx context.Context, cfg Config) (*Backend, error) {
 		return nil, err
 	}
 	p := pool{runner: runner{db}, db: db, key: key, local: make(writeSlot, 1), timeout: busyTimeout(cfg.BusyTimeout)}
+	var wakeups chan struct{}
+	var onWake func()
+	if !cfg.ReadOnly {
+		wakeups = make(chan struct{}, 1)
+		onWake = func() {
+			select {
+			case wakeups <- struct{}{}:
+			default:
+			}
+		}
+	}
 	store, err := sqlstore.Open(ctx, p, sqlstore.Config{Mode: jl.BackendModeSQLite, Naming: cfg.Naming,
-		AutoMigrate: cfg.AutoMigrate, ReadOnly: cfg.ReadOnly})
+		AutoMigrate: cfg.AutoMigrate, ReadOnly: cfg.ReadOnly, OnWake: onWake})
 	if err != nil {
 		return nil, err
 	}
 	opened = true
-	return &Backend{store, db}, nil
+	return &Backend{Store: store, db: db, wakeups: wakeups}, nil
 }
 
 func busyTimeout(d time.Duration) time.Duration {

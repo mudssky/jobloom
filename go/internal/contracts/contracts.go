@@ -14,6 +14,11 @@ var SQLite string
 //go:embed sqlite_0002.sql
 var SQLite0002 string
 
+// SQLite0003 is the canonical SQLite revision 0003 before identifier rendering.
+//
+//go:embed sqlite_0003.sql
+var SQLite0003 string
+
 // Postgres is the canonical PostgreSQL revision 0001 before identifier rendering.
 //
 //go:embed postgres.sql
@@ -23,6 +28,11 @@ var Postgres string
 //
 //go:embed postgres_0002.sql
 var Postgres0002 string
+
+// Postgres0003 is the canonical PostgreSQL revision 0003 before identifier rendering.
+//
+//go:embed postgres_0003.sql
+var Postgres0003 string
 
 // Redis is the standalone v1 Lua dispatcher.
 //

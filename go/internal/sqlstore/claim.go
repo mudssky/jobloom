@@ -85,6 +85,14 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 		if req.AcceptedJobTypes != nil && len(req.AcceptedJobTypes) == 0 {
 			return result, nil
 		}
+		clamped, err := q.clampGlobalLimit(req.Queue, req.Limit)
+		if err != nil {
+			return nil, err
+		}
+		if clamped <= 0 {
+			return result, nil
+		}
+		req.Limit = clamped
 		cutoff, err := q.now()
 		if err != nil {
 			return nil, err

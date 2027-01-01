@@ -37,6 +37,7 @@ var (
 	_ jl.WakeupSource       = (*Backend)(nil)
 	_ jl.WorkerStore        = (*Backend)(nil)
 	_ jl.ResourceLimitStore = (*Backend)(nil)
+	_ jl.ConfigStore        = (*Backend)(nil)
 )
 
 // Open verifies the revision before returning. The startup context does not

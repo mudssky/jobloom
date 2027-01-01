@@ -270,6 +270,32 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 		}
 		dst.NextAllowedAt = v.NextAllowed.ptr()
 		dst.UpdatedAt = v.Updated.Time
+	case *jl.ConfigEntry:
+		v := struct {
+			*jl.ConfigEntry
+			Updated stamp `json:"updated_at"`
+		}{ConfigEntry: dst}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return err
+		}
+		if !jl.ValidConfigScopeType(dst.ScopeType) || dst.ScopeID == "" || dst.Namespace == "" || dst.Revision < 1 || v.Updated.IsZero() {
+			return jl.ErrInternal
+		}
+		dst.UpdatedAt = v.Updated.Time
+		return unwrap(&dst.Config)
+	case *jl.ConfigSchema:
+		v := struct {
+			*jl.ConfigSchema
+			Updated stamp `json:"updated_at"`
+		}{ConfigSchema: dst}
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return err
+		}
+		if dst.Namespace == "" || v.Updated.IsZero() {
+			return jl.ErrInternal
+		}
+		dst.UpdatedAt = v.Updated.Time
+		return unwrap(&dst.Schema)
 	default:
 		return jl.ErrInternal
 	}

@@ -60,7 +60,7 @@ func (s *Store) Admit(ctx context.Context, tx Conn, r jl.EnqueueRequest) (jl.Enq
 	if err != nil || tx == nil {
 		return jl.EnqueueOutcome{}, jl.ErrInvalidArgument
 	}
-	return (session{s, ctx, tx}).admit(r)
+	return (session{Store: s, ctx: ctx, conn: tx}).admit(r)
 }
 
 // Enqueue admits one job, respecting retained receipts and active deduplication keys.

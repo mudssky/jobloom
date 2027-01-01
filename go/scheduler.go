@@ -131,9 +131,14 @@ func (l *Loom) scheduler(g *runGroup) {
 	authority, _ := l.backend.(LeaderLock)
 	s := scheduler{Loom: l, group: g, authority: authority}
 	defer s.release()
-	ticker := time.NewTicker(l.options.SchedulerInterval)
+	period := l.effectiveSchedulerInterval()
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	for g.admit.Err() == nil {
+		if nextPeriod := l.effectiveSchedulerInterval(); nextPeriod != period {
+			period = nextPeriod
+			ticker.Reset(period)
+		}
 		if err := s.tick(); err != nil && g.admit.Err() == nil {
 			l.observeError(err)
 			l.setLeadership(g, LeadershipUnavailable)

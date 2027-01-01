@@ -37,6 +37,7 @@ var (
 	_           jl.ScheduleAuthority  = (*Backend)(nil)
 	_           jl.WorkerStore        = (*Backend)(nil)
 	_           jl.ResourceLimitStore = (*Backend)(nil)
+	_           jl.ConfigStore        = (*Backend)(nil)
 )
 
 // Backend owns its Redis client, leadership signals and optionally a single

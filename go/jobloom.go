@@ -62,26 +62,46 @@ type Loom struct {
 	queues      *queueRotation
 	fills       cacheFills
 
-	mu               sync.RWMutex
-	leadership       LeadershipState
-	running          *runGroup
-	jobHandlers      map[string]registeredJob
-	scheduleHandlers map[string]ScheduleHandler
-	registerSchedule sync.Mutex
+	mu                sync.RWMutex
+	leadership        LeadershipState
+	running           *runGroup
+	jobHandlers       map[string]registeredJob
+	scheduleHandlers  map[string]ScheduleHandler
+	configSubscribers map[string][]ConfigChangeHandler
+	registerSchedule  sync.Mutex
+
+	dynLocalLimit atomic.Int64
+	dynInFlight   atomic.Int64
+	dynDraining   atomic.Bool
+	dynPollNanos  atomic.Int64
+	dynSchedNanos atomic.Int64
+	slotSignal    chan struct{}
+	configWake    chan struct{}
 }
 
 // New constructs an instance. It starts no workers or network listeners.
 func New(opts ...Option) *Loom {
 	l := &Loom{serviceName: "default", instanceID: newID("inst"), leadership: LeadershipSingle, events: make(chan Observation, 256),
-		jobHandlers: make(map[string]registeredJob), scheduleHandlers: make(map[string]ScheduleHandler)}
+		jobHandlers: make(map[string]registeredJob), scheduleHandlers: make(map[string]ScheduleHandler),
+		slotSignal: make(chan struct{}, 1), configWake: make(chan struct{}, 1)}
 	for _, opt := range opts {
 		opt(l)
 	}
 	if l.backend == nil {
 		l.backend = NewMemoryBackend()
 	}
-	l.options = l.options.defaults()
+	l.options = l.options.defaultsFor(l.backend)
+	l.dynLocalLimit.Store(int64(l.options.Concurrency))
+	l.dynPollNanos.Store(l.options.PollInterval.Nanoseconds())
+	l.dynSchedNanos.Store(l.options.SchedulerInterval.Nanoseconds())
 	return l
+}
+
+// RuntimeOptions returns a snapshot of the resolved runtime options, including backend-aware defaults.
+func (l *Loom) RuntimeOptions() RuntimeOptions {
+	opts := l.options
+	opts.WorkerMetadata = bytes.Clone(opts.WorkerMetadata)
+	return opts
 }
 
 // Backend exposes the store for advanced use and direct operations.

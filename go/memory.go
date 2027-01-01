@@ -52,6 +52,8 @@ type MemoryBackend struct {
 	cache           map[string]cacheEntry
 	workers         map[string]*Worker
 	resourceLimits  map[string]*ResourceLimit
+	configs         map[configKey]*ConfigEntry
+	configSchemas   map[string]*ConfigSchema
 	standaloneSweep sweep[Job]
 	runSweep        sweep[Run]
 	historySweep    sweep[ScheduleRun]
@@ -65,6 +67,7 @@ var (
 	_ RetentionStore     = (*MemoryBackend)(nil)
 	_ WorkerStore        = (*MemoryBackend)(nil)
 	_ ResourceLimitStore = (*MemoryBackend)(nil)
+	_ ConfigStore        = (*MemoryBackend)(nil)
 )
 
 // NewMemoryBackend creates an isolated empty store with the host UTC clock.
@@ -83,6 +86,7 @@ func NewMemoryBackendWithClock(clock func() time.Time) *MemoryBackend {
 		live: make(map[string]*ScheduleRun), occurrences: make(map[string]map[int64]bool),
 		leaders: make(map[string]*memoryLeader), cache: make(map[string]cacheEntry),
 		workers: make(map[string]*Worker), resourceLimits: make(map[string]*ResourceLimit),
+		configs: make(map[configKey]*ConfigEntry), configSchemas: make(map[string]*ConfigSchema),
 	}
 }
 
@@ -249,6 +253,10 @@ func (m *MemoryBackend) Claim(ctx context.Context, req ClaimRequest) ([]ClaimedJ
 		until := now.Add(req.LeaseDuration)
 		if !ValidInstant(until) {
 			return nil, ErrInvalidArgument
+		}
+		req.Limit = m.clampGlobalLimit(req.Queue, req.Limit)
+		if req.Limit <= 0 {
+			return []ClaimedJob{}, nil
 		}
 		jobs, err := m.take(req, now)
 		if err != nil {

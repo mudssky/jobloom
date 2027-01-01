@@ -20,11 +20,11 @@ import (
 // Store contains immutable layout and connection settings, never job state.
 // It uses the same SQL protocol on native pgx and database/sql SQLite.
 type Store struct {
-	db                                                                                               DB
-	cfg                                                                                              Config
-	pg                                                                                               bool
-	jobs, runs, attempts, schedules, executions, leaders, cache, migrations, workers, resourceLimits string
-	collation, channel                                                                               string
+	db                                                                                                                       DB
+	cfg                                                                                                                      Config
+	pg                                                                                                                       bool
+	jobs, runs, attempts, schedules, executions, leaders, cache, migrations, workers, resourceLimits, configs, configSchemas string
+	collation, channel                                                                                                       string
 }
 
 var (
@@ -34,6 +34,7 @@ var (
 	_ jl.LeaderLock         = (*Store)(nil)
 	_ jl.WorkerStore        = (*Store)(nil)
 	_ jl.ResourceLimitStore = (*Store)(nil)
+	_ jl.ConfigStore        = (*Store)(nil)
 
 	// ErrBusySnapshot requires rollback of the complete caller-owned transaction.
 	ErrBusySnapshot = fmt.Errorf("%w: stale SQLite snapshot; restart the transaction", jl.ErrBackendUnavailable)
@@ -52,6 +53,7 @@ func layout(cfg Config) (*Store, error) {
 		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
 		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
 		"workers": &s.workers, "resource_limits": &s.resourceLimits,
+		"configs": &s.configs, "config_schemas": &s.configSchemas,
 	} {
 		*dest, err = names.Table(cfg.Mode, logical)
 		if err != nil {
@@ -103,9 +105,10 @@ type session struct {
 	*Store
 	ctx  context.Context
 	conn Conn
+	woke *bool
 }
 
-func (s *Store) read(ctx context.Context) session { return session{s, ctx, s.db} }
+func (s *Store) read(ctx context.Context) session { return session{Store: s, ctx: ctx, conn: s.db} }
 
 func (q session) now() (time.Time, error) {
 	if err := q.ctx.Err(); err != nil {
@@ -165,7 +168,8 @@ func attempt[T any](ctx context.Context, s *Store, fn func(session) (T, error)) 
 			_ = rollback()
 		}
 	}()
-	v, err := fn(session{s, ctx, tx})
+	woke := false
+	v, err := fn(session{Store: s, ctx: ctx, conn: tx, woke: &woke})
 	if err != nil {
 		return zero, dbError(err)
 	}
@@ -180,6 +184,9 @@ func attempt[T any](ctx context.Context, s *Store, fn func(session) (T, error)) 
 		return zero, jl.ErrOutcomeUnknown
 	}
 	done = true
+	if woke && s.cfg.OnWake != nil {
+		s.cfg.OnWake()
+	}
 	return v, nil
 }
 
@@ -249,6 +256,9 @@ func (q session) change(mismatch error, stmt string, args ...any) error {
 	return nil
 }
 func (q session) wake() error {
+	if q.woke != nil {
+		*q.woke = true
+	}
 	if !q.pg || !q.cfg.Notify {
 		return nil
 	}

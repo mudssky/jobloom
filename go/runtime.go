@@ -27,17 +27,15 @@ type RuntimeOptions struct {
 }
 
 func (o RuntimeOptions) defaults() RuntimeOptions {
+	return o.defaultsFor(nil)
+}
+
+func (o RuntimeOptions) defaultsFor(b Backend) RuntimeOptions {
 	if o.Queue == "" {
 		o.Queue = "default"
 	}
 	if o.Concurrency == 0 {
 		o.Concurrency = 1
-	}
-	if o.PollInterval == 0 {
-		o.PollInterval = 250 * time.Millisecond
-	}
-	if o.SchedulerInterval == 0 {
-		o.SchedulerInterval = time.Second
 	}
 	if o.RescueInterval == 0 {
 		o.RescueInterval = 5 * time.Second
@@ -50,6 +48,31 @@ func (o RuntimeOptions) defaults() RuntimeOptions {
 	}
 	if o.ShutdownTimeout == 0 {
 		o.ShutdownTimeout = 30 * time.Second
+	}
+	defaultPoll := 250 * time.Millisecond
+	defaultSched := time.Second
+	if b != nil {
+		switch b.Mode() {
+		case BackendModeSQLite:
+			defaultPoll = 750 * time.Millisecond
+			defaultSched = 2 * time.Second
+		case BackendModePostgres:
+			defaultSched = 2 * time.Second
+			if src, ok := b.(WakeupSource); ok && src.Wakeups() != nil {
+				defaultPoll = 2 * time.Second
+			} else {
+				defaultPoll = time.Second
+			}
+		case BackendModeRedis, BackendModeRedisMemoryFallback:
+			defaultPoll = 500 * time.Millisecond
+			defaultSched = 2 * time.Second
+		}
+	}
+	if o.PollInterval == 0 {
+		o.PollInterval = defaultPoll
+	}
+	if o.SchedulerInterval == 0 {
+		o.SchedulerInterval = defaultSched
 	}
 	return o
 }
@@ -155,6 +178,7 @@ type runGroup struct {
 	work     context.Context
 	wg       sync.WaitGroup
 	stopping bool // under Loom.mu; serializes manual admission against Wait
+	spawned  int  // under Loom.mu; number of worker goroutines launched in this Start cycle
 }
 
 func (g *runGroup) launch(f func()) {
@@ -190,10 +214,28 @@ func (l *Loom) Start(ctx context.Context) error {
 		l.leadership = LeadershipSingle
 		l.mu.Unlock()
 	}()
+	l.dynLocalLimit.Store(int64(l.options.Concurrency))
+	l.dynDraining.Store(false)
+	l.dynPollNanos.Store(l.options.PollInterval.Nanoseconds())
+	l.dynSchedNanos.Store(l.options.SchedulerInterval.Nanoseconds())
+	var configDone chan struct{}
+	if _, ok := l.backend.(ConfigReader); ok {
+		revs := map[string]int64{}
+		l.syncConfigsOnce(ctx, g, workers, revs)
+		configDone = make(chan struct{})
+		go func() {
+			defer close(configDone)
+			l.configWatcher(ctx, g, workers, revs)
+		}()
+	}
 	if workers {
-		for range l.options.Concurrency {
+		l.mu.Lock()
+		target := max(int(l.dynLocalLimit.Load()), l.options.Concurrency)
+		for g.spawned < target {
+			g.spawned++
 			g.launch(func() { l.worker(g) })
 		}
+		l.mu.Unlock()
 	}
 	var workerStore WorkerStore
 	var hbDone chan struct{}
@@ -223,6 +265,9 @@ func (l *Loom) Start(ctx context.Context) error {
 	l.mu.Lock()
 	g.stopping = true
 	l.mu.Unlock()
+	if configDone != nil {
+		<-configDone
+	}
 	if hbDone != nil {
 		<-hbDone
 	}
@@ -263,14 +308,22 @@ func (l *Loom) workerRegistration() WorkerRegistration {
 	} else {
 		queues = []string{l.options.Queue}
 	}
+	status := WorkerStatusOnline
+	if l.dynDraining.Load() {
+		status = WorkerStatusDraining
+	}
+	conc := int(l.dynLocalLimit.Load())
+	if conc < 1 {
+		conc = l.options.Concurrency
+	}
 	return WorkerRegistration{
 		WorkerID:    l.instanceID,
 		ServiceName: l.serviceName,
 		Queues:      queues,
 		JobTypes:    jobTypes,
-		Concurrency: l.options.Concurrency,
+		Concurrency: conc,
 		Metadata:    bytes.Clone(l.options.WorkerMetadata),
-		Status:      WorkerStatusOnline,
+		Status:      status,
 		TTL:         l.options.LeaseDuration,
 	}
 }
@@ -306,6 +359,160 @@ func (l *Loom) workerPresence(ctx context.Context, ws WorkerStore, registered bo
 	}
 }
 
+func (l *Loom) effectivePollInterval() time.Duration {
+	if ns := l.dynPollNanos.Load(); ns >= int64(time.Millisecond) {
+		return time.Duration(ns)
+	}
+	return l.options.PollInterval
+}
+
+func (l *Loom) effectiveSchedulerInterval() time.Duration {
+	if ns := l.dynSchedNanos.Load(); ns >= int64(time.Millisecond) {
+		return time.Duration(ns)
+	}
+	return l.options.SchedulerInterval
+}
+
+func (l *Loom) notifyConfigWake() {
+	select {
+	case l.configWake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *Loom) tryAcquireLocalSlot() bool {
+	for {
+		cur := l.dynInFlight.Load()
+		limit := l.dynLocalLimit.Load()
+		if limit < 1 {
+			limit = 1
+		}
+		if cur >= limit {
+			return false
+		}
+		if l.dynInFlight.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (l *Loom) releaseLocalSlot() {
+	l.dynInFlight.Add(-1)
+	select {
+	case l.slotSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (l *Loom) syncConfigsOnce(ctx context.Context, g *runGroup, workers bool, revs map[string]int64) {
+	if ctx.Err() != nil {
+		return
+	}
+	l.mu.RLock()
+	namespaces := []string{ConfigNamespaceRuntime}
+	for ns := range l.configSubscribers {
+		if ns != ConfigNamespaceRuntime {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	l.mu.RUnlock()
+	for _, ns := range namespaces {
+		if ctx.Err() != nil {
+			return
+		}
+		eff, err := l.GetEffectiveConfig(ctx, ns, l.serviceName, l.options.Queue, l.instanceID)
+		if err != nil {
+			if ctx.Err() == nil {
+				l.observeError(err)
+			}
+			continue
+		}
+		prev, seen := revs[ns]
+		if seen && prev == eff.Revision {
+			continue
+		}
+		revs[ns] = eff.Revision
+		if ns == ConfigNamespaceRuntime {
+			l.applyRuntimeConfig(g, workers, eff.Config)
+		}
+		l.mu.RLock()
+		handlers := slices.Clone(l.configSubscribers[ns])
+		l.mu.RUnlock()
+		for _, h := range handlers {
+			h(ctx, eff)
+		}
+	}
+}
+
+func (l *Loom) applyRuntimeConfig(g *runGroup, workers bool, raw json.RawMessage) {
+	var cfg RuntimeDynamicConfig
+	if len(raw) > 0 && json.Unmarshal(raw, &cfg) != nil {
+		return
+	}
+	localLimit := l.options.Concurrency
+	if cfg.LocalLimit != nil && *cfg.LocalLimit >= 1 && *cfg.LocalLimit <= 4096 {
+		localLimit = *cfg.LocalLimit
+	}
+	draining := false
+	if cfg.Draining != nil {
+		draining = *cfg.Draining
+	}
+	poll := l.options.PollInterval
+	if cfg.PollIntervalMs != nil && *cfg.PollIntervalMs >= 1 && *cfg.PollIntervalMs <= 86400000 {
+		poll = time.Duration(*cfg.PollIntervalMs) * time.Millisecond
+	}
+	sched := l.options.SchedulerInterval
+	if cfg.SchedulerIntervalMs != nil && *cfg.SchedulerIntervalMs >= 1 && *cfg.SchedulerIntervalMs <= 86400000 {
+		candidate := time.Duration(*cfg.SchedulerIntervalMs) * time.Millisecond
+		if candidate <= l.options.LeaderTTL/3 {
+			sched = candidate
+		}
+	}
+	l.dynLocalLimit.Store(int64(localLimit))
+	l.dynDraining.Store(draining)
+	l.dynPollNanos.Store(poll.Nanoseconds())
+	l.dynSchedNanos.Store(sched.Nanoseconds())
+	if workers && g != nil {
+		l.mu.Lock()
+		if !g.stopping {
+			for g.spawned < localLimit {
+				g.spawned++
+				g.launch(func() { l.worker(g) })
+			}
+		}
+		l.mu.Unlock()
+	}
+	l.notifyConfigWake()
+}
+
+func (l *Loom) configWatcher(ctx context.Context, g *runGroup, workers bool, revs map[string]int64) {
+	period := min(l.options.LeaseDuration/3, 5*time.Second)
+	if period < 50*time.Millisecond {
+		period = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	var wake <-chan struct{}
+	if src, ok := l.backend.(WakeupSource); ok {
+		wake = src.Wakeups()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, open := <-wake:
+			if !open {
+				wake = nil
+				continue
+			}
+			l.syncConfigsOnce(ctx, g, workers, revs)
+			l.notifyConfigWake()
+		case <-ticker.C:
+			l.syncConfigsOnce(ctx, g, workers, revs)
+		}
+	}
+}
+
 func (l *Loom) worker(g *runGroup) {
 	var wake <-chan struct{}
 	queue := l.options.Queue
@@ -316,7 +523,27 @@ func (l *Loom) worker(g *runGroup) {
 		wake = source.Wakeups()
 	}
 	for g.admit.Err() == nil {
+		if l.dynDraining.Load() {
+			select {
+			case <-g.admit.Done():
+				return
+			case <-l.configWake:
+			case <-time.After(l.effectivePollInterval()):
+			}
+			continue
+		}
+		if !l.tryAcquireLocalSlot() {
+			select {
+			case <-g.admit.Done():
+				return
+			case <-l.slotSignal:
+			case <-l.configWake:
+			case <-time.After(l.effectivePollInterval()):
+			}
+			continue
+		}
 		n, err := l.runOnce(g.admit, g.work, queue, 1)
+		l.releaseLocalSlot()
 		if err != nil && (g.admit.Err() == nil || IsCode(err, ErrFencingMismatch.Code)) {
 			l.observeError(err)
 		}
@@ -326,11 +553,12 @@ func (l *Loom) worker(g *runGroup) {
 		select {
 		case <-g.admit.Done():
 			return
+		case <-l.configWake:
 		case _, open := <-wake:
 			if !open {
 				wake = nil
 			}
-		case <-time.After(l.options.PollInterval):
+		case <-time.After(l.effectivePollInterval()):
 		}
 	}
 }

@@ -45,4 +45,5 @@ type Config struct {
 	AutoMigrate bool
 	ReadOnly    bool
 	Notify      bool
+	OnWake      func()
 }

@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -154,7 +155,11 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 				writeErr(w, ErrInvalidArgument)
 				return
 			}
-			if r.Method == http.MethodPost && pattern != "POST /api/v1/jobs/retry-batch" && r.ContentLength != 0 {
+			if r.Method == http.MethodPost &&
+				pattern != "POST /api/v1/jobs/retry-batch" &&
+				pattern != "POST /api/v1/configs" &&
+				pattern != "POST /api/v1/configs/delete" &&
+				r.ContentLength != 0 {
 				writeErr(w, ErrInvalidArgument)
 				return
 			}
@@ -205,9 +210,13 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 	mount("GET /api/v1/jobs/{id}/attempts", OpsRead, 200, o.listAttempts)
 	mount("GET /api/v1/runs", OpsRead, 200, o.listRuns)
 	mount("GET /api/v1/workers", OpsRead, 200, o.listWorkers)
+	mount("GET /api/v1/configs", OpsRead, 200, o.listConfigs)
+	snapshot("GET /api/v1/config-schemas", o.listConfigSchemas)
 
 	// Handlers stay registered even on a read-only mount so a forbidden
 	// operation returns the same JSON response regardless of resource ID.
+	mount("POST /api/v1/configs", OpsControl, 200, o.upsertConfig)
+	mount("POST /api/v1/configs/delete", OpsControl, 200, o.deleteConfig)
 	mount("POST /api/v1/schedules/{id}/run", OpsControl, 202, o.runNow)
 	mount("POST /api/v1/schedules/{id}/pause", OpsControl, 200, func(r *http.Request) (any, error) {
 		s, err := o.control.backend.PauseSchedule(r.Context(), r.PathValue("id"))
@@ -363,6 +372,142 @@ func (o *ops) listWorkers(r *http.Request) (any, error) {
 	}
 	items, err := reader.ListWorkers(r.Context(), filter)
 	return map[string]any{"workers": project(items, workerDTO)}, err
+}
+
+func (o *ops) listConfigs(r *http.Request) (any, error) {
+	var filter ConfigFilter
+	if r.URL.RawQuery != "" {
+		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
+			if seg == "" {
+				return nil, ErrInvalidArgument
+			}
+		}
+		v, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return nil, ErrInvalidArgument
+		}
+		for k, values := range v {
+			if len(values) != 1 || !validName(values[0]) {
+				return nil, ErrInvalidArgument
+			}
+			switch k {
+			case "namespace":
+				filter.Namespace = values[0]
+			case "scope_type":
+				filter.ScopeType = ConfigScopeType(values[0])
+			case "scope_id":
+				filter.ScopeID = values[0]
+			default:
+				return nil, ErrInvalidArgument
+			}
+		}
+	}
+	filter, err := filter.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := o.reader.(ConfigReader)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	items, err := reader.ListConfigs(r.Context(), filter)
+	return map[string]any{"configs": project(items, configDTO)}, err
+}
+
+func (o *ops) listConfigSchemas(r *http.Request) (any, error) {
+	reader, ok := o.reader.(ConfigReader)
+	if !ok {
+		return nil, ErrBackendUnavailable
+	}
+	stored, err := reader.ListConfigSchemas(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ConfigSchema, 0, len(stored)+1)
+	hasRuntime := false
+	for _, s := range stored {
+		if s.Namespace == ConfigNamespaceRuntime {
+			hasRuntime = true
+			out = append(out, BuiltinRuntimeConfigSchema())
+			continue
+		}
+		out = append(out, s)
+	}
+	if !hasRuntime {
+		out = append(out, BuiltinRuntimeConfigSchema())
+	}
+	slices.SortFunc(out, func(a, b ConfigSchema) int {
+		return strings.Compare(a.Namespace, b.Namespace)
+	})
+	return map[string]any{"schemas": project(out, configSchemaDTO)}, nil
+}
+
+func readJSONBody(r *http.Request, dst any) error {
+	const maxBytes = 64 << 10
+	if content := r.Header.Get("Content-Type"); content != "" {
+		if typ, _, err := mime.ParseMediaType(content); err != nil || typ != "application/json" {
+			return ErrInvalidArgument
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxBytes || !utf8.Valid(raw) || !json.Valid(raw) {
+		return ErrInvalidArgument
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return ErrInvalidArgument
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ErrInvalidArgument
+	}
+	return nil
+}
+
+func (o *ops) upsertConfig(r *http.Request) (any, error) {
+	var body struct {
+		ScopeType        ConfigScopeType `json:"scope_type"`
+		ScopeID          string          `json:"scope_id"`
+		Namespace        string          `json:"namespace"`
+		Config           json.RawMessage `json:"config"`
+		ExpectedRevision *int64          `json:"expected_revision"`
+		UpdatedBy        string          `json:"updated_by"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(body.Config)) == 0 {
+		return nil, ErrInvalidArgument
+	}
+	entry, err := o.control.UpsertConfig(r.Context(), UpsertConfigRequest{
+		ScopeType:        body.ScopeType,
+		ScopeID:          body.ScopeID,
+		Namespace:        body.Namespace,
+		Config:           body.Config,
+		ExpectedRevision: body.ExpectedRevision,
+		UpdatedBy:        body.UpdatedBy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return configDTO(entry), nil
+}
+
+func (o *ops) deleteConfig(r *http.Request) (any, error) {
+	var body struct {
+		ScopeType ConfigScopeType `json:"scope_type"`
+		ScopeID   string          `json:"scope_id"`
+		Namespace string          `json:"namespace"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		return nil, err
+	}
+	deleted, err := o.control.DeleteConfig(r.Context(), body.ScopeType, body.ScopeID, body.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"deleted": deleted}, nil
 }
 
 type retryResult struct {

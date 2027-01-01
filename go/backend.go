@@ -284,3 +284,19 @@ type ResourceLimitStore interface {
 	GetResourceLimit(ctx context.Context, resourceKey string) (*ResourceLimit, error)
 	ListResourceLimits(ctx context.Context) ([]ResourceLimit, error)
 }
+
+// ConfigReader inspects dynamic configuration entries and schemas without modifying them (revision 0003).
+type ConfigReader interface {
+	GetConfig(ctx context.Context, scopeType ConfigScopeType, scopeID, namespace string) (*ConfigEntry, error)
+	ListConfigs(ctx context.Context, filter ConfigFilter) ([]ConfigEntry, error)
+	GetConfigSchema(ctx context.Context, namespace string) (*ConfigSchema, error)
+	ListConfigSchemas(ctx context.Context) ([]ConfigSchema, error)
+}
+
+// ConfigStore manages layered dynamic configuration entries and schemas (revision 0003).
+type ConfigStore interface {
+	ConfigReader
+	UpsertConfig(ctx context.Context, req UpsertConfigRequest) (ConfigEntry, error)
+	DeleteConfig(ctx context.Context, scopeType ConfigScopeType, scopeID, namespace string) (bool, error)
+	UpsertConfigSchema(ctx context.Context, namespace string, schema json.RawMessage, description string) (ConfigSchema, error)
+}
