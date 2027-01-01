@@ -142,7 +142,7 @@ impl OpsReader for MemoryBackend {
             .schedules
             .get(schedule_id)
             .filter(|s| !s.deleted)
-            .map(|s| s.state.clone())
+            .map(crate::ScheduleRecord::public_state)
             .ok_or_else(|| missing(schedule_id))
     }
 
@@ -152,7 +152,7 @@ impl OpsReader for MemoryBackend {
             .schedules
             .values()
             .filter(|s| !s.deleted)
-            .map(|s| s.state.clone())
+            .map(crate::ScheduleRecord::public_state)
             .collect();
         rows.sort_by(|a, b| a.def.id.cmp(&b.def.id));
         Ok(rows)

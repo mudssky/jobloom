@@ -370,7 +370,7 @@ impl ScheduleStore for RedisBackend {
         def: ScheduleDef,
         initial_next_run_at: Option<DateTime<Utc>>,
     ) -> Result<ScheduleState> {
-        def.validate()?;
+        let def = def.normalized()?;
         let mut args = json!(def);
         args["initial_next_run_at"] = json!(wire::millis(initial_next_run_at)?);
         self.remote.write("upsert_schedule", args).await

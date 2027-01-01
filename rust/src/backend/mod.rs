@@ -1,5 +1,7 @@
 //! Object-safe storage capabilities. Splitting traits must never split the
 //! atomic Job + Attempt + Run transition owned by the underlying store.
+#[cfg(test)]
+mod calendar_tests;
 pub mod config;
 #[cfg(test)]
 mod fencing_tests;

@@ -6,60 +6,22 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::*;
 
-#[derive(Default)]
-pub(super) struct Scans(std::sync::Mutex<HashMap<String, Resume>>);
+const MAX_PREFIX_KEYS: usize = 16;
+const MAX_STREAMS: usize = 24;
 
-#[derive(Clone)]
-struct Resume {
-    head: String,
-    after: Candidate,
-}
-
-impl Scans {
-    fn scope(req: &ClaimRequest) -> Result<String> {
-        let mut types = req.accepted_job_types.clone().unwrap_or_default();
-        types.sort_unstable();
-        types.dedup();
-        Ok(migrations::checksum(&serde_json::to_vec(&(
-            &req.queue, types,
-        ))?))
-    }
-
-    fn get(&self, scope: &str) -> Option<Resume> {
-        self.0
-            .lock()
-            .expect("claim cursor poisoned")
-            .get(scope)
-            .cloned()
-    }
-
-    fn record(&self, scope: String, next: Option<Resume>) {
-        let mut scans = self.0.lock().expect("claim cursor poisoned");
-        if let Some(next) = next {
-            if scans.len() >= 256 && !scans.contains_key(&scope) {
-                scans.clear();
-            }
-            scans.insert(scope, next);
-        } else {
-            scans.remove(&scope);
-        }
-    }
-}
-
-struct Plan {
-    rows: Vec<Candidate>,
-    cursor: Option<(String, Option<Resume>)>,
-}
-
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Candidate {
     id: String,
     run_id: Option<String>,
     concurrency_key: Option<String>,
     priority: i32,
     run_at: Time,
-    #[serde(skip)]
-    truncated: bool,
+}
+
+struct Plan {
+    rows: Vec<Candidate>,
+    prefix: usize,
+    excluded: Vec<String>,
 }
 
 impl Candidate {
@@ -83,7 +45,7 @@ impl LimitState {
 enum Stream<'a> {
     All,
     Key(Option<&'a str>),
-    After(&'a Candidate),
+    Excluding(&'a BTreeSet<String>),
 }
 
 impl Session<'_> {
@@ -110,13 +72,10 @@ impl Session<'_> {
         );
         match stream {
             Stream::All => {}
-            Stream::After(previous) => {
-                let priority = push(&mut args, i64::from(previous.priority));
-                let at = push(&mut args, previous.run_at);
-                let id = push(&mut args, previous.id.as_str());
+            Stream::Excluding(keys) => {
+                let vars = placeholders(&mut args, keys.iter().map(String::as_str));
                 sql.push_str(&format!(
-                    " AND (j.priority<{priority} OR (j.priority={priority}
-                    AND (j.run_at>{at} OR (j.run_at={at} AND j.id{collation}>{id}))))"
+                    " AND (j.concurrency_key IS NULL OR j.concurrency_key{collation} NOT IN ({vars}))"
                 ));
             }
             Stream::Key(None) => sql.push_str(" AND j.concurrency_key IS NULL"),
@@ -137,7 +96,10 @@ impl Session<'_> {
             " ORDER BY j.priority DESC,j.run_at,j.id{collation} LIMIT {}",
             push(&mut args, size as i64)
         ));
-        self.query(sql, args).await
+        let rows = self.query(sql, args).await?;
+        #[cfg(test)]
+        super::claim_tests::candidate_page(rows.len());
+        Ok(rows)
     }
 
     /// Seek over an entire waiting key via jobs_key_claim. DISTINCT and
@@ -147,6 +109,8 @@ impl Session<'_> {
         struct Key {
             concurrency_key: String,
         }
+        #[cfg(test)]
+        super::claim_tests::key_lookup();
         let collation = self.by_id();
         let mut args = vec![queue.into()];
         let start = match after {
@@ -165,90 +129,94 @@ impl Session<'_> {
             .map(|k| k.concurrency_key))
     }
 
-    /// High-cardinality fallback: a partial set of stream heads cannot
-    /// determine the winner. Each pass still reads the priority head and
-    /// takes the gate lock. Only a single-key prefix proven blocked by the
-    /// preceding pass is a valid seek hint, never an eligibility decision.
-    async fn resume(
+    /// Return a small set of keys only when the whole window is keyed.
+    /// A diverse, ordinary backlog stays on the single-query fast path.
+    fn prefix_keys(rows: &[Candidate]) -> Option<BTreeSet<String>> {
+        let mut keys = BTreeSet::new();
+        for row in rows {
+            keys.insert(row.concurrency_key.as_deref()?);
+            if keys.len() > MAX_PREFIX_KEYS {
+                return None;
+            }
+        }
+        Some(keys.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Merge one head per remaining stream only if the catalogue fits.
+    /// Otherwise collect at most two heads in live priority order: beyond
+    /// a long A the first can be another blocked key B, still hiding C.
+    async fn other_heads(
         &mut self,
         req: &ClaimRequest,
         now: Time,
-        mut rows: Vec<Candidate>,
-    ) -> Result<Plan> {
-        let scope = Scans::scope(req)?;
-        let head = rows[0].id.clone();
-        let key = rows[0].concurrency_key.clone();
-        let cursor = self.layout.scans.get(&scope);
-        let front = rows.last_mut().expect("full prefix");
-        front.truncated = true;
-        let after = cursor
-            .as_ref()
-            .filter(|old| {
-                old.head == head
-                    && old.after.concurrency_key == key
-                    && old.after.rank() > front.rank()
-            })
-            .map_or(&*front, |old| &old.after);
-        let tail = self.candidates(req, now, Stream::After(after), 96).await?;
-        let next = tail
-            .last()
-            .filter(|_| tail.iter().all(|row| row.concurrency_key == key))
-            .map(|last| Resume {
-                head,
-                after: last.clone(),
-            });
-        rows.extend(tail);
-        Ok(Plan {
-            rows,
-            cursor: Some((scope, next)),
-        })
-    }
-
-    async fn discover(&mut self, req: &ClaimRequest, now: Time) -> Result<Plan> {
-        let budget = req.candidate_budget();
-        let size = budget / 2;
-        let mut rows = self.candidates(req, now, Stream::All, size).await?;
-        // In the common case the priority stream is already sufficient.
-        // A homogeneous full prefix, however, can hide the entire queue.
-        let Some(key) = rows.first().and_then(|row| row.concurrency_key.clone()) else {
-            return Ok(Plan { rows, cursor: None });
-        };
-        if rows.len() < size
-            || rows
-                .iter()
-                .any(|r| r.concurrency_key.as_ref() != Some(&key))
-        {
-            return Ok(Plan { rows, cursor: None });
-        }
-
-        // Discover bounded stream names before fetching any overflow heads.
-        // Never return a lower-ranked overflow row if another stream could
-        // precede it. The original prefix is always reconsidered from scratch.
-        let remaining = budget - size;
+        mut excluded: BTreeSet<String>,
+    ) -> Result<Vec<Candidate>> {
         let mut streams = vec![None];
         let mut cursor = None;
-        while let Some(next) = self.next_key(&req.queue, cursor.as_deref()).await? {
-            cursor = Some(next.clone());
-            if next != key {
-                if streams.len() >= 24 {
-                    return self.resume(req, now, rows).await;
+        for _ in 0..MAX_STREAMS {
+            let Some(next) = self.next_key(&req.queue, cursor.as_deref()).await? else {
+                let mut heads = Vec::new();
+                for stream in streams {
+                    heads.extend(
+                        self.candidates(req, now, Stream::Key(stream.as_deref()), 1)
+                            .await?,
+                    );
                 }
+                heads.sort_unstable_by(|a, b| a.rank().cmp(&b.rank()));
+                return Ok(heads);
+            };
+            cursor = Some(next.clone());
+            if !excluded.contains(&next) {
                 streams.push(Some(next));
             }
         }
-        let per_stream = req.limit.min(remaining / streams.len());
-        rows.last_mut().expect("full prefix").truncated = true;
-        for stream in streams {
-            let mut slice = self
-                .candidates(req, now, Stream::Key(stream.as_deref()), per_stream)
-                .await?;
-            if slice.len() == per_stream {
-                slice.last_mut().expect("full stream").truncated = true;
-            }
-            rows.extend(slice);
+        let mut heads = self
+            .candidates(req, now, Stream::Excluding(&excluded), 1)
+            .await?;
+        if let Some(key) = heads.first().and_then(|row| row.concurrency_key.as_ref()) {
+            excluded.insert(key.clone());
+            heads.extend(
+                self.candidates(req, now, Stream::Excluding(&excluded), 1)
+                    .await?,
+            );
         }
-        rows.sort_unstable_by(|a, b| a.rank().cmp(&b.rank()));
-        Ok(Plan { rows, cursor: None })
+        Ok(heads)
+    }
+
+    /// No cursor survives the call. A prior first ID tells us nothing
+    /// about newly eligible, resumed or inserted rows further down.
+    async fn discover(&mut self, req: &ClaimRequest, now: Time) -> Result<Plan> {
+        let size = req.candidate_budget() / 2;
+        let rows = self.candidates(req, now, Stream::All, size).await?;
+        let mut plan = Plan {
+            prefix: rows.len(),
+            rows,
+            excluded: Vec::new(),
+        };
+        if plan.prefix < size {
+            return Ok(plan);
+        }
+        let Some(prefix) = Self::prefix_keys(&plan.rows) else {
+            return Ok(plan);
+        };
+        // Planning only: avoid collecting extra streams when the prefix
+        // has an open gate. Ordered resource locks still govern admission.
+        #[derive(Deserialize)]
+        struct Count {
+            n: usize,
+        }
+        let mut args = Vec::new();
+        let sql = self.closed_count(prefix.iter().map(String::as_str), &mut args);
+        let hint = self
+            .query::<Count>(sql, args)
+            .await?
+            .pop()
+            .ok_or_else(|| state("missing gate count"))?;
+        if hint.n == prefix.len() {
+            plan.excluded.extend(prefix.iter().cloned());
+            plan.rows.extend(self.other_heads(req, now, prefix).await?);
+        }
+        Ok(plan)
     }
 
     /// Acquire every absent-row guard before taking *any* resource row
@@ -335,6 +303,46 @@ impl Session<'_> {
         Ok(limits)
     }
 
+    /// A cap is closed only while its actual running count is high
+    /// enough. A configured row or a previously observed deadline is not
+    /// a proof. Indexed probes also see earlier starts in this transaction.
+    fn closed_count<'a>(&self, keys: impl Iterator<Item = &'a str>, args: &mut Vec<Arg>) -> String {
+        let params = placeholders(args, keys);
+        let now = if self.layout.pg {
+            "clock_timestamp()".into()
+        } else {
+            push(args, millis(Utc::now()))
+        };
+        format!(
+            "SELECT count(*) AS n FROM {} l WHERE l.resource_key IN ({params})
+             AND (l.cooldown_until>{now} OR (l.min_interval_ms>0 AND l.next_allowed_at>{now})
+             OR (l.max_concurrency IS NOT NULL AND l.max_concurrency<=
+                 (SELECT count(*) FROM {} j WHERE j.status='running' AND j.concurrency_key=l.resource_key)))",
+            self.table("resource_limits"),self.table("jobs")
+        )
+    }
+
+    /// Existing resource locks serialize new starts, not completion of
+    /// holders. Recheck every crossed gate in the reservation UPDATE's
+    /// snapshot, not in a separate SELECT that could already be stale.
+    async fn assign(&mut self, job: &Job, crossed: &[String]) -> Result<bool> {
+        let (mut sql, mut args) = self.update_query(job, false)?;
+        let now = if self.layout.pg {
+            "clock_timestamp()".into()
+        } else {
+            push(&mut args, millis(Utc::now()))
+        };
+        sql.push_str(&format!(" AND (expires_at IS NULL OR expires_at>{now})"));
+        if !crossed.is_empty() {
+            let proof = self.closed_count(crossed.iter().map(String::as_str), &mut args);
+            let expected = push(&mut args, crossed.len() as i64);
+            sql.push_str(&format!(" AND ({proof})={expected}"));
+            #[cfg(all(test, feature = "postgres"))]
+            super::claim_tests::before_final_gate_check().await;
+        }
+        Ok(self.execute(sql, args).await? == 1)
+    }
+
     async fn run_guards(&mut self, rows: &[Candidate]) -> Result<HashMap<String, Run>> {
         let ids: BTreeSet<_> = rows
             .iter()
@@ -383,7 +391,8 @@ impl Session<'_> {
         let cutoff = self.now().await?;
         let Plan {
             rows: candidates,
-            cursor,
+            prefix,
+            mut excluded,
         } = self.discover(&req, cutoff).await?;
         debug_assert!(candidates.len() <= req.candidate_budget());
         if candidates.is_empty() {
@@ -400,27 +409,36 @@ impl Session<'_> {
             self.table("jobs"),
             self.lock(true)
         );
-        let mut frontier: Option<Option<String>> = None;
-        for row in candidates {
-            // A truncated stream can have a better unseen candidate. Only
-            // advance past it when its entire key is still blocked, including
-            // reservations made earlier in this same batch.
-            if let Some(key) = frontier
-                && key
-                    .as_ref()
-                    .and_then(|k| limits.get(k))
-                    .is_none_or(|gate| !gate.blocked(now))
+        let mut alternate = false;
+        for (index, row) in candidates.into_iter().enumerate() {
+            // Only one head is known per alternate stream. If the first
+            // open head turns out stale or locked, an unseen successor may
+            // outrank every other stream. Yield instead of guessing.
+            if alternate {
+                break;
+            }
+            let head = index >= prefix;
+            if index == prefix
+                && (!selected.is_empty()
+                    || excluded
+                        .iter()
+                        .any(|k| limits.get(k).is_none_or(|gate| !gate.blocked(now))))
             {
                 break;
             }
-            frontier = row.truncated.then(|| row.concurrency_key.clone());
             let resource = row
                 .concurrency_key
                 .as_ref()
                 .and_then(|key| limits.get_mut(key));
-            if resource.as_ref().is_some_and(|gate| gate.blocked(now)) {
+            if let Some(gate) = resource.as_ref()
+                && gate.blocked(now)
+            {
+                if head {
+                    excluded.push(gate.limit.resource_key.clone());
+                }
                 continue;
             }
+            alternate = head;
             if let Some(id) = &row.run_id
                 && runs.get(id).is_none_or(|r| {
                     r.status.terminal()
@@ -464,62 +482,59 @@ impl Session<'_> {
         }
         // Finalize against one fresh clock with all selected rows locked.
         // No Attempt or slot is persisted until every cutoff has validated.
+        if selected.is_empty() {
+            return Ok(vec![]);
+        }
         let now = self.now().await?;
         let mut out = Vec::with_capacity(selected.len());
-        let mut pacing = HashMap::new();
+        let crossed = if alternate { excluded.as_slice() } else { &[] };
         for job in selected {
             if job.expired(now) || job.run_at > now {
                 continue;
             }
-            if let Some(key) = job.concurrency_key.as_ref()
-                && let Some(gate) = limits.get(key)
-            {
-                if gate.limit.blocked(now, gate.running, 0) {
-                    continue;
-                }
-                if let Some(ms) = gate.limit.min_interval_ms.filter(|ms| *ms > 0) {
-                    pacing.insert(key.clone(), add_ms(now, ms as i64)?);
-                }
+            let gate = job.concurrency_key.as_ref().and_then(|key| limits.get(key));
+            if gate.is_some_and(|g| g.limit.blocked(now, g.running, 0)) {
+                continue;
             }
-            if let Some(id) = &job.run_id {
+            let old = job.status;
+            let claim = job.reserve(&req, now)?;
+            if !self.assign(&claim.job, crossed).await? {
+                // No attempt, pacing advance or Run counter has been spent.
+                // Do not fall through to lower priorities on a reopened gate.
+                break;
+            }
+            self.insert(std::slice::from_ref(&claim.attempt), false)
+                .await?;
+            if let Some(id) = &claim.job.run_id {
                 changed.insert(id.clone());
                 runs.get_mut(id).expect("locked Run").record_transition(
-                    job.status,
+                    old,
                     JobStatus::Running,
                     now,
                 );
             }
-            out.push(job.reserve(&req, now)?);
-        }
-        if let Some((scope, next)) = cursor {
-            let proven = next.filter(|hint| {
-                out.is_empty()
-                    && hint
-                        .after
-                        .concurrency_key
-                        .as_ref()
-                        .and_then(|key| limits.get(key))
-                        .is_some_and(|gate| gate.blocked(now))
-            });
-            self.layout.scans.record(scope, proven);
-        }
-        for claim in &out {
-            self.update(&claim.job).await?;
-            self.insert(std::slice::from_ref(&claim.attempt), false)
+            if let Some(gate) = gate
+                && let Some(ms) = gate.limit.min_interval_ms.filter(|ms| *ms > 0)
+            {
+                // Already locked in the resource phase.
+                let until = add_ms(now, ms as i64)?;
+                self.execute(
+                    format!(
+                        "UPDATE {} SET next_allowed_at=$1,updated_at=$2 WHERE resource_key=$3",
+                        self.table("resource_limits")
+                    ),
+                    vec![
+                        until.into(),
+                        now.into(),
+                        gate.limit.resource_key.as_str().into(),
+                    ],
+                )
                 .await?;
+            }
+            out.push(claim);
         }
         for id in changed {
             self.update(&runs[&id]).await?;
-        }
-        for (key, until) in pacing {
-            self.execute(
-                format!(
-                    "UPDATE {} SET next_allowed_at=$1,updated_at=$2 WHERE resource_key=$3",
-                    self.table("resource_limits")
-                ),
-                vec![until.into(), now.into(), key.into()],
-            )
-            .await?;
         }
         Ok(out)
     }

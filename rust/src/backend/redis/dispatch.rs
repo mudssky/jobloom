@@ -43,7 +43,7 @@ impl DispatchStore for RedisBackend {
     ) -> Result<ScheduleState> {
         self.require_governance()?;
         revision(expected, true)?;
-        def.validate()?;
+        let def = def.normalized()?;
         let mut args = json!(def);
         args["expected_revision"] = json!(expected);
         args["initial_next_run_at"] = json!(wire::millis(Some(initial))?);
@@ -59,7 +59,7 @@ impl DispatchStore for RedisBackend {
     ) -> Result<ScheduleRecord> {
         self.require_governance()?;
         revision(expected, true)?;
-        def.validate()?;
+        let def = def.normalized()?;
         if def.allow_concurrent {
             return Err(invalid("invalid Enqueue definition"));
         }

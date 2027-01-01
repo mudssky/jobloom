@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde::{
     Deserialize,
-    de::{self, Visitor},
+    de::{self, DeserializeSeed, Visitor},
 };
 use serde_json::{Value, value::RawValue};
 
@@ -40,55 +40,69 @@ fn reserved_key(key: &str) -> bool {
     )
 }
 
-struct Checked;
+// Declaration depth is zero. Use a seed so an array element, object
+// member or scalar leaf costs exactly one level without rebuilding JSON.
+struct Checked(usize);
 
-impl<'de> Deserialize<'de> for Checked {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        decoder.deserialize_any(Checked)
+impl<'de> DeserializeSeed<'de> for Checked {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        decoder: D,
+    ) -> std::result::Result<(), D::Error> {
+        if self.0 > 8 {
+            return Err(de::Error::custom("dispatch input too deep"));
+        }
+        decoder.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Checked {
-    type Value = Self;
+    type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("unambiguous non-sensitive JSON")
     }
-    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self, M::Error> {
+    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
         let mut names = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if crate::config::is_sensitive_key(&key) || reserved_key(&key) || !names.insert(key) {
+            if names.len() >= 128
+                || crate::config::is_sensitive_key(&key)
+                || reserved_key(&key)
+                || !names.insert(key)
+            {
                 return Err(de::Error::custom("private or duplicate dispatch field"));
             }
-            map.next_value::<Checked>()?;
+            map.next_value_seed(Checked(self.0 + 1))?;
         }
-        Ok(Checked)
+        Ok(())
     }
-    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Self, S::Error> {
-        while seq.next_element::<Checked>()?.is_some() {}
-        Ok(Checked)
+    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<(), S::Error> {
+        while seq.next_element_seed(Checked(self.0 + 1))?.is_some() {}
+        Ok(())
     }
-    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self, E> {
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<(), E> {
         if v.contains("://")
             || crate::config::reject_sensitive_config(&Value::String(v.into())).is_err()
         {
             return Err(de::Error::custom("private dispatch value"));
         }
-        Ok(Checked)
+        Ok(())
     }
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self, E> {
-        Ok(Checked)
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
     }
-    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self, E> {
-        Ok(Checked)
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
     }
-    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self, E> {
-        Ok(Checked)
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
     }
-    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self, E> {
-        Ok(Checked)
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self, E> {
-        Ok(Checked)
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
     }
 }
 
@@ -119,7 +133,7 @@ pub(super) fn declaration(body: &[u8]) -> Result<(ScheduleDef, EnqueueTarget, i6
     if !raw.starts_with('{') || raw.len() > 16_384 {
         return Err(invalid("expected dispatch input object up to 16 KiB"));
     }
-    serde_json::from_str::<Checked>(raw)?;
+    Checked(1).deserialize(&mut serde_json::Deserializer::from_str(raw))?;
     let def = ScheduleDef {
         name: req.name.unwrap_or_else(|| req.id.clone()),
         id: req.id,
@@ -129,8 +143,8 @@ pub(super) fn declaration(body: &[u8]) -> Result<(ScheduleDef, EnqueueTarget, i6
         mode: req.mode.unwrap_or(ScheduleMode::Cas),
         timezone: req.timezone.unwrap_or_else(|| "UTC".into()),
         allow_concurrent: false,
-    };
-    def.validate()?;
+    }
+    .normalized()?;
     let target = EnqueueTarget {
         payload_json: raw.into(),
         ..EnqueueTarget::new(req.queue, req.job_type)

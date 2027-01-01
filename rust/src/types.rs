@@ -450,12 +450,33 @@ pub struct ScheduleDef {
     pub description: Option<String>,
     pub cron_expr: Option<String>,
     pub interval_seconds: Option<u64>,
+    #[serde(deserialize_with = "crate::timezone::stored")]
     pub timezone: String,
     pub mode: ScheduleMode,
     pub allow_concurrent: bool,
 }
 
 impl ScheduleDef {
+    /// Normalize before persistence and before presenting the definition
+    /// to application policy. Never reinterpret an invalid name as UTC.
+    pub(crate) fn normalized(mut self) -> Result<Self> {
+        crate::timezone::normalize(&mut self.timezone)?;
+        self.description = crate::backend::optional(self.description);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// For inventory and explicit repairs retain the actual unknown
+    /// spelling for policy. Only successful normalization permits a fire.
+    pub(crate) fn project_timezone(&mut self) {
+        let _ = crate::timezone::normalize(&mut self.timezone);
+    }
+
+    pub(crate) fn normalize_stored(&mut self) -> Result<()> {
+        crate::timezone::normalize(&mut self.timezone)
+            .map_err(|_| JobLoomError::InvalidStateTransition("unsupported stored timezone".into()))
+    }
+
     /// Validate both the portable grammar and the IANA time zone.
     pub fn validate(&self) -> Result<()> {
         let valid = match (&self.cron_expr, self.interval_seconds) {

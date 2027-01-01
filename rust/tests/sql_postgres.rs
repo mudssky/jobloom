@@ -782,3 +782,53 @@ async fn c76_dispatch_layout_barrier() {
     let reader = PostgresBackend::connect(cfg).await.unwrap();
     cutover::verify_dispatch(&reader).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn mixed_frontier_requires_every_excluded_gate_to_be_closed() {
+    let cfg = config();
+    let jobs = cfg.naming.postgres().unwrap().table("jobs").unwrap();
+    let db = PostgresBackend::connect(cfg).await.unwrap();
+    for key in ["A", "B"] {
+        db.set_resource_limit(ResourceLimitRequest::new(key).max_concurrency(1))
+            .await
+            .unwrap();
+    }
+    db.cooldown_resource("A", 60_000).await.unwrap();
+    let row = |key: &str, priority| EnqueueRequest {
+        concurrency_key: Some(key.into()),
+        priority: Priority(priority),
+        ..EnqueueRequest::new("fetch", serde_json::json!({}))
+    };
+    let mut items = vec![row("B", 50)];
+    items.extend(vec![row("A", 40); 127]);
+    items.push(row("B", 30));
+    items.push(row("C", 10));
+    let head = db.enqueue_batch(items).await.unwrap().remove(0);
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM {jobs} WHERE id=$1 FOR UPDATE"
+    )))
+    .bind(&head.id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    // Head B is locked, not blocked by a gate. A lower-ranked B remains
+    // outside discovery, so C must not be granted a lease merely because
+    // the last inspected row (A) is blocked.
+    let claims = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        db.claim(ClaimRequest::new("other")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(claims.is_empty());
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        db.claim(ClaimRequest::new("other")).await.unwrap()[0]
+            .job
+            .id,
+        head.id
+    );
+}

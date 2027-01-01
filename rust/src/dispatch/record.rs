@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{DeliveryOutcome, EnqueueTarget, ScheduleDelivery, stale};
-use crate::backend::{instant, invalid, optional, validate_nonempty};
+use crate::backend::{instant, invalid, validate_nonempty};
 use crate::types::optional_time;
 use crate::{
     Job, JobLoomError, LeaderGuard, Result, ScheduleDef, ScheduleMode, ScheduleRun,
@@ -232,7 +232,8 @@ impl DispatchRequest {
 
 impl ScheduleRecord {
     pub(crate) fn check_callback(&self, expected: Option<i64>) -> Result<()> {
-        if self.deleted
+        if crate::canonical_timezone(&self.def.timezone).is_err()
+            || self.deleted
             || self.target_kind != ScheduleKind::Callback
             || (self.retired_once || expected.is_some()) && expected != Some(self.revision)
         {
@@ -261,14 +262,13 @@ impl ScheduleRecord {
     /// Memory row before all checks have passed.
     pub(crate) fn write(
         old: Option<Self>,
-        mut def: ScheduleDef,
+        def: ScheduleDef,
         target: Option<EnqueueTarget>,
         expected: Option<i64>,
         initial: Option<Time>,
         now: Time,
     ) -> Result<Self> {
-        def.validate()?;
-        def.description = optional(def.description);
+        let def = def.normalized()?;
         let next = initial.map(instant).transpose()?;
         if let Some(expected) = expected {
             revision(expected, true)?;
@@ -289,6 +289,7 @@ impl ScheduleRecord {
             ScheduleKind::Callback
         };
         if let Some(mut row) = old {
+            row.def.project_timezone();
             if row.target_kind != kind || row.retired_once && expected.is_none() {
                 return Err(stale());
             }
@@ -383,6 +384,7 @@ impl ScheduleRecord {
     ) -> Result<&EnqueueTarget> {
         self.observed(req.expected_revision)?;
         if !self.enabled
+            || crate::canonical_timezone(&self.def.timezone).is_err()
             || self.target_kind != ScheduleKind::Enqueue
             || self.def.id != req.schedule_id
         {

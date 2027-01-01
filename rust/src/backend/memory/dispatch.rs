@@ -7,6 +7,20 @@ use crate::backend::{Page, instant};
 use crate::dispatch::*;
 use crate::{Result, ScheduleDef, ScheduleRun, ScheduleState};
 
+impl ScheduleRecord {
+    pub(super) fn public_state(&self) -> ScheduleState {
+        let mut state = self.state.clone();
+        state.def.project_timezone();
+        state
+    }
+
+    fn snapshot(&self) -> Self {
+        let mut row = self.clone();
+        row.def.project_timezone();
+        row
+    }
+}
+
 impl MemoryState {
     pub(super) fn schedule(&self, id: &str) -> Result<&ScheduleRecord> {
         self.schedules.get(id).ok_or_else(|| missing(id))
@@ -110,7 +124,7 @@ impl MemoryBackend {
 impl DispatchStore for MemoryBackend {
     async fn schedule_record(&self, id: &str) -> Result<Option<ScheduleRecord>> {
         validate_id(id)?;
-        Ok(self.lock()?.schedules.get(id).cloned())
+        Ok(self.lock()?.schedules.get(id).map(ScheduleRecord::snapshot))
     }
 
     async fn list_due_schedules(&self, req: DueSchedules) -> Result<Vec<ScheduleRecord>> {
@@ -125,7 +139,7 @@ impl DispatchStore for MemoryBackend {
             .range((lower, Unbounded))
             .take(req.limit)
             .take_while(|(at, _)| *at <= cutoff)
-            .map(|(_, id)| state.schedules[id].clone())
+            .map(|(_, id)| state.schedules[id].snapshot())
             .collect())
     }
 

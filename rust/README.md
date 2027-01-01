@@ -102,7 +102,10 @@ async fn submit(loom: &JobLoom) -> jobloom::Result<()> {
 - `pause_queue` and `pause_job_type` are independent and idempotent. Admission
   continues; already reserved Attempts may finish. `list_queue_pauses` shows
   active scopes, not a claimability prediction. A bounded claim can return
-  empty while advancing past a saturated prefix; keep polling.
+  empty; keep polling. SQL rechecks the current priority head on every
+  call, including newly eligible work between closed resource streams.
+  It does not reuse a previous claim's position to bypass a resumed type
+  or Run.
 - On shared backpressure, call `cooldown_resource("catalog", 5000)` explicitly.
   It only extends the store-clock gate. Replacing a limit with a zero or
   omitted interval removes ordinary pacing, not the cooldown. A Job retry
@@ -171,8 +174,22 @@ async fn install(loom: JobLoom) -> jobloom::Result<JobLoom> {
   is blocked. A short page resets the cutoff; no tick wraps. External
   drivers can reuse a `ScheduleSweep` with `scheduler_tick`. Only the Ops
   inventory reads all active definitions.
+- Use `canonical_timezone("US/Pacific")?` to get the spelling used by
+  policy, storage and receipts (`America/Los_Angeles`). The SDK bundles
+  the same pinned IANA names and rules as the other SDKs, independent of
+  host tzdata. Omit the zone for UTC. Case and listed aliases are accepted;
+  ambiguous abbreviations and surrounding whitespace are not. Intervals
+  validate the name but stay fixed-rate in UTC. Cron skips missing wall
+  times and only fires at the earlier instant of an overlap.
+- An unrecognized historical zone remains visible in inventory. Each
+  inspection emits an `invalid_state_transition` observation without
+  claiming or advancing the row. Manual execution is also rejected.
+  Use a revision-guarded edit to repair the name; policy sees the original
+  spelling of the invalid target and the canonical replacement.
 - Use CAS for heterogeneous callbacks. For leader-mode Enqueue also set
-  `enqueue_leader: true`. Contenders need the same leader callback revisions
+  `enqueue_leader: true`. Holding a lease for a callback does not opt a
+  managed runtime into Enqueue. Hosts driving `scheduler_tick` directly
+  pass the current proof explicitly. Contenders need the same leader callback revisions
   and authorized targets. Renewal is independent of page contents. The
   authority rechecks the proof and cursor at admission.
 - Enable additional actions explicitly. `set_schedule_paused`, replacement
@@ -207,7 +224,10 @@ Tower/Axum adds `Permission::Dispatch` (`ops:dispatch`), independent of
 read, control, replay and maintenance. It requires an enabled controller
 **and** the host policy above. The new POSTs under `/api/v1/schedules/`
 are `declare`, `set-paused`, `unregister` and `dispatch`. Read definitions,
-schedule deliveries and Run finishes with `ops:read`. Private input and
+schedule deliveries and Run finishes with `ops:read`. An HTTP declaration
+accepts a non-sensitive `input` object up to 16 KiB of original JSON,
+128 members per object and value depth 8 (declaration at 0, `input` at 1,
+including scalar leaves and array elements). Private input and
 business keys are never part of these views. Only the SDK can configure
 keys, replace a keyed definition or install a Run finish policy.
 

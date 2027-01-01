@@ -453,7 +453,47 @@ impl Session<'_> {
     }
 
     pub async fn update_if<T: Record>(&mut self, row: &T, owner: Option<&JobLease>) -> Result<()> {
+        self.update_fields(row, owner, false).await
+    }
+
+    pub(super) async fn redefine(&mut self, row: &crate::ScheduleRecord) -> Result<()> {
+        self.update_fields(row, None, true).await
+    }
+
+    async fn update_fields<T: Record>(
+        &mut self,
+        row: &T,
+        owner: Option<&JobLease>,
+        redefine: bool,
+    ) -> Result<()> {
+        let (mut sql, mut args) = self.update_query(row, redefine)?;
+        if let Some(lease) = owner {
+            let attempt = push(&mut args, lease.attempt_id.as_str());
+            let token = push(&mut args, lease.fencing_token);
+            let now = if self.layout.pg {
+                "clock_timestamp()".into()
+            } else {
+                push(&mut args, millis(Utc::now()))
+            };
+            sql.push_str(&format!(" AND status='running' AND active_attempt_id={attempt} AND fencing_token={token} AND locked_until>{now}"));
+        }
+        if self.execute(sql, args).await? != 1 {
+            return Err(owner.map_or_else(corrupt, |l| stale(&l.job_id)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_query<T: Record>(
+        &self,
+        row: &T,
+        redefine: bool,
+    ) -> Result<(String, Vec<Arg>)> {
         let mut data = fields(row)?;
+        // A lease, pause or delivery must not rewrite historical aliases.
+        // Only an explicit definition change replaces the stored spelling.
+        if !redefine {
+            data.remove("timezone");
+        }
         let id = data.remove("id").ok_or_else(corrupt)?;
         let mut args = vec![field("id", id)?];
         let mut assignments = Vec::new();
@@ -484,24 +524,11 @@ impl Session<'_> {
             let arg = push(&mut args, field(&k, v)?);
             assignments.push(format!("\"{k}\"={arg}"));
         }
-        let mut sql = format!(
+        let sql = format!(
             "UPDATE {} SET {} WHERE id=$1",
             self.table(T::TABLE),
             assignments.join(",")
         );
-        if let Some(lease) = owner {
-            let attempt = push(&mut args, lease.attempt_id.as_str());
-            let token = push(&mut args, lease.fencing_token);
-            let now = if self.layout.pg {
-                "clock_timestamp()".into()
-            } else {
-                push(&mut args, millis(Utc::now()))
-            };
-            sql.push_str(&format!(" AND status='running' AND active_attempt_id={attempt} AND fencing_token={token} AND locked_until>{now}"));
-        }
-        if self.execute(sql, args).await? != 1 {
-            return Err(owner.map_or_else(corrupt, |l| stale(&l.job_id)));
-        }
-        Ok(())
+        Ok((sql, args))
     }
 }

@@ -1,16 +1,14 @@
+use crate::timezone::Zone;
 use crate::{
     Result, ScheduleDef,
     backend::{add_ms, instant, invalid},
 };
-use chrono::{DateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Utc};
 use croner::Cron;
 
 impl ScheduleDef {
     pub(crate) fn validate_calendar(&self) -> Result<()> {
-        self.timezone
-            .parse::<Tz>()
-            .map_err(|_| invalid("invalid IANA timezone"))?;
+        crate::canonical_timezone(&self.timezone)?;
         if let Some(expr) = &self.cron_expr {
             parse(expr)?;
         }
@@ -26,23 +24,20 @@ impl ScheduleDef {
             let elapsed = (now - anchor).num_milliseconds().max(0);
             return add_ms(anchor, (elapsed / width + 1) * width);
         }
-        let zone = self
-            .timezone
-            .parse::<Tz>()
-            .map_err(|_| invalid("invalid IANA timezone"))?;
+        let zone = Zone::new(&self.timezone)?;
         let cron = parse(self.cron_expr.as_deref().unwrap_or_default())?;
         // Searching in the target zone directly can shift a nonexistent
         // 02:30 to 03:00. Search wall time first and reject gaps. A repeated
         // time has a single valid fire: the earlier of its two UTC instants.
-        let mut wall = now.with_timezone(&zone).naive_local();
+        let mut wall = zone.wall(now)?;
         for _ in 0..=86_400 {
             wall = cron
                 .find_next_occurrence(&wall, false)
                 .map_err(|_| invalid("no future cron occurrence"))?;
-            if let Some(fire) = zone.from_local_datetime(&wall).earliest()
-                && fire.to_utc() > now
+            if let Some(fire) = zone.earliest(wall)
+                && fire > now
             {
-                return instant(fire.to_utc());
+                return instant(fire);
             }
         }
         Err(invalid(

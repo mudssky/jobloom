@@ -114,7 +114,7 @@ impl JobLoom {
     async fn observed_schedule(&self, id: &str, expected: i64) -> Result<ScheduleRecord> {
         validate_id(id)?;
         revision(expected, false)?;
-        let row = self
+        let mut row = self
             .dispatcher()?
             .schedule_record(id)
             .await?
@@ -123,6 +123,7 @@ impl JobLoom {
             return Err(corrupt());
         }
         row.observed(expected)?;
+        row.def.project_timezone();
         Ok(row)
     }
 
@@ -139,21 +140,20 @@ impl JobLoom {
 
     pub(crate) async fn declare(
         &self,
-        mut def: ScheduleDef,
+        def: ScheduleDef,
         target: EnqueueTarget,
         expected: i64,
         public: bool,
     ) -> Result<ScheduleDefinition> {
         revision(expected, true)?;
-        def.description = crate::backend::optional(def.description);
-        def.validate()?;
+        let def = def.normalized()?;
         if def.allow_concurrent {
             return Err(invalid("Enqueue cannot hold a callback lease"));
         }
         target.validate()?;
         let store = self.dispatcher()?;
         self.policy()?;
-        let old = store.schedule_record(&def.id).await?;
+        let mut old = store.schedule_record(&def.id).await?;
         if old
             .as_ref()
             .is_some_and(|s| s.def.id != def.id || s.target_kind != ScheduleKind::Enqueue)
@@ -162,10 +162,11 @@ impl JobLoom {
         {
             return Err(stale());
         }
-        let action = match &old {
+        let action = match &mut old {
             None => DispatchAction::Declare,
             Some(old) if old.deleted => DispatchAction::Recreate,
             Some(old) => {
+                old.def.project_timezone();
                 let prior = old.target.as_ref().ok_or_else(corrupt)?;
                 self.authorize_schedule(DispatchAction::Replace, &old.def, prior)?;
                 if public && (prior.dedup_key.is_some() || prior.concurrency_key.is_some()) {
@@ -176,14 +177,22 @@ impl JobLoom {
         };
         self.authorize_schedule(action, &def, &target)?;
         let now = self.backend.now().await?;
+        let paused = old.as_ref().is_some_and(|row| !row.deleted && row.paused);
+        let enabled = old.as_ref().is_none_or(|row| row.deleted || row.enabled);
         let anchor = old
             .and_then(|row| row.last_scheduled_for)
             .map_or(now, |last| last.max(now));
         let next = def.next_after(anchor, anchor)?;
-        let row = store
+        let mut row = store
             .declare_schedule(def.clone(), target.clone(), expected, next)
             .await?;
-        if row.def != def || row.target.as_ref() != Some(&target) || row.next_run_at != Some(next) {
+        if row.def.normalize_stored().is_err()
+            || row.paused != paused
+            || row.enabled != enabled
+            || row.def != def
+            || row.target.as_ref() != Some(&target)
+            || row.next_run_at != Some(next)
+        {
             return Err(JobLoomError::OutcomeUnknown);
         }
         written(&row, &def.id, expected + 1, ScheduleKind::Enqueue, false)
@@ -207,11 +216,16 @@ impl JobLoom {
             &old.def,
             old.target.as_ref().ok_or_else(stale)?,
         )?;
-        let row = self
+        let mut row = self
             .dispatcher()?
             .set_schedule_paused(id, expected, paused)
             .await?;
-        if row.paused != paused || row.target != old.target || row.def != old.def {
+        row.def.project_timezone();
+        if row.paused != paused
+            || row.enabled != old.enabled
+            || row.target != old.target
+            || row.def != old.def
+        {
             return Err(JobLoomError::OutcomeUnknown);
         }
         written(
@@ -273,7 +287,8 @@ impl JobLoom {
         let req = DispatchRequest::manual(id, expected, &self.instance_id, request_id);
         req.validate()?;
         self.policy()?;
-        let row = self.observed_schedule(id, expected).await?;
+        let mut row = self.observed_schedule(id, expected).await?;
+        row.def.normalize_stored()?;
         self.authorize_schedule(
             DispatchAction::Manual,
             &row.def,

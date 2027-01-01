@@ -153,43 +153,59 @@ async fn forced_shutdown_does_not_ack_an_incomplete_job() {
 #[test]
 fn c28_cron_dst_and_fixed_rate_coalescing() {
     let time = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
-    for (zone, expression, after, next) in [
-        (
-            "America/New_York",
-            "30 2 * * *",
-            "2026-03-08T05:00:00Z",
-            "2026-03-09T06:30:00Z",
-        ),
-        (
-            "America/New_York",
-            "30 1 * * *",
-            "2026-11-01T04:00:00Z",
-            "2026-11-01T05:30:00Z",
-        ),
-        (
-            "America/New_York",
-            "30 1 * * *",
-            "2026-11-01T05:30:00Z",
-            "2026-11-02T06:30:00Z",
-        ),
-        (
+    let vectors: serde_json::Value =
+        serde_json::from_slice(&std::fs::read("../spec/v1/conformance/timezones.json").unwrap())
+            .unwrap();
+    let packed: serde_json::Value =
+        serde_json::from_str(include_str!("../contracts/timezone-rules.json")).unwrap();
+    assert_eq!(vectors["version"], packed["version"]);
+    for (alias, canonical) in vectors["names"].as_object().unwrap() {
+        assert_eq!(canonical_timezone(alias).unwrap(), canonical);
+    }
+    for name in vectors["invalid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .chain([""])
+    {
+        assert_eq!(
+            canonical_timezone(name).unwrap_err().code(),
+            "invalid_argument"
+        );
+        for mut def in [
+            ScheduleDef::every("s", 10),
+            ScheduleDef::cron("s", "0 * * * *"),
+        ] {
+            def.timezone = name.into();
+            assert_eq!(def.validate().unwrap_err().code(), "invalid_argument");
+        }
+    }
+    let mut examples: Vec<[String; 4]> = serde_json::from_value(vectors["cron"].clone()).unwrap();
+    examples.extend([
+        [
             "America/New_York",
             "30 1 * * *",
             "2026-11-01T06:10:00Z",
             "2026-11-02T06:30:00Z",
-        ),
-        (
+        ]
+        .map(str::to_owned),
+        [
             "UTC",
             "5 * * * * *",
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:00:05Z",
-        ),
-    ] {
+        ]
+        .map(str::to_owned),
+    ]);
+    for [zone, expression, after, next] in examples {
         let mut def = ScheduleDef::cron("s", expression);
-        def.timezone = zone.into();
+        def.timezone = zone;
         assert_eq!(
-            def.next_after(time(after), time(after)).unwrap(),
-            time(next)
+            def.next_after(time(&after), time(&after)).unwrap(),
+            time(&next),
+            "{}",
+            def.timezone
         );
     }
     let t = time("2026-01-01T00:00:00Z");
@@ -441,4 +457,97 @@ async fn handler_set_phase_and_permanent_with_code_ergonomics() {
     assert_eq!(attempts[0].status, AttemptStatus::Failed);
     assert_eq!(attempts[0].phase.as_deref(), Some("page_3_of_10"));
     assert_eq!(attempts[0].error_code.as_deref(), Some("auth_required"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn callback_leadership_does_not_enable_managed_leader_enqueue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for opt_in in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app=timed_loom().with_dispatch_policy("mixed",move |request|{
+            if matches!(request,DispatchAuthorization::Schedule {action:DispatchAction::Automatic,schedule,..} if schedule.mode==ScheduleMode::Leader) {
+                seen.fetch_add(1,Ordering::SeqCst);
+            }
+            true
+        }).unwrap();
+        let mut cb = ScheduleDef::every("callback", 10);
+        cb.mode = ScheduleMode::Leader;
+        app.register_schedule(cb, || async { Ok(None) })
+            .await
+            .unwrap();
+        for (id, mode) in [("auto", ScheduleMode::Leader), ("cas", ScheduleMode::Cas)] {
+            let mut def = ScheduleDef::every(id, 10);
+            def.mode = mode;
+            app.declare_schedule(def, EnqueueTarget::new("bulk", "refresh"), 0)
+                .await
+                .unwrap();
+        }
+        let b = app.backend();
+        let due = b.get_schedule("auto").await.unwrap().next_run_at;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let stop = CancellationToken::new();
+        let node = app.clone();
+        let halt = stop.clone();
+        let task = tokio::spawn(async move {
+            node.start_with(
+                RuntimeOptions {
+                    enqueue_leader: opt_in,
+                    concurrency: 0,
+                    ..Default::default()
+                },
+                halt,
+            )
+            .await
+        });
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(app.health().leadership, LeadershipState::Leader);
+        assert_eq!(
+            b.list_schedule_runs("callback", Page::default())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.list_schedule_deliveries("cas", Page::default())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.list_schedule_deliveries("auto", Page::default())
+                .await
+                .unwrap()
+                .len(),
+            usize::from(opt_in)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(opt_in));
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        if !opt_in {
+            assert_eq!(b.get_schedule("auto").await.unwrap().next_run_at, due);
+            // A host driving scheduler_tick intentionally supplies a proof.
+            let proof = b
+                .leader_lock()
+                .unwrap()
+                .try_acquire("scheduler", &app.health().instance_id, 3000)
+                .await
+                .unwrap()
+                .unwrap();
+            let tick = app
+                .scheduler_tick(
+                    &mut ScheduleSweep::default(),
+                    64,
+                    Some(&proof),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tick.dispatched, 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(b.list_jobs(Default::default()).await.unwrap().len(), 2);
+    }
 }

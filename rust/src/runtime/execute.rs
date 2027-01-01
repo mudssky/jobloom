@@ -209,7 +209,9 @@ impl JobLoom {
         if binding.is_none() {
             if let Some(store) = self.backend.dispatch_store()
                 && let Some(row) = store.schedule_record(id).await?
-                && (row.deleted || row.target_kind == crate::ScheduleKind::Enqueue)
+                && (row.deleted
+                    || row.target_kind == crate::ScheduleKind::Enqueue
+                    || crate::canonical_timezone(&row.def.timezone).is_err())
             {
                 return Err(crate::dispatch::stale());
             }

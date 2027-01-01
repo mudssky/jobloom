@@ -82,7 +82,6 @@ mod schedules;
 mod workers;
 
 struct Layout {
-    scans: claim::Scans,
     names: DatabaseNames,
     pg: bool,
     channel: Option<String>,
@@ -189,7 +188,6 @@ impl SqliteBackend {
         auto_migrate: bool,
     ) -> Result<Self> {
         let layout = Layout {
-            scans: claim::Scans::default(),
             names: naming.sqlite()?,
             pg: false,
             channel: None,
@@ -238,7 +236,6 @@ impl PostgresBackend {
         let raw = format!("{}:{}", names.schema().unwrap_or_default(), names.prefix());
         let channel = format!("jlq_{:.32}", migrations::checksum(raw.as_bytes()));
         let layout = Layout {
-            scans: claim::Scans::default(),
             names,
             pg: true,
             channel: Some(channel.clone()),

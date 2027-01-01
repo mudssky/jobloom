@@ -48,7 +48,7 @@ impl JobLoom {
         // cadence. Both futures stay supervised by this same runtime task.
         tokio::join!(
             self.keep_leader(&options, &stop, &term),
-            self.scan_loop(options.due_page_size, &stop, &term)
+            self.scan_loop(&options, &stop, &term)
         );
         self.runtime.set_leadership(LeadershipState::Single);
     }
@@ -139,7 +139,7 @@ impl JobLoom {
         }
     }
 
-    async fn scan_loop(&self, limit: usize, stop: &CancellationToken, term: &Term) {
+    async fn scan_loop(&self, options: &RuntimeOptions, stop: &CancellationToken, term: &Term) {
         let mut executions = Executions::new();
         let mut sweep = ScheduleSweep::default();
         let mut controls = self.runtime.controls.subscribe();
@@ -148,19 +148,21 @@ impl JobLoom {
         loop {
             tokio::select! {
                 biased;
-                ()=stop.cancelled()=>break,
-                Some(done)=executions.join_next(), if !executions.is_empty()=>self.finished(done),
-                _=controls.changed()=>{
-                    let period=controls.borrow_and_update().scheduler;
-                    if period!=tick.period() {
-                        tick=interval(period);
+                () = stop.cancelled() => break,
+                Some(done) = executions.join_next(), if !executions.is_empty() => self.finished(done),
+                _ = controls.changed() => {
+                    let period = controls.borrow_and_update().scheduler;
+                    if period != tick.period() {
+                        tick = interval(period);
                         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     }
                 }
-                _=tick.tick()=>{
-                    if let Err(error)=self.pass(&mut sweep,limit,stop,term,&mut executions).await {
-                        if matches!(error,JobLoomError::FencingMismatch{..}) || !self.backend.schedule_available() {
-                            *term.write().expect("leader term poisoned")=None;
+                _ = tick.tick() => {
+                    let result = self.pass(&mut sweep, options.due_page_size, stop, term,
+                                           options.enqueue_leader, &mut executions).await;
+                    if let Err(error) = result {
+                        if matches!(error, JobLoomError::FencingMismatch { .. }) || !self.backend.schedule_available() {
+                            *term.write().expect("leader term poisoned") = None;
                             self.runtime.set_leadership(LeadershipState::Unavailable);
                         }
                         self.observe_error(&error);
@@ -203,6 +205,7 @@ impl JobLoom {
                 limit,
                 stop,
                 &Term::new(guard.cloned()),
+                guard.is_some(),
                 &mut executions,
             )
             .await;
@@ -218,6 +221,7 @@ impl JobLoom {
         limit: usize,
         stop: &CancellationToken,
         term: &Term,
+        enqueue_leader: bool,
         executions: &mut Executions,
     ) -> Result<ScheduleTick> {
         let mut stats = ScheduleTick::default();
@@ -298,7 +302,7 @@ impl JobLoom {
             return Err(crate::dispatch::corrupt());
         }
         stats.due_rows = rows.len();
-        for row in rows {
+        for mut row in rows {
             if stop.is_cancelled() {
                 return Ok(stats);
             }
@@ -307,6 +311,7 @@ impl JobLoom {
                 || row.deleted
                 || row.paused
                 || !row.enabled
+                || (row.target_kind == ScheduleKind::Enqueue) != row.target.is_some()
                 || sweep
                     .after
                     .as_ref()
@@ -323,6 +328,12 @@ impl JobLoom {
             stats.first_id.get_or_insert_with(|| row.def.id.clone());
             stats.last_id = Some(row.def.id.clone());
             stats.inspected += 1;
+            // Bad historical zones are local to one inspected tuple. No
+            // policy call, clock read or persisted cursor change for it.
+            if let Err(error) = row.def.normalize_stored() {
+                self.observe_error(&error);
+                continue;
+            }
             let handler = match row.target_kind {
                 ScheduleKind::Callback => {
                     let Some(binding) = self.schedule_handler(&row.def.id) else {
@@ -336,6 +347,11 @@ impl JobLoom {
                     Some(binding.handler)
                 }
                 ScheduleKind::Enqueue => {
+                    // A managed callback contender may hold a scheduler
+                    // proof without opting into Leader Enqueue.
+                    if row.def.mode == ScheduleMode::Leader && !enqueue_leader {
+                        continue;
+                    }
                     let target = row.target.as_ref().ok_or_else(crate::dispatch::corrupt)?;
                     if self
                         .authorize_schedule(DispatchAction::Automatic, &row.def, target)

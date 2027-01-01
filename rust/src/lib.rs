@@ -22,6 +22,8 @@ pub use monitor::Monitor;
 #[cfg(feature = "webhook")]
 pub use monitor::{DeliveryStatus, Webhook, WebhookOptions};
 mod runtime;
+mod timezone;
+pub use timezone::canonical_timezone;
 pub mod types;
 pub use runtime::{
     EnqueueChunks, JobOptions, MaintenanceOptions, Observation, QueuePolicy, QueueSelector,
@@ -552,16 +554,21 @@ impl JobLoom {
         expected: Option<i64>,
         handler: ScheduleHandlerFn,
     ) -> Result<ScheduleState> {
-        def.validate()?;
+        let def = def.normalized()?;
         let now = self.backend.now().await?;
         let next = def.next_after(now, now)?;
-        let state = if let Some(expected) = expected {
+        let mut state = if let Some(expected) = expected {
             self.dispatcher()?
-                .register_callback(def, expected, next)
+                .register_callback(def.clone(), expected, next)
                 .await?
         } else {
-            self.backend.upsert_schedule(def, Some(next)).await?
+            self.backend
+                .upsert_schedule(def.clone(), Some(next))
+                .await?
         };
+        if state.def.normalize_stored().is_err() || state.def != def {
+            return Err(JobLoomError::OutcomeUnknown);
+        }
         let mut bindings = self
             .schedule_handlers
             .write()

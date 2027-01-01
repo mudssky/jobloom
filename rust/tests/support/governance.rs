@@ -133,16 +133,10 @@ pub async fn c41_pause_claim_serialization(f: Fixture) {
     assert_eq!((lower.status, lower.attempts), (JobStatus::Pending, 0));
 }
 
-async fn window(f: &Fixture, n: usize, calls: usize, run: bool, cooldown: bool) {
-    let b = &f.store;
-    let queue = format!("q_{n}_{run}_{cooldown}");
-    let mut jobs = vec![resource(&queue, "A", 10); n];
-    jobs.push(resource(&queue, "B", 0));
-    if n == 513 {
-        // More distinct streams than the bounded SQL key-discovery budget.
-        // A partial list of heads must not outrank the first eligible B.
-        jobs.extend((0..200).map(|i| resource(&queue, &format!("tail_{i}"), -10)));
-    }
+#[path = "claim_windows.rs"]
+mod claim_windows;
+
+async fn seed_window(b: &Store, queue: &str, jobs: Vec<EnqueueRequest>, run: bool) {
     if run {
         let mut req = SubmitRunRequest::new(
             "fetch",
@@ -154,11 +148,24 @@ async fn window(f: &Fixture, n: usize, calls: usize, run: bool, cooldown: bool) 
                 })
                 .collect(),
         );
-        req.queue = queue.clone();
+        req.queue = queue.to_owned();
         b.submit_run(req).await.unwrap();
     } else {
         b.enqueue_batch(jobs).await.unwrap();
     }
+}
+
+async fn window(f: &Fixture, n: usize, calls: usize, run: bool, cooldown: bool) {
+    let b = &f.store;
+    let queue = format!("q_{n}_{run}_{cooldown}");
+    let mut jobs = vec![resource(&queue, "A", 10); n];
+    jobs.push(resource(&queue, "B", 0));
+    if n == 513 {
+        // More distinct streams than the bounded SQL key-discovery budget.
+        // A partial list of heads must not outrank the first eligible B.
+        jobs.extend((0..200).map(|i| resource(&queue, &format!("tail_{i}"), -10)));
+    }
+    seed_window(b, &queue, jobs, run).await;
     let mut holder = None;
     let mut until = None;
     if cooldown {
@@ -239,7 +246,7 @@ pub async fn c42_bounded_key_progress(f: Fixture) {
     batch[0].priority = Priority::URGENT;
     batch.push(resource("mid_scan", "B", 0));
     batch.extend((0..200).map(|n| resource("mid_scan", &format!("cold_{n}"), -10)));
-    let top = b.enqueue_batch(batch).await.unwrap()[0].id.clone();
+    let expected = b.enqueue_batch(batch).await.unwrap()[0].id.clone();
     let req = ClaimRequest {
         accepted_job_types: Some(vec!["fetch".into()]),
         ..queue_claim("mid_scan", 1)
@@ -250,7 +257,10 @@ pub async fn c42_bounded_key_progress(f: Fixture) {
         b.complete(&winner.lease(), None).await.unwrap();
     }
     b.complete(&held.lease(), None).await.unwrap();
-    assert_eq!(b.claim(req).await.unwrap()[0].job.id, top);
+    let top = b.claim(req).await.unwrap().remove(0);
+    assert_eq!(top.job.id, expected);
+    b.complete(&top.lease(), None).await.unwrap();
+    claim_windows::mixed_and_reopened(&f, windows).await;
 }
 
 pub async fn c43_resource_limit_replacement(f: Fixture) {

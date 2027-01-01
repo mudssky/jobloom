@@ -16,6 +16,7 @@ pub struct ScheduleView {
     pub name: String,
     pub cron_expr: Option<String>,
     pub interval_seconds: Option<u64>,
+    #[serde(deserialize_with = "crate::timezone::stored")]
     pub timezone: String,
     pub mode: ScheduleMode,
     pub allow_concurrent: bool,
@@ -39,7 +40,9 @@ impl From<&ScheduleState> for ScheduleView {
             name: d.name.clone(),
             cron_expr: d.cron_expr.clone(),
             interval_seconds: d.interval_seconds,
-            timezone: d.timezone.clone(),
+            timezone: crate::canonical_timezone(&d.timezone)
+                .unwrap_or(&d.timezone)
+                .to_owned(),
             mode: d.mode,
             allow_concurrent: d.allow_concurrent,
             enabled: s.enabled,

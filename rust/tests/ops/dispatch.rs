@@ -42,25 +42,61 @@ async fn write(service: &OpsService, path: &str, body: Value, status: u16) -> Va
 async fn dispatch_inputs(app: &JobLoom) {
     let data = std::fs::read("../spec/v1/conformance/dispatch-inputs.json").unwrap();
     let cases: Value = serde_json::from_slice(&data).unwrap();
-    let valid = cases["valid"].as_array().unwrap();
-    let invalid = cases["invalid"].as_array().unwrap();
+    let mut valid = cases["valid"].as_array().unwrap().clone();
+    let mut invalid = cases["invalid"].as_array().unwrap().clone();
     assert!(!valid.is_empty() && !invalid.is_empty());
+    let depth = cases["limits"]["max_depth"].as_u64().unwrap() as usize;
+    let width = cases["limits"]["max_object_members"].as_u64().unwrap() as usize;
+    assert_eq!((depth, width), (8, 128));
+    let object = |n| Value::Object((0..n).map(|i| (format!("k{i}"), json!(i))).collect());
+    valid.push(object(width));
+    valid.push(json!({"nested":[object(width),object(width)]}));
+    invalid.push(object(width + 1));
+    invalid.push(json!({"nested":[object(width+1)]}));
+    for leaf in [
+        Value::Null,
+        json!(false),
+        json!(1),
+        json!("ok"),
+        json!({}),
+        json!([]),
+    ] {
+        // Start at depth 1 (input), alternating arrays and objects.
+        let wrap = |max| {
+            (1..max).rev().fold(leaf.clone(), |child, i| {
+                if i % 2 == 1 {
+                    json!({"v":child})
+                } else {
+                    json!([child])
+                }
+            })
+        };
+        valid.push(wrap(depth));
+        invalid.push(wrap(depth + 1));
+    }
     // A permissive policy makes a missing parser guard visible as a write,
     // not another kind of authorization denial.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let count = approvals.clone();
     let host = app
         .clone()
-        .with_dispatch_policy("vectors", |_| true)
+        .with_dispatch_policy("vectors", move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        })
         .unwrap();
     let edit = granted(&host, Permission::Dispatch);
     let mut body = declaration();
     body["id"] = json!("rejected-case");
     for input in invalid {
-        body["input"] = input.clone();
+        body["input"] = input;
         assert_eq!(
             write(&edit, DECLARE, body.clone(), 400).await["code"],
             "invalid_argument"
         );
     }
+    assert_eq!(approvals.load(Ordering::SeqCst), 0);
     assert!(
         host.list_schedule_definitions(Some("rejected-case"))
             .await
@@ -185,7 +221,23 @@ pub async fn permissions(app: JobLoom) {
     }
     write(&edit, "schedules/declare?extra=1", declaration(), 400).await;
     assert!(app.backend().list_schedules().await.unwrap().is_empty());
-    let created = write(&edit, DECLARE, declaration(), 200).await;
+    for zone in ["", "CST", " Asia/Shanghai", "Asia/Unknown"] {
+        let mut bad = declaration();
+        bad["timezone"] = json!(zone);
+        write(&edit, DECLARE, bad, 400).await;
+    }
+    let mut alias = declaration();
+    alias["timezone"] = json!("US/pacific");
+    let created = write(&edit, DECLARE, alias, 200).await;
+    assert_eq!(created["schedule"]["timezone"], "America/Los_Angeles");
+    assert_eq!(
+        get(&read, "schedules", 200).await["schedules"][0]["timezone"],
+        "America/Los_Angeles"
+    );
+    assert_eq!(
+        get(&read, DEFINITIONS, 200).await["definitions"][0]["schedule"]["timezone"],
+        "America/Los_Angeles"
+    );
     assert_eq!(created["revision"], 1);
     assert_eq!(created["kind"], "enqueue");
     assert_eq!(created["schedule"]["id"], "s");

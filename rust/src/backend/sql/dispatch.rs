@@ -83,7 +83,7 @@ impl Session<'_> {
         let row =
             ScheduleRecord::write(Some(old), def, target, expected, initial, self.now().await?)?;
         if row.revision != revision {
-            self.update(&row).await?;
+            self.redefine(&row).await?;
         }
         Ok(row)
     }

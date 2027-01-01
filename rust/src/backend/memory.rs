@@ -116,6 +116,17 @@ impl MemoryBackend {
     }
 
     #[cfg(test)]
+    pub(super) fn seed_timezone(&self, id: &str, zone: &str) {
+        self.lock()
+            .unwrap()
+            .schedules
+            .get_mut(id)
+            .unwrap()
+            .def
+            .timezone = zone.into();
+    }
+
+    #[cfg(test)]
     pub(super) fn set_test_token(&self, id: &str, token: i64) {
         self.lock().unwrap().jobs.get_mut(id).unwrap().fencing_token = token;
     }
