@@ -1,0 +1,47 @@
+{
+  "id": "pre-m8-consistency",
+  "name": "pre-m8-consistency",
+  "title": "M8 前：统一迁移与阶段标签，补齐跨语言回归门禁",
+  "description": "修复同名索引静默跳过与浏览器入口 CI 漏检；复用迁移清单、统一 phase 及 Leader 接入边界，精简重复实现，补齐一致性验证。M8、M9 仅补规划。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "integration",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/**",
+        "scripts/**",
+        "go/**",
+        "rust/**",
+        "python/**",
+        "ts/**",
+        "webui/**",
+        "docs/**",
+        "README*.md",
+        ".github/workflows/ci.yml"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
