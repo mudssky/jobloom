@@ -464,9 +464,10 @@ def dispatch_barriers(tmp, commands, base, backend):
     seed = invoke(commands, env, "go", "m9-seed")
     env["JOBLOOM_M9_DUE"] = str(seed["due"])
     proof = invoke(commands, env, "python", "m9-probe")
-    require(set(proof) == {"ticks", "lifecycle", "callbacks", "leader", "finishes", "queues"},
+    require(set(proof) == {"ticks", "lifecycle", "callbacks", "leader", "finishes", "queues", "calendar"}
+            and proof["calendar"]["delivered"] is True,
             f"M9 {backend}: missing cross-process evidence")
-    print(f"M9 {backend}: due pages, callback, leader, acknowledgement loss, settlement and policy probes passed.",
+    print(f"M9 {backend}: due pages, callback, leader, acknowledgement loss, settlement, policy and calendar passed.",
           flush=True)
     return {"backend": backend, **proof}
 

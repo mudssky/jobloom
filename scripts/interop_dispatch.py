@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 from jobloom import (
@@ -15,6 +16,7 @@ from jobloom import (
     QueuePolicy,
     ScheduleDef,
 )
+from jobloom.calendar import instant, stamp
 
 FIXTURE = Path(__file__).resolve().parents[1] / "spec/v1/conformance/queue-policies.json"
 TARGET = EnqueueTarget("bulk", "fetch", {"page": 1})
@@ -372,6 +374,31 @@ async def queues(store):
     return {"seeded": seeded, "strategies": report}
 
 
+async def calendars(store):
+    """Compare an actual cursor across SDKs and dispatch a foreign lower-case declaration."""
+    fixture = json.loads(FIXTURE.with_name("timezones.json").read_text(encoding="utf-8"))
+    zone, expr, after, expected = next(row for row in fixture["cron"] if row[0] == "America/Vancouver")
+    anchor = instant(datetime.fromisoformat(after.replace("Z", "+00:00")))
+    west = ScheduleDef.cron("tz-west", expr, timezone=zone)
+    at = west.next_after(anchor, anchor)
+    require(stamp(at) == expected)
+    await store.upsert_schedule(west, at)
+    async with peer("calendar", anchor=anchor) as other:
+        cursors = await result(other)
+    east = await store.get_schedule("tz-east")
+    require(cursors == {"west": at, "east": east.next_run_at} and east.timezone == "Asia/Shanghai")
+    await until(store, east.next_run_at)
+    app = JobLoom(store, dispatch_namespace="interop", dispatch_policy=lambda r: (
+        r.schedule.id == east.id and r.schedule.timezone == east.timezone and r.target.queue == "clock"
+    ))
+    for _ in range(4):
+        if await app.tick():
+            break
+    (receipt,) = await app.list_schedule_deliveries(east.id)
+    require(receipt.scheduled_for == east.next_run_at and receipt.revision == 1)
+    return {"version": fixture["version"], "west": expected, "east": east.timezone, "delivered": True}
+
+
 async def exercise(store):
     """Go creates tied definitions. TS and Python alternate owners on this authority."""
     due = int(os.environ["JOBLOOM_M9_DUE"])
@@ -382,4 +409,5 @@ async def exercise(store):
         "leader": await handoff(store),
         "finishes": await settle(store),
         "queues": await queues(store),
+        "calendar": await calendars(store),
     }

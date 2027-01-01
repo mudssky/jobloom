@@ -2,7 +2,7 @@
 // reached after observation/claim, never while holding a storage lock.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { JobLoom, JobLoomError } from 'jobloom/worker'
+import { JobLoom, JobLoomError, nextAfter } from 'jobloom/worker'
 
 async function ready(phase, info = {}) {
   process.stdout.write(JSON.stringify({ phase, ...info }) + '\n')
@@ -147,6 +147,26 @@ export async function probe(store, phase) {
     case 'm9-callbacks': return callbacks(store)
     case 'm9-seal': return seal(store, options)
     case 'm9-queues': return queues(store, options)
+    case 'm9-calendar': {
+      // Python owns the first registration. Rebinding the instant using
+      // another alias must not bump its revision or move its cursor.
+      const prior = await store.getSchedule('tz-west')
+      assert.equal(prior.timezone, 'America/Vancouver')
+      assert.equal(nextAfter(prior, options.anchor), prior.nextRunAt)
+      const app = new JobLoom({
+        backend: store, authorizeDispatch: r => r.id === 'tz-east' && r.timezone === 'Asia/Shanghai',
+      })
+      const same = await app.registerSchedule({
+        id: prior.id, timezone: 'Canada/Pacific', cronExpr: prior.cronExpr,
+      }, () => {})
+      assert.equal(same.revision, prior.revision)
+      assert.equal(same.nextRunAt, prior.nextRunAt)
+      const east = await app.declareSchedule({
+        id: 'tz-east', expectedRevision: 0, timezone: 'asia/shanghai', intervalSeconds: 1,
+        target: { queue: 'clock', jobType: 'fetch' },
+      })
+      return { west: same.nextRunAt, east: east.schedule.nextRunAt }
+    }
     case 'm9-retire': {
       const app = new JobLoom({ backend: store, authorizeDispatch: r => r.id === 's0065' })
       const retired = await app.unregisterSchedule('s0065', 1)
