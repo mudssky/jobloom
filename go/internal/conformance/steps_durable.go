@@ -55,6 +55,52 @@ func RunLostStepReply(t *testing.T, f Fixture, writer jl.StepStore, arm func()) 
 	s.want(calls == 1 && s.job(id).Status == jl.JobStatusCompleted && s.timeline(id, true, 1)[0].ReusedAttempt == 2, "uncertain write replayed")
 }
 
+// RunSQLStepDeadline holds a real mutation inside Exec until its owner expires.
+// The transaction is still open, so a late INSERT or UPDATE must roll back.
+func RunSQLStepDeadline(t *testing.T, f Fixture, db sqlstore.DB, cfg sqlstore.Config) {
+	s := &scenario{t, f, t.Context()}
+	transport := &faultDB{DB: db}
+	writer, err := sqlstore.Open(t.Context(), transport, cfg)
+	s.check(err)
+	timeout := 250 * time.Millisecond
+	for _, reuse := range []bool{true, false} {
+		req := jl.EnqueueRequest{MaxAttempts: 3}
+		if !reuse {
+			req.ExecutionTimeout = &timeout
+		}
+		id := s.enqueue(req).Job.ID
+		if reuse {
+			old := s.claim("a", 1, id)[0]
+			s.check(s.Store.(jl.StepStore).CommitStep(s.ctx, old.StepProof(), "x@v1", []byte("1"), ""))
+			now := s.now()
+			s.fail(old, &now)
+		}
+		lease := time.Second
+		if reuse {
+			lease = timeout
+		}
+		claims, err := s.Store.Claim(s.ctx, jl.ClaimRequest{WorkerID: "b", Limit: 1, LeaseDuration: lease})
+		s.check(err)
+		c := claims[0]
+		transport.afterStepWrite = func() {
+			transport.afterStepWrite = nil
+			s.at(*c.Job.LockedUntil)
+		}
+		if reuse {
+			_, err = writer.LoadStep(s.ctx, c.StepProof(), "x@v1")
+		} else {
+			err = writer.CommitStep(s.ctx, c.StepProof(), "x@v1", []byte("2"), "")
+		}
+		s.code(err, "fencing_mismatch")
+		s.want(transport.afterStepWrite == nil, "mutation did not reach the delayed driver")
+		if reuse {
+			s.want(s.timeline(id, true, 1)[0].ReusedAt == nil, "expired reuse persisted")
+		} else {
+			s.timeline(id, true, 0)
+		}
+	}
+}
+
 // RunSQLStepFaults drops the real driver acknowledgement only after COMMIT.
 func RunSQLStepFaults(t *testing.T, f Fixture, db sqlstore.DB, cfg sqlstore.Config) {
 	t.Helper()

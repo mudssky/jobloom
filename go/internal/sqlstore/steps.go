@@ -35,11 +35,12 @@ func (q session) stepSnapshot(p jl.StepProof, key string, writing bool) (stepSna
 	err = q.row("SELECT attempt_no,execution_deadline FROM "+q.attempts+
 		" WHERE job_id=$1 AND id=$2 AND fencing_token=$3 AND status='running'"+q.lock(false),
 		p.JobID, p.AttemptID, p.FencingToken).Scan(&snap.attempt, nullable(&cutoff))
-	if errors.Is(dbError(err), jl.ErrNotFound) {
+	err = dbError(err)
+	if errors.Is(err, jl.ErrNotFound) {
 		return snap, jl.ErrFencingMismatch
 	}
 	if err != nil {
-		return snap, dbError(err)
+		return snap, err
 	}
 	snap.until = *job.LockedUntil
 	if cutoff != nil && cutoff.Before(snap.until) {
@@ -49,9 +50,10 @@ func (q session) stepSnapshot(p jl.StepProof, key string, writing bool) (stepSna
 	var size int
 	err = q.row("SELECT result_json,coalesce(label,''),size_bytes,coalesce(reused_attempt,committed_attempt) FROM "+q.steps+
 		" WHERE job_id=$1 AND step_key=$2"+q.lock(false), p.JobID, key).Scan(&snap.raw, &snap.label, &size, &snap.previous)
-	missing := errors.Is(dbError(err), jl.ErrNotFound)
+	err = dbError(err)
+	missing := errors.Is(err, jl.ErrNotFound)
 	if err != nil && !missing {
-		return snap, dbError(err)
+		return snap, err
 	}
 	if missing && writing {
 		err = q.row("SELECT count(*),coalesce(sum(size_bytes),0) FROM "+q.steps+" WHERE job_id=$1", p.JobID).Scan(&snap.count, &snap.used)
@@ -72,6 +74,22 @@ func (q session) stepSnapshot(p jl.StepProof, key string, writing bool) (stepSna
 	return snap, nil
 }
 
+// A statement may stall after its clock predicate passed. Both owner rows
+// remain locked, so a fresh store clock suffices to roll back a late write.
+func (q session) changeStep(until time.Time, stmt string, args ...any) error {
+	if err := q.change(jl.ErrFencingMismatch, stmt, args...); err != nil {
+		return err
+	}
+	now, err := q.now()
+	if err != nil {
+		return err
+	}
+	if !now.Before(until) {
+		return jl.ErrFencingMismatch
+	}
+	return nil
+}
+
 // LoadStep supplies a private value only to the live owner. A later Attempt's
 // first hit and its reuse receipt belong to the same transaction.
 func (s *Store) LoadStep(ctx context.Context, p jl.StepProof, key string) (json.RawMessage, error) {
@@ -84,7 +102,7 @@ func (s *Store) LoadStep(ctx context.Context, p jl.StepProof, key string) (json.
 			return nil, err
 		}
 		if snap.previous < snap.attempt {
-			err = q.change(jl.ErrFencingMismatch, "UPDATE "+q.steps+
+			err = q.changeStep(snap.until, "UPDATE "+q.steps+
 				" SET reused_attempt=$1,reused_at=$2 WHERE job_id=$3 AND step_key=$4 AND $5>"+q.live("$2"),
 				snap.attempt, q.stamp(snap.now), p.JobID, key, q.stamp(snap.until))
 			if err != nil {
@@ -116,7 +134,7 @@ func (s *Store) CommitStep(ctx context.Context, p jl.StepProof, key string, resu
 		if snap.count >= stepwire.MaxCount || snap.used+len(result) > stepwire.MaxTotal {
 			return zero, jl.ErrInvalidTransition
 		}
-		return zero, q.change(jl.ErrFencingMismatch, "INSERT INTO "+q.steps+
+		return zero, q.changeStep(snap.until, "INSERT INTO "+q.steps+
 			` (job_id,step_key,ordinal,label,result_json,size_bytes,committed_attempt,committed_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE $9>`+q.live("$8"),
 			p.JobID, key, snap.count+1, optional(label), string(result), len(result), snap.attempt, q.stamp(snap.now), q.stamp(snap.until))

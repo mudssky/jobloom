@@ -84,9 +84,11 @@ Jobs, including clones and failed-item reruns, start empty. Change the key
 version when inputs, meaning or result type change. Keep external effects
 idempotent: a crash before commit can repeat them. On `outcome_unknown`,
 do not retry a raw write or rerun the callback yourself; call `Step` on
-the original authority to reconcile by lookup. An unhandled step transport
-error reaches `RunOnce` without a business retry or settlement. Return it
-directly or wrap with `%w`; callback errors keep the normal retry policy.
+the original authority to reconcile by lookup. Return step errors directly
+or wrap with `%w`. A confirmed commit refusal (capacity or conflict) fails
+the Job permanently with `invalid_state_transition`. A failed lookup or
+uncertain write reaches `RunOnce` without settlement. Callback errors keep
+the normal retry policy, even when their machine code is identical.
 Checkpoints disappear with the Job. Memory is process-local; **all** explicit Redis
 `FallbackMemory` handles reject steps, even online. Use fail-closed Redis.
 

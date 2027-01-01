@@ -63,6 +63,8 @@ func runCutover(t *testing.T, steps bool) {
 
 func TestC75PostgresDispatchLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLDispatchFaults) }
 
+func TestC86PostgresStepDeadline(t *testing.T) { runSQLFault(t, conformance.RunSQLStepDeadline) }
+
 func TestC87PostgresStepLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLStepFaults) }
 
 func runSQLFault(t *testing.T, run func(*testing.T, conformance.Fixture, sqlstore.DB, sqlstore.Config)) {

@@ -199,6 +199,31 @@ func stepCapacity(s *scenario) {
 		}
 		s.want(used == budget, "capacity race spent wrong budget")
 		s.complete(claims[0])
+
+		// Low-level refusal doesn't settle anything. Propagating it from a
+		// handler, however, must not automatically repeat the final effect.
+		id = s.enqueue(jl.EnqueueRequest{MaxAttempts: 3}).Job.ID
+		count, value := 32, "x"
+		if !byCount {
+			count, value = 4, strings.Repeat("x", 4094)
+		}
+		calls := 0
+		s.runStepHandler(s.Store, func(ctx context.Context, _ *jl.Job) error {
+			work := func(context.Context) (string, error) {
+				calls++
+				return value, nil
+			}
+			for i := 0; i <= count; i++ {
+				if _, err := jl.Step(ctx, fmt.Sprintf("fill%d@v1", i), work); err != nil {
+					return fmt.Errorf("checkpoint: %w", err)
+				}
+			}
+			return nil
+		})
+		j := s.job(id)
+		s.want(j.Status == jl.JobStatusDead && j.Attempts == 1 && j.LastErrorCode == "invalid_state_transition" &&
+			calls == count+1, "propagated commit rejection did not fail permanently")
+		s.timeline(id, true, count)
 	}
 }
 
@@ -359,8 +384,11 @@ type stepProbe struct {
 	loads, commits int
 }
 
-func (b *stepProbe) LoadStep(context.Context, jl.StepProof, string) (json.RawMessage, error) {
+func (b *stepProbe) LoadStep(_ context.Context, _ jl.StepProof, key string) (json.RawMessage, error) {
 	b.loads++
+	if key == "bad@v1" {
+		return nil, jl.ErrInvalidTransition
+	}
 	return nil, jl.ErrBackendUnavailable
 }
 func (b *stepProbe) CommitStep(context.Context, jl.StepProof, string, json.RawMessage, string) error {
@@ -396,6 +424,10 @@ func stepCapabilities(s *scenario) {
 	for _, fn := range []jl.JobHandler{
 		func(context.Context, *jl.Job) error { return jl.ErrOutcomeUnknown },
 		func(ctx context.Context, _ *jl.Job) error {
+			_, err := jl.Step(ctx, "work@v1", func(context.Context) (int, error) { return 0, jl.ErrInvalidTransition })
+			return err
+		},
+		func(ctx context.Context, _ *jl.Job) error {
 			_, err := jl.Step(ctx, "work@v1", func(context.Context) (int, error) { return 0, jl.ErrBackendUnavailable })
 			return err
 		},
@@ -406,16 +438,18 @@ func stepCapabilities(s *scenario) {
 		_, err = s.Store.CancelJob(s.ctx, id)
 		s.check(err)
 	}
-	id = s.enqueue(jl.EnqueueRequest{}).Job.ID
-	l := jl.New(jl.WithBackend(p))
-	calls := 0
-	s.check(l.RegisterJob("fetch", func(ctx context.Context, _ *jl.Job) error {
-		_, err := jl.Step(ctx, "x@v1", func(context.Context) (int, error) { calls++; return 1, nil })
-		return fmt.Errorf("lookup: %w", err)
-	}))
-	n, err := l.RunOnce(s.ctx, "", 1)
-	s.want(n == 0 && errors.Is(err, jl.ErrBackendUnavailable) && s.job(id).Status == jl.JobStatusRunning &&
-		p.loads == 2 && p.commits == 0 && calls == 0, "lookup outage was silently retried or settled")
+	for key, want := range map[string]error{"x@v1": jl.ErrBackendUnavailable, "bad@v1": jl.ErrInvalidTransition} {
+		id = s.enqueue(jl.EnqueueRequest{}).Job.ID
+		l := jl.New(jl.WithBackend(p))
+		calls, before := 0, p.loads
+		s.check(l.RegisterJob("fetch", func(ctx context.Context, _ *jl.Job) error {
+			_, err := jl.Step(ctx, key, func(context.Context) (int, error) { calls++; return 1, nil })
+			return fmt.Errorf("lookup: %w", err)
+		}))
+		n, err := l.RunOnce(s.ctx, "", 1)
+		s.want(n == 0 && errors.Is(err, want) && s.job(id).Status == jl.JobStatusRunning &&
+			p.loads == before+1 && p.commits == 0 && calls == 0, "lookup failure was silently retried or settled")
+	}
 }
 
 func stepCancellation(s *scenario) {

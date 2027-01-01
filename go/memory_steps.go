@@ -48,10 +48,11 @@ func (m *MemoryBackend) LoadStep(ctx context.Context, p StepProof, key string) (
 			if r.key != key {
 				continue
 			}
-			if !stepwire.ValidResult([]byte(r.raw)) || len(r.raw) != r.SizeBytes || a.AttemptNo < max(r.CommittedAttempt, r.ReusedAttempt) {
+			previous := max(r.CommittedAttempt, r.ReusedAttempt)
+			if !stepwire.ValidResult([]byte(r.raw)) || len(r.raw) != r.SizeBytes || a.AttemptNo < previous {
 				return nil, ErrInvalidTransition
 			}
-			if a.AttemptNo > max(r.CommittedAttempt, r.ReusedAttempt) {
+			if a.AttemptNo > previous {
 				r.ReusedAttempt, r.ReusedAt = a.AttemptNo, &now
 			}
 			return json.RawMessage(r.raw), nil
@@ -109,10 +110,7 @@ func (m *MemoryBackend) ListJobSteps(ctx context.Context, id string) (JobSteps, 
 		out := JobSteps{JobID: id, Present: m.jobs[id] != nil, Steps: []JobStep{}}
 		for _, r := range m.steps[id] {
 			v := r.JobStep
-			if v.ReusedAt != nil {
-				t := *v.ReusedAt
-				v.ReusedAt = &t
-			}
+			v.ReusedAt = clonePtr(v.ReusedAt)
 			out.Steps = append(out.Steps, v)
 		}
 		return out, nil

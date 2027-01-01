@@ -12,6 +12,8 @@ import (
 
 func TestC75SQLiteDispatchLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLDispatchFaults) }
 
+func TestC86SQLiteStepDeadline(t *testing.T) { runSQLFault(t, conformance.RunSQLStepDeadline) }
+
 func TestC87SQLiteStepLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLStepFaults) }
 
 func runSQLFault(t *testing.T, run func(*testing.T, conformance.Fixture, sqlstore.DB, sqlstore.Config)) {

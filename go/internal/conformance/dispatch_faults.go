@@ -69,6 +69,7 @@ func RunDispatchFaults(t *testing.T, f Fixture, fault DispatchFaults) {
 // SDK must roll the transaction back, including its already inserted Job.
 type faultDB struct {
 	sqlstore.DB
+	afterStepWrite                 func()
 	pre                            string
 	after                          string
 	submissions, rolled, committed int
@@ -89,6 +90,9 @@ func (d *faultDB) Begin(ctx context.Context) (sqlstore.Tx, error) {
 }
 func (tx *faultTx) Exec(ctx context.Context, stmt string, args ...any) (int64, error) {
 	n, err := tx.Tx.Exec(ctx, stmt, args...)
+	if tx.owner.afterStepWrite != nil && err == nil && n == 1 && strings.Contains(stmt, "job_steps") {
+		tx.owner.afterStepWrite()
+	}
 	if marker := tx.owner.pre; err == nil && marker != "" && strings.HasPrefix(stmt, "UPDATE ") && strings.Contains(stmt, marker) {
 		tx.owner.pre = ""
 		return 0, jl.ErrBackendUnavailable

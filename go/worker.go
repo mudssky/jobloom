@@ -270,9 +270,9 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 		// acknowledged business retry. Leave the attempt for reconciliation
 		// on its original authority (or lease rescue after expiry).
 		if handlerErr != nil {
-			var transport *stepTransportError
-			if errors.As(handlerErr, &transport) {
-				return transport
+			var storage *stepStorageError
+			if errors.As(handlerErr, &storage) {
+				return storage
 			}
 		}
 		return nil

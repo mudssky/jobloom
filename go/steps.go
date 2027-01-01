@@ -71,16 +71,9 @@ func ValidStepLabel(key, label string) bool {
 
 // Only errors from the owner adapter carry this marker. A callback may
 // legitimately return the same public code as part of its business policy.
-type stepTransportError struct{ error }
+type stepStorageError struct{ error }
 
-func (e *stepTransportError) Unwrap() error { return e.error }
-
-func stepStoreError(err error) error {
-	if IsCode(err, ErrOutcomeUnknown.Code) || IsCode(err, ErrBackendUnavailable.Code) {
-		return &stepTransportError{err}
-	}
-	return err
-}
+func (e *stepStorageError) Unwrap() error { return e.error }
 
 type stepContextKey struct{}
 type stepScope struct {
@@ -101,6 +94,8 @@ func (s *stepScope) check(ctx context.Context) error {
 // Use a new versioned key when changing inputs or output type. The optional
 // reviewed label is never inferred from the private key. External effects
 // before a successful commit still require business-level idempotency.
+// Return an unhandled error to the worker: a full or conflicting archive
+// fails permanently, whereas a failed lookup or lost reply cannot settle it.
 func Step[T any](ctx context.Context, key string, fn func(context.Context) (T, error), label ...string) (T, error) {
 	var zero T
 	if ctx == nil || fn == nil || !stepwire.ValidKey(key) || len(label) > 1 {
@@ -121,7 +116,7 @@ func Step[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 		return zero, err
 	}
 	if s.store == nil {
-		return zero, stepStoreError(ErrBackendUnavailable)
+		return zero, &stepStorageError{ErrBackendUnavailable}
 	}
 	if _, busy := s.active.LoadOrStore(key, struct{}{}); busy {
 		return zero, ErrInvalidTransition
@@ -139,7 +134,7 @@ func Step[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 
 	raw, err := s.store.LoadStep(ctx, s.proof, key)
 	if err != nil {
-		return zero, stepStoreError(err)
+		return zero, &stepStorageError{err}
 	}
 	if err := s.check(ctx); err != nil {
 		return zero, err
@@ -147,7 +142,7 @@ func Step[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 	if raw != nil {
 		result, ok := decodeStep[T](raw)
 		if !ok {
-			return zero, ErrInvalidTransition
+			return zero, &stepStorageError{ErrInvalidTransition}
 		}
 		return result, nil
 	}
@@ -170,7 +165,10 @@ func Step[T any](ctx context.Context, key string, fn func(context.Context) (T, e
 		return zero, err
 	}
 	if err := s.store.CommitStep(ctx, s.proof, key, raw, name); err != nil {
-		return zero, stepStoreError(err)
+		if IsCode(err, ErrInvalidTransition.Code) {
+			return zero, PermanentWithCode(ErrInvalidTransition.Code, err)
+		}
+		return zero, &stepStorageError{err}
 	}
 	return result, nil
 }
