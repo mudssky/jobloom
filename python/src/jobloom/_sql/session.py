@@ -123,6 +123,7 @@ class Session:
         self.collation = ' COLLATE "C"' if self.pg else ""
         self.live = "clock_timestamp()" if self.pg else SQLITE_CLOCK
         self.jobs = layout.tables["jobs"]
+        self.steps = layout.tables["job_steps"]
         self.runs = layout.tables["runs"]
         self.finishes = layout.tables["run_finishes"]
         self.attempts = layout.tables["attempts"]

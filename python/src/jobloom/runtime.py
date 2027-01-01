@@ -79,6 +79,7 @@ from .progress import Observation
 from .queue_policy import QueueCursor, QueuePolicy
 from .retention import RetentionPolicy
 from .scheduler import Scheduler
+from .steps import JobSteps
 from .store import Backend
 
 _RETRY = RetryPolicy()
@@ -342,6 +343,10 @@ class JobLoom:
         return await self._capability("list_schedule_deliveries")(
             schedule_id, limit=limit, before=before
         )
+
+    async def list_job_steps(self, job_id: str) -> JobSteps:
+        """Read committed metadata only; no handler or owner capability is required."""
+        return await self._capability("list_job_steps")(job_id)
 
     async def list_run_finishes(self, run_id: str) -> RunFinishHistory:
         """Return up to 16 terminal generations and the truncation indicator."""

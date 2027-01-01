@@ -26,6 +26,7 @@ from .models import (
     valid_id,
     valid_text,
 )
+from .steps import JobSteps, validate_timeline
 
 _FIELDS = {
     view: tuple(names.split())
@@ -80,6 +81,31 @@ def row(view: str, record: Any, labels: frozenset[str]) -> dict[str, Any]:
         if isinstance(value, str) and value in labels:
             output[field] = value
     return output
+
+
+def steps(history: JobSteps, identifier: str, labels: frozenset[str]) -> dict[str, Any]:
+    """Never derive a public label from a business key, even for writers."""
+    validate_timeline(history, identifier)
+    return {
+        "job_id": identifier,
+        "present": history.present,
+        "steps": [
+            {
+                "ordinal": item.ordinal,
+                "label": item.label if item.label in labels else None,
+                "size_bytes": item.size_bytes,
+                "committed_attempt": str(item.committed_attempt),
+                "committed_at": stamp(item.committed_at),
+                "reused_attempt": str(item.reused_attempt)
+                if item.reused_attempt is not None
+                else None,
+                "reused_at": stamp(item.reused_at)
+                if item.reused_at is not None
+                else None,
+            }
+            for item in history.steps
+        ],
+    }
 
 
 def definition(record: ScheduleDefinition) -> dict[str, Any]:

@@ -63,8 +63,8 @@ async def test_C56_governance_redis_upgrade(redis_db: RedisDatabase):
         with pytest.raises(JobLoomError, match="invalid_state_transition"):
             await redis_db.open(read_only=True)
         assert await client.get(prefix + "version") == b"0001"
-        for version in (b"0001", b"0001", b"0002", b"0003"):
-            final = version == b"0003"
+        for version in (b"0001", b"0001", b"0002", b"0003", b"0004"):
+            final = version == b"0004"
             assert (
                 await RedisBackend.upgrade_storage(
                     redis_db.url, key_prefix=redis_db.prefix, limit=1
@@ -75,7 +75,7 @@ async def test_C56_governance_redis_upgrade(redis_db: RedisDatabase):
                 assert await client.get(prefix + "version") == version
                 with pytest.raises(JobLoomError, match="invalid_state_transition"):
                     await redis_db.open()
-        assert await client.get(prefix + "version") == b"0003"
+        assert await client.get(prefix + "version") == b"0004"
         assert not await client.exists(prefix + "upgrade")
     async with await redis_db.open() as store:
         await store.pause_queue("default")

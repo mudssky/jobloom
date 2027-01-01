@@ -137,6 +137,7 @@ class _TerminalIndex:
     def _drop(store: MemoryBackend, job: Job) -> None:
         del store._jobs[job.id]
         store._attempts.pop(job.id, None)
+        store._steps.pop(job.id, None)
         for index, key in (
             (store._receipts, job.submission_id),
             (store._active, job.dedup_key),

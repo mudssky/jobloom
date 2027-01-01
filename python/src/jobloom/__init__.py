@@ -61,6 +61,7 @@ from .progress import Observation, ProgressReporter
 from .queue_policy import QueuePolicy
 from .retention import CleanupResult, CleanupStore, RetentionPolicy
 from .runtime import JobLoom
+from .steps import JobStep, JobSteps, StepReader, StepStore
 from .store import (
     Backend,
     CacheStore,
@@ -103,6 +104,8 @@ __all__ = [
     "Job",
     "JobLoom",
     "JobLoomError",
+    "JobStep",
+    "JobSteps",
     "LeaderGuard",
     "LeaderLock",
     "MemoryBackend",
@@ -140,6 +143,8 @@ __all__ = [
     "ScheduleStore",
     "ScheduleView",
     "SubmitRunRequest",
+    "StepReader",
+    "StepStore",
     "WebhookConfig",
     "WebhookStatus",
     "Worker",

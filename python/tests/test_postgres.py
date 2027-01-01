@@ -22,6 +22,35 @@ from .support import Case
 pytestmark = pytest.mark.asyncio
 
 
+async def test_checkpoint_sees_commit_after_wait_despite_session_default(tmp_path):
+    async with (
+        namespace("postgres", tmp_path) as db,
+        await db.open(auto_migrate=True, pool_size=1) as worker,
+        db.native() as holder,
+    ):
+        await worker.enqueue(EnqueueRequest("t"))
+        (claim,) = await worker.claim("a")
+        async with worker._session() as session:
+            await session.execute("SET default_transaction_isolation='repeatable read'")
+        async with holder.transaction():
+            await holder.execute(f"SELECT id FROM {db.table('jobs')} FOR UPDATE")
+            pending = asyncio.create_task(
+                worker.commit_step(*claim.owner, "second@v1", "1")
+            )
+            await asyncio.sleep(0.05)
+            assert not pending.done()
+            await holder.execute(
+                f"""INSERT INTO {db.table("job_steps")}
+                    (job_id,step_key,ordinal,result_json,size_bytes,committed_attempt,committed_at)
+                    VALUES (%s,'first@v1',1,'1',1,1,clock_timestamp())""",
+                (claim.job.id,),
+            )
+        await asyncio.wait_for(pending, 5)
+        assert [
+            s.ordinal for s in (await worker.list_job_steps(claim.job.id)).steps
+        ] == [1, 2]
+
+
 async def test_release_during_alternate_reservation_yields_to_head(
     tmp_path, monkeypatch
 ):

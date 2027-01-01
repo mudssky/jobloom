@@ -46,7 +46,8 @@ from ..models import (
 )
 from ..presence import WorkerPresence
 from ..retention import _DISABLED, CleanupResult, RetentionPolicy
-from . import cleanup, configs, jobs, read, schedules, workers
+from ..steps import JobSteps, check_key, check_write
+from . import cleanup, configs, jobs, read, schedules, steps, workers
 from .layout import Layout
 from .session import Session, retry_busy
 
@@ -118,7 +119,11 @@ class SQLStore(Governance, WorkerPresence):
         self._writable()
         try:
             q.woke = False  # Pooled sessions must not replay a prior commit hint.
-            await q.execute("BEGIN" if q.pg else "BEGIN IMMEDIATE")
+            # Capacity and ownership checks after lock waits require a fresh
+            # statement snapshot, even if the server defaults to REPEATABLE READ.
+            await q.execute(
+                "BEGIN ISOLATION LEVEL READ COMMITTED" if q.pg else "BEGIN IMMEDIATE"
+            )
             if q.pg:
                 await q.execute("""SELECT set_config('lock_timeout','5s',true)
                     WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '5 s'""")
@@ -222,6 +227,44 @@ class SQLStore(Governance, WorkerPresence):
         check_claim(worker_id, queue, limit, lease_ms, accepted_job_types)
         types = None if accepted_job_types is None else list(accepted_job_types)
         return await self._write(jobs.claim, worker_id, queue, limit, lease_ms, types)
+
+    async def load_step(
+        self, job_id: str, attempt_id: str, fencing_token: int, step_key: str
+    ) -> str | None:
+        """Read and, on a cross-attempt hit, update the single reuse receipt."""
+        check_key(step_key)
+        return await self._write(
+            steps.load, job_id, attempt_id, fencing_token, step_key
+        )
+
+    async def commit_step(
+        self,
+        job_id: str,
+        attempt_id: str,
+        fencing_token: int,
+        step_key: str,
+        result_json: str,
+        *,
+        label: str | None = None,
+    ) -> None:
+        """Serialize a checkpoint with other owners and cleanup, never with user work."""
+        size = check_write(step_key, result_json, label)
+        await self._write(
+            steps.commit,
+            job_id,
+            attempt_id,
+            fencing_token,
+            step_key,
+            result_json,
+            size,
+            label,
+        )
+
+    async def list_job_steps(self, job_id: str) -> JobSteps:
+        """Read only metadata, including on read-only connections."""
+        require(valid_id(job_id))
+        async with self._session() as q:
+            return await steps.timeline(q, job_id)
 
     async def heartbeat(
         self,

@@ -3,14 +3,12 @@
 import hashlib
 import json
 import os
-from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from jobloom import FallbackPolicy, JobLoomError
-from jobloom._sql.session import Session
 from jobloom.calendar import EPOCH
 from jobloom.contracts import _SQL_REVISIONS
 from jobloom.redis import RedisBackend
@@ -18,54 +16,11 @@ from jobloom.redis import RedisBackend
 from .dispatch_support import FINISH, declare, deliver, dispatcher
 from .redis_proxy import Proxy
 from .redis_support import REDIS_ENABLED, RedisDatabase
-from .sql_support import Database, scalar
+from .sql_support import CommitFault, Database, scalar
 from .support import Case
 
 pytestmark = pytest.mark.asyncio
 STALE = "invalid_state_transition"
-
-
-class _Fault:
-    """Withhold the driver's successful COMMIT reply, or fail before a chosen insert."""
-
-    def __init__(self, store):
-        self.session = store._session
-        self.drop = False
-        self.reject = None
-        self.attempts = 0
-        self.committed = 0
-
-    @asynccontextmanager
-    async def open(self):
-        async with self.session() as q:
-            self.connection = q.connection
-            yield Session(self, q.layout)
-
-    def __getattr__(self, name):
-        return getattr(self.connection, name)
-
-    @asynccontextmanager
-    async def cursor(self, **options):
-        async with self.connection.cursor(**options) as real:
-            fault = self
-
-            class Cursor:
-                def __getattr__(self, name):
-                    return getattr(real, name)
-
-                async def execute(self, sql, args):
-                    if sql == "BEGIN" or sql == "BEGIN IMMEDIATE":
-                        fault.attempts += 1
-                    if fault.reject and sql.startswith("INSERT INTO " + fault.reject):
-                        raise ConnectionError()
-                    await real.execute(sql, args)
-                    if sql == "COMMIT":
-                        fault.committed += 1
-                        if fault.drop:
-                            fault.drop = False
-                            raise ConnectionError()
-
-            yield Cursor()
 
 
 async def test_C75_drop_sql_commit_reply(database: Database, monkeypatch):
@@ -73,7 +28,7 @@ async def test_C75_drop_sql_commit_reply(database: Database, monkeypatch):
         s = await declare(a)
         r = await dispatcher(a).submit_run("fetch", [{}], on_finish=FINISH)
         await Case(a, b, 0).until(s.next_run_at)
-        fault = _Fault(a)
+        fault = CommitFault(a)
         monkeypatch.setattr(a, "_session", fault.open)
         fault.reject = database.table("schedule_runs")
         with pytest.raises(JobLoomError, match="backend_unavailable"):
@@ -115,6 +70,7 @@ async def test_C76_sql_layout_barrier(database: Database, monkeypatch):
     # Emulate the pre-dispatch ordered catalog. Native SDK cross-version
     # acceptance separately uses the actual historical clients.
     with monkeypatch.context() as old:
+        old.delitem(_SQL_REVISIONS, "0006")
         old.delitem(_SQL_REVISIONS, "0005")
         async with await database.open(auto_migrate=True):
             pass
@@ -163,6 +119,7 @@ async def test_C76_sql_layout_barrier(database: Database, monkeypatch):
     async with await database.open(auto_migrate=True) as current:
         await declare(current)
     with monkeypatch.context() as old:
+        old.delitem(_SQL_REVISIONS, "0006")
         old.delitem(_SQL_REVISIONS, "0005")
         for migrate in (False, True):
             with pytest.raises(JobLoomError, match=STALE):
@@ -318,17 +275,14 @@ if REDIS_ENABLED:
                         del raw[field]
                     await client.hset(p + "schedules", key, json.dumps(raw))
                 await client.set(p + "version", "0002")
-            for final in (False, False, True):
+            for source in (b"0002", b"0002", b"0002", b"0003"):
                 with pytest.raises(JobLoomError, match=STALE):
                     await db.open(read_only=True)
-                assert await client.get(p + "version") == b"0002"
-                assert (
-                    await RedisBackend.upgrade_storage(
-                        db.url, key_prefix=db.prefix, limit=8
-                    )
-                    is final
-                )
-            assert await client.get(p + "version") == b"0003"
+                assert await client.get(p + "version") == source
+                assert await RedisBackend.upgrade_storage(
+                    db.url, key_prefix=db.prefix, limit=8
+                ) is (source == b"0003")
+            assert await client.get(p + "version") == b"0004"
             async with await db.open() as current:
                 await declare(current)
             if path:

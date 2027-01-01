@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from jobloom import DatabaseNamingConfig
+from jobloom._sql.session import Session
 from jobloom.sqlite import SQLiteBackend
 
 PG_ENABLED = os.environ.get("JOBLOOM_TEST_EPHEMERAL") == "1" and bool(
@@ -91,3 +92,46 @@ async def scalar(conn, query: str):
         return row[0]
     finally:
         await cursor.close()
+
+
+class CommitFault:
+    """Withhold the driver's successful COMMIT reply, or fail before a chosen insert."""
+
+    def __init__(self, store):
+        self.session = store._session
+        self.drop = False
+        self.reject = None
+        self.attempts = 0
+        self.committed = 0
+
+    @asynccontextmanager
+    async def open(self):
+        async with self.session() as q:
+            self.connection = q.connection
+            yield Session(self, q.layout)
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    @asynccontextmanager
+    async def cursor(self, **options):
+        async with self.connection.cursor(**options) as real:
+            fault = self
+
+            class Cursor:
+                def __getattr__(self, name):
+                    return getattr(real, name)
+
+                async def execute(self, sql, args):
+                    if sql.startswith("BEGIN"):
+                        fault.attempts += 1
+                    if fault.reject and sql.startswith("INSERT INTO " + fault.reject):
+                        raise ConnectionError()
+                    await real.execute(sql, args)
+                    if sql == "COMMIT":
+                        fault.committed += 1
+                        if fault.drop:
+                            fault.drop = False
+                            raise ConnectionError()
+
+            yield Cursor()

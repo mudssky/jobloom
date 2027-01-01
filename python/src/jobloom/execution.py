@@ -33,6 +33,7 @@ from .models import (
     valid_text,
 )
 from .progress import Observation
+from .steps import check_key, decode_step, encode_step
 from .store import Backend, CacheStore
 
 JobHandler = Callable[[Job], Any]
@@ -42,6 +43,19 @@ T = TypeVar("T")
 _CURRENT_CONTEXT: contextvars.ContextVar[HandlerContext | None] = (
     contextvars.ContextVar("jobloom_handler_context", default=None)
 )
+
+
+class _StepTransportError(JobLoomError):
+    """Keep a missing or uncertain authority out of the handler retry path."""
+
+
+async def _step_io(call: Awaitable[T]) -> T:
+    try:
+        return await call
+    except JobLoomError as exc:
+        if exc.code in ("outcome_unknown", "backend_unavailable"):
+            raise _StepTransportError(exc.code) from None
+        raise
 
 
 class HandlerContext:
@@ -60,6 +74,8 @@ class HandlerContext:
         "_enqueue_fn",
         "_phase_lock",
         "_last_phase",
+        "_steps",
+        "_closed",
     )
 
     def __init__(
@@ -86,6 +102,8 @@ class HandlerContext:
         self._enqueue_fn = enqueue_fn
         self._phase_lock = asyncio.Lock()
         self._last_phase: str | None = None
+        self._steps: _StepScope | None = None
+        self._closed = False
 
     @property
     def is_cancelled(self) -> bool:
@@ -95,6 +113,57 @@ class HandlerContext:
     def _mark_cancelled(self) -> None:
         self.cancel_event.set()
         self.cancelled.set()
+        self._end_steps()
+
+    def _end_steps(self) -> None:
+        self._closed = True
+        if self._steps is not None and not self._steps.end.done():
+            self._steps.end.set_result(None)
+
+    def _check_step(self) -> None:
+        require(not self._closed and not self.is_cancelled, "fencing_mismatch")
+        require(
+            asyncio.get_running_loop() is self._loop and _CURRENT_CONTEXT.get() is self,
+            "invalid_state_transition",
+        )
+        if getattr(asyncio.current_task(), "cancelling", lambda: 0)():
+            raise asyncio.CancelledError
+
+    async def step(
+        self, key: str, fn: Callable[[], Any], *, label: str | None = None
+    ) -> Any:
+        """Reuse one committed JSON value, calling fn only after a fenced miss.
+
+        Give the key an explicit version (e.g. "parse@v1"). A crash before
+        commit may repeat an external call, so keep side effects idempotent.
+        """
+        if inspect.iscoroutine(fn):
+            fn.close()
+            fail("invalid_argument")
+        require(callable(fn))
+        check_key(key, label)
+        self._check_step()
+        load = getattr(self._backend, "load_step", None)
+        commit = getattr(self._backend, "commit_step", None)
+        if not callable(load) or not callable(commit):
+            raise _StepTransportError("backend_unavailable")
+        if self._steps is None:
+            self._steps = _StepScope(set(), self._loop.create_future())
+        steps = self._steps
+        # One event loop, no await between checking and reserving the key.
+        require(key not in steps.keys, "invalid_state_transition")
+        steps.keys.add(key)
+        try:
+            text = await _step_io(load(*self._owner, key))
+            self._check_step()
+            if text is None:
+                value = await steps.invoke(fn)
+                self._check_step()
+                text = encode_step(value)
+                await _step_io(commit(*self._owner, key, text, label=label))
+            return decode_step(text)
+        finally:
+            steps.keys.remove(key)
 
     async def set_phase(self, phase: str) -> None:
         """Persist a safe attempt phase label via a fenced heartbeat."""
@@ -176,6 +245,48 @@ async def invoke(fn: Callable[..., Any], *args: Any) -> Any:
         return await fn(*args)
     value = await asyncio.to_thread(fn, *args)
     return await value if inspect.isawaitable(value) else value
+
+
+@dataclass(slots=True)
+class _StepScope:
+    """Cancel detached work at handler return, never a storage acknowledgement."""
+
+    keys: set[str]
+    end: asyncio.Future[None]
+
+    async def invoke(self, fn: Callable[[], Any]) -> Any:
+        if inspect.iscoroutinefunction(fn):
+            value = await self._wait(fn())
+        else:
+            value = await self._wait(asyncio.to_thread(fn), threaded=True)
+            if inspect.isawaitable(value):
+                value = await self._wait(value)
+        if inspect.iscoroutine(value):
+            value.close()
+            fail("invalid_argument")
+        return value
+
+    async def _wait(self, work: Awaitable[Any], *, threaded: bool = False) -> Any:
+        # Isolate cancellation even when the callback catches CancelledError.
+        pending = asyncio.ensure_future(work)
+        try:
+            await asyncio.wait((pending, self.end), return_when=asyncio.FIRST_COMPLETED)
+            require(not self.end.done(), "fencing_mismatch")
+        except (asyncio.CancelledError, JobLoomError):
+            if not threaded:
+                pending.cancel()
+            pending.add_done_callback(self._discard)
+            raise
+        return pending.result()
+
+    @staticmethod
+    def _discard(done: asyncio.Future) -> None:
+        # A sync factory cannot be stopped once running. Close a returned
+        # coroutine rather than starting it after the handler was cancelled.
+        if not done.cancelled() and done.exception() is None:
+            orphan = done.result()
+            if inspect.iscoroutine(orphan):
+                orphan.close()
 
 
 def retry_delay(policy: RetryPolicy, attempts: int) -> int:
@@ -453,7 +564,9 @@ class Executor:
                         error_code=exc.code,
                     ), False
                 except JobLoomError as exc:
-                    if exc.code == "fencing_mismatch":
+                    if exc.code == "fencing_mismatch" or isinstance(
+                        exc, _StepTransportError
+                    ):
                         raise
                     return ExecutionResult.retry(
                         "handler failed", error_code="handler_error"
@@ -464,6 +577,7 @@ class Executor:
                         "handler failed", error_code="handler_error"
                     ), False
                 finally:
+                    ctx._end_steps()
                     _CURRENT_CONTEXT.reset(token)
                 try:
                     result = (

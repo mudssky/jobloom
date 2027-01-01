@@ -46,6 +46,7 @@ from ..models import (
     valid_text,
 )
 from ..retention import CleanupResult
+from ..steps import JobStep, JobSteps, validate_timeline
 
 T = TypeVar("T")
 AGAIN = object()
@@ -55,6 +56,7 @@ READS = frozenset(
         "get_job",
         "list_jobs",
         "list_attempts",
+        "list_job_steps",
         "queue_stats",
         "get_run",
         "list_runs",
@@ -154,7 +156,9 @@ def cleanup(raw: dict) -> CleanupResult:
 
 def upgraded(raw: dict) -> bool:
     require(type(raw) is dict and type(raw.get("done")) is bool)
-    require(raw.get("version") in (("0003",) if raw["done"] else ("0001", "0002")))
+    require(
+        raw.get("version") in (("0004",) if raw["done"] else ("0001", "0002", "0003"))
+    )
     check_int(raw["inspected"], 0, 64)
     return raw["done"]
 
@@ -178,9 +182,13 @@ def row(model: type[T], data: dict) -> T:
         elif key in (
             "fencing_token",
             "attempt_no",
+            "committed_attempt",
+            "reused_attempt",
             "generation",
             "terminal_generation",
         ):
+            if key == "reused_attempt" and value is None:
+                continue
             require(
                 isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", value)
             )
@@ -234,6 +242,17 @@ def job(raw: dict) -> Job:
 
 def attempt(raw: dict) -> Attempt:
     return row(Attempt, raw)
+
+
+def step_result(raw: str | None) -> str | None:
+    require(raw is None or type(raw) is str)
+    return raw
+
+
+def timeline(job_id: str, raw: list | None) -> JobSteps:
+    require(raw is None or type(raw) is list)
+    rows = [row(JobStep, item) for item in raw or ()]
+    return validate_timeline(JobSteps(job_id, raw is not None, rows), job_id)
 
 
 def run(raw: dict) -> Run:

@@ -97,6 +97,16 @@ from .retention import (
     RetentionPolicy,
     _TerminalIndex,
 )
+from .steps import (
+    MAX_STEPS,
+    MAX_TOTAL,
+    JobStep,
+    JobSteps,
+    check_key,
+    check_write,
+    decode_step,
+    validate_timeline,
+)
 
 T = TypeVar("T")
 
@@ -123,6 +133,7 @@ class MemoryBackend(Governance, WorkerPresence):
         self._lock = asyncio.Lock()
         self._jobs: dict[str, Job] = {}
         self._attempts: dict[str, list[Attempt]] = defaultdict(list)
+        self._steps: dict[str, dict[str, tuple[str, JobStep]]] = {}
         self._runs: dict[str, Run] = {}
         self._finishes: dict[str, deque[RunFinish]] = defaultdict(
             lambda: deque(maxlen=FINISH_LIMIT)
@@ -384,6 +395,85 @@ class MemoryBackend(Governance, WorkerPresence):
         job = self._job(job_id)
         tx.check_owner(job, attempt_id, token, now)
         return job, self._attempts[job_id][-1]
+
+    def _step_attempt(self, job_id: str, attempt_id: str, token: int, now: int) -> int:
+        tx.check_owner(self._job(job_id), attempt_id, token, now)
+        history = self._attempts.get(job_id)
+        require(bool(history), tx.STALE)
+        attempt = history[-1]
+        require(
+            attempt.job_id == job_id
+            and attempt.id == attempt_id
+            and attempt.status == "running"
+            and attempt.fencing_token == token
+            and (
+                attempt.execution_deadline is None or now < attempt.execution_deadline
+            ),
+            tx.STALE,
+        )
+        return attempt.attempt_no
+
+    async def load_step(
+        self, job_id: str, attempt_id: str, fencing_token: int, step_key: str
+    ) -> str | None:
+        """Read one committed value and remember the latest cross-attempt hit."""
+        check_key(step_key)
+        async with self._lock:
+            now = self._clock()
+            attempt = self._step_attempt(job_id, attempt_id, fencing_token, now)
+            entry = self._steps.get(job_id, {}).get(step_key)
+            if entry is None:
+                return None
+            text, row = entry
+            decode_step(text)
+            last = row.reused_attempt or row.committed_attempt
+            require(attempt >= last, tx.INVALID)
+            if attempt > last:
+                self._steps[job_id][step_key] = (
+                    text,
+                    replace(row, reused_attempt=attempt, reused_at=now),
+                )
+            return text
+
+    async def commit_step(
+        self,
+        job_id: str,
+        attempt_id: str,
+        fencing_token: int,
+        step_key: str,
+        result_json: str,
+        *,
+        label: str | None = None,
+    ) -> None:
+        """Check ownership and both budgets under the Job mutation lock."""
+        size = check_write(step_key, result_json, label)
+        async with self._lock:
+            now = self._clock()
+            attempt = self._step_attempt(job_id, attempt_id, fencing_token, now)
+            steps = self._steps.get(job_id, {})
+            if step_key in steps:
+                text, row = steps[step_key]
+                require(text == result_json and row.label == label, tx.INVALID)
+                return
+            require(
+                len(steps) < MAX_STEPS
+                and size + sum(s.size_bytes for _, s in steps.values()) <= MAX_TOTAL,
+                tx.INVALID,
+            )
+            steps[step_key] = (
+                result_json,
+                JobStep(len(steps) + 1, size, attempt, now, label),
+            )
+            self._steps[job_id] = steps
+
+    async def list_job_steps(self, job_id: str) -> JobSteps:
+        """Read a metadata snapshot in insertion order; the records are immutable."""
+        require(valid_id(job_id))
+        async with self._lock:
+            rows = [s for _, s in self._steps.get(job_id, {}).values()]
+            return validate_timeline(
+                JobSteps(job_id, job_id in self._jobs, rows), job_id
+            )
 
     async def heartbeat(
         self,

@@ -77,6 +77,7 @@ _READS = {
     "schedules",
     "schedules/definitions",
     "runs/{id}/finishes",
+    "jobs/{id}/steps",
     "workers",
     "configs",
     "config-schemas",
@@ -500,6 +501,11 @@ class ASGIApp:
                 "internal_error",
             )
             return {"definitions": [views.definition(r) for r in rows]}
+        if path == "jobs/{id}/steps":
+            require(not query)
+            read = getattr(self.reader, "list_job_steps", None)
+            require(callable(read), "not_found")
+            return views.steps(await read(resource), resource, self.labels)
         if path == "runs/{id}/finishes":
             require(not query)
             read = getattr(self.reader, "list_run_finishes", None)

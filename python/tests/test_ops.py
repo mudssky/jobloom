@@ -133,6 +133,11 @@ async def test_all_routes_and_detached_manual_execution(case: Case):
     assert len((await call("jobs"))["jobs"]) == 7
     attempts = await call("jobs/{id}/attempts", j1.id)
     assert attempts["attempts"][0]["attempt_no"] == "1"
+    assert await call("jobs/{id}/steps", j1.id) == {
+        "job_id": j1.id,
+        "present": True,
+        "steps": [],
+    }
     assert (await call("jobs/{id}/cancel", waiting.id))["status"] == "cancelled"
     assert (await call("jobs/{id}/retry", j1.id))["status"] == "pending"
     raw = json.dumps({"job_ids": [j2.id, "absent", j1.id]}).encode()
@@ -180,7 +185,7 @@ async def test_all_routes_and_detached_manual_execution(case: Case):
             "code"
         ] == "forbidden"
     assert (
-        seen == _READS.union(_WRITES) and len(seen) == 35
+        seen == _READS.union(_WRITES) and len(seen) == 36
     )  # GET and POST configs share a path
 
 

@@ -69,6 +69,39 @@ exception consumes the retry budget. Never include secrets in error text.
   in this runtime. Waiters keep independent lease heartbeats and check the
   cache after acquiring the key. A failed fill does not become their result.
 
+## Reuse work after a retry
+
+Pass a function, not an already started coroutine. A synchronous function
+runs off the event loop. On a hit the function is not called, including
+when the saved result is `None`.
+
+```python
+from jobloom import current_context
+
+@app.task("catalog.index")
+async def index(job):
+    ctx = current_context()
+    summary = await ctx.step(
+        "summarize@v1", lambda: summarize(job.payload_json), label="summarize"
+    )
+    return await save(summary, idempotency_key=job.id)
+```
+
+Here `summarize` and `save` are host functions. Change the key version
+when input meaning or output shape changes. Use small JSON values only:
+32 steps, 4096 UTF-8 bytes each, 16384 total per Job, depth 16.
+Use strings for fractions or integers outside ±9007199254740991.
+Avoid secrets. Retry and in-place replay reuse committed results; clones
+and failed-member reruns do not. Retention removes steps with their Job.
+An external call before a crash can repeat; supply downstream idempotency.
+Never retry an uncertain write on a different store. Memory is volatile;
+Redis handles with disposable fallback enabled reject step operations.
+
+`await app.list_job_steps(job_id)` reads metadata only. The ASGI
+`GET /api/v1/jobs/{id}/steps` route requires read access and hides labels
+unless explicitly approved via `public_labels`. A missing Job has
+`present=false`, not a missing route. See the [step contract](../spec/v1/README.md#110-job-step-checkpoints-m10).
+
 ## Durable SQL stores
 
 Select a native async driver explicitly. No driver is imported by the package
@@ -183,12 +216,12 @@ the test's own loopback proxy, not the server or peer connections.
 ## Claim controls and recovery
 
 Stop all old clients and back up the authority before the
-[dispatch cutover](../spec/v1/README.md#dispatch-cutover-m9)
-to SQL 0005 or Redis 0003. For Redis call
+[step cutover](../spec/v1/README.md#step-cutover-m10)
+to SQL 0006 or Redis 0004. For Redis call
 `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)`
 once per offline page until it returns True. Do not retry a lost response
-without inspecting the original [marker and cursor](../spec/v1/redis-model.md#dispatch-layout-0003-m9).
-When upgrading from 0001, 0002 is an intermediate offline step, not completion.
+without inspecting the original [marker and cursor](../spec/v1/redis-model.md#step-layout-0004-m10).
+When upgrading from 0001, both 0002 and 0003 are intermediate offline steps.
 
 ```python
 from jobloom import ReplayTarget

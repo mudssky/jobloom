@@ -37,9 +37,11 @@ from .models import (
     encode_json,
     new_id,
     prepare_batch,
+    valid_id,
     valid_text,
 )
 from .retention import _DISABLED, CleanupResult, RetentionPolicy
+from .steps import JobSteps, check_key, check_write, decode_step
 from .store import CacheStore
 
 
@@ -72,7 +74,7 @@ class RedisBackend(SharedStore):
     async def upgrade_storage(
         cls, url: str, *, key_prefix: str = "jobloom", limit: int = 16
     ) -> bool:
-        """Run one offline 0001→0002→0003 page; True means the final marker is installed.
+        """Advance one offline page through 0004; True means the final marker is installed.
 
         Fence all old writers first. Never retry an ambiguous response without
         reconciling the upgrade cursor and marker on the original authority.
@@ -85,7 +87,7 @@ class RedisBackend(SharedStore):
         async with cls(url, key_prefix, 100, False, 1) as backend:
             return await backend._link.call(
                 "upgrade_storage",
-                {"from_version": "0001", "to_version": "0003", "limit": limit},
+                {"from_version": "0001", "to_version": "0004", "limit": limit},
                 wire.upgraded,
                 probe=True,
             )
@@ -335,6 +337,55 @@ class RedisBackend(SharedStore):
                 else None,
             },
             wire.many(wire.claim),
+        )
+
+    async def load_step(
+        self, job_id: str, attempt_id: str, fencing_token: int, step_key: str
+    ) -> str | None:
+        """Read on Redis only. Reuse evidence makes this a fenced mutation."""
+        require(self._local is None, "backend_unavailable")
+        check_key(step_key)
+        text = await self._link.call(
+            "load_step",
+            {**wire.owner(job_id, attempt_id, fencing_token), "step_key": step_key},
+            wire.step_result,
+        )
+        if text is not None:
+            decode_step(text)
+        return text
+
+    async def commit_step(
+        self,
+        job_id: str,
+        attempt_id: str,
+        fencing_token: int,
+        step_key: str,
+        result_json: str,
+        *,
+        label: str | None = None,
+    ) -> None:
+        """Store the exact portable JSON text once; never switch to local fallback."""
+        require(self._local is None, "backend_unavailable")
+        check_write(step_key, result_json, label)
+        await self._link.call(
+            "commit_step",
+            {
+                **wire.owner(job_id, attempt_id, fencing_token),
+                "step_key": step_key,
+                "result_json": result_json,
+                "label": label,
+            },
+            wire.ack,
+        )
+
+    async def list_job_steps(self, job_id: str) -> JobSteps:
+        """Read one remote timeline without consulting disposable work."""
+        require(self._local is None, "backend_unavailable")
+        require(valid_id(job_id))
+        return await self._link.call(
+            "list_job_steps",
+            {"job_id": job_id},
+            lambda raw: wire.timeline(job_id, raw),
         )
 
     async def heartbeat(
