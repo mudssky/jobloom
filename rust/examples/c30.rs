@@ -1,4 +1,4 @@
-//! Rust side of the executable C30 contract. Run via scripts/check-interop.py.
+//! Rust driver for C30 and M8. Run via scripts/check-interop.py.
 //! Each phase gets a new process so success cannot depend on SDK memory.
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -82,12 +82,198 @@ fn verify(j: &Job, id: &str, at: DateTime<Utc>, status: JobStatus) {
     assert_eq!(j.attempts, 1);
 }
 
+fn fetch(queue: &str) -> ClaimRequest {
+    ClaimRequest {
+        queue: queue.to_owned(),
+        accepted_job_types: Some(vec!["fetch".into()]),
+        ..ClaimRequest::new("rust")
+    }
+}
+
+async fn governance(db: &dyn Backend, phase: &str) -> TestResult<Value> {
+    use jobloom::{DeadJobFilter, ReplayTarget, ResourceLimitRequest as Gate};
+    let q = env::var("JOBLOOM_M8_LANE")?;
+    assert!(matches!(q.as_str(), "east" | "west"));
+    let key = format!("{q}-A");
+    let gates = ["omit", "zero", "drop"].map(|name| format!("{q}-{name}"));
+    let control = db.governance_store().ok_or("no governance")?;
+    match phase {
+        "m8-race" => {
+            let rows = db
+                .claim(ClaimRequest {
+                    queue: format!("{q}-race"),
+                    limit: 2,
+                    lease_duration_ms: 60_000,
+                    ..ClaimRequest::new("rust")
+                })
+                .await?;
+            let keys: Vec<_> = rows.into_iter().map(|r| r.job.concurrency_key).collect();
+            return Ok(json!({"keys":keys}));
+        }
+        "m8-register" => {
+            db.upsert_worker(jobloom::WorkerUpsertRequest {
+                queues: vec![q.clone()],
+                concurrency: 2,
+                ttl_ms: 60_000,
+                ..jobloom::WorkerUpsertRequest::new(q)
+            })
+            .await?;
+            return Ok(json!({"ok":true}));
+        }
+        "m8-clean" => {
+            let locks = db.leader_lock().ok_or("missing leadership")?;
+            let guard = locks
+                .try_acquire("maintenance", "rust", 30_000)
+                .await?
+                .ok_or("no maintenance")?;
+            let policy = jobloom::RetentionPolicy {
+                workers_ms: 1,
+                ..Default::default()
+            };
+            let removed = db
+                .retention_store()
+                .ok_or("missing maintenance")?
+                .cleanup_guarded(policy, &guard)
+                .await?;
+            assert!(locks.release(&guard).await?);
+            return Ok(
+                json!({"generation":guard.generation.to_string(),"removed":removed.workers}),
+            );
+        }
+        "m8-set" => {
+            control.pause_queue(&q).await?;
+            control.pause_job_type(&q, "fetch").await?;
+            control.pause_queue(&format!("{q}-idle")).await?;
+            for gate in &gates {
+                db.set_resource_limit(Gate::new(gate).min_interval_ms(60_000))
+                    .await?;
+            }
+            db.set_resource_limit(Gate::new(&key).max_concurrency(1))
+                .await?;
+            let pressure = db
+                .claim(fetch(&format!("{q}-429")))
+                .await?
+                .pop()
+                .ok_or("no pressure")?;
+            let until = control.cooldown_resource(&key, 60_000).await?;
+            db.fail_or_retry(
+                &pressure.lease(),
+                Some("upstream_429".into()),
+                "429".into(),
+                Some(until + Duration::minutes(1)),
+            )
+            .await?;
+            return Ok(json!({"until":until.timestamp_millis()}));
+        }
+        "m8-reset" => {
+            assert_eq!(db.rescue_expired_leases().await?.len(), 1);
+            assert_eq!(control.expire_jobs(2).await?, 2);
+            db.set_resource_limit(Gate::new(&key).max_concurrency(2))
+                .await?;
+            db.set_resource_limit(Gate::new(&gates[0]).max_concurrency(2))
+                .await?;
+            db.set_resource_limit(Gate::new(&gates[1]).min_interval_ms(0))
+                .await?;
+            assert!(db.delete_resource_limit(&gates[2]).await?);
+            db.set_resource_limit(Gate::new(&gates[2]).max_concurrency(2))
+                .await?;
+            let targets: Vec<ReplayTarget> =
+                serde_json::from_str(&env::var("JOBLOOM_M8_TARGETS")?)?;
+            let results = control.replay_dead_jobs(targets.clone(), 100).await?;
+            assert_eq!(results.len(), 3);
+            for (row, target) in results.iter().zip(targets) {
+                assert_eq!(row.id, target.id);
+            }
+            assert_eq!(
+                results[0].result.as_ref().unwrap_err().code(),
+                "invalid_state_transition"
+            );
+            assert!(results[1].result.is_ok());
+            assert_eq!(
+                results[2].result.as_ref().unwrap_err().code(),
+                "already_exists"
+            );
+            return Ok(json!({"ok":true}));
+        }
+        "m8-claim" | "m8-finish" => (),
+        _ => return Err("invalid phase".into()),
+    }
+
+    let finish = phase == "m8-finish";
+    let until = env::var("JOBLOOM_M8_UNTIL")?.parse::<i64>()?;
+    assert_eq!(
+        control.cooldown_resource(&key, 1).await?.timestamp_millis(),
+        until
+    );
+    for gate in gates {
+        let first = db
+            .claim(fetch(&gate))
+            .await?
+            .pop()
+            .ok_or("pace did not clear")?;
+        db.complete(&first.lease(), None).await?;
+        assert!(db.claim(fetch(&gate)).await?.is_empty());
+    }
+    let mut queues = vec![q.clone()];
+    if !finish {
+        assert!(db.claim(fetch(&q)).await?.is_empty());
+        control.resume_queue(&q).await?;
+        assert!(db.claim(fetch(&q)).await?.is_empty());
+        control.resume_job_type(&q, "fetch").await?;
+        queues.push(format!("{q}-run"));
+    }
+    let mut calls = Vec::new();
+    let bound = env::var("JOBLOOM_M8_BOUND")?.parse::<usize>()?;
+    for queue in queues {
+        let mut step = 0;
+        let winner = loop {
+            step += 1;
+            assert!(step <= bound);
+            let mut rows = db.claim(fetch(&queue)).await?;
+            if let Some(row) = rows.pop() {
+                assert!(rows.is_empty());
+                calls.push(step);
+                break row;
+            }
+        };
+        assert_eq!(winner.job.concurrency_key.as_deref(), Some("B"));
+        assert_eq!(winner.job.attempts, 1);
+        if finish || queue != q {
+            db.complete(&winner.lease(), None).await?;
+        } else {
+            db.fail_or_retry(&winner.lease(), Some("busy".into()), "busy".into(), None)
+                .await?;
+        }
+    }
+    if finish {
+        return Ok(json!({"calls":calls}));
+    }
+    assert_eq!(db.claim(fetch(&format!("{q}-timeout"))).await?.len(), 1);
+    let mut dead = json!({});
+    for j in db
+        .preview_dead_jobs(DeadJobFilter {
+            queue: Some(q),
+            ..Default::default()
+        })
+        .await?
+    {
+        dead[j.job_type] = json!(ReplayTarget {
+            id: j.id,
+            fencing_token: j.fencing_token
+        });
+    }
+    Ok(json!({"calls":calls,"dead":dead}))
+}
+
 async fn execute() -> TestResult<Value> {
     if env::var("JOBLOOM_TEST_EPHEMERAL")? != "1" {
         return Err("requires an isolated store".into());
     }
     let stage = env::args().nth(1).ok_or("missing phase")?;
     let db = open(stage == "produce").await?;
+    if stage.starts_with("m8-") {
+        return governance(db.as_ref(), &stage).await;
+    }
     if stage == "produce" {
         let at = db.now().await? + Duration::seconds(2);
         let out = db.enqueue(input(at)).await?;
@@ -165,7 +351,7 @@ async fn main() {
     match execute().await {
         Ok(v) => println!("{v}"),
         Err(_) => {
-            eprintln!("C30 Rust phase failed");
+            eprintln!("Rust interop phase failed");
             std::process::exit(1)
         }
     }

@@ -1,4 +1,4 @@
-"""C30: every distinct SDK pair plus an independent read-only CLI on real stores."""
+"""C30 and M8: exchange SDK roles and verify durable state on real stores."""
 
 import argparse
 import hashlib
@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from contract_catalog import revisions
@@ -107,7 +107,8 @@ def build(tmp, env):
 
 
 def invoke(commands, env, sdk, *args):
-    phase = f"{env['JOBLOOM_C30_BACKEND']}/{sdk}/{args[0]}"
+    suite = "M8" if "JOBLOOM_M8_LANE" in env else "C30"
+    phase = f"{suite} {env['JOBLOOM_C30_BACKEND']}/{sdk}/{args[0]}"
     if sdk == "python":
         env = dict(env, PYTHONPATH=str(ROOT / "python/src"))
     try:
@@ -115,26 +116,35 @@ def invoke(commands, env, sdk, *args):
             [*commands[sdk], *args], env=env, check=False, capture_output=True, timeout=20
         )
     except subprocess.TimeoutExpired:
-        raise SystemExit(f"C30 {phase}: timed out") from None
+        raise SystemExit(f"{phase}: timed out") from None
     # The children see test connection credentials. Never forward their raw
     # output or a driver exception, even on a failed conformance assertion.
-    require(proc.returncode == 0, f"C30 {phase}: exited {proc.returncode}")
+    require(proc.returncode == 0, f"{phase}: exited {proc.returncode}")
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        raise SystemExit(f"C30 {phase}: invalid JSON result") from None
-    require(isinstance(data, dict), f"C30 {phase}: expected a JSON object")
+        raise SystemExit(f"{phase}: invalid JSON result") from None
+    require(isinstance(data, dict), f"{phase}: expected a JSON object")
     return data
 
 
-def verify_cli(commands, env, backend, fixture, name):
+def cli_reader(commands, env, backend):
     target = "sqlite:" + env["JOBLOOM_C30_FILE"] if backend == "sqlite" else env[SERVICES[backend]]
     cli_env = dict(env, JOBLOOM_DSN=target)
     flags = ["--json", "--prefix", env["JOBLOOM_C30_NS"] if backend == "redis" else "wire_"]
     if backend == "postgres":
         flags.extend(("--schema", env["JOBLOOM_C30_NS"]))
-    page = invoke(commands, cli_env, "cli", "job", "list", *flags)
-    attempt_page = invoke(commands, cli_env, "cli", "job", "attempts", fixture["id"], *flags)
+
+    def read(*args):
+        return invoke(commands, cli_env, "cli", *args, *flags)
+
+    return read
+
+
+def verify_cli(commands, env, backend, fixture, name):
+    read = cli_reader(commands, env, backend)
+    page = read("job", "list")
+    attempt_page = read("job", "attempts", fixture["id"])
     jobs, attempts = page["jobs"], attempt_page["attempts"]
     require(len(jobs) == len(attempts) == 1, f"{name}: duplicate or missing row")
     job, attempt = jobs[0], attempts[0]
@@ -202,7 +212,18 @@ def verify_upgrades(tmp, commands, base, backend):
 def run_case(tmp, commands, base, backend, producer, consumer):
     name = f"C30 {backend} {producer} -> {consumer}"
     env = fixture_env(tmp, base, backend)
-    fixture = invoke(commands, env, producer, "produce")
+    if backend == "postgres":
+        # Start listening before admission. Even a polling-only producer must
+        # publish the same empty post-commit hint on the physical namespace.
+        physical = env["JOBLOOM_C30_NS"] + ":wire_"
+        channel = "jlq_" + hashlib.sha256(physical.encode()).hexdigest()[:32]
+        with pg_control(env) as db:
+            db.execute(f'LISTEN "{channel}"')
+            fixture = invoke(commands, env, producer, "produce")
+            note = next(db.notifies(timeout=1, stop_after=1), None)
+            require(note and note.channel == channel and note.payload == "", f"{name}: missing or unsafe PG hint")
+    else:
+        fixture = invoke(commands, env, producer, "produce")
     require(isinstance(fixture.get("id"), str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,255}", fixture["id"])
             and type(fixture.get("at")) is int and 0 <= fixture["at"] < 100_000_000_000_000,
             f"{name}: invalid admission")
@@ -217,18 +238,156 @@ def run_case(tmp, commands, base, backend, producer, consumer):
             "results": [{"id": "C30", "test": name, "status": "passed"}]}
 
 
+@contextmanager
+def pg_control(env):
+    import psycopg
+
+    try:
+        with psycopg.connect(env["JOBLOOM_TEST_PG_DSN"], autocommit=True) as db:
+            yield db
+    except psycopg.Error:
+        raise SystemExit("Interop: PostgreSQL fixture failed") from None
+
+
+def wait_for_locks(db, table, n):
+    """pg_locks stays live inside the coordinator's transaction. Only count
+    blocked sessions using the relation of this random namespace."""
+    until = time.monotonic() + 6
+    while time.monotonic() < until:
+        count, = db.execute("""
+            SELECT count(DISTINCT held.pid) FROM pg_locks held
+            JOIN pg_locks waiting ON waiting.pid=held.pid AND NOT waiting.granted
+            WHERE held.relation=to_regclass(%s) AND held.granted AND held.pid<>pg_backend_pid()
+        """, (table,)).fetchone()
+        if count == n:
+            return
+        time.sleep(0.01)
+    raise SystemExit(f"M8: {n} peer(s) never reached the PostgreSQL lock barrier")
+
+
+def reverse_claims(commands, env, left, right):
+    """No global capacity lock: opposite A/B priorities must still lock A first."""
+    schema = env["JOBLOOM_C30_NS"]
+    table = schema + ".wire_resource_limits"
+    with ThreadPoolExecutor(max_workers=2) as pool, pg_control(env) as db:
+        with db.transaction():
+            db.execute(f"SELECT 1 FROM {table} WHERE resource_key='race-A' FOR UPDATE")
+            claims = [pool.submit(invoke, commands, dict(env, JOBLOOM_M8_LANE=lane), sdk, "m8-race")
+                      for lane, sdk in (("east", left), ("west", right))]
+            wait_for_locks(db, table, 2)
+            db.execute(f"SELECT 1 FROM {table} WHERE resource_key='race-B' FOR UPDATE NOWAIT")
+        keys = [f.result()["keys"] for f in claims]
+        require(keys in ([["race-A", "race-B"], []], [[], ["race-B", "race-A"]]),
+                "M8: reverse contenders lost priority or overbooked a key")
+        rows = db.execute(f"""
+            SELECT j.concurrency_key, j.attempts, a.status FROM {schema}.wire_jobs j
+            JOIN {schema}.wire_attempts a ON a.job_id=j.id
+            WHERE j.queue IN ('east-race','west-race') ORDER BY j.concurrency_key
+        """).fetchall()
+        require(rows == [("race-A", 1, "running"), ("race-B", 1, "running")],
+                "M8: reverse lock contention produced the wrong Attempts")
+    with PRINT_LOCK:
+        print(f"M8 postgres {left} vs {right}: reverse resource barrier passed", flush=True)
+
+
+def worker_race(commands, env, controller, worker, old, name):
+    """Race offline cleanup and re-registration; either order must retain the replacement."""
+    pg = env["JOBLOOM_C30_BACKEND"] == "postgres"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if pg:
+            # Keep the registration live on one session until the other SDK
+            # commits its SKIP LOCKED pass. This is not a scheduling lottery.
+            table = env["JOBLOOM_C30_NS"] + ".wire_workers"
+            with pg_control(env) as db, db.transaction():
+                db.execute(f"SELECT 1 FROM {table} WHERE worker_id=%s FOR UPDATE", (env["JOBLOOM_M8_LANE"],))
+                fresh = pool.submit(invoke, commands, env, worker, "m8-register")
+                wait_for_locks(db, table, 1)
+                report = invoke(commands, env, controller, "m8-clean")
+        else:
+            fresh = pool.submit(invoke, commands, env, worker, "m8-register")
+            report = invoke(commands, env, controller, "m8-clean")
+        require(fresh.result() == {"ok": True}, f"{name}: registration failed")
+    require(report["generation"] == str(int(old["generation"]) + 1), f"{name}: wrong maintenance term")
+    require(report["removed"] in ((2,) if pg else (2, 3)), f"{name}: wrong offline cleanup count")
+    return report["removed"]
+
+
+def verify_governance_cli(commands, env, dead, name):
+    """A reader must neither migrate nor expose unreviewed errors or storage keys."""
+    read = cli_reader(commands, env, env["JOBLOOM_C30_BACKEND"])
+    q = env["JOBLOOM_M8_LANE"]
+    scopes = read("queue", "pauses", "--queue", q + "-idle")["pauses"]
+    require(len(scopes) == 1 and scopes[0]["queue"] == q + "-idle" and "job_type" not in scopes[0],
+            f"{name}: CLI pause scope mismatch")
+    rows = read("job", "dead", "--queue", q, "--limit", "3")["jobs"]
+    require(len(rows) == len(dead) and all(
+        set(j) == {"id", "queue", "job_type", "finished_at", "fencing_token"} and j["queue"] == q
+        for j in rows), f"{name}: unsafe CLI dead preview")
+    require({j["job_type"]: {"id": j["id"], "fencing_token": j["fencing_token"]} for j in rows} == dead,
+            f"{name}: CLI selection differs from the claimant")
+
+
+def exchange(commands, env, controller, worker):
+    """Exchange only observed values: no regenerated proof, raw DB write or implicit retry."""
+    name = f"M8 {env['JOBLOOM_C30_BACKEND']} {controller} -> {worker}"
+    count = invoke(commands, env, "python", "m8-prepare")["blocked"]
+    require(type(count) is int and count > 256, f"{name}: missing overflow")
+    bound = count // 64 + 1
+    until = invoke(commands, env, controller, "m8-set")["until"]
+    require(type(until) is int and until > 0, f"{name}: invalid resource clock")
+    env.update(JOBLOOM_M8_UNTIL=str(until), JOBLOOM_M8_BLOCKED=str(count), JOBLOOM_M8_BOUND=str(bound))
+    outcome = invoke(commands, env, worker, "m8-claim")
+    dead = outcome["dead"]
+    require(set(dead) == {"fetch", "changed", "taken"}, f"{name}: incorrect preview")
+    targets = [dead[k] for k in ("changed", "fetch", "taken")]
+    require(all(set(t) == {"id", "fencing_token"} and re.fullmatch(r"[a-zA-Z0-9_-]{1,255}", t["id"])
+                and t["fencing_token"] == "1" for t in targets) and len({t["id"] for t in targets}) == 3,
+            f"{name}: bad replay proofs")
+    verify_governance_cli(commands, env, dead, name)
+    env["JOBLOOM_M8_TARGETS"] = json.dumps(targets)
+    old = invoke(commands, env, "python", "m8-shift")
+    require(invoke(commands, env, controller, "m8-reset") == {"ok": True}, f"{name}: recovery failed")
+    calls = outcome["calls"] + invoke(commands, env, worker, "m8-finish")["calls"]
+    require(len(calls) == 3 and all(type(n) is int and 1 <= n <= bound for n in calls),
+            f"{name}: no bounded progress")
+    removed = worker_race(commands, env, controller, worker, old, name)
+    env.update(JOBLOOM_M8_OLD=old["generation"], JOBLOOM_M8_END=str(old["expires"]))
+    require(invoke(commands, env, "python", "m8-audit") == {"ok": True}, f"{name}: audit failed")
+    with PRINT_LOCK:
+        print(f"{name}: passed (standalone/run/replay claims: {calls})", flush=True)
+    return {"backend": env["JOBLOOM_C30_BACKEND"], "controller": controller, "worker": worker,
+            "blocked": count, "calls": dict(zip(("standalone", "run", "replay"), calls, strict=True)),
+            "offline_removed": removed, "status": "passed"}
+
+
+def run_pair(tmp, commands, base, backend, left, right):
+    # Swap the SDK roles on exactly the same namespace; keep queues and resource
+    # names disjoint so the first live cooldown remains in force during reversal.
+    env = fixture_env(tmp, base, backend)
+    first = exchange(commands, dict(env, JOBLOOM_M8_LANE="east"), left, right)
+    second = exchange(commands, dict(env, JOBLOOM_M8_LANE="west"), right, left)
+    if backend == "postgres":
+        reverse_claims(commands, env, left, right)
+        first["reverse_claim_barrier"] = second["reverse_claim_barrier"] = "passed"
+    return [first, second]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS, help="one store only; sqlite needs no external services")
-    parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--evidence-dir", type=Path, help="new or empty directory for this run only")
     parser.add_argument(
         "--jobs",
         type=int,
         default=min(8, max(2, os.cpu_count() or 4)),
-        help="concurrent directed SDK/store cases (each case owns an isolated namespace)",
+        help="concurrent isolated cases (one C30 direction or both M8 directions per SDK pair)",
     )
     options = parser.parse_args()
-    require(options.jobs >= 1, "C30: --jobs must be >= 1")
+    require(options.jobs >= 1, "Interop: --jobs must be >= 1")
+    # A single-store rerun must not leave unrelated results from an older matrix.
+    if options.evidence_dir and options.evidence_dir.exists():
+        require(options.evidence_dir.is_dir() and not any(options.evidence_dir.iterdir()),
+                "Interop: --evidence-dir must be a new or empty directory")
     backends = (options.backend,) if options.backend else BACKENDS
     # Preflight all requested services before building or admitting any work.
     endpoints = {b: isolated_service(b) if b in SERVICES else {} for b in backends}
@@ -247,27 +406,27 @@ def main():
         for backend in backends:
             if backend != "redis":
                 verify_upgrades(tmp, commands, {**base, **endpoints[backend]}, backend)
-        if options.jobs == 1 or len(cases) <= 1:
-            reports = [
-                run_case(tmp, commands, {**base, **endpoints[backend]}, backend, producer, consumer)
-                for backend, producer, consumer in cases
-            ]
-        else:
-            # Each C30 case sleeps ~2s waiting for a delayed run_at in its own random
-            # SQLite file / Postgres schema / Redis key prefix, so running cases in
-            # parallel cuts wall time without weakening any cross-SDK contract check.
-            with ThreadPoolExecutor(max_workers=min(options.jobs, len(cases))) as pool:
-                reports = list(pool.map(
-                    lambda item: run_case(
-                        tmp, commands, {**base, **endpoints[item[0]]}, item[0], item[1], item[2]
-                    ),
-                    cases,
-                ))
+
+        # C30 uses a fresh namespace per direction. M8 uses one per pair,
+        # exercising both directions before the authority is discarded.
+        def execute(fn, case):
+            backend, a, b = case
+            return fn(tmp, commands, {**base, **endpoints[backend]}, backend, a, b)
+
+        pairs = [(backend, a, b) for backend in backends for a, b in itertools.combinations(SDKS, 2)]
+        with ThreadPoolExecutor(max_workers=min(options.jobs, len(cases))) as pool:
+            reports = list(pool.map(lambda case: execute(run_case, case), cases))
+            exchanges = list(pool.map(lambda pair: execute(run_pair, pair), pairs))
+        governance = list(itertools.chain.from_iterable(exchanges))
+        coverage = {(r["backend"], r["controller"], r["worker"]) for r in governance}
+        require(len(governance) == len(cases) and coverage == set(cases), "M8: missing SDK direction")
     if options.evidence_dir:
         options.evidence_dir.mkdir(parents=True, exist_ok=True)
         for r in reports:
             filename = f"c30-{r['backend']}-{r['sdk']}-{r['peer_sdk']}.json"
             (options.evidence_dir / filename).write_text(json.dumps(r, indent=2) + "\n", encoding="utf-8")
+        (options.evidence_dir / "m8.json").write_text(json.dumps(governance, indent=2) + "\n", encoding="utf-8")
+    print(f"M8: passed {len(governance)} directed governance exchanges.")
     print(f"C30: passed {len(reports)} directed SDK/store combinations.")
 
 
@@ -275,4 +434,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, KeyError, TypeError, ValueError, IndexError):
-        raise SystemExit("C30: build, process I/O or evidence validation failed") from None
+        raise SystemExit("Interop: build, process I/O or evidence validation failed") from None

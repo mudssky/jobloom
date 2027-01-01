@@ -1,4 +1,4 @@
-"""Python process driver for C30. Only the external Go seed may edit a token."""
+"""C30 Python driver and M8 setup/audit. Only the external C30 seed may edit a token."""
 
 import asyncio
 import json
@@ -23,7 +23,18 @@ PRIVATE = {
 def check(condition):
     """Do not let Python optimization flags turn off fixture validation."""
     if not condition:
-        raise ValueError("C30 assertion")
+        raise ValueError("interop assertion")
+
+
+async def reject(operation, code):
+    from jobloom import JobLoomError
+
+    try:
+        await operation
+    except JobLoomError as exc:
+        check(exc.code == code)
+        return
+    raise ValueError("unexpectedly accepted an invalid proof")
 
 
 async def open_store(namespace, migrate):
@@ -162,14 +173,238 @@ async def inspect(store, identity, at):
     check(record["id"] == attempt.id and record["attempt_no"] == str(TOKEN))
 
 
+# Set up the same data once per direction. Only the named controller and
+# claimant change gates or reserve the governed work; the coordinator checks
+# durable state again from a separate process at the end of the exchange.
+async def prepare(store, q):
+    from jobloom import EnqueueRequest, JobLoom
+
+    if q == "east" and os.environ["JOBLOOM_C30_BACKEND"] == "postgres":
+        keys = ("race-A", "race-B")
+        for key in keys:
+            await store.set_resource_limit(key, max_concurrency=1)
+        for queue, order in (("east", keys), ("west", reversed(keys))):
+            await store.enqueue_batch([
+                EnqueueRequest("fetch", queue=queue + "-race", concurrency_key=key, priority=10 - i * 10)
+                for i, key in enumerate(order)
+            ])
+    for kind in ("changed", "taken"):
+        await store.enqueue(EnqueueRequest(kind, queue=q, dedup_key="shared" if kind == "taken" else None))
+        (old,) = await store.claim("fixture", queue=q)
+        await store.fail_or_retry(*old.owner, error_code="busy", error_message="busy")
+    fixture = Path(__file__).resolve().parents[1] / "spec/v1/conformance/claim-windows.json"
+    windows = json.loads(fixture.read_text(encoding="utf-8"))
+    count = windows["candidate_budget"] + 1
+    blocked = {**windows["blocked"], "concurrency_key": q + "-A"}
+    work = [blocked] * count + [windows["winner"]]
+    await store.enqueue_batch([EnqueueRequest("fetch", queue=q, **item) for item in work])
+    await JobLoom(store).submit_run("fetch", work, queue=q + "-run")
+    await store.enqueue(EnqueueRequest("fetch", queue=q + "-429", concurrency_key=q + "-A", max_attempts=2))
+    await store.enqueue(EnqueueRequest("fetch", queue=q + "-timeout", execution_timeout_ms=100, max_attempts=1))
+    for gate in ("omit", "zero", "drop"):
+        key = q + "-" + gate
+        await store.enqueue_batch([EnqueueRequest("fetch", queue=key, concurrency_key=key) for _ in range(2)])
+    return {"blocked": count}
+
+
+async def shift(store, q):
+    """Invalidate two preview entries and let the unrenewed Attempt reach its own deadline."""
+    from jobloom import EnqueueRequest, JobLoom
+
+    changed, _, taken = json.loads(os.environ["JOBLOOM_M8_TARGETS"])
+    await store.retry_dead_job(changed["id"])
+    (again,) = await store.claim("changed", queue=q, accepted_job_types=["changed"])
+    check(again.job.id == changed["id"] and again.job.fencing_token == 2)
+    await store.fail_or_retry(*again.owner)
+    replacement = await store.enqueue(EnqueueRequest("replacement", queue=q, dedup_key="shared"))
+    check(not replacement.deduplicated)
+    await reject(store.cancel_by_dedup_key(q, "shared", taken["id"], int(taken["fencing_token"])),
+                 "invalid_state_transition")
+
+    # The old term must be expired before either contender starts. A
+    # separate, live scheduler must not authorize or block maintenance.
+    if q == "east":
+        check(await store.try_acquire("scheduler", "scheduler", 120000))
+    old = await store.try_acquire("maintenance", "prior", 50)
+    check(old)
+    await store.upsert_worker("graceful", ttl_ms=60000)
+    await store.deregister_worker("graceful")
+    await store.upsert_worker("vanished", ttl_ms=10)
+    await store.upsert_worker(q, ttl_ms=10)
+    idle = q + "-idle"
+    check(len(await store.list_queue_pauses(queue=idle)) == 1)
+    expiry = await store.now() + 250
+    await store.enqueue(EnqueueRequest("fetch", queue=idle, expires_at=expiry, dedup_key="expiring"))
+    run = await JobLoom(store).submit_run("fetch", [{"expires_at": expiry}], queue=idle)
+    await store.pause_run(run.id)
+    (timed,) = await store.list_jobs(queue=q + "-timeout")
+    (attempt,) = await store.list_attempts(timed.id)
+    check(timed.locked_until == attempt.execution_deadline == attempt.started_at + 100)
+    while await store.now() < max(expiry, timed.locked_until):
+        await asyncio.sleep(0.01)
+    # A timed-out proof is invalid even before another language rescues it.
+    owner = (timed.id, attempt.id, attempt.fencing_token)
+    for write in (store.heartbeat, store.complete, store.fail_or_retry):
+        await reject(write(*owner), "fencing_mismatch")
+    return {"generation": str(old.generation), "expires": old.expires_at}
+
+
+async def audit(store, q):
+    """Validate actual budgets, terminal counts and key ownership, not driver testimony."""
+    from jobloom import LeaderGuard, RetentionPolicy
+
+    check(await store.try_acquire("scheduler", "other", 60000) is None)
+    old = LeaderGuard("maintenance", "prior", int(os.environ["JOBLOOM_M8_OLD"]), int(os.environ["JOBLOOM_M8_END"]))
+    policy = RetentionPolicy(workers_ms=1)
+    await store.upsert_worker("stale-proof", status="offline")
+    await asyncio.sleep(0.01)
+    await reject(store.cleanup(policy, guard=old), "fencing_mismatch")
+    current = await store.try_acquire("maintenance", "audit", 30000)
+    check(current and current.generation == old.generation + 2)
+    await reject(store.cleanup(policy), "fencing_mismatch")
+    check((await store.cleanup(policy, guard=current)).workers == 1)
+    check(await store.release(current))
+    check(not await store.list_workers(status="offline"))
+    fresh, = [row for row in await store.list_workers(status="online") if row.worker_id == q]
+    check(fresh.concurrency == 2 and fresh.queues == [q])
+    changed, good, taken = json.loads(os.environ["JOBLOOM_M8_TARGETS"])
+    count = int(os.environ["JOBLOOM_M8_BLOCKED"])
+    check(not await store.list_queue_pauses(queue=q))
+    pressure, = await store.list_jobs(queue=q + "-429")
+    check(pressure.status == "retry_wait" and pressure.last_error_code == "upstream_429")
+    resource = await store.get_resource_limit(q + "-A")
+    check(resource.cooldown_until == int(os.environ["JOBLOOM_M8_UNTIL"]) > await store.now())
+    for gate in ("omit", "zero", "drop"):
+        key = q + "-" + gate
+        jobs = await store.list_jobs(queue=key)
+        check(len(jobs) == 2 and all(j.status == "completed" and j.attempts == 1 for j in jobs))
+        check((await store.get_resource_limit(key)).next_allowed_at is None)
+    for queue in (q, q + "-run"):
+        # Walk bounded pages and prove none of A was reserved, even transiently.
+        seen, before = 0, None
+        while page := await store.list_jobs(queue=queue, status="pending", limit=100, before=before):
+            for job in page:
+                if job.concurrency_key == q + "-A":
+                    check(job.attempts == job.fencing_token == 0)
+                    seen += 1
+            check(seen <= count)
+            before = (page[-1].created_at, page[-1].id)
+        check(seen == count)
+    run, = [r for r in await store.list_runs() if r.queue == q + "-run"]
+    check((run.total_items, run.completed_items, run.running_items) == (count + 1, 1, 0))
+    for target, states in ((changed, ["failed", "failed"]), (good, ["failed", "completed"]), (taken, ["failed"])):
+        history = sorted(await store.list_attempts(target["id"]), key=lambda a: a.attempt_no)
+        check([a.status for a in history] == states)
+    moved = await store.get_job_by_dedup_key(q, "shared")
+    check(moved.job_type == "replacement" and moved.id != taken["id"] and moved.attempts == 0)
+    check((await store.get_job(good["id"])).attempts == 1)
+    check((await store.get_job(changed["id"])).status == (await store.get_job(taken["id"])).status == "dead")
+    timed, = await store.list_jobs(queue=q + "-timeout")
+    lost, = await store.list_attempts(timed.id)
+    check((timed.status, timed.attempts, lost.status, lost.error_code) == ("dead", 1, "lost", "execution_timeout"))
+    idle = q + "-idle"
+    check(await store.get_job_by_dedup_key(idle, "expiring") is None)
+    expired = await store.list_jobs(queue=idle)
+    check(len(expired) == 2)
+    for job in expired:
+        check((job.status, job.attempts, job.last_error_code) == ("cancelled", 0, "job_expired"))
+        check(not await store.list_attempts(job.id))
+    ended, = [r for r in await store.list_runs() if r.queue == idle]
+    check((ended.status, ended.cancelled_items, ended.failed_items, ended.running_items) == ("failed", 1, 0, 0))
+    check(await store.expire_jobs() == 0 and await store.rescue_expired_leases() == [])
+    return {"ok": True}
+
+
+async def governance(store, q, phase):
+    from jobloom import ReplayTarget, RetentionPolicy
+
+    check(q in ("east", "west"))
+    fixture = {"m8-prepare": prepare, "m8-shift": shift, "m8-audit": audit}.get(phase)
+    if fixture:
+        return await fixture(store, q)
+    key = q + "-A"
+    gates = [q + "-" + suffix for suffix in ("omit", "zero", "drop")]
+
+    async def claim(queue):
+        return await store.claim("python", queue=queue, accepted_job_types=["fetch"])
+
+    if phase == "m8-race":
+        rows = await store.claim("python", queue=q + "-race", limit=2, lease_ms=60000)
+        return {"keys": [row.job.concurrency_key for row in rows]}
+    if phase == "m8-register":
+        await store.upsert_worker(q, queues=[q], concurrency=2, ttl_ms=60000)
+        return {"ok": True}
+    if phase == "m8-clean":
+        guard = await store.try_acquire("maintenance", "python", 30000)
+        check(guard)
+        removed = await store.cleanup(RetentionPolicy(workers_ms=1), guard=guard)
+        check(await store.release(guard))
+        return {"generation": str(guard.generation), "removed": removed.workers}
+    if phase == "m8-set":
+        await store.pause_queue(q)
+        await store.pause_job_type(q, "fetch")
+        await store.pause_queue(q + "-idle")
+        for gate in gates:
+            await store.set_resource_limit(gate, min_interval_ms=60000)
+        await store.set_resource_limit(key, max_concurrency=1)
+        (pressure,) = await claim(q + "-429")
+        until = await store.cooldown_resource(key, 60000)
+        await store.fail_or_retry(*pressure.owner, error_code="upstream_429", error_message="429", retry_at=until + 60000)
+        return {"until": until}
+    if phase == "m8-reset":
+        check(len(await store.rescue_expired_leases()) == 1 and await store.expire_jobs(2) == 2)
+        await store.set_resource_limit(key, max_concurrency=2)
+        await store.set_resource_limit(gates[0], max_concurrency=2)
+        await store.set_resource_limit(gates[1], min_interval_ms=0)
+        check(await store.delete_resource_limit(gates[2]))
+        await store.set_resource_limit(gates[2], max_concurrency=2)
+        targets = [ReplayTarget(t["id"], int(t["fencing_token"])) for t in json.loads(os.environ["JOBLOOM_M8_TARGETS"])]
+        results = await store.replay_dead_jobs(targets, max_per_second=100)
+        check([r.id for r in results] == [t.id for t in targets])
+        check([r.error for r in results] == ["invalid_state_transition", None, "already_exists"])
+        return {"ok": True}
+
+    check(phase in ("m8-claim", "m8-finish"))
+    finish = phase == "m8-finish"
+    check(await store.cooldown_resource(key, 1) == int(os.environ["JOBLOOM_M8_UNTIL"]))
+    for gate in gates:
+        (first,) = await claim(gate)
+        await store.complete(*first.owner)
+        check(await claim(gate) == [])
+    if not finish:
+        check(await claim(q) == [])
+        await store.resume_queue(q)
+        check(await claim(q) == [])
+        await store.resume_job_type(q, "fetch")
+    calls = []
+    for queue in ([q] if finish else [q, q + "-run"]):
+        for step in range(1, int(os.environ["JOBLOOM_M8_BOUND"]) + 1):
+            if rows := await claim(queue):
+                calls.append(step)
+                break
+        (winner,) = rows
+        check(winner.job.concurrency_key == "B" and winner.job.attempts == 1)
+        if finish or queue != q:
+            await store.complete(*winner.owner)
+        else:
+            await store.fail_or_retry(*winner.owner, error_code="busy", error_message="busy")
+    if finish:
+        return {"calls": calls}
+    check(len(await claim(q + "-timeout")) == 1)
+    dead = await store.preview_dead_jobs(queue=q)
+    return {"calls": calls, "dead": {j.job_type: {"id": j.id, "fencing_token": str(j.fencing_token)} for j in dead}}
+
+
 async def run():
     check(os.environ.get("JOBLOOM_TEST_EPHEMERAL") == "1" and len(sys.argv) == 2)
     phase = sys.argv[1]
-    check(phase in ("produce", "consume", "inspect"))
+    check(phase in ("produce", "consume", "inspect") or phase.startswith("m8-"))
     ns = os.environ["JOBLOOM_C30_NS"]
     check(re.fullmatch(r"c30_[a-f0-9]{16}", ns))
-    store = await open_store(ns, phase == "produce")
+    store = await open_store(ns, phase in ("produce", "m8-prepare"))
     try:
+        if phase.startswith("m8-"):
+            return await governance(store, os.environ["JOBLOOM_M8_LANE"], phase)
         if phase == "produce":
             at = await store.now() + 2000
             out = await store.enqueue(request(at))
@@ -190,4 +425,4 @@ if __name__ == "__main__":
     try:
         print(json.dumps(asyncio.run(run())))
     except Exception:  # noqa: BLE001 - never forward driver diagnostics or credentials
-        raise SystemExit("C30 Python phase failed") from None
+        raise SystemExit("Python interop phase failed") from None

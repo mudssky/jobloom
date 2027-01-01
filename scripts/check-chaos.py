@@ -1,4 +1,4 @@
-"""Kill a real worker after renewal and verify fenced recovery on each durable store."""
+"""Verify fenced recovery after SIGKILL and real PG polling during listener loss."""
 
 import argparse
 import asyncio
@@ -178,6 +178,80 @@ async def exercise(backend, directory):
         await db.close()
 
 
+async def lose_notifications():
+    """Keep a real PG worker running with the LISTEN socket gone, then reconnect."""
+    from unittest.mock import patch
+
+    import psycopg
+    from jobloom import DatabaseNamingConfig, EnqueueRequest, JobLoom
+    from jobloom.postgres import PostgresBackend
+
+    dsn = isolated_service("postgres")[SERVICES["postgres"]]
+    names = DatabaseNamingConfig(schema="lost_" + secrets.token_hex(8), table_prefix="probe_")
+    async with (
+        await PostgresBackend.open(dsn, naming=names, auto_migrate=True, enable_listen_notify=False) as writer,
+        await PostgresBackend.open(dsn, naming=names) as worker_store,
+        await PostgresBackend.open(dsn, naming=names) as observer,
+        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as control,
+    ):
+        listener = worker_store._listener
+        check(listener is not None and observer._listener is listener, "Expected a shared LISTEN socket")
+        original = listener.connection.info.backend_pid
+        check(original != control.info.backend_pid, "Not a dedicated listener")
+        reconnect = listener._connect
+        offline, release, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        # Hold only the reconnect handshake, not the worker's poll, clock,
+        # queries or events. Otherwise a fast reconnect can mask a missed hint.
+        async def held_reconnect():
+            offline.set()
+            await release.wait()
+            return await reconnect()
+
+        await writer.upsert_config("global", "default", {"draining": True})
+        app = JobLoom(worker_store, instance_id="polling", poll_interval_ms=40, lease_ms=1500)
+        seen = []
+
+        async def record(job):
+            seen.append(job.id)
+
+        app.register_job("during-outage", record)
+        with patch.object(listener, "_connect", held_reconnect):
+            killed = await control.execute("SELECT pg_terminate_backend(%s)", (original,))
+            check((await killed.fetchone())[0], "Failed to drop the isolated listener")
+            await offline.wait()
+            observer.wakeup_event.clear()
+            worker_store.wakeup_event.clear()
+            running = asyncio.create_task(app.start(stop))
+            try:
+                while not await writer.list_workers(status="draining"):
+                    check(not running.done(), "Worker stopped before config polling")
+                    await asyncio.sleep(0.02)
+                row = await writer.enqueue(EnqueueRequest("during-outage", max_attempts=1))
+                await writer.upsert_config("global", "default", {"draining": False})
+                while (await writer.get_job(row.job.id)).status != "completed":
+                    check(not running.done(), "Worker stopped while listener was down")
+                    await asyncio.sleep(0.02)
+                check(seen == [row.job.id] and len(await writer.list_attempts(row.job.id)) == 1,
+                      "Polling lost or repeated work")
+                check(listener.connection is None and not observer.wakeup_event.is_set(),
+                      "Notification or reconnect masked a missed poll")
+            finally:
+                stop.set()
+                release.set()
+                await running
+
+        while listener.connection is None:
+            await asyncio.sleep(0.02)
+        check(listener.connection.info.backend_pid != original, "Listener did not reconnect")
+        for event in (observer.wakeup_event, worker_store.wakeup_event):
+            event.clear()
+        later = await writer.enqueue(EnqueueRequest("after-reconnect"))
+        await asyncio.gather(observer.wakeup_event.wait(), worker_store.wakeup_event.wait())
+        check((await observer.get_job(later.job.id)).status == "pending", "Wake preceded visibility")
+    check(listener.connection is None and listener._task.done(), "Orphaned listener")
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS, help="sqlite alone needs no Docker")
@@ -197,6 +271,9 @@ async def main():
             print(f"{backend}: checking worker death after automatic renewal", flush=True)
             await asyncio.wait_for(exercise(backend, Path(tmp).resolve()), timeout=30)
             print(f"{backend}: SIGKILL, single rescue, stale writes fenced, lost -> completed")
+            if backend == "postgres":
+                await asyncio.wait_for(lose_notifications(), timeout=20)
+                print("postgres: LISTEN lost, config and claim recovered by polling, shared listener reconnected")
 
 
 if __name__ == "__main__":

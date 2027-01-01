@@ -164,9 +164,45 @@ prefix in a separate test namespace. The harness checks the full ledger
 against the original SQL bytes and verifies that an existing job survived.
 These upgrade probes are additional checks, not C30 direction receipts.
 
-The optional `--evidence-dir DIR` writes a separate report per passing
-direction for `scripts/check-conformance.py --evidence`. A failed or missing
-direction fails the whole gate. Reports include no connection details.
+The optional `--evidence-dir DIR` requires a new or empty directory to
+avoid mixing executions. It writes a separate `c30-*.json` report per
+passing direction for `scripts/check-conformance.py --evidence`. A failed
+or missing direction fails the whole gate. Reports include no connection
+details.
+
+### Governance exchanges
+
+The same command also runs M8 **separately** from C30. Each unordered SDK
+pair gets a fresh namespace. Exchange controller and worker roles there
+using disjoint queues and resource keys; both directions must pass. A Python
+fixture seeds and audits ordinary SDK records. No test edits a governance
+row to force an outcome.
+
+1. The controller pauses both scopes and sets pacing. It claims an input on
+   key A, explicitly requests a 60 s shared cooldown on a simulated upstream
+   429 and schedules its own retry separately.
+2. The peer requests a shorter cooldown and must receive the original
+   deadline. Check the scope intersection, then require B in at most five
+   single-slot calls behind 257 higher-priority A inputs (one more than the
+   candidate budget), both standalone and inside a Run. Record actual calls.
+   A first claim on each paced key must block an immediate second start.
+3. Compare the peer's standalone preview with the read-only CLI. Freeze the
+   exact proofs, force another death and a dedup-key handoff, and reject a
+   stale cancellation. The controller replays the three original proofs in
+   order: changed, requeued, key taken. Verify the requeued Job and all
+   three pacing resets (omitted interval, zero, delete and recreate) from
+   the other language. Verify timeout recovery, paused expiry, Attempt
+   history, Run totals and unspent budgets from a separate process.
+4. Race guarded offline cleanup after maintenance takeover with live
+   re-registration. On PostgreSQL hold the contested Worker until cleanup
+   commits. Also synchronize all six SDK pairs after opposite A/B discovery
+   on two queues, check blocking lock order and inspect actual Attempts.
+   Independently observe a committed, empty PostgreSQL notification from
+   every C30 producer. `check-chaos.py` verifies polling during listener loss.
+
+`m8.json` is an additional integration summary (36 directions, or 12 for
+one store), **not** a C30 or native evidence file. Use `--jobs 3` to reduce
+parallelism. No reports are emitted until all requested exchanges pass.
 
 ### Native executable gates
 

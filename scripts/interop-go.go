@@ -1,4 +1,4 @@
-// Go half of the C30 fixture, built only by scripts/check-interop.py.
+// Go driver for C30 and M8, built only by scripts/check-interop.py.
 // The test-only ordinal injection is not a JobLoom CLI or SDK capability.
 package main
 
@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -29,6 +30,10 @@ const (
 
 type store interface {
 	jl.Backend
+	jl.GovernanceStore
+	jl.ResourceLimitStore
+	jl.MaintenanceStore
+	jl.WorkerStore
 	Close() error
 }
 
@@ -169,6 +174,124 @@ func inspect(ctx context.Context, db store, id string, at time.Time) {
 	}
 }
 
+func value[T any](v T, err error) T {
+	must(err)
+	return v
+}
+
+// Control and claim phases deliberately use separate processes. No client
+// clock, local semaphore or cached selection can satisfy a peer's assertions.
+func governance(ctx context.Context, db store, phase string) any {
+	q := os.Getenv("JOBLOOM_M8_LANE")
+	check(q == "east" || q == "west")
+	key := q + "-A"
+	gates := []string{q + "-omit", q + "-zero", q + "-drop"}
+	claim := func(queue string) []jl.ClaimedJob {
+		return value(db.Claim(ctx, jl.ClaimRequest{Queue: queue, WorkerID: "go", Limit: 1, AcceptedJobTypes: []string{"fetch"}}))
+	}
+	capacity := func(key string, n int) {
+		value(db.SetResourceLimit(ctx, jl.ResourceLimit{ResourceKey: key, MaxConcurrency: &n}))
+	}
+	pace := func(key string, interval time.Duration) {
+		value(db.SetResourceLimit(ctx, jl.ResourceLimit{ResourceKey: key, MinInterval: &interval}))
+	}
+	switch phase {
+	case "m8-race":
+		rows := value(db.Claim(ctx, jl.ClaimRequest{Queue: q + "-race", WorkerID: "go", Limit: 2, LeaseDuration: time.Minute}))
+		keys := make([]string, len(rows))
+		for i, row := range rows {
+			keys[i] = row.Job.ConcurrencyKey
+		}
+		return map[string]any{"keys": keys}
+	case "m8-register":
+		value(db.UpsertWorker(ctx, jl.WorkerRegistration{WorkerID: q, Queues: []string{q}, Concurrency: 2, TTL: time.Minute}))
+		return map[string]bool{"ok": true}
+	case "m8-clean":
+		guard := value(db.TryAcquire(ctx, jl.MaintenanceLock, "go", 30*time.Second))
+		check(guard != nil)
+		removed := value(db.CleanupGuarded(ctx, jl.RetentionPolicy{Workers: time.Millisecond}, *guard))
+		check(value(db.Release(ctx, *guard)))
+		return map[string]any{"generation": strconv.FormatInt(guard.Generation, 10), "removed": removed.Workers}
+	case "m8-set":
+		value(db.PauseQueue(ctx, q))
+		value(db.PauseJobType(ctx, q, "fetch"))
+		value(db.PauseQueue(ctx, q+"-idle"))
+		for _, gate := range gates {
+			pace(gate, time.Minute)
+		}
+		capacity(key, 1)
+		j := claim(q + "-429")[0]
+		until := value(db.CooldownResource(ctx, key, time.Minute))
+		retry := until.Add(time.Minute)
+		value(db.FailOrRetry(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, "upstream_429", "429", &retry))
+		return map[string]int64{"until": until.UnixMilli()}
+	case "m8-reset":
+		check(len(value(db.RescueExpiredLeases(ctx))) == 1 && value(db.ExpireJobs(ctx, 2)) == 2)
+		capacity(key, 2)
+		capacity(gates[0], 2)
+		pace(gates[1], 0)
+		check(value(db.DeleteResourceLimit(ctx, gates[2])))
+		capacity(gates[2], 2)
+		req := jl.ReplayRequest{MaxPerSecond: 100}
+		must(json.Unmarshal([]byte(os.Getenv("JOBLOOM_M8_TARGETS")), &req.Targets))
+		results := value(db.ReplayDeadJobs(ctx, req))
+		check(len(results) == 3 && jl.IsCode(results[0].Err, "invalid_state_transition") &&
+			results[1].Err == nil && jl.IsCode(results[2].Err, "already_exists"))
+		for i, result := range results {
+			check(result.ID == req.Targets[i].ID)
+		}
+		return map[string]bool{"ok": true}
+	}
+
+	finish := phase == "m8-finish"
+	check(finish || phase == "m8-claim")
+	until := value(strconv.ParseInt(os.Getenv("JOBLOOM_M8_UNTIL"), 10, 64))
+	check(value(db.CooldownResource(ctx, key, time.Millisecond)).UnixMilli() == until)
+	for _, gate := range gates {
+		j := claim(gate)[0]
+		value(db.Complete(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, nil))
+		check(len(claim(gate)) == 0)
+	}
+	queues := []string{q}
+	if !finish {
+		check(len(claim(q)) == 0)
+		value(db.ResumeQueue(ctx, q))
+		check(len(claim(q)) == 0)
+		value(db.ResumeJobType(ctx, q, "fetch"))
+		queues = append(queues, q+"-run")
+	}
+	var calls []int
+	bound := value(strconv.Atoi(os.Getenv("JOBLOOM_M8_BOUND")))
+	for _, queue := range queues {
+		var rows []jl.ClaimedJob
+		for i := 1; i <= bound; i++ {
+			rows = claim(queue)
+			if len(rows) > 0 {
+				calls = append(calls, i)
+				break
+			}
+		}
+		check(len(rows) == 1)
+		j := rows[0]
+		check(j.Job.ConcurrencyKey == "B" && j.Job.Attempts == 1)
+		if finish || queue != q {
+			value(db.Complete(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, nil))
+		} else {
+			value(db.FailOrRetry(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, "busy", "busy", nil))
+		}
+	}
+	out := map[string]any{"calls": calls}
+	if !finish {
+		check(len(claim(q+"-timeout")) == 1)
+		dead := map[string]jl.ReplayTarget{}
+		for _, j := range value(db.PreviewDeadJobs(ctx, jl.DeadJobFilter{Queue: q})) {
+			dead[j.JobType] = jl.ReplayTarget{ID: j.ID, FencingToken: j.FencingToken}
+		}
+		out["dead"] = dead
+	}
+	return out
+}
+
 func main() {
 	check(os.Getenv("JOBLOOM_TEST_EPHEMERAL") == "1" && len(os.Args) == 2)
 	ns := os.Getenv("JOBLOOM_C30_NS")
@@ -178,6 +301,10 @@ func main() {
 	phase := os.Args[1]
 	db := open(ctx, jl.BackendMode(os.Getenv("JOBLOOM_C30_BACKEND")), ns, phase == "produce")
 	defer db.Close()
+	if strings.HasPrefix(phase, "m8-") {
+		must(json.NewEncoder(os.Stdout).Encode(governance(ctx, db, phase)))
+		return
+	}
 	if phase == "produce" {
 		now, err := db.Now(ctx)
 		must(err)

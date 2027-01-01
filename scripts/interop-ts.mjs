@@ -1,4 +1,4 @@
-// C30 runs this file inside an isolated build of the TS package, so every
+// C30 and M8 run this file inside an isolated build of the TS package, so every
 // import goes through its published subpath instead of repository internals.
 import assert from 'node:assert/strict'
 import { basename, isAbsolute } from 'node:path'
@@ -125,15 +125,101 @@ async function inspect(store, id, at) {
   assert.equal(record.attempt_no, token)
 }
 
+// Fixed phases only: the coordinator passes observed proofs, never storage
+// queries or executable code. A replay request is issued exactly once.
+async function governance(store, phase) {
+  const q = process.env.JOBLOOM_M8_LANE
+  assert.ok(['east', 'west'].includes(q))
+  const key = q + '-A'
+  const gates = ['omit', 'zero', 'drop'].map(s => q + '-' + s)
+  const claim = queue => store.claim({ queue, workerId: 'ts', limit: 1, acceptedJobTypes: ['fetch'] })
+  if (phase === 'm8-race') {
+    const rows = await store.claim({ queue: q + '-race', workerId: 'ts', limit: 2, leaseMs: 60000 })
+    return { keys: rows.map(row => row.job.concurrencyKey) }
+  }
+  if (phase === 'm8-register') {
+    await store.upsertWorker({ workerId: q, queues: [q], concurrency: 2, ttlMs: 60000 })
+    return { ok: true }
+  }
+  if (phase === 'm8-clean') {
+    const guard = await store.tryAcquire('maintenance', 'ts', 30000)
+    assert.ok(guard)
+    const { workers } = await store.cleanup({ workersMs: 1 }, guard)
+    assert.ok(await store.release(guard))
+    return { generation: guard.generation, removed: workers }
+  }
+  if (phase === 'm8-set') {
+    await store.pauseQueue(q)
+    await store.pauseJobType(q, 'fetch')
+    await store.pauseQueue(q + '-idle')
+    for (const resourceKey of gates) await store.setResourceLimit({ resourceKey, minIntervalMs: 60000 })
+    await store.setResourceLimit({ resourceKey: key, maxConcurrency: 1 })
+    const [pressure] = await claim(q + '-429')
+    const until = await store.cooldownResource(key, 60000)
+    await store.failOrRetry(pressure.owner, { code: 'upstream_429', message: '429', retryAt: until + 60000 })
+    return { until }
+  }
+  if (phase === 'm8-reset') {
+    assert.equal((await store.rescueExpiredLeases()).length, 1)
+    assert.equal(await store.expireJobs(2), 2)
+    await store.setResourceLimit({ resourceKey: key, maxConcurrency: 2 })
+    await store.setResourceLimit({ resourceKey: gates[0], maxConcurrency: 2 })
+    await store.setResourceLimit({ resourceKey: gates[1], minIntervalMs: 0 })
+    assert.ok(await store.deleteResourceLimit(gates[2]))
+    await store.setResourceLimit({ resourceKey: gates[2], maxConcurrency: 2 })
+    const targets = JSON.parse(process.env.JOBLOOM_M8_TARGETS).map(({ id, fencing_token }) => ({ id, fencingToken: fencing_token }))
+    const results = await store.replayDeadJobs({ targets, maxPerSecond: 100 })
+    assert.deepEqual(results.map(r => r.id), targets.map(t => t.id))
+    assert.deepEqual(results.map(r => r.ok ? 'ok' : r.error.code), ['invalid_state_transition', 'ok', 'already_exists'])
+    return { ok: true }
+  }
+
+  assert.ok(['m8-claim', 'm8-finish'].includes(phase))
+  const finish = phase === 'm8-finish'
+  assert.equal(await store.cooldownResource(key, 1), Number(process.env.JOBLOOM_M8_UNTIL))
+  for (const gate of gates) {
+    const [first] = await claim(gate)
+    await store.complete(first.owner)
+    assert.deepEqual(await claim(gate), [])
+  }
+  if (!finish) {
+    assert.deepEqual(await claim(q), [])
+    await store.resumeQueue(q)
+    assert.deepEqual(await claim(q), [])
+    await store.resumeJobType(q, 'fetch')
+  }
+  const calls = []
+  for (const queue of finish ? [q] : [q, q + '-run']) {
+    let winner
+    for (let i = 1; i <= Number(process.env.JOBLOOM_M8_BOUND); i++) {
+      const rows = await claim(queue)
+      if (!rows.length) continue
+      assert.equal(rows.length, 1)
+      winner = rows[0]
+      calls.push(i)
+      break
+    }
+    assert.equal(winner.job.concurrencyKey, 'B')
+    assert.equal(winner.job.attempts, 1)
+    if (finish || queue !== q) await store.complete(winner.owner)
+    else await store.failOrRetry(winner.owner, { code: 'busy', message: 'busy' })
+  }
+  if (finish) return { calls }
+  assert.equal((await claim(q + '-timeout')).length, 1)
+  const rows = await store.previewDeadJobs({ queue: q })
+  return { calls, dead: Object.fromEntries(rows.map(j => [j.jobType, { id: j.id, fencing_token: j.fencingToken }])) }
+}
+
 async function main() {
   assert.equal(process.env.JOBLOOM_TEST_EPHEMERAL, '1')
   assert.equal(process.argv.length, 3)
   const phase = process.argv[2]
-  assert.ok(['produce', 'consume', 'inspect'].includes(phase))
+  assert.ok(['produce', 'consume', 'inspect'].includes(phase) || phase.startsWith('m8-'))
   const namespace = process.env.JOBLOOM_C30_NS
   assert.match(namespace, /^c30_[a-f0-9]{16}$/)
   const store = await open(namespace, phase === 'produce')
   try {
+    if (phase.startsWith('m8-')) return await governance(store, phase)
     if (phase === 'produce') {
       const at = await store.now() + 2000
       const out = await store.enqueue(request(at))
@@ -156,6 +242,6 @@ try {
   process.stdout.write(JSON.stringify(await main()) + '\n')
 } catch {
   // Never serialize a credential-bearing driver error, path or assertion dump.
-  process.stderr.write('C30 TypeScript phase failed\n')
+  process.stderr.write('TypeScript interop phase failed\n')
   process.exitCode = 1
 }
