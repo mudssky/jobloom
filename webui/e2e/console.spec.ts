@@ -1,6 +1,7 @@
 import { expect, type Page, test } from '@playwright/test'
 import {
   attempt,
+  death,
   event,
   gateway,
   health,
@@ -36,10 +37,14 @@ async function fixture(page: Page, multi: boolean) {
         started = true
         return finish(event, 202)
       }
-      if (pathname.endsWith('/retry-batch')) {
-        const ids = request.postDataJSON().job_ids as string[]
+      if (pathname.endsWith('/jobs/replay')) {
+        const { targets, max_per_second } = request.postDataJSON()
+        expect(max_per_second).toBe(4)
+        expect(targets).toEqual(
+          ['next-Catalog', 'more-Catalog'].map((id) => ({ id, fencing_token: death.fencing_token })),
+        )
         return finish({
-          results: ids.map((id, i) =>
+          results: targets.map(({ id }: { id: string }, i: number) =>
             i === 0
               ? { id, ok: true }
               : { id, ok: false, error: { code: 'fencing_mismatch', message: 'private message' } },
@@ -57,6 +62,19 @@ async function fixture(page: Page, multi: boolean) {
         ...(west ? { backend_mode: 'redis_memory_fallback', degraded: true } : {}),
       })
     if (pathname.endsWith('/queues/stats')) return finish({ queues: [queue] })
+    if (pathname.endsWith('/jobs/dead')) {
+      if (searchParams.has('cursor')) {
+        if (searchParams.get('cursor') !== name)
+          return finish({ code: 'invalid_argument', message: 'wrong cursor' }, 400)
+        return finish({
+          jobs: [
+            { ...death, id: `next-${name}` },
+            { ...death, id: `more-${name}` },
+          ],
+        })
+      }
+      return finish({ jobs: [death, { ...death, id: 'id-2' }], next_cursor: name })
+    }
     if (pathname.endsWith('/schedules')) return finish({ schedules: [schedule] })
     if (pathname.endsWith('/hourly/runs'))
       return finish({ runs: started ? [{ ...event, status: 'completed', finished_at: stamp }] : [] })
@@ -92,10 +110,12 @@ test('federated cursors, filters, selection and confirmations stay scoped throug
   await page.getByRole('button', { name: 'Next', exact: true }).first().click()
   await expect(east.getByText(/next-Catalog/)).toBeVisible()
   await expect(west.getByText(/id-1/)).toBeVisible()
-  await east.getByRole('checkbox').check()
-  await page.getByRole('button', { name: 'Retry selection (2)' }).click()
+  await expect(page.getByRole('checkbox', { checked: true })).toHaveCount(0)
+  await east.getByRole('button', { name: 'Select page' }).click()
+  await east.getByRole('spinbutton', { name: /Starts/ }).fill('4')
+  await page.getByRole('button', { name: 'Replay selection (2)' }).click()
   const confirm = page.getByRole('dialog')
-  await expect(confirm.getByText('next-Catalog')).toBeVisible()
+  await expect(confirm.getByText(`next-Catalog · ${death.fencing_token}`)).toBeVisible()
   const before = reads.length
   await confirm.getByRole('combobox').selectOption('zh-CN')
   await expect(confirm.getByRole('button', { name: '确认重放所选死信' })).toBeVisible()
@@ -103,7 +123,7 @@ test('federated cursors, filters, selection and confirmations stay scoped throug
   await confirm.getByRole('button', { name: '确认重放所选死信' }).click()
   await expect(confirm.getByText('fencing_mismatch')).toBeVisible()
   await expect(page.getByText('private message')).toHaveCount(0)
-  expect(writes).toEqual(['/services/east/api/v1/jobs/retry-batch'])
+  expect(writes).toEqual(['/services/east/api/v1/jobs/replay'])
   await page.keyboard.press('Escape')
   await expect(page.getByRole('checkbox', { checked: true })).toHaveCount(0)
   expect(errors).toEqual([])
@@ -181,5 +201,93 @@ test('config editor preserves numeric enums, JSON field types and rejected draft
   expect(writes).toEqual([
     { ...target, expected_revision: 2, config: { depth: 2, nested: { flag: false } } },
   ])
+  expect(errors).toEqual([])
+})
+
+test('narrow preview applies the UTC half-open window, drops stale picks and submits only proofs', async ({
+  page,
+}) => {
+  const { reads, errors } = await fixture(page, false)
+  const writes: unknown[] = []
+  await page.route('**/api/v1/jobs/replay', (route) => {
+    const { targets, max_per_second } = route.request().postDataJSON()
+    writes.push({ targets, max_per_second })
+    return route.fulfill({
+      json: {
+        results: [
+          { id: death.id, ok: true },
+          {
+            id: 'id-2',
+            ok: false,
+            error: { code: 'invalid_state_transition', message: 'private diagnostic' },
+          },
+        ],
+      },
+    })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/?lang=en&layout=embed&theme=dark')
+  await page.getByRole('button', { name: 'Review dead letters' }).click()
+  await page.getByRole('checkbox').first().check()
+  await page.getByPlaceholder('Exact queue name').fill('normal')
+  await expect(page.getByRole('checkbox', { checked: true })).toHaveCount(0)
+  await page.getByPlaceholder('Exact job type').fill('fetch')
+  await page.getByPlaceholder('Reviewed code').fill('bad.input')
+  await page.getByLabel('Finished from (UTC, inclusive)').fill('2026-03-04T05:06:07')
+  await page.getByLabel('Finished before (UTC, exclusive)').fill('2026-03-04T05:06:07')
+  await page.getByLabel('Page size (1–100)').fill('2')
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await expect(page.getByText(/The end must be after the start/)).toBeVisible()
+  expect(reads.filter((path) => path.startsWith('/api/v1/jobs/dead?'))).toHaveLength(1)
+  await page.getByLabel('Finished before (UTC, exclusive)').fill('2026-03-04T05:06:08')
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await page.getByRole('button', { name: 'Select page' }).click()
+  const query = reads.filter((path) => path.startsWith('/api/v1/jobs/dead?')).at(-1)
+  expect(Object.fromEntries(new URL(query ?? '', page.url()).searchParams)).toEqual({
+    queue: 'normal',
+    job_type: 'fetch',
+    error_code: 'bad.input',
+    finished_from: stamp,
+    finished_before: '2026-03-04T05:06:08.000Z',
+    limit: '2',
+  })
+  const rate = page.getByRole('spinbutton', { name: /Starts/ })
+  await rate.fill('101')
+  const replay = page.getByRole('button', { name: 'Replay selection (2)' })
+  await expect(replay).toBeDisabled()
+  await rate.fill('1')
+  await replay.click()
+  const modal = page.getByRole('dialog')
+  await expect(modal.getByText(stamp, { exact: true })).toBeVisible()
+  await expect(modal.getByText('bad.input')).toBeVisible()
+  await modal.getByRole('button', { name: 'Confirm: Replay selection' }).click()
+  await expect(modal.getByText('Requeued: 1 · Changed: 1 · Failed: 0 · Unknown: 0')).toBeVisible()
+  await expect(modal.getByText('private diagnostic')).toHaveCount(0)
+  expect(writes).toEqual([
+    {
+      targets: [death.id, 'id-2'].map((id) => ({ id, fencing_token: death.fencing_token })),
+      max_per_second: 1,
+    },
+  ])
+  expect(page.url()).not.toContain('bad.input')
+  expect(errors).toEqual([])
+})
+
+test('a federated service switch discards the selection and legacy services never offer a fallback write', async ({
+  page,
+}) => {
+  const { writes, errors } = await fixture(page, true)
+  await page.route('**/west/api/v1/jobs/dead**', (route) =>
+    route.fulfill({ status: 404, body: 'not found' }),
+  )
+  await page.goto('/?lang=en')
+  await page.getByRole('button', { name: 'Review dead letters' }).click()
+  await page.getByRole('checkbox', { name: 'Select east · id-1' }).check()
+  await page.getByRole('button', { name: 'west Degraded', exact: true }).click()
+  await expect(page.getByText(/does not support this operation/)).toBeVisible()
+  await expect(page.getByRole('button', { name: /Replay selection/ })).toHaveCount(0)
+  await page.getByRole('button', { name: 'east', exact: true }).click()
+  await expect(page.getByRole('checkbox', { name: 'Select east · id-1' })).not.toBeChecked()
+  expect(writes).toHaveLength(0)
   expect(errors).toEqual([])
 })

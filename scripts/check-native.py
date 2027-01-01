@@ -100,22 +100,15 @@ def ts_cases(log):
 READERS = {"rust": rust_cases, "go": go_cases, "python": python_cases, "ts": ts_cases}
 
 
-def reports(sdk, log, *, require_governance=False):
+def reports(sdk, log):
     doc = yaml.safe_load(CHECK["SCENARIOS"].read_text(encoding="utf-8"))
     ids = CHECK["check_vectors"](doc)
     found = defaultdict(list)
     for backend, code, test in READERS[sdk](log):
         found[backend, code].append(test)
-    # During M8-A the new contract has no storage to run against. The first
-    # real M8 test or migration activates the entire matrix, never just a subset.
-    governance = (require_governance
-                  or any(code in CHECK["GOVERNANCE_CASES"] for _, code in found)
-                  or any((ROOT / "spec/v1/schema").glob("*_0004.sql")))
-    if not governance:
-        print("Native scope: C01–C39 baseline only; M8 governance not executed.", flush=True)
     complete = []
     for suite, scope in doc["coverage"].items():
-        if suite == "interop" or (not governance and suite in CHECK["GOVERNANCE"]):
+        if suite == "interop":
             continue
         for backend in scope["backends"]:
             results = []
@@ -166,15 +159,13 @@ def run(opts, env, work):
                     print("Failed Python test", case.get("name", "").split("[")[0])
         raise SystemExit("Native runner failed. Run the SDK suite directly on a disposable database.")
     log = xml.read_text(encoding="utf-8") if opts.sdk == "python" else process.stdout
-    return reports(opts.sdk, log, require_governance=opts.require_governance)
+    return reports(opts.sdk, log)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", choices=tuple(READERS))
     parser.add_argument("--race", action="store_true", help="Go race detector only")
-    parser.add_argument("--require-governance", action="store_true",
-                        help="require the full M8 matrix even before the 0004 migration lands")
     parser.add_argument("--monitor", action="store_true",
                         help="capture and validate real metrics, SSE and webhook samples (requires jsonschema)")
     parser.add_argument("--evidence-dir", type=Path)

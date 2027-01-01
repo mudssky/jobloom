@@ -170,6 +170,9 @@ def check_claim_windows(path):
 
 def check_governance_http(cases, paths):
     """A declared grant must match both the permitted and rejected actors."""
+    required = {(path, method) for path, item in paths.items() for method, op in item.items()
+                if "Governance" in op.get("tags", [])}
+    require(len(required) == 6, "governance: incomplete route inventory")
     covered = set()
     for case in cases:
         if case["suite"] != "governance":
@@ -188,8 +191,7 @@ def check_governance_http(cases, paths):
                     f"{case['id']}: {path} status or permission drift")
             if status == 200:
                 covered.add((path, method))
-    require(covered == {(path, method) for path, item in paths.items() for method in item},
-            "governance: missing successful HTTP vector")
+    require(covered == required, "governance: missing successful HTTP vector")
 
 
 def check_vectors(doc, scenarios=SCENARIOS):
@@ -237,7 +239,7 @@ def check_vectors(doc, scenarios=SCENARIOS):
     require(ids.keys() == CASES, f"missing vectors: {sorted(CASES - ids.keys())}")
     api = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
     check_phase_fixture(scenarios.with_name("phase-labels.json"), api)
-    check_governance_http(doc["scenarios"], api["x-jobloom-governance"]["paths"])
+    check_governance_http(doc["scenarios"], api["paths"])
     return ids
 
 

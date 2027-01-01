@@ -73,7 +73,7 @@ function HistoryTime({ row }: { row: AttemptView | ScheduleRunView }) {
   )
 }
 
-function Attempts({ item, service }: { item: JobView; service: Service }) {
+export function Attempts({ item, service }: { item: Pick<JobView, 'id'>; service: Service }) {
   const { t } = useLocale()
   const { cursor, controls } = usePager()
   const q = useQuery({
@@ -199,7 +199,9 @@ function RunDetail({ item, service, at }: { item: RunView; service: Service; at:
       <div className="links-row">
         <Link onClick={() => go('jobs', { run_id: item.id }, service.id)}>{t('detail.members')}</Link>
         {!!item.failed_items && (
-          <Link onClick={() => go('dlq', { run_id: item.id }, service.id)}>{t('detail.failed')}</Link>
+          <Link onClick={() => go('jobs', { run_id: item.id, status: 'dead' }, service.id)}>
+            {t('detail.failed')}
+          </Link>
         )}
       </div>
       <h4>{t('detail.replay')}</h4>

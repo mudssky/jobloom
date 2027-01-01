@@ -11,7 +11,7 @@ const mount = '/library/_jobloom'
 const api = base + '/api/v1/'
 const options = { mount, writes: true, authorize: () => true }
 const spec = parse(readFileSync(new URL('../../spec/v1/openapi.yaml', import.meta.url), 'utf8'))
-const paths = { ...spec.paths, ...spec['x-jobloom-governance']?.paths }
+const { paths } = spec
 const post = (path, body, contentType = 'application/json') =>
   new Request(api + path, { method: 'POST', body, headers: { 'content-type': contentType } })
 

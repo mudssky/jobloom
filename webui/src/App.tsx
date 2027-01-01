@@ -15,14 +15,14 @@ import { Chrome, Credentials } from './Chrome'
 import { ConfigsPage } from './Configs'
 import { authority, type Change, commit } from './commands'
 import { ConsoleContext, type ConsoleState, type Overlay, useConsole } from './context'
-import { connect, type Mount, problem, type Theme } from './data'
+import { connect, type Mount, permitted, problem, type Theme } from './data'
 import type { Page, Route } from './domain'
 import { LanguagePicker, LocaleProvider, useLocale } from './i18n'
 import { Mark } from './icons'
 import { Lists } from './Lists'
 import { Overlays } from './Overlays'
 import { Overview } from './Overview'
-import { useSnapshots } from './queries'
+import { currentPreview, useSnapshots } from './queries'
 import { Button, Issue, Loading } from './ui'
 
 interface Identity {
@@ -33,6 +33,7 @@ interface Identity {
 const paths = {
   overview: '/',
   jobs: '/jobs',
+  queues: '/queues',
   dlq: '/dlq',
   runs: '/runs',
   schedules: '/schedules',
@@ -125,10 +126,17 @@ function Workspace() {
   function refresh() {
     if (!submitting.current) void queries.invalidateQueries()
   }
+  function canConfirm(change: Change) {
+    const service = authority(change)
+    const s = visible.find((s) => s.service === service)
+    if (!s || !permitted(service, change.action)) return false
+    if ('target' in change) return true
+    return !!s.health && !s.health.degraded && !s.error && !!s.queues && currentPreview(queries, change)
+  }
   async function confirm(change: Change) {
     if (submitting.current || overlay?.type !== 'confirm' || change !== overlay.change) return
     const service = authority(change)
-    if (!visible.some((s) => s.service === service)) {
+    if (!canConfirm(change)) {
       setOverlay(null)
       toast.error(t('change.wrongService'))
       return
@@ -140,7 +148,8 @@ function Workspace() {
     try {
       const outcome = await commit(change)
       setOverlay(outcome)
-      toast.success(t(change.action === 'triggerScheduleNow' ? 'detail.accepted' : 'change.success'))
+      if (outcome.type === 'detail')
+        toast.success(t(change.action === 'triggerScheduleNow' ? 'detail.accepted' : 'change.success'))
     } catch (error) {
       setOverlay({ type: 'error', error, change })
     } finally {
@@ -169,6 +178,7 @@ function Workspace() {
     open,
     refresh,
     notify: (message) => toast(message),
+    canConfirm,
     confirm,
   }
   return (
@@ -190,8 +200,10 @@ function Workspace() {
 
 function InventoryPage({ page }: { page: Exclude<Page, 'overview' | 'configs'> }) {
   const { revision, route } = useConsole()
+  const navigation = useLocation({ select: (l) => l.state.__TSR_key })
   if (route.page !== page) return null
-  return <Lists page={page} key={revision} />
+  // Keep the originating preview cursor mounted while reconciling a replay.
+  return <Lists page={page} key={page === 'dlq' ? navigation : revision} />
 }
 
 const rootRoute = createRootRouteWithContext<Identity>()({ component: Workspace })
@@ -207,6 +219,7 @@ const routeTree = rootRoute.addChildren([
   listing('schedules'),
   listing('runs'),
   listing('jobs'),
+  listing('queues'),
   listing('dlq'),
   listing('workers'),
   createRoute({ getParentRoute: () => rootRoute, path: paths.configs, component: ConfigsPage }),

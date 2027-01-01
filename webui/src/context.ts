@@ -1,3 +1,4 @@
+import type { DeadJobView } from 'jobloom'
 import { createContext, useContext } from 'react'
 import type { Change, Outcome } from './commands'
 import type { Layout, Mount, Service, Theme } from './data'
@@ -6,6 +7,7 @@ import type { Entity, Filters, Page, Route, Snapshot } from './domain'
 export type Overlay =
   | { type: 'scope' | 'nav' | 'settings' | 'access' | 'search' }
   | { type: 'service'; service: Service }
+  | { type: 'history'; service: Service; item: DeadJobView }
   | { type: 'confirm'; change: Change; back?: Entity }
   | { type: 'error'; error: unknown; change: Change }
   | Outcome
@@ -29,6 +31,7 @@ export interface ConsoleState {
   open: (item: Overlay | null) => void
   refresh: () => void
   notify: (message: string) => void
+  canConfirm: (change: Change) => boolean
   confirm: (change: Change) => void
 }
 

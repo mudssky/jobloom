@@ -13,10 +13,10 @@ in real handlers on every SDK/backend. Apply `valid` in order, reject each
 on both Job and Attempt. A language-native test may additionally exercise
 malformed strings that cannot be represented portably in JSON.
 
-## M8 governance review inventory
+## M8 governance inventory
 
 The [governance rules](../README.md#18-claim-protection-and-recovery-m8)
-add 17 vectors, **not** 17 passing SDK tests. All four SDKs must eventually
+add 17 vectors, **not** 17 passing SDK tests. All four SDKs must
 produce the same applicable results. Each new native suite is independent
 of the existing 39 scenarios and the C30 direction receipts.
 
@@ -27,12 +27,9 @@ of the existing 39 scenarios and the C30 direction receipts.
 | `governance_redis` | Redis | C55 lost cooldown reply, no local control |
 | `governance_upgrade` | SQLite, PostgreSQL, Redis | C56 version barrier and preserved legacy Job |
 
-The vector checker always validates the full inventory. During contract
-review, `check-native.py` identifies a baseline-only run explicitly. Add
-`--require-governance` to **require** all 58 new pairs now; missing tests
-must fail, not produce partial receipts. Once either SQL 0004 file exists
-or an SDK reports any governance case, that SDK's full gate is automatic
-and cannot be disabled. A baseline result is never a release pass for M8.
+The vector checker validates the full inventory. `check-native.py` always
+requires all 58 governance pairs; missing tests fail the gate rather than
+producing partial receipts.
 
 ### Governance driver conventions
 
@@ -184,13 +181,12 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable C01–C29 or C31–C39 item is missing for its backend,
+It fails if any applicable C01–C29 or C31–C56 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 138 baseline case/backend pairs across 24 suite/backend reports.
-With governance required this becomes 196 pairs across 33 reports per SDK.
+pass all 196 case/backend pairs across 33 suite/backend reports.
 Rust uses the backend test binaries or `ops::cNN_<backend>` for C29 and
 C49–C51. The runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`

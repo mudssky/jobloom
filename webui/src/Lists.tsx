@@ -1,10 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
 import type { JobView, RunView, ScheduleView, WorkerView } from 'jobloom'
-import { type ReactNode, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { Input } from '@/components/ui/input'
 import { useConsole } from './context'
-import { permitted, type Service } from './data'
 import {
   type Filters,
   lag,
@@ -15,6 +14,7 @@ import {
   type Status,
   scheduleState,
 } from './domain'
+import { DeadLetters, QueuePauses } from './Governance'
 import { type Key, useLocale } from './i18n'
 import { Icon } from './icons'
 import { Warnings } from './Overview'
@@ -43,14 +43,14 @@ const states = {
 
 type Inventory = Exclude<Page, 'overview' | 'configs'>
 
-function FilterBar({ page }: { page: Inventory }) {
+function FilterBar({ page }: { page: Exclude<Inventory, 'dlq' | 'queues'> }) {
   const {
     visible,
     go,
     route: { filters },
   } = useConsole()
   const { t } = useLocale()
-  const jobs = page === 'jobs' || page === 'dlq'
+  const jobs = page === 'jobs'
   const status = jobs
     ? 'status'
     : page === 'runs'
@@ -83,17 +83,15 @@ function FilterBar({ page }: { page: Inventory }) {
   return (
     <form className="filters" aria-label={t('filter.conditions')} onSubmit={handleSubmit(apply)}>
       {page === 'schedules' && field('search', 'filter.schedule')}
-      {page !== 'dlq' && (
-        <Select
-          label={t('filter.state')}
-          value={filters[status] ?? ''}
-          options={[
-            ['', t('filter.state')],
-            ...states[page].map((value) => [value, t(`status.${value}`)] as const),
-          ]}
-          onChange={(value) => apply({ ...getValues(), [status]: value })}
-        />
-      )}
+      <Select
+        label={t('filter.state')}
+        value={filters[status] ?? ''}
+        options={[
+          ['', t('filter.state')],
+          ...states[page].map((value) => [value, t(`status.${value}`)] as const),
+        ]}
+        onChange={(value) => apply({ ...getValues(), [status]: value })}
+      />
       {(jobs || page === 'workers') && (
         <>
           {field('queue', 'filter.queue')}
@@ -131,17 +129,7 @@ function Head({ columns, kind }: { columns: (Key | null)[]; kind: string }) {
   )
 }
 
-function Group({
-  snapshot,
-  count,
-  children,
-  actions,
-}: {
-  snapshot: Snapshot
-  count: number
-  children: ReactNode
-  actions?: ReactNode
-}) {
+function Group({ snapshot, count, children }: { snapshot: Snapshot; count: number; children: ReactNode }) {
   const { t, fmt } = useLocale()
   const { route, open } = useConsole()
   return (
@@ -155,20 +143,11 @@ function Group({
         >
           <b>{snapshot.service.id}</b> · {t('app.count', { size: fmt.number(count) })}
         </button>
-        {actions}
       </div>
       {count ? (
         <div className="listing">{children}</div>
       ) : (
-        <Empty
-          title={t(
-            Object.keys(route.filters).length
-              ? 'filter.empty'
-              : route.page === 'dlq'
-                ? 'filter.noDead'
-                : 'app.noData',
-          )}
-        />
+        <Empty title={t(Object.keys(route.filters).length ? 'filter.empty' : 'app.noData')} />
       )}
     </section>
   )
@@ -330,24 +309,7 @@ function Runs({ s }: { s: Snapshot }) {
   )
 }
 
-interface Selection {
-  service: Service
-  ids: readonly string[]
-}
-interface PickState {
-  selected?: Selection
-  select: (selection?: Selection) => void
-}
-
-function JobRow({
-  s,
-  item,
-  pick,
-}: {
-  s: Snapshot
-  item: JobView
-  pick?: { selected: boolean; disabled: boolean; reason?: string; toggle: () => void }
-}) {
+function JobRow({ s, item }: { s: Snapshot; item: JobView }) {
   const { t, fmt } = useLocale()
   const { open } = useConsole()
   const target = { kind: 'job', item, service: s.service } as const
@@ -358,34 +320,18 @@ function JobRow({
         ? null
         : 'cancelJob'
   return (
-    <div
-      className={`data-row job-row ${pick ? 'with-box' : ''} ${pick?.selected ? 'selected' : ''}`}
-      data-open={item.id}
-    >
-      {pick && (
-        <label className="pick" title={pick.reason}>
-          <input
-            type="checkbox"
-            aria-label={t('filter.select', { id: `${s.service.id} · ${item.id}` })}
-            checked={pick.selected}
-            disabled={pick.disabled}
-            onChange={pick.toggle}
-          />
-        </label>
-      )}
+    <div className="data-row job-row" data-open={item.id}>
       <Identity title={item.job_type} mono sub={`${s.title} · ${item.id}`} target={target} />
       <div className="queue-cell">
         <code>{item.queue}</code>
         <small>{item.run_id ?? t('table.independent')}</small>
       </div>
-      <code className="task-phase">
-        {(pick ? item.last_error_code : (item.phase ?? item.last_error_code)) ?? '—'}
-      </code>
+      <code className="task-phase">{item.phase ?? item.last_error_code ?? '—'}</code>
       <span className="tries">
         {fmt.number(item.attempts)} / {fmt.number(item.max_attempts)}{' '}
         <small className="mobile-label">{t('table.attempt')}</small>
       </span>
-      <div className="time-col">{fmt.stamp(pick ? item.finished_at : item.created_at)}</div>
+      <div className="time-col">{fmt.stamp(item.created_at)}</div>
       <Pill status={item.status} />
       <div className="table-actions">
         {action && <ChangeButton change={{ target, action }} compact />}
@@ -399,45 +345,18 @@ function JobRow({
   )
 }
 
-function Jobs({ s, selected, select }: { s: Snapshot } & PickState) {
-  const { t } = useLocale()
+function Jobs({ s }: { s: Snapshot }) {
   const {
-    route: { page, filters },
+    route: { filters },
   } = useConsole()
   const { cursor, controls } = usePager()
-  const dlq = page === 'dlq'
   const { queue, status, job_type, run_id } = filters
-  const params = { queue, status: dlq ? ('dead' as const) : status, job_type, run_id, limit: size, cursor }
+  const params = { queue, status, job_type, run_id, limit: size, cursor }
   const { service } = s
   const q = useQuery({
     queryKey: [service.id, 'jobs', params],
     queryFn: ({ signal }) => service.call(signal, 'listJobs', params),
   })
-  const other = selected && selected.service !== service
-  const ids = other ? [] : (selected?.ids ?? [])
-  const reason = !permitted(service, 'retryJobs')
-    ? t('app.off')
-    : other
-      ? t('filter.restricted')
-      : undefined
-  function update(values: readonly string[]) {
-    if (!reason && values.length <= 100) select(values.length ? { service, ids: values } : undefined)
-  }
-  const additions = (q.isSuccess ? q.data.jobs : [])
-    .filter((j) => j.status === 'dead' && !ids.includes(j.id))
-    .map((j) => j.id)
-  const pick = dlq && (
-    <div className="selection">
-      <Button
-        kind="ghost compact"
-        title={reason ?? (ids.length + additions.length > 100 ? t('filter.limit') : undefined)}
-        disabled={!!reason || !additions.length || ids.length + additions.length > 100}
-        onClick={() => update([...ids, ...additions])}
-      >
-        {t('filter.selectPage')}
-      </Button>
-    </div>
-  )
   return (
     <>
       {q.isError ? (
@@ -445,42 +364,22 @@ function Jobs({ s, selected, select }: { s: Snapshot } & PickState) {
       ) : !q.isSuccess ? (
         <Loading />
       ) : (
-        <Group snapshot={s} count={q.data.jobs.length} actions={pick}>
+        <Group snapshot={s} count={q.data.jobs.length}>
           <Head
-            kind={dlq ? 'job-row with-box' : 'job-row'}
+            kind="job-row"
             columns={[
-              ...(dlq ? [null] : []),
               'table.type',
               'table.group',
-              dlq ? 'table.error' : 'table.phase',
+              'table.phase',
               'table.attempt',
-              dlq ? 'table.finished' : 'table.created',
+              'table.created',
               'table.state',
               'table.action',
             ]}
           />
-          {q.data.jobs.map((item) => {
-            const active = ids.includes(item.id)
-            const limit = ids.length >= 100 && !active
-            return (
-              <JobRow
-                key={item.id}
-                s={s}
-                item={item}
-                pick={
-                  dlq
-                    ? {
-                        selected: active,
-                        disabled: !!reason || limit || item.status !== 'dead',
-                        reason: reason ?? (limit ? t('filter.limit') : undefined),
-                        toggle: () =>
-                          update(active ? ids.filter((id) => id !== item.id) : [...ids, item.id]),
-                      }
-                    : undefined
-                }
-              />
-            )
-          })}
+          {q.data.jobs.map((item) => (
+            <JobRow key={item.id} s={s} item={item} />
+          ))}
         </Group>
       )}
       {controls(q.isSuccess ? q.data.next_cursor : undefined)}
@@ -549,11 +448,8 @@ function Workers({ s }: { s: Snapshot }) {
 }
 
 export function Lists({ page }: { page: Inventory }) {
-  const { t, fmt } = useLocale()
+  const { t } = useLocale()
   const { visible, open } = useConsole()
-  // Remounted on a new authority, filter, or acknowledged mutation. Cursor
-  // and cosmetic changes preserve the ordered selection for this service.
-  const [selected, select] = useState<Selection>()
   return (
     <>
       <Title
@@ -568,28 +464,25 @@ export function Lists({ page }: { page: Inventory }) {
         </Button>
       </Title>
       <Warnings />
-      <FilterBar page={page} />
-      {page === 'dlq' && selected && (
-        <div className="selection picked">
-          <span>
-            {selected.service.id} · {t('filter.selection', { size: fmt.number(selected.ids.length) })}
-          </span>
-          <Button kind="ghost" onClick={() => select(undefined)}>
-            {t('filter.clearSelection')}
-          </Button>
-          <ChangeButton primary change={{ action: 'retryJobs', ...selected }} />
-        </div>
-      )}
-      {visible.map((s) =>
-        page === 'runs' ? (
-          <Runs s={s} key={s.service.id} />
-        ) : page === 'schedules' ? (
-          <Schedules s={s} key={s.service.id} />
-        ) : page === 'workers' ? (
-          <Workers s={s} key={s.service.id} />
-        ) : (
-          <Jobs key={s.service.id} s={s} selected={selected} select={select} />
-        ),
+      {page === 'dlq' ? (
+        <DeadLetters />
+      ) : page === 'queues' ? (
+        <QueuePauses />
+      ) : (
+        <>
+          <FilterBar page={page} />
+          {visible.map((s) => {
+            const List =
+              page === 'runs'
+                ? Runs
+                : page === 'schedules'
+                  ? Schedules
+                  : page === 'workers'
+                    ? Workers
+                    : Jobs
+            return <List key={s.service.id} s={s} />
+          })}
+        </>
       )}
     </>
   )

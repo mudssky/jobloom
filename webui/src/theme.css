@@ -51,7 +51,6 @@
 :root .btn:disabled { border-color:var(--border); color:var(--muted); background:var(--raised) }
 :root .dead-count { background:var(--counter-bg); color:var(--counter) }
 :root .warning { color:var(--warning); border-color:var(--alert-edge); background:var(--alert-bg) }
-:root .data-row.selected { background:var(--selected) }
 :root .local-search:focus-within { outline-color:var(--focus-ring) }
 
 /* Night surfaces use the same semantic tokens throughout, including native
@@ -67,7 +66,6 @@
 [data-tone="dark"][data-layout="standalone"] .sheet { background:var(--panel) }
 [data-tone="dark"] :is(.metrics,.panel,.listing) { background:var(--panel); border-color:var(--border) }
 [data-tone="dark"] :is(.metrics button,.health-row,.spot-row,.tick,.lane[data-row],.data-row[data-open]):hover { background:var(--hover) }
-[data-tone="dark"] .data-row[data-open].selected:hover { background:var(--selected) }
 [data-tone="dark"] .pill.neutral { background:var(--badge-neutral); color:var(--muted) }
 [data-tone="dark"] .pill.action { background:var(--info-bg); color:var(--accent) }
 [data-tone="dark"] .pill.warn { background:var(--alert-bg); color:var(--warning) }

@@ -5,7 +5,7 @@ import { parse } from 'yaml'
 import { errorCodes, JobLoomApiError, JobLoomOpsClient } from '../dist/index.js'
 
 const spec = parse(readFileSync(new URL('../../spec/v1/openapi.yaml', import.meta.url), 'utf8'))
-const paths = { ...spec.paths, ...spec['x-jobloom-governance']?.paths }
+const { paths } = spec
 const client = (send) => new JobLoomOpsClient('/mount/', {fetch: send})
 
 test('every operationId reaches the declared method + path, preserving mount and IDs', async () => {

@@ -112,8 +112,8 @@ bounded cancellation/shutdown. Transport failure never changes a Job result.
 Validate this document separately from the base OpenAPI contract. With
 PyYAML, jsonschema and openapi-spec-validator installed,
 `python3 scripts/check-extensions.py` checks the route set, authorization
-and closed event shapes. It also validates the M8 review paths together
-with the core document, without exposing them as telemetry routes.
+and closed event shapes. It also validates the core governance operations
+and their grants, without exposing them as telemetry routes.
 These are static checks, not SDK results.
 To verify a real implementation, the host test may use a new, empty
 `JOBLOOM_MONITOR_EVIDENCE` directory. Write only sanitized samples there:

@@ -21,6 +21,7 @@ never decode user input twice.
 | `ops:read` | All GETs, including health, stats, workers, configs, config schemas and history. No business handlers needed. |
 | `ops:control` | Run Now, pause/resume, cancellation and dynamic config writes/deletes. |
 | `ops:replay` | Retry a job or a selection, rerun failed items, clone a Run. |
+| `ops:maintenance` | Run one bounded expiry pass; no physical deletion or policy changes. |
 
 Permissions are independent. A default embedded mount is **read-only**;
 reject POST with `403 forbidden` until a controller and explicit write
@@ -165,11 +166,10 @@ original service; HTTP status alone cannot prove that a retry is safe.
 
 ## Governance operations (M8)
 
-These **proposed** additions are staged under `x-jobloom-governance` in
-[OpenAPI](openapi.yaml), outside the active paths consumed by current
-clients. They are not telemetry extensions. Only advertise a capability
-after its controller, storage and clients agree. Older services may return
-404: never substitute a legacy mutation.
+These operations are part of the core [OpenAPI](openapi.yaml), not
+telemetry extensions. Only advertise a capability after its controller,
+storage and clients agree. Older services may return 404: never substitute
+a legacy mutation.
 
 | Method and relative path | Grant | Effect |
 | --- | --- | --- |

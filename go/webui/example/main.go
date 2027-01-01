@@ -38,6 +38,13 @@ func sample(ctx context.Context) (*jl.Loom, error) {
 	if _, err = loom.RunOnce(ctx, "media", 3); err != nil {
 		return nil, err
 	}
+	// The guarded dead-letter preview excludes Run members.
+	if _, err = loom.Enqueue(ctx, "media.inspect", nil, jl.WithQueue("single")); err != nil {
+		return nil, err
+	}
+	if _, err = loom.RunOnce(ctx, "single", 1); err != nil {
+		return nil, err
+	}
 	if _, err = loom.Enqueue(ctx, "catalog.refresh", 42); err != nil {
 		return nil, err
 	}
@@ -53,6 +60,9 @@ func mount(loom *jl.Loom, token string) http.Handler {
 	ops := loom.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
 		if p == jl.OpsRead {
 			return nil
+		}
+		if p != jl.OpsControl && p != jl.OpsReplay {
+			return jl.ErrForbidden
 		}
 		if len(r.Header.Values("Authorization")) == 1 && subtle.ConstantTimeCompare(
 			[]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1 {

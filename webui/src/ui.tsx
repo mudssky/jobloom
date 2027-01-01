@@ -84,25 +84,27 @@ export function ChangeButton({
   change,
   compact,
   primary,
+  disabled,
 }: {
   change: Change
   compact?: boolean
   primary?: boolean
+  disabled?: boolean
 }) {
-  const { busy, open, overlay } = useConsole()
+  const { busy, open, overlay, canConfirm } = useConsole()
   const service = authority(change)
   const allowed = permitted(service, change.action)
   const { t } = useLocale()
   const icon = actions[change.action]
   const label = t(`action.${change.action}`)
   const caption = compact ? t(`short.${change.action}`) : label
-  const selection = change.action === 'retryJobs'
-  const empty = selection && !change.ids.length
+  const size = change.action === 'replayDeadJobs' ? change.targets.length : undefined
+  const ready = canConfirm(change)
   return (
     <Button
       icon={icon}
-      disabled={busy || !allowed || empty}
-      title={!allowed ? t('app.off') : empty ? t('app.pickFirst') : label}
+      disabled={busy || !ready || disabled || size === 0}
+      title={!allowed ? t('app.off') : !ready ? t('governance.unready') : label}
       kind={[
         compact ? 'compact' : '',
         destructive(change.action) ? 'danger-outline' : primary ? 'primary' : '',
@@ -112,7 +114,7 @@ export function ChangeButton({
       }
     >
       {caption}
-      {selection && !empty ? ` (${change.ids.length})` : ''}
+      {size ? ` (${size})` : ''}
     </Button>
   )
 }
@@ -160,7 +162,7 @@ export function Title({ subtitle, children }: { subtitle: ReactNode; children?: 
   const { route } = useConsole()
   const { t } = useLocale()
   return (
-    <div className="page-head">
+    <div className="page-head" data-page={route.page}>
       <div>
         <h1>{t(`page.${route.page}`)}</h1>
         <div className="subtitle">{subtitle}</div>
@@ -322,7 +324,7 @@ export function Dialog({
   )
 }
 
-export function usePager() {
+export function usePager(onChange?: () => void) {
   const { t } = useLocale()
   const [stack, set] = useState<string[]>([])
   const cursor = stack.at(-1)
@@ -331,14 +333,23 @@ export function usePager() {
     const repeated = !!next && stack.includes(next)
     return (
       <div className="pager">
-        <Button disabled={!stack.length} onClick={() => set(stack.slice(0, -1))}>
+        <Button
+          disabled={!stack.length}
+          onClick={() => {
+            onChange?.()
+            set(stack.slice(0, -1))
+          }}
+        >
           {t('app.previous')}
         </Button>
         <span>{t('app.page', { page: stack.length + 1 })}</span>
         <Button
           disabled={!next || repeated}
           onClick={() => {
-            if (next) set([...stack, next])
+            if (next) {
+              onChange?.()
+              set([...stack, next])
+            }
           }}
         >
           {t('app.next')}

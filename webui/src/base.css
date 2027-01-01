@@ -233,11 +233,9 @@ kbd { margin-left:auto; font:12px var(--font); border:1px solid var(--border); p
 .selection .btn { font-size:12px; padding:0 9px }
 .selection .btn.primary { font-size:13px }
 .data-row { display:grid; align-items:center; gap:12px; padding:9px 9px 9px 5px; min-height:61px; font-size:13px }
-.data-row.selected { background:#f1f8f9 }
 .data-row .identity span:not(.mono) { font-size:14px }
 .data-row code { display:block; font-size:12px }
 .job-row { --columns:minmax(180px,1.5fr) minmax(115px,1fr) minmax(98px,1fr) 65px 90px 85px 116px; grid-template-columns:var(--columns) }
-.job-row.with-box { grid-template-columns:22px var(--columns) }
 .sched-row { grid-template-columns:minmax(197px,1.55fr) minmax(122px,1fr) minmax(83px,.8fr) minmax(83px,.8fr) 64px 78px 135px }
 .batch-row { grid-template-columns:minmax(190px,1.6fr) minmax(130px,1.25fr) 45px 95px 85px 85px 137px }
 .worker-row { grid-template-columns:minmax(180px,1.5fr) minmax(110px,1fr) minmax(140px,1.4fr) 64px 110px 88px }
@@ -383,10 +381,6 @@ p+.choice-list { margin-top:15px }
   .data-row .table-actions { grid-row:2; grid-column:-2; justify-self:end }
   .data-row .queue-cell,.data-row .cadence,.data-row .progress { grid-row:1; grid-column:2 }
   .data-row .task-phase,.data-row .time-col,.data-row .rate,.data-row .tries,.data-row .failures,.data-row .tick-time,.data-row .eta { font-size:12px }
-  .data-row.job-row.with-box { grid-template-columns:18px 1.5fr 1fr 1fr auto }
-  .with-box .pick { grid-column:1; grid-row:1 / 3 }
-  .with-box .identity { grid-column:2 }
-  .with-box .queue-cell { grid-column:3 }
   .data-row .pill { justify-self:end }
   .filters { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px }
   .filters .local-search { width:100%; grid-column:1 / 3 }
@@ -417,7 +411,6 @@ p+.choice-list { margin-top:15px }
   .spot-row { min-height:58px }
   .spot-row .pill { justify-self:end }
   .data-row { gap:8px 14px; grid-template-columns:minmax(150px,1.3fr) minmax(110px,1fr) minmax(70px,1fr) auto }
-  .data-row.job-row.with-box { grid-template-columns:18px minmax(146px,1.5fr) minmax(100px,1fr) auto auto }
   .data-row .identity span,.data-row code,.identity small { overflow:hidden; text-overflow:ellipsis }
   .table-meta { flex-wrap:wrap }
   .selection { justify-content:start }
@@ -470,7 +463,7 @@ p+.choice-list { margin-top:15px }
   .filters .local-search { grid-column:1 / -1 }
   .filters .select select,.filters .local-search,.btn { min-height:37px }
   .filters .select select { padding-left:8px; padding-right:23px }
-  .data-row, .data-row.job-row.with-box { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:8px; padding:13px 0 }
+  .data-row { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:8px; padding:13px 0 }
   .data-row .identity { grid-column:1 / 3 }
   .data-row .identity span,.data-row .identity small { max-width:100% }
   .data-row .table-actions { grid-row:3; grid-column:2 / 4 }
@@ -492,8 +485,6 @@ p+.choice-list { margin-top:15px }
   .batch-row .eta { grid-row:3; grid-column:2 / 4 }
   .batch-row .table-actions { grid-row:4; grid-column:1 / 4; justify-self:stretch; justify-content:space-between }
   .batch-row .rate { grid-row:3; grid-column:1 }
-  .data-row.job-row.with-box { padding-left:29px; position:relative }
-  .with-box .pick { position:absolute; grid-area:auto; width:28px; height:43px; top:8px; left:0 }
   .table-actions .btn.compact { min-height:34px; padding:0 10px }
   .table-actions .icon-btn { width:34px; height:34px }
   .selection { justify-content:space-between; flex-wrap:wrap; gap:6px 8px }

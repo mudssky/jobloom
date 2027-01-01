@@ -1,5 +1,6 @@
 import type {
   AttemptView,
+  DeadJobView,
   HealthSnapshot,
   JobView,
   QueueStatsView,
@@ -51,6 +52,14 @@ export const job: JobView = {
   created_at: stamp,
   run_at: stamp,
   finished_at: stamp,
+}
+export const death: DeadJobView = {
+  id: job.id,
+  queue: job.queue,
+  job_type: job.job_type,
+  finished_at: stamp,
+  fencing_token: job.fencing_token,
+  last_error_code: 'bad.input',
 }
 export const attempt: AttemptView = {
   id: 'attempt',

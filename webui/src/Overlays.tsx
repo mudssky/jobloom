@@ -1,15 +1,16 @@
-import { useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { useState, useSyncExternalStore } from 'react'
 import { Input } from '@/components/ui/input'
 import { Access, Navigation, Preferences, ScopeMenu } from './Chrome'
-import { actions, authority, type Change, destructive, type Outcome } from './commands'
+import { actions, authority, type Change, destructive, disposition, type Outcome } from './commands'
 import { type Overlay, useConsole } from './context'
-import { Details, ServiceDetails } from './Details'
+import { Attempts, Details, ServiceDetails } from './Details'
 import { problem } from './data'
 import { type Entity, entityName, matches } from './domain'
 import { LanguagePicker, useLocale } from './i18n'
 import { Icon, type IconName } from './icons'
 import { useReads } from './queries'
-import { Button, Dialog, Empty, Issue, Loading } from './ui'
+import { Button, Dialog, Empty, Facts, Issue, Loading } from './ui'
 
 function Search() {
   const { t } = useLocale()
@@ -112,15 +113,38 @@ function Destination({ change }: { change: Change }) {
           <b>{service.id}</b> · {snapshots.find((s) => s.service === service)?.title}
         </div>
       </div>
-      {change.action === 'retryJobs' ? (
+      {change.action === 'replayDeadJobs' ? (
         <>
-          <p>{t('change.batch', { size: change.ids.length })}</p>
+          <Facts
+            items={[
+              [t('detail.queue'), change.source.queue],
+              [t('detail.jobType'), change.source.job_type],
+              [t('table.error'), change.source.error_code],
+              [t('governance.from'), change.source.finished_from],
+              [t('governance.before'), change.source.finished_before],
+              [t('governance.limit'), change.source.limit],
+              [t('governance.rate'), change.rate],
+            ]}
+          />
+          <p>{t('change.batch', { size: change.targets.length })}</p>
+          <small>ID · {t('detail.fence')}</small>
           <div className="ids">
-            {change.ids.map((id) => (
-              <code key={id}>{id}</code>
+            {change.targets.map(({ id, fencing_token }) => (
+              <code key={id}>
+                {id} · {fencing_token}
+              </code>
             ))}
           </div>
         </>
+      ) : change.action === 'expireJobs' ? (
+        <p>{t('governance.expireScope', { size: change.limit })}</p>
+      ) : 'scope' in change ? (
+        <Facts
+          items={[
+            [t('detail.queue'), change.scope.queue],
+            [t('detail.jobType'), change.scope.job_type ?? t('governance.whole')],
+          ]}
+        />
       ) : (
         <div className="detail-header">
           <small>{t('change.scope')}</small>
@@ -134,7 +158,11 @@ function Destination({ change }: { change: Change }) {
 
 function Confirm({ change, back }: Extract<Overlay, { type: 'confirm' }>) {
   const { t } = useLocale()
-  const { open, busy, confirm } = useConsole()
+  const { open, busy, confirm, canConfirm } = useConsole()
+  // The preview lives in the list behind the dialog. A fast refresh can
+  // replace it without changing the workspace's aggregate fetching count.
+  const cache = useQueryClient().getQueryCache()
+  const ready = useSyncExternalStore(cache.subscribe, () => canConfirm(change))
   const action = t(`action.${change.action}`)
   const cancel = () => open(back ? { type: 'detail', target: back } : null)
   return (
@@ -149,7 +177,7 @@ function Confirm({ change, back }: Extract<Overlay, { type: 'confirm' }>) {
           </Button>
           <Button
             icon={actions[change.action]}
-            disabled={busy}
+            disabled={busy || !ready}
             kind={destructive(change.action) ? 'danger' : 'primary'}
             onClick={() => confirm(change)}
           >
@@ -160,6 +188,11 @@ function Confirm({ change, back }: Extract<Overlay, { type: 'confirm' }>) {
     >
       <Destination change={change} />
       <p>{t(`help.${change.action}`)}</p>
+      {!ready && !busy && (
+        <div role="alert" className="inline-error">
+          {t('governance.unready')}
+        </div>
+      )}
       <div className="dialog-language">
         <LanguagePicker />
       </div>
@@ -170,7 +203,8 @@ function Confirm({ change, back }: Extract<Overlay, { type: 'confirm' }>) {
 function Receipt({ service, items }: Extract<Outcome, { type: 'receipt' }>) {
   const { t } = useLocale()
   const { open } = useConsole()
-  const ok = items.filter((item) => item.ok).length
+  const counts = { requeued: 0, changed: 0, failed: 0, unknown: 0 }
+  for (const item of items) counts[disposition(item)]++
   return (
     <Dialog
       title={t('change.receipt')}
@@ -182,8 +216,13 @@ function Receipt({ service, items }: Extract<Outcome, { type: 'receipt' }>) {
       }
     >
       <b>{service.id}</b>
-      <p>{t('change.result', { ok, bad: items.length - ok })}</p>
+      <p>{t('change.result', counts)}</p>
       <p className="soft">{t('change.retryNote')}</p>
+      {counts.unknown > 0 && (
+        <p className="warning" role="alert">
+          {t('governance.reconcile')}
+        </p>
+      )}
       <div className="receipts">
         {items.map((item) => (
           <div className="receipt" key={item.id}>
@@ -191,8 +230,8 @@ function Receipt({ service, items }: Extract<Outcome, { type: 'receipt' }>) {
             {item.ok ? (
               <span className="good">{t('change.requeued')}</span>
             ) : (
-              <span className="negative">
-                <code>{item.error.code}</code>
+              <span className={disposition(item) === 'failed' ? 'negative' : 'warn'}>
+                {t(`change.${disposition(item)}`)} · <code>{item.error.code}</code>
                 <br />
                 {t(`error.${item.error.code}`)}
               </span>
@@ -205,7 +244,8 @@ function Receipt({ service, items }: Extract<Outcome, { type: 'receipt' }>) {
 }
 
 function Failure({ change, error }: Extract<Overlay, { type: 'error' }>) {
-  const { open, refresh } = useConsole()
+  const { open } = useConsole()
+  const queries = useQueryClient()
   const { t } = useLocale()
   return (
     <Dialog
@@ -216,7 +256,7 @@ function Failure({ change, error }: Extract<Overlay, { type: 'error' }>) {
           icon="refresh"
           onClick={() => {
             open(null)
-            refresh()
+            void queries.invalidateQueries({ queryKey: [authority(change).id] })
           }}
         >
           {t('change.resolve')}
@@ -256,6 +296,36 @@ export function Overlays() {
       return <Confirm {...overlay} />
     case 'receipt':
       return <Receipt {...overlay} />
+    case 'governed':
+      return (
+        <Dialog title={t('change.success')} close={() => open(null)}>
+          <Destination change={overlay.change} />
+          <p>
+            {overlay.expired !== undefined
+              ? t('governance.expired', { size: overlay.expired })
+              : t(overlay.change.action === 'pauseClaims' ? 'governance.paused' : 'governance.resumed')}
+          </p>
+        </Dialog>
+      )
+    case 'history':
+      return (
+        <Dialog kind="drawer" title={t('detail.attempts')} close={() => open(null)}>
+          <div className="detail-header">
+            <b>
+              {overlay.service.id} · {overlay.item.job_type}
+            </b>
+            <code>{overlay.item.id}</code>
+          </div>
+          <Facts
+            items={[
+              [t('detail.queue'), overlay.item.queue],
+              [t('detail.fence'), overlay.item.fencing_token],
+              [t('table.finished'), overlay.item.finished_at],
+            ]}
+          />
+          <Attempts service={overlay.service} item={overlay.item} />
+        </Dialog>
+      )
     case 'error':
       return <Failure {...overlay} />
     case 'detail':

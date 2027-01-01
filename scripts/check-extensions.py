@@ -1,4 +1,4 @@
-"""Check Ops extensions, staged governance operations and supplied wire samples."""
+"""Check Ops extensions, core governance operations and supplied wire samples."""
 
 import argparse
 import json
@@ -32,11 +32,11 @@ def require(ok, message):
 
 
 def check_governance(base):
-    """Validate the proposed routes as OpenAPI without publishing them to clients."""
+    """Keep the guarded writes and their independent grants in the core API."""
     from openapi_spec_validator import validate
 
-    profile = base["x-jobloom-governance"]
-    paths = profile["paths"]
+    validate(base)
+    paths = base["paths"]
     # Bind each model to its operation too: a valid but unguarded legacy
     # BatchRetryRequest must never substitute for a confirmed selection.
     expected = {
@@ -47,10 +47,10 @@ def check_governance(base):
         "replayDeadJobs": ("jobs/replay", "replay", "ReplayDeadJobsRequest", "BatchRetryResponse"),
         "expireJobs": ("maintenance/expire", "maintenance", "ExpireJobsRequest", "ExpireJobsResponse"),
     }
-    prefix = "#/x-jobloom-governance/schemas/"
-    require(not paths.keys() & base["paths"].keys(), "governance shadows a core operation")
-    validate({**base, "paths": base["paths"] | paths})
-    require(len(paths) == len(expected), "unexpected governance path count")
+    prefix = "#/components/schemas/"
+    tagged = {op["operationId"] for item in paths.values() for op in item.values()
+              if "Governance" in op.get("tags", [])}
+    require(tagged == expected.keys(), "unexpected governance operations")
     for name, (route, grant, request, result) in expected.items():
         item = paths["/api/v1/" + route]
         method = "post" if request else "get"
@@ -62,19 +62,18 @@ def check_governance(base):
             require(op["security"] == [{"Bearer": []}] and body["required"], f"{name}: unprotected write")
             require(body["content"]["application/json"]["schema"] == {"$ref": prefix + request},
                     f"{name}: request drift")
-        ref = "#/components/schemas/" if result == "BatchRetryResponse" else prefix
-        require(op["responses"]["200"]["content"]["application/json"]["schema"] == {"$ref": ref + result},
+        require(op["responses"]["200"]["content"]["application/json"]["schema"] == {"$ref": prefix + result},
                 f"{name}: result drift")
 
-    schemas = profile["schemas"]
+    schemas = base["components"]["schemas"]
     fields = {
         "QueuePauseTarget": {"queue", "job_type"}, "QueuePauseState": {"queue", "job_type", "paused"},
         "QueuePausePage": {"pauses", "next_cursor"}, "DeadJobPage": {"jobs", "next_cursor"},
         "ReplayDeadJobsRequest": {"targets", "max_per_second"},
         "ExpireJobsRequest": {"limit"}, "ExpireJobsResponse": {"expired"},
     }
-    require(schemas.keys() == fields.keys(), "governance model drift")
-    for name, schema in schemas.items():
+    for name in fields:
+        schema = schemas[name]
         Draft202012Validator.check_schema(schema)
         require(schema["additionalProperties"] is False and set(schema["properties"]) == fields[name],
                 f"unsafe {name} fields")
@@ -110,7 +109,7 @@ def check_spec(*, static=False):
     # actual telemetry samples with PyYAML and jsonschema alone.
     if static:
         check_governance(base)
-        print("Governance review routes valid; no SDK handlers executed.")
+        print("Core governance routes valid; no SDK handlers executed.")
     require(doc["security"] == [{"Bearer": []}], "extensions must require authentication")
     require(set(doc["paths"]) == {"/api/v1/metrics", "/api/v1/events"}, "unexpected paths")
     require(not doc["paths"].keys() & base["paths"].keys(), "extension overlaps core API")

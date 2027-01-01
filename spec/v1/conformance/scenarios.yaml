@@ -40,8 +40,6 @@ coverage:
   dynamic_config:
     backends: *all
     cases: [C35, C36, C37, C38]
-  # M8 review inventory. Contract validation is unconditional; see README
-  # for the native activation boundary and pre-activation proof command.
   governance:
     backends: *all
     cases: [C40, C41, C42, C43, C44, C45, C46, C47, C48, C49, C50, C51, C52]

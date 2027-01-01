@@ -87,6 +87,12 @@ test('direct SQLite viewer reads without migrations or service credentials in th
   await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
   await expect(page.getByText('No records in this scope')).toBeVisible()
   expect(events.some((e) => e.path === '/api/v1/jobs' && e.status === 200)).toBe(true)
+  await page.getByRole('navigation').getByText('Queue controls', { exact: true }).click()
+  await expect(page.getByText('No queue control permission')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Pause claims' })).toHaveCount(0)
+  await page.getByRole('navigation').getByText('Dead letters', { exact: true }).click()
+  await expect(page.getByText('No standalone dead jobs in this preview')).toBeVisible()
+  await expect(page.getByText('No replay permission')).toBeVisible()
   expect(events.filter((e) => e.method !== 'GET')).toHaveLength(0)
   expect(problems).toEqual([])
 })
@@ -162,18 +168,29 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
   await expect(modal.getByText('Cancelled', { exact: true })).toBeVisible()
   await dismiss()
 
-  await nav.getByText('Dead letters', { exact: true }).click()
-  await go.getByText('media.inspect', { exact: true }).first().click()
+  await page.getByLabel('All statuses').selectOption('dead')
+  const deadRows = go.getByText('media.inspect', { exact: true })
+  await expect(deadRows).toHaveCount(3)
+  // A Run member is still inspectable through Jobs, never a replay target.
+  await page.getByPlaceholder('Exact queue name').fill('media')
+  await action(page, 'Apply filters').click()
+  await expect(deadRows).toHaveCount(2)
+  await deadRows.first().click()
   await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
   await action(modal, 'Retry job').click()
   await confirm('Retry job')
   await expect(modal.getByText('Pending', { exact: true })).toBeVisible()
   await dismiss()
+  await nav.getByText('Dead letters', { exact: true }).click()
   await expect(go.getByRole('checkbox')).toHaveCount(1)
+  await go.getByText('media.inspect', { exact: true }).click()
+  await expect(modal.getByText('Attempt 1', { exact: true })).toBeVisible()
+  await expect(action(modal, 'Retry job')).toHaveCount(0)
+  await dismiss()
   await go.getByRole('checkbox').check()
-  await action(page, 'Retry selection (1)').click()
-  await confirm('Retry selection')
-  await expect(modal.getByText('Requeued: 1 · Failed: 0')).toBeVisible()
+  await action(page, 'Replay selection (1)').click()
+  await confirm('Replay selection')
+  await expect(modal.getByText('Requeued: 1 · Changed: 0 · Failed: 0 · Unknown: 0')).toBeVisible()
   await dismiss()
 
   const posts = events.filter((e) => e.method === 'POST')
@@ -188,7 +205,7 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
     ['go', 'clone', 201],
     ['go', 'cancel', 200],
     ['go', 'retry', 200],
-    ['go', 'retry-batch', 200],
+    ['go', 'replay', 200],
   ])
   expect(events.some((e) => e.status === 401 && e.path === '/services')).toBe(true)
   expect(events.filter((e) => e.status >= 400 && e.path !== '/services')).toEqual([])
@@ -237,6 +254,61 @@ test('federated config creates, edits and deletes stay on their selected authori
         status: 200,
       })),
     ),
+  )
+  expect(problems).toEqual([])
+})
+
+test('real Go and Rust pause the same empty queue independently and resume only the named scope', async ({
+  page,
+}) => {
+  const url = mount('FEDERATED')
+  const { events, problems } = monitor(page, url)
+  await page.goto(url)
+  const token = process.env.JOBLOOM_BROWSER_CALLER
+  if (!token) throw Error('No temporary caller credential')
+  await page.getByLabel(/Bearer/i).fill(token)
+  await action(page, 'Connect').click()
+  await page.getByRole('navigation').getByText('Queue controls', { exact: true }).click()
+  const modal = page.getByRole('dialog')
+  const go = page.getByRole('region', { name: 'go', exact: true })
+  const rust = page.getByRole('region', { name: 'rust', exact: true })
+  const confirm = async (service: string, verb: 'Pause' | 'Resume', scope: string) => {
+    await expect(modal.getByText(service, { exact: true })).toBeVisible()
+    await expect(modal.getByText('empty.queue', { exact: true })).toBeVisible()
+    await expect(modal.getByText(scope, { exact: true })).toBeVisible()
+    await action(modal, `Confirm: ${verb} claims`).click()
+    await expect(modal.getByText('Action acknowledged')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(modal).toHaveCount(0)
+  }
+  const pause = async (region: Locator, service: string, type = '') => {
+    await region.getByLabel('Queue', { exact: true }).fill('empty.queue')
+    await region.getByLabel('Job type (optional)').fill(type)
+    await action(region, 'Pause claims').click()
+    await confirm(service, 'Pause', type || 'Entire queue')
+  }
+  await pause(go, 'go')
+  await pause(go, 'go', 'fetch')
+  await expect(go.getByText('The entire queue is also paused.')).toBeVisible()
+  await expect(rust.getByText('No active queue or type pauses.')).toBeVisible()
+  await pause(rust, 'rust')
+  await action(go, 'Resume').first().click()
+  await confirm('go', 'Resume', 'fetch')
+  await expect(action(go, 'Resume')).toHaveCount(1)
+  await expect(action(rust, 'Resume')).toHaveCount(1)
+  for (const [id, target] of [
+    ['go', go],
+    ['rust', rust],
+  ] as const) {
+    await action(target, 'Resume').click()
+    await confirm(id, 'Resume', 'Entire queue')
+    await expect(target.getByText('No active queue or type pauses.')).toBeVisible()
+  }
+  expect(events.filter((e) => e.method === 'POST').map((e) => [e.path, e.status])).toEqual(
+    ['go/pause', 'go/pause', 'rust/pause', 'go/resume', 'go/resume', 'rust/resume'].map((pair) => {
+      const [id, verb] = pair.split('/')
+      return [`/services/${id}/api/v1/queues/${verb}`, 200]
+    }),
   )
   expect(problems).toEqual([])
 })

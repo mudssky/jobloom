@@ -27,15 +27,21 @@ export interface Mount {
   services: Service[]
 }
 
+const permissions = [
+  'ops:read',
+  'ops:control',
+  'ops:replay',
+  'ops:maintenance',
+] as const satisfies readonly Permission[]
 const bootstrap = z.strictObject({
   source: z.enum(['single', 'gateway']),
   layout: z.enum(['standalone', 'embed']),
-  permissions: z.optional(z.array(z.enum(['ops:read', 'ops:control', 'ops:replay']))),
+  permissions: z.optional(z.array(z.enum(permissions))),
 })
 const serviceId = /^[a-z][a-z0-9_]{0,31}$/
 const bearer = /^[A-Za-z0-9._~+/-]+=*$/
-const permissions: Permission[] = ['ops:read', 'ops:control', 'ops:replay']
 const invalid = () => new JobLoomApiError('invalid_response', 0)
+export const publicErrorCode = /^[a-z][a-z0-9_.-]{0,63}$/
 
 function requireShape(value: unknown): asserts value {
   if (!value) throw invalid()
@@ -70,7 +76,17 @@ function matchesRequest(operation: Operation, args: readonly unknown[], value: u
     )
   }
   const ids = new Set<string>()
-  for (const name of ['jobs', 'runs', 'attempts', 'schedules', 'queues', 'workers', 'configs', 'schemas']) {
+  for (const name of [
+    'jobs',
+    'runs',
+    'attempts',
+    'schedules',
+    'queues',
+    'pauses',
+    'workers',
+    'configs',
+    'schemas',
+  ]) {
     const rows = value[name]
     if (!Array.isArray(rows)) continue
     if (typeof filters.limit === 'number' && rows.length > filters.limit) return false
@@ -93,6 +109,15 @@ function matchesRequest(operation: Operation, args: readonly unknown[], value: u
       ids.add(id)
       if (operation === 'listAttempts' && row.job_id !== first) return false
       if (operation === 'listScheduleRuns' && row.schedule_id !== first) return false
+      if (operation === 'previewDeadJobs') {
+        if (row.last_error_code != null && !publicErrorCode.test(row.last_error_code)) return false
+        if (filters.error_code !== undefined && row.last_error_code !== filters.error_code) return false
+        // Both the SDK and the filter form use canonical UTC milliseconds.
+        if (typeof filters.finished_from === 'string' && row.finished_at < filters.finished_from)
+          return false
+        if (typeof filters.finished_before === 'string' && row.finished_at >= filters.finished_before)
+          return false
+      }
       if (name === 'workers') {
         if (filters.status !== undefined && row.status !== filters.status) return false
         if (
@@ -120,7 +145,9 @@ function transport(token: string, send: typeof fetch): typeof fetch {
     const headers = new Headers(init.headers)
     headers.set('Accept', 'application/json')
     if (token) headers.set('Authorization', `Bearer ${token}`)
-    const deadline = AbortSignal.timeout(15000)
+    // A confirmed 100-item replay at one start/s can take 99 s by design.
+    const replay = init.method === 'POST' && String(url).endsWith('/api/v1/jobs/replay')
+    const deadline = AbortSignal.timeout(replay ? 120_000 : 15_000)
     const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
     if (init.method === 'POST') headers.set('X-JobLoom-Request', 'console')
     return send(url, {

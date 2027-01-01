@@ -1,6 +1,27 @@
-import { useQueries } from '@tanstack/react-query'
+import { type QueryClient, useQueries } from '@tanstack/react-query'
+import type { DeadJobQuery, DeadJobView, QueuePauseQuery } from 'jobloom'
+import type { GovernanceChange } from './commands'
 import type { Service } from './data'
 import type { Snapshot } from './domain'
+
+export const pauseKey = (s: Service, query: QueuePauseQuery) => [s.id, 'pauses', query] as const
+export const previewKey = (s: Service, query: DeadJobQuery) => [s.id, 'dead', query] as const
+
+/** Recheck the exact read behind the open confirmation. A 404, stale data
+ * after a failed refresh or a new death of the same ID is not a capability. */
+export function currentPreview(client: QueryClient, change: GovernanceChange) {
+  const key =
+    change.action === 'replayDeadJobs'
+      ? previewKey(change.service, change.source)
+      : pauseKey(change.service, change.source)
+  const state = client.getQueryState(key)
+  if (state?.status !== 'success' || state.isInvalidated || state.fetchStatus !== 'idle') return false
+  if (change.action !== 'replayDeadJobs') return true
+  const { jobs } = state.data as { jobs: DeadJobView[] }
+  return change.targets.every((target) =>
+    jobs.some((job) => job.id === target.id && job.fencing_token === target.fencing_token),
+  )
+}
 
 /** Each service has its own failure, freshness and query cancellation. */
 export function useReads<T>(

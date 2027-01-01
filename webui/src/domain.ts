@@ -1,4 +1,5 @@
 import type {
+  DeadJobQuery,
   HealthSnapshot,
   JobQuery,
   JobView,
@@ -17,15 +18,14 @@ export const pages = {
   schedules: 'clock',
   runs: 'layers',
   jobs: 'list',
+  queues: 'pause',
   dlq: 'inbox',
   workers: 'server',
   configs: 'sliders',
 } as const satisfies Record<string, IconName>
 
 export type Page = keyof typeof pages
-export interface Filters {
-  queue?: string
-  job_type?: string
+export interface Filters extends Omit<DeadJobQuery, 'cursor'> {
   run_id?: string
   status?: JobQuery['status']
   lifecycle?: RunStatus

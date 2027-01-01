@@ -20,7 +20,7 @@ assets, unknown paths or API errors. Public static files have no secrets.
 
 - `single`: use the mount itself as the Ops service base. `permissions` is
   a list of UI affordances for the host. Default to read only. A host may
-  advertise control and replay independently, but must still authorize every
+  advertise control, replay and maintenance independently, but must still authorize every
   request. The bundle works as plain files beside an existing Ops adapter.
 - `gateway`: the Go CLI uses `{"source":"gateway","layout":"standalone"}`.
   Request `GET services?permissions=1` from the same mount. Authorization is
@@ -90,10 +90,13 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
 - Do not automatically subscribe to optional telemetry routes or expose a
   proxy to arbitrary paths. Use only the [core Ops operations](openapi.yaml).
 
-## Governance review target (M8)
+## Governance (M8)
 
 - Use the [governance operations](ops.md#governance-operations-m8) only
-  after positive per-service capability and grant checks. An unsupported
+  after positive per-service capability and grant checks. Require a valid
+  pause listing for queue controls and a valid dead-job preview for replay.
+  A bounded expiry pass requires a governance-capable service and its own
+  explicit `ops:maintenance` grant; it never deletes history. An unsupported
   route is not an empty list. Read-only, unsupported or disconnected
   targets send no control requests. Do not infer support from `v1`.
 - Show the queue and type pause independently of a draining Worker,

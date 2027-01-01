@@ -1,5 +1,13 @@
-import { type BatchRetryItem, JobLoomApiError, type RunView } from 'jobloom'
-import { permitted, type Service } from './data'
+import {
+  type BatchRetryItem,
+  type DeadJobQuery,
+  type DeadJobTarget,
+  JobLoomApiError,
+  type QueuePauseQuery,
+  type QueuePauseTarget,
+  type RunView,
+} from 'jobloom'
+import { permitted, problem, type Service } from './data'
 import type { Entity } from './domain'
 import type { IconName } from './icons'
 
@@ -14,18 +22,53 @@ export const actions = {
   resumeSchedule: 'play',
   retryJob: 'retry',
   cancelJob: 'stop',
-  retryJobs: 'retry',
+  pauseClaims: 'pause',
+  resumeClaims: 'play',
+  replayDeadJobs: 'retry',
+  expireJobs: 'clock',
 } as const satisfies Record<string, IconName>
 
 export type Action = keyof typeof actions
+export type GovernanceChange =
+  | {
+      action: 'pauseClaims' | 'resumeClaims'
+      service: Service
+      source: QueuePauseQuery
+      scope: QueuePauseTarget
+    }
+  | { action: 'expireJobs'; service: Service; source: QueuePauseQuery; limit: number }
+  | {
+      action: 'replayDeadJobs'
+      service: Service
+      source: DeadJobQuery
+      targets: readonly DeadJobTarget[]
+      rate: number
+    }
 export type Change =
-  | { action: Exclude<Action, 'retryJobs'>; target: Entity }
-  | { action: 'retryJobs'; service: Service; ids: readonly string[] }
+  { action: Exclude<Action, GovernanceChange['action']>; target: Entity } | GovernanceChange
 export type Outcome =
-  { type: 'receipt'; service: Service; items: BatchRetryItem[] } | { type: 'detail'; target: Entity }
-export const authority = (change: Change) =>
-  change.action === 'retryJobs' ? change.service : change.target.service
-export const destructive = (act: Action) => act === 'cancelJob' || act === 'cancelRun'
+  | { type: 'receipt'; service: Service; items: BatchRetryItem[] }
+  | { type: 'detail'; target: Entity }
+  | { type: 'governed'; change: GovernanceChange; expired?: number }
+export const authority = (change: Change) => ('service' in change ? change.service : change.target.service)
+export const destructive = (act: Action) =>
+  act === 'cancelJob' || act === 'cancelRun' || act === 'expireJobs'
+
+/** Only an explicit per-ID acknowledgement means requeued, never completed. */
+export function disposition(item: BatchRetryItem) {
+  if (item.ok) return 'requeued'
+  switch (item.error.code) {
+    case 'outcome_unknown':
+      return 'unknown'
+    case 'invalid_state_transition':
+    case 'not_found':
+    case 'already_exists':
+    case 'fencing_mismatch':
+      return 'changed'
+    default:
+      return 'failed'
+  }
+}
 
 const expectedControl = {
   cancelRun: 'cancelled',
@@ -45,19 +88,32 @@ function invalid(): never {
 export async function commit(change: Change): Promise<Outcome> {
   const service = authority(change)
   if (!permitted(service, change.action)) throw new JobLoomApiError('forbidden', 403)
-  if (change.action === 'retryJobs') {
-    const { ids } = change
-    if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length) return invalid()
-    const { results } = await service.call(undefined, 'retryJobs', ids)
-    checkAck(results.length === ids.length && results.every((row, i) => row.id === ids[i]))
-    // Keep only the stable machine code, never an upstream error message.
-    return {
-      type: 'receipt',
-      service,
-      items: results.map((row) =>
-        row.ok ? row : { id: row.id, ok: false, error: { code: row.error.code, message: '' } },
-      ),
+  if (change.action === 'replayDeadJobs') {
+    const { targets, rate } = change
+    try {
+      // The browser SDK rejects reordered or incomplete receipts and strips messages.
+      const { results } = await service.call(undefined, 'replayDeadJobs', { targets, max_per_second: rate })
+      return { type: 'receipt', service, items: results }
+    } catch (error) {
+      if (problem(error) !== 'outcome_unknown') throw error
+      return {
+        type: 'receipt',
+        service,
+        items: targets.map(({ id }) => ({
+          id,
+          ok: false,
+          error: { code: 'outcome_unknown', message: '' },
+        })),
+      }
     }
+  }
+  if (change.action === 'expireJobs') {
+    const { expired } = await service.call(undefined, change.action, { limit: change.limit })
+    return { type: 'governed', change, expired }
+  }
+  if ('scope' in change) {
+    await service.call(undefined, change.action, change.scope)
+    return { type: 'governed', change }
   }
   const { target, action } = change
   const id = target.item.id

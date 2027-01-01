@@ -5,6 +5,7 @@ import { type Action, actions, type Change, commit } from '../src/commands'
 import { connect, problem, type Service } from '../src/data'
 import {
   attempt,
+  death,
   event,
   gateway,
   health,
@@ -20,6 +21,7 @@ import {
 
 const page = new URL('https://example.test/tools/ops/?theme=dark&layout=embed&url=ignored&token=ignored')
 const signal = new AbortController().signal
+const targets = ['a', 'b'].map((id) => ({ id, fencing_token: '9007199254740993' }))
 async function load(send: typeof fetch, token = '') {
   return connect(page, token, signal, send)
 }
@@ -97,6 +99,15 @@ describe('mounts and caller authority', () => {
     const send = vi.fn<typeof fetch>()
     const s = await one(send, ['ops:read', 'ops:control'])
     await expect(s.call(signal, 'retryJobs', ['id'])).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(s.call(signal, 'replayDeadJobs', { targets })).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(s.call(signal, 'expireJobs')).rejects.toMatchObject({ code: 'forbidden' })
+    const maintenance = await one(send, ['ops:read', 'ops:maintenance'])
+    await expect(maintenance.call(signal, 'pauseClaims', { queue: 'q' })).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(maintenance.call(signal, 'replayDeadJobs', { targets })).rejects.toMatchObject({
+      code: 'forbidden',
+    })
     const noRead = await one(send, [])
     await expect(noRead.call(signal, 'listRuns')).rejects.toMatchObject({ code: 'forbidden' })
     expect(send).not.toHaveBeenCalled()
@@ -104,7 +115,7 @@ describe('mounts and caller authority', () => {
 })
 
 describe('OpenAPI projections and receipts', () => {
-  it('projects all eight reads including workers, exact cursors, IDs and large ordinals', async () => {
+  it('projects worker and job reads with exact cursors, IDs and large ordinals', async () => {
     const values = [
       health,
       { queues: [queue] },
@@ -142,7 +153,49 @@ describe('OpenAPI projections and receipts', () => {
     expect(result.attempts[0]?.attempt_no).toBe('9007199254740993')
     expect(workers.workers[0]?.worker_id).toBe('worker-py-1')
     expect(send).toHaveBeenCalledTimes(8)
-    expect(Object.keys(operations)).toHaveLength(23)
+    expect(Object.keys(operations)).toHaveLength(29)
+  })
+  it('rejects broadened, repeated and private preview rows, including the exclusive time boundary', async () => {
+    const send = vi.fn<typeof fetch>()
+    const s = await one(send)
+    const query = {
+      queue: death.queue,
+      job_type: death.job_type,
+      error_code: 'bad.input',
+      finished_from: death.finished_at,
+      finished_before: '2026-03-04T05:06:08.000Z',
+      limit: 2,
+    }
+    send.mockResolvedValueOnce(json({ jobs: [death] }))
+    expect(await s.call(signal, 'previewDeadJobs', query)).toEqual({ jobs: [death] })
+    for (const patch of [
+      { queue: 'other' },
+      { job_type: 'other' },
+      { last_error_code: 'other' },
+      { finished_at: query.finished_before },
+      { finished_at: '2026-03-04T05:06:06.999Z' },
+      { dedup_key: 'hidden' },
+      { last_error_message: 'hidden' },
+      { run_id: 'run' },
+      { fencing_token: '9223372036854775808' },
+    ]) {
+      send.mockResolvedValueOnce(json({ jobs: [{ ...death, ...patch }] }))
+      await expect(s.call(signal, 'previewDeadJobs', query)).rejects.toMatchObject({
+        code: 'invalid_response',
+      })
+    }
+    send.mockResolvedValueOnce(json({ jobs: [{ ...death, last_error_code: 'private error detail' }] }))
+    await expect(s.call(signal, 'previewDeadJobs')).rejects.toMatchObject({ code: 'invalid_response' })
+    send.mockResolvedValueOnce(json({ jobs: [death, death] }))
+    await expect(s.call(signal, 'previewDeadJobs', query)).rejects.toMatchObject({
+      code: 'invalid_response',
+    })
+    send.mockResolvedValueOnce(
+      json({ pauses: [{ queue: 'other', id: 'id', paused_at: death.finished_at }] }),
+    )
+    await expect(s.call(signal, 'listQueuePauses', { queue: 'q' })).rejects.toMatchObject({
+      code: 'invalid_response',
+    })
   })
   it('rejects health, schedule, list and history violations before exposing data', async () => {
     const send = vi.fn<typeof fetch>()
@@ -167,9 +220,9 @@ describe('OpenAPI projections and receipts', () => {
     send.mockResolvedValueOnce(json({ jobs: [job] }))
     await expect(s.call(signal, 'listJobs', { queue: 'wrong' })).rejects.toMatchObject(invalid)
   })
-  it('dispatches each of the eleven operations once, with the right method and success code', async () => {
+  it('dispatches each confirmed command once, with the right method and success code', async () => {
     const send = vi.fn<typeof fetch>()
-    const service = await one(send)
+    const service = await one(send, [...single.permissions, 'ops:maintenance'])
     const batch = { kind: 'run', service, item: run } as const
     const task = { kind: 'job', service, item: job } as const
     const tick = { kind: 'schedule', service, item: schedule } as const
@@ -196,8 +249,19 @@ describe('OpenAPI projections and receipts', () => {
       resumeSchedule: [{ action: 'resumeSchedule', target: tick }, schedule, 200],
       cancelJob: [{ action: 'cancelJob', target: task }, { ...job, status: 'cancelled' }, 200],
       retryJob: [{ action: 'retryJob', target: task }, { ...job, status: 'pending' }, 200],
-      retryJobs: [
-        { action: 'retryJobs', service, ids: ['a', 'b'] },
+      pauseClaims: [
+        { action: 'pauseClaims', service, scope: { queue: 'normal' }, source: {} },
+        { queue: 'normal', paused: true },
+        200,
+      ],
+      resumeClaims: [
+        { action: 'resumeClaims', service, scope: { queue: 'normal', job_type: 'fetch' }, source: {} },
+        { queue: 'normal', job_type: 'fetch', paused: false },
+        200,
+      ],
+      expireJobs: [{ action: 'expireJobs', service, source: {}, limit: 16 }, { expired: 4 }, 200],
+      replayDeadJobs: [
+        { action: 'replayDeadJobs', service, targets, rate: 10, source: {} },
         {
           results: [
             { id: 'a', ok: true },
@@ -214,13 +278,13 @@ describe('OpenAPI projections and receipts', () => {
       expect(JSON.stringify(result)).not.toContain('discard me')
       if (k === 'triggerScheduleNow')
         expect(result).toMatchObject({ type: 'detail', target: { accepted: event.id } })
-      if (k === 'retryJobs')
+      if (k === 'replayDeadJobs')
         expect(result).toMatchObject({
           type: 'receipt',
           items: [{ ok: true }, { ok: false, error: { code: 'not_found' } }],
         })
     }
-    expect(send).toHaveBeenCalledTimes(11)
+    expect(send).toHaveBeenCalledTimes(14)
     for (const [, init] of send.mock.calls) {
       expect(init?.method).toBe('POST')
       expect(new Headers(init?.headers).get('X-JobLoom-Request')).toBe('console')
@@ -229,7 +293,11 @@ describe('OpenAPI projections and receipts', () => {
   it('does not repeat, redirect or guess the result of an uncertain mutation', async () => {
     const send = vi.fn<typeof fetch>()
     const service: Service = await one(send)
-    const change = { action: 'retryJobs', service, ids: ['a', 'b'] } as const
+    const change = { action: 'replayDeadJobs', service, targets, rate: 1, source: {} } as const
+    const unknown = {
+      type: 'receipt',
+      items: targets.map(({ id }) => ({ id, ok: false, error: { code: 'outcome_unknown' } })),
+    }
     for (const body of [
       { results: [{ id: 'a', ok: true }] },
       {
@@ -252,15 +320,20 @@ describe('OpenAPI projections and receipts', () => {
       },
     ]) {
       send.mockResolvedValueOnce(json(body))
-      await expect(commit(change)).rejects.toMatchObject({ code: 'outcome_unknown' })
+      await expect(commit(change)).resolves.toMatchObject(unknown)
     }
     send.mockRejectedValueOnce(Error('private text'))
-    await expect(commit(change)).rejects.toMatchObject({ code: 'outcome_unknown' })
+    await expect(commit(change)).resolves.toMatchObject(unknown)
+    expect(send.mock.calls.every(([url]) => String(url).endsWith('/jobs/replay'))).toBe(true)
+    send.mockResolvedValueOnce(json({ queue: 'other', paused: true }))
+    await expect(
+      commit({ action: 'pauseClaims', service, scope: { queue: 'q' }, source: {} }),
+    ).rejects.toMatchObject({ code: 'outcome_unknown' })
     send.mockResolvedValueOnce(json(event, 200))
     await expect(
       commit({ action: 'triggerScheduleNow', target: { kind: 'schedule', item: schedule, service } }),
     ).rejects.toMatchObject({ code: 'outcome_unknown' })
-    expect(send).toHaveBeenCalledTimes(6)
+    expect(send).toHaveBeenCalledTimes(7)
     expect(problem(new Error('private text'))).toBe('internal_error')
     expect(problem(new JobLoomApiError('fencing_mismatch', 409))).toBe('fencing_mismatch')
   })

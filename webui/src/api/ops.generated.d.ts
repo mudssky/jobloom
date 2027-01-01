@@ -397,6 +397,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/queues/pauses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Active queue and queue-local type pauses, newest first */
+        get: operations["listQueuePauses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/queues/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop new reservations in exactly one scope */
+        post: operations["pauseClaims"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/queues/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear only the named pause without bypassing other limits */
+        post: operations["resumeClaims"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/dead": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview standalone dead Jobs by finished_at then ID, descending */
+        get: operations["previewDeadJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Requeue the confirmed standalone deaths, never a filter */
+        post: operations["replayDeadJobs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/maintenance/expire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Settle one page of expired waiting Jobs without deleting history */
+        post: operations["expireJobs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -645,6 +747,51 @@ export interface components {
             code: "not_found" | "already_exists" | "fencing_mismatch" | "schedule_already_running" | "invalid_state_transition" | "rate_limited" | "backend_unavailable" | "registry_not_configured" | "invalid_argument" | "outcome_unknown" | "unauthorized" | "forbidden" | "internal_error";
             /** @description Public explanation without interpolated input, backend details or stack traces. */
             message: string;
+        };
+        QueuePauseTarget: {
+            queue: string;
+            job_type?: string;
+        };
+        QueuePauseState: {
+            queue: string;
+            job_type?: string;
+            paused: boolean;
+        };
+        QueuePausePage: {
+            pauses: {
+                id: string;
+                queue: string;
+                job_type?: string;
+                paused_at: components["schemas"]["Instant"];
+            }[];
+            next_cursor?: components["schemas"]["Cursor"];
+        };
+        DeadJobPage: {
+            jobs: {
+                id: string;
+                queue: string;
+                job_type: string;
+                finished_at: components["schemas"]["Instant"];
+                fencing_token: components["schemas"]["Ordinal"];
+                last_error_code?: components["schemas"]["PublicLabel"];
+            }[];
+            next_cursor?: components["schemas"]["Cursor"];
+        };
+        ReplayDeadJobsRequest: {
+            /** @description IDs must also be unique across different fencing tokens. */
+            targets: {
+                id: string;
+                fencing_token: components["schemas"]["Ordinal"];
+            }[];
+            /** @default 10 */
+            max_per_second: number;
+        };
+        ExpireJobsRequest: {
+            /** @default 16 */
+            limit: number;
+        };
+        ExpireJobsResponse: {
+            expired: number;
         };
     };
     responses: {
@@ -1441,6 +1588,195 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConfigSchemaList"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listQueuePauses: {
+        parameters: {
+            query?: {
+                queue?: components["parameters"]["Queue"];
+                limit?: components["parameters"]["Limit"];
+                /** @description Opaque next_cursor from the same service, path and filters. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paused scopes, including empty queues */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuePausePage"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    pauseClaims: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueuePauseTarget"];
+            };
+        };
+        responses: {
+            /** @description Resulting state of this scope, not effective eligibility */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuePauseState"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    resumeClaims: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueuePauseTarget"];
+            };
+        };
+        responses: {
+            /** @description Resulting state of this scope, not effective eligibility */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuePauseState"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    previewDeadJobs: {
+        parameters: {
+            query?: {
+                queue?: components["parameters"]["Queue"];
+                job_type?: components["parameters"]["JobType"];
+                /** @description Exact match, reviewed codes only */
+                error_code?: string;
+                /** @description Inclusive lower bound */
+                finished_from?: components["schemas"]["Instant"];
+                /** @description Exclusive upper bound */
+                finished_before?: components["schemas"]["Instant"];
+                limit?: number;
+                /** @description Opaque next_cursor from the same service, path and filters. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live selection, not a reservation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeadJobPage"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    replayDeadJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplayDeadJobsRequest"];
+            };
+        };
+        responses: {
+            /** @description One independent result per selected ID, in request order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchRetryResponse"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    expireJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExpireJobsRequest"];
+            };
+        };
+        responses: {
+            /** @description Jobs actually cancelled by this pass */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExpireJobsResponse"];
                 };
             };
             400: components["responses"]["InvalidArgument"];
