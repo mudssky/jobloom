@@ -1249,3 +1249,321 @@ components:
       required: [expired]
       properties:
         expired: { type: integer, minimum: 0, maximum: 64 }
+
+# M9 review only. Validate the merged profile; do not generate these operations
+# into the public client until all SDKs, CLI and the console agree.
+x-jobloom-dispatch:
+  paths:
+    /api/v1/schedules/definitions:
+      get:
+        tags: [Dispatch]
+        operationId: listScheduleDefinitions
+        summary: Read live definitions, or include a tombstone by exact ID
+        x-permission: ops:read
+        parameters:
+          - name: id
+            in: query
+            schema: { type: string, minLength: 1 }
+        responses:
+          "200":
+            description: Sanitized records for this service only
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinitions" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/schedules/declare:
+      post:
+        tags: [Dispatch]
+        operationId: declareSchedule
+        summary: Conditionally create, replace or recreate an Enqueue definition
+        x-permission: ops:dispatch
+        security: [{ Bearer: [] }]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-dispatch/schemas/DeclareScheduleRequest" }
+        responses: &definitionResponses
+          "200":
+            description: Resulting live definition or tombstone
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinition" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "404": { $ref: "#/components/responses/NotFound" }
+          "409": { $ref: "#/components/responses/Conflict" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/schedules/set-paused:
+      post:
+        tags: [Dispatch]
+        operationId: setSchedulePaused
+        summary: Pause or resume this Enqueue revision only
+        x-permission: ops:dispatch
+        security: [{ Bearer: [] }]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-dispatch/schemas/SetSchedulePausedRequest" }
+        responses: *definitionResponses
+
+    /api/v1/schedules/unregister:
+      post:
+        tags: [Dispatch]
+        operationId: unregisterSchedule
+        summary: Retire an Enqueue definition without cancelling its Jobs
+        x-permission: ops:dispatch
+        security: [{ Bearer: [] }]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-dispatch/schemas/UnregisterScheduleRequest" }
+        responses: *definitionResponses
+
+    /api/v1/schedules/dispatch:
+      post:
+        tags: [Dispatch]
+        operationId: dispatchScheduleNow
+        summary: Admit one manual delivery without advancing the automatic cursor
+        x-permission: ops:dispatch
+        security: [{ Bearer: [] }]
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-dispatch/schemas/DispatchScheduleRequest" }
+        responses:
+          "200":
+            description: Confirmed admission or retained receipt, not execution
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDelivery" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "404": { $ref: "#/components/responses/NotFound" }
+          "409": { $ref: "#/components/responses/Conflict" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/schedules/{id}/deliveries:
+      get:
+        tags: [Dispatch]
+        operationId: listScheduleDeliveries
+        summary: List retained Enqueue deliveries, newest first
+        x-permission: ops:read
+        parameters:
+          - { $ref: "#/components/parameters/Id" }
+          - { $ref: "#/components/parameters/Limit" }
+          - { $ref: "#/components/parameters/Cursor" }
+        responses:
+          "200":
+            description: Sanitized records for this service only
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDeliveryPage" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "404": { $ref: "#/components/responses/NotFound" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/runs/{id}/finishes:
+      get:
+        tags: [Dispatch]
+        operationId: listRunFinishes
+        summary: List the latest terminal generations and their independent Job associations
+        x-permission: ops:read
+        parameters:
+          - { $ref: "#/components/parameters/Id" }
+        responses:
+          "200":
+            description: Sanitized records for this service only
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-dispatch/schemas/RunFinishHistory" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "404": { $ref: "#/components/responses/NotFound" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+  schemas:
+    DeclareScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [id, expected_revision, queue, job_type, input]
+      properties:
+        id: &dispatchID { type: string, minLength: 1 }
+        expected_revision: { type: integer, minimum: 0, maximum: 2147483647 }
+        name: { type: string, minLength: 1 }
+        interval_seconds: { type: integer, minimum: 1, maximum: 2147483647 }
+        cron_expr: { type: string, minLength: 1 }
+        timezone: { type: string, minLength: 1, default: UTC }
+        mode: { type: string, enum: [cas, leader], default: cas }
+        queue: { type: string, minLength: 1 }
+        job_type: { type: string, minLength: 1 }
+        input:
+          type: object
+          writeOnly: true
+          description: At most 16 KiB of non-sensitive UTF-8 JSON, approved for this target and never echoed.
+      oneOf:
+        - required: [interval_seconds]
+        - required: [cron_expr]
+
+    SetSchedulePausedRequest:
+      type: object
+      additionalProperties: false
+      required: [id, expected_revision, paused]
+      properties:
+        id: *dispatchID
+        expected_revision: &scheduleRevision { type: integer, minimum: 1, maximum: 2147483647 }
+        paused: { type: boolean }
+
+    UnregisterScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [id, expected_revision]
+      properties:
+        id: *dispatchID
+        expected_revision: *scheduleRevision
+
+    DispatchScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [id, expected_revision, request_id]
+      properties:
+        id: *dispatchID
+        expected_revision: *scheduleRevision
+        request_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+          description: Random manual intent, not a business identifier or a Job submission receipt.
+
+    ScheduleDefinition:
+      type: object
+      additionalProperties: false
+      required: [id, revision, kind, deleted]
+      properties:
+        id: *dispatchID
+        revision: *scheduleRevision
+        kind: { type: string, enum: [callback, enqueue] }
+        deleted: { type: boolean }
+        schedule: { $ref: "#/components/schemas/ScheduleView" }
+        queue: { type: string, minLength: 1 }
+        job_type: { type: string, minLength: 1 }
+      oneOf:
+        - properties: { deleted: { const: true } }
+          not: { anyOf: [{ required: [schedule] }, { required: [queue] }, { required: [job_type] }] }
+        - required: [schedule]
+          properties: { deleted: { const: false }, kind: { const: callback } }
+          not: { anyOf: [{ required: [queue] }, { required: [job_type] }] }
+        - required: [schedule, queue, job_type]
+          properties:
+            deleted: { const: false }
+            kind: { const: enqueue }
+            schedule:
+              properties:
+                allow_concurrent: { const: false }
+                running_run_id: { type: "null" }
+
+    ScheduleDefinitions:
+      type: object
+      additionalProperties: false
+      required: [definitions]
+      properties:
+        definitions:
+          type: array
+          items: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinition" }
+
+    ScheduleDelivery:
+      type: object
+      additionalProperties: false
+      required: [id, schedule_id, revision, trigger_source, scheduled_for, started_at, outcome, job_id, job_status]
+      properties:
+        id: *dispatchID
+        schedule_id: *dispatchID
+        revision: *scheduleRevision
+        trigger_source: { type: string, enum: [schedule, manual] }
+        scheduled_for: { $ref: "#/components/schemas/OptionalInstant" }
+        started_at: { $ref: "#/components/schemas/Instant" }
+        outcome: { type: string, enum: [enqueued, deduplicated] }
+        job_id: *dispatchID
+        job_status: &deliveryStatus
+          description: Current Job status, or null after removal. Not part of the immutable receipt.
+          oneOf: [{ $ref: "#/components/schemas/JobStatus" }, { type: "null" }]
+      if:
+        properties: { trigger_source: { const: manual } }
+      then:
+        properties:
+          scheduled_for: { type: "null" }
+          id: { pattern: "^srun_[0-9a-f]{32}$" }
+      else:
+        properties:
+          scheduled_for: { $ref: "#/components/schemas/Instant" }
+
+    ScheduleDeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          maxItems: 200
+          items: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDelivery" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+
+    RunFinish:
+      type: object
+      additionalProperties: false
+      required: [run_id, terminal_generation, status, total_items, completed_items, failed_items,
+                 cancelled_items, finished_at, outcome]
+      properties:
+        run_id: *dispatchID
+        terminal_generation:
+          type: string
+          description: Positive signed 64-bit integer, never a JSON number.
+          pattern: "^[1-9][0-9]{0,18}$"
+        status: { type: string, enum: [completed, failed, partial_failed, cancelled] }
+        total_items: { type: integer, minimum: 1 }
+        completed_items: { $ref: "#/components/schemas/Count" }
+        failed_items: { $ref: "#/components/schemas/Count" }
+        cancelled_items: { $ref: "#/components/schemas/Count" }
+        finished_at: { $ref: "#/components/schemas/Instant" }
+        outcome: { type: string, enum: [enqueued, skipped] }
+        job_id: *dispatchID
+        job_status: *deliveryStatus
+      if:
+        properties: { outcome: { const: enqueued } }
+      then:
+        required: [job_id, job_status]
+      else:
+        not: { anyOf: [{ required: [job_id] }, { required: [job_status] }] }
+
+    RunFinishHistory:
+      type: object
+      additionalProperties: false
+      required: [finishes, truncated]
+      properties:
+        finishes:
+          type: array
+          maxItems: 16
+          items: { $ref: "#/x-jobloom-dispatch/schemas/RunFinish" }
+        truncated: { type: boolean }

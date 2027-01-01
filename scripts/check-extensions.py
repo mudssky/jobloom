@@ -1,4 +1,4 @@
-"""Check Ops extensions, core governance operations and supplied wire samples."""
+"""Check Ops profiles, reviewed route bindings and supplied wire samples."""
 
 import argparse
 import json
@@ -31,26 +31,11 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def check_governance(base):
-    """Keep the guarded writes and their independent grants in the core API."""
-    from openapi_spec_validator import validate
-
-    validate(base)
-    paths = base["paths"]
-    # Bind each model to its operation too: a valid but unguarded legacy
-    # BatchRetryRequest must never substitute for a confirmed selection.
-    expected = {
-        "listQueuePauses": ("queues/pauses", "read", None, "QueuePausePage"),
-        "pauseClaims": ("queues/pause", "control", "QueuePauseTarget", "QueuePauseState"),
-        "resumeClaims": ("queues/resume", "control", "QueuePauseTarget", "QueuePauseState"),
-        "previewDeadJobs": ("jobs/dead", "read", None, "DeadJobPage"),
-        "replayDeadJobs": ("jobs/replay", "replay", "ReplayDeadJobsRequest", "BatchRetryResponse"),
-        "expireJobs": ("maintenance/expire", "maintenance", "ExpireJobsRequest", "ExpireJobsResponse"),
-    }
-    prefix = "#/components/schemas/"
+def check_routes(paths, tag, prefix, expected):
+    """A valid but unguarded model must not substitute for a guarded operation."""
     tagged = {op["operationId"] for item in paths.values() for op in item.values()
-              if "Governance" in op.get("tags", [])}
-    require(tagged == expected.keys(), "unexpected governance operations")
+              if tag in op.get("tags", [])}
+    require(tagged == expected.keys(), f"unexpected {tag} operations")
     for name, (route, grant, request, result) in expected.items():
         item = paths["/api/v1/" + route]
         method = "post" if request else "get"
@@ -59,24 +44,42 @@ def check_governance(base):
         require(op["operationId"] == name and op["x-permission"] == "ops:" + grant, f"{name}: grant drift")
         if request:
             body = op["requestBody"]
-            require(op["security"] == [{"Bearer": []}] and body["required"], f"{name}: unprotected write")
+            require(op["security"] == [{"Bearer": []}] and body["required"] is True, f"{name}: unprotected write")
             require(body["content"]["application/json"]["schema"] == {"$ref": prefix + request},
                     f"{name}: request drift")
+        else:
+            require("requestBody" not in op, f"{name}: unexpected read body")
         require(op["responses"]["200"]["content"]["application/json"]["schema"] == {"$ref": prefix + result},
                 f"{name}: result drift")
 
+
+def check_fields(schemas, fields):
+    """Review the complete field allowlist, not just fields marked required."""
+    for name, names in fields.items():
+        schema = schemas[name]
+        Draft202012Validator.check_schema(schema)
+        require(schema["additionalProperties"] is False and set(schema["properties"]) == names,
+                f"unsafe {name} fields")
+
+
+def check_governance(base):
+    """Keep the guarded writes and their independent grants in the core API."""
+    prefix = "#/components/schemas/"
+    check_routes(base["paths"], "Governance", prefix, {
+        "listQueuePauses": ("queues/pauses", "read", None, "QueuePausePage"),
+        "pauseClaims": ("queues/pause", "control", "QueuePauseTarget", "QueuePauseState"),
+        "resumeClaims": ("queues/resume", "control", "QueuePauseTarget", "QueuePauseState"),
+        "previewDeadJobs": ("jobs/dead", "read", None, "DeadJobPage"),
+        "replayDeadJobs": ("jobs/replay", "replay", "ReplayDeadJobsRequest", "BatchRetryResponse"),
+        "expireJobs": ("maintenance/expire", "maintenance", "ExpireJobsRequest", "ExpireJobsResponse"),
+    })
     schemas = base["components"]["schemas"]
-    fields = {
+    check_fields(schemas, {
         "QueuePauseTarget": {"queue", "job_type"}, "QueuePauseState": {"queue", "job_type", "paused"},
         "QueuePausePage": {"pauses", "next_cursor"}, "DeadJobPage": {"jobs", "next_cursor"},
         "ReplayDeadJobsRequest": {"targets", "max_per_second"},
         "ExpireJobsRequest": {"limit"}, "ExpireJobsResponse": {"expired"},
-    }
-    for name in fields:
-        schema = schemas[name]
-        Draft202012Validator.check_schema(schema)
-        require(schema["additionalProperties"] is False and set(schema["properties"]) == fields[name],
-                f"unsafe {name} fields")
+    })
     for model, collection, row_fields in (
         ("DeadJobPage", "jobs", {"id", "queue", "job_type", "finished_at", "fencing_token", "last_error_code"}),
         ("QueuePausePage", "pauses", {"id", "queue", "job_type", "paused_at"}),
@@ -101,6 +104,103 @@ def check_governance(base):
             "expiry budget drift")
 
 
+def check_dispatch(base, telemetry):
+    """Validate the M9 overlay without enabling its writes on M8 clients."""
+    from openapi_spec_validator import validate
+
+    profile = base["x-jobloom-dispatch"]
+    paths, schemas = profile["paths"], profile["schemas"]
+    prefix = "#/x-jobloom-dispatch/schemas/"
+    require(not paths.keys() & (base["paths"].keys() | telemetry.keys()), "dispatch shadows an existing route")
+    validate({**base, "paths": base["paths"] | paths})
+    require(len(paths) == 7, "unexpected dispatch paths")
+    check_routes(paths, "Dispatch", prefix, {
+        "listScheduleDefinitions": ("schedules/definitions", "read", None, "ScheduleDefinitions"),
+        "declareSchedule": ("schedules/declare", "dispatch", "DeclareScheduleRequest", "ScheduleDefinition"),
+        "setSchedulePaused": ("schedules/set-paused", "dispatch", "SetSchedulePausedRequest", "ScheduleDefinition"),
+        "unregisterSchedule": ("schedules/unregister", "dispatch", "UnregisterScheduleRequest", "ScheduleDefinition"),
+        "dispatchScheduleNow": ("schedules/dispatch", "dispatch", "DispatchScheduleRequest", "ScheduleDelivery"),
+        "listScheduleDeliveries": ("schedules/{id}/deliveries", "read", None, "ScheduleDeliveryPage"),
+        "listRunFinishes": ("runs/{id}/finishes", "read", None, "RunFinishHistory"),
+    })
+    target = {"id", "expected_revision"}
+    fields = {
+        "DeclareScheduleRequest": target | {"name", "interval_seconds", "cron_expr", "timezone",
+                                            "mode", "queue", "job_type", "input"},
+        "SetSchedulePausedRequest": target | {"paused"},
+        "UnregisterScheduleRequest": target,
+        "DispatchScheduleRequest": target | {"request_id"},
+        "ScheduleDefinition": {"id", "revision", "kind", "deleted", "schedule", "queue", "job_type"},
+        "ScheduleDefinitions": {"definitions"},
+        "ScheduleDelivery": {"id", "schedule_id", "revision", "trigger_source", "scheduled_for",
+                             "started_at", "outcome", "job_id", "job_status"},
+        "ScheduleDeliveryPage": {"deliveries", "next_cursor"},
+        "RunFinish": {"run_id", "terminal_generation", "status", "total_items", "completed_items",
+                      "failed_items", "cancelled_items", "finished_at", "outcome", "job_id", "job_status"},
+        "RunFinishHistory": {"finishes", "truncated"},
+    }
+    require(schemas.keys() == fields.keys(), "unexpected dispatch schemas")
+    check_fields(schemas, fields)
+    require(schemas["DeclareScheduleRequest"]["properties"]["input"]["writeOnly"] is True,
+            "dispatch input must be write-only")
+
+    def accepts(name, value):
+        return Draft202012Validator({**base, "$ref": prefix + name}).is_valid(value)
+
+    binding = {"id": "s", "expected_revision": 1}
+    requests = {
+        "DeclareScheduleRequest": {**binding, "queue": "q", "job_type": "fetch", "input": {}, "interval_seconds": 2},
+        "SetSchedulePausedRequest": {**binding, "paused": True},
+        "UnregisterScheduleRequest": binding,
+        "DispatchScheduleRequest": {**binding, "request_id": "a" * 32},
+    }
+    for name, request in requests.items():
+        require(accepts(name, request) and not accepts(name, {"dedup_key": "k", **request}),
+                f"{name}: missing or unsafe target")
+        for key in request:
+            require(not accepts(name, {k: v for k, v in request.items() if k != key}), f"{name}: optional {key}")
+        for rev in (0, -1, 2147483648, None, True):
+            require(accepts(name, dict(request, expected_revision=rev)) ==
+                    (name == "DeclareScheduleRequest" and rev == 0), f"{name}: revision drift")
+    cron = dict(requests["DeclareScheduleRequest"], cron_expr="* * * * *")
+    require(not accepts("DeclareScheduleRequest", cron), "ambiguous calendar")
+    del cron["interval_seconds"]
+    require(accepts("DeclareScheduleRequest", cron) and not accepts("DeclareScheduleRequest", dict(cron, input=None)),
+            "missing cron or invalid input")
+    require(not accepts("DispatchScheduleRequest", dict(binding, request_id="")), "unbound manual delivery")
+
+    tombstone = {"id": "s", "revision": 2, "kind": "enqueue", "deleted": True}
+    schedule = {"id": "s", "name": "s", "timezone": "UTC", "mode": "cas", "interval_seconds": 10,
+                "allow_concurrent": False, "enabled": True, "paused": False, "consecutive_failures": 0}
+    live = dict(tombstone, deleted=False, schedule=schedule)
+    target = dict(live, queue="q", job_type="fetch")
+    require(all(accepts("ScheduleDefinitions", {"definitions": [row]})
+                for row in (target, dict(live, kind="callback"), tombstone))
+            and not accepts("ScheduleDefinition", dict(tombstone, queue="q"))
+            and not accepts("ScheduleDefinition", live)
+            and not accepts("ScheduleDefinition", dict(target, kind="callback")), "unsafe schedule projection")
+    stamp = "2026-01-01T00:00:00.000Z"
+    delivery = {"id": "srun_" + "a" * 32, "schedule_id": "s", "revision": 1, "trigger_source": "manual",
+                "scheduled_for": None, "started_at": stamp, "outcome": "deduplicated", "job_id": "j", "job_status": "dead"}
+    automatic = dict(delivery, id="automatic", trigger_source="schedule",
+                     scheduled_for=stamp, outcome="enqueued", job_id="gone", job_status=None)
+    require(accepts("ScheduleDeliveryPage", {"deliveries": [delivery, automatic]})
+            and not accepts("ScheduleDelivery", dict(delivery, scheduled_for=stamp))
+            and not accepts("ScheduleDelivery", dict(delivery, trigger_source="schedule")), "incorrect occurrence binding")
+    finish = {"run_id": "r", "terminal_generation": "9007199254740993", "status": "failed", "total_items": 1,
+              "completed_items": 0, "failed_items": 1, "cancelled_items": 0, "finished_at": stamp, "outcome": "skipped"}
+    sent = dict(finish, terminal_generation="9007199254740994", status="completed", completed_items=1,
+                failed_items=0, outcome="enqueued", job_id="j", job_status=None)
+    require(accepts("RunFinishHistory", {"finishes": [sent, finish], "truncated": True})
+            and not accepts("RunFinish", dict(finish, job_id="j"))
+            and not accepts("RunFinish", dict(finish, outcome="enqueued"))
+            and not accepts("RunFinish", dict(finish, terminal_generation=1)), "unsafe finish association")
+    require(schemas["RunFinishHistory"]["properties"]["finishes"]["maxItems"] == 16, "finish history grew")
+    for name, row in (("ScheduleDelivery", delivery), ("RunFinish", finish)):
+        for key in row:
+            require(not accepts(name, {k: v for k, v in row.items() if k != key}), f"{name}: optional {key}")
+
+
 def check_spec(*, static=False):
     """No optional route can quietly become a public core operation."""
     base = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
@@ -108,8 +208,12 @@ def check_spec(*, static=False):
     # Only the static CI gate needs openapi-spec-validator. SDK jobs validate
     # actual telemetry samples with PyYAML and jsonschema alone.
     if static:
+        from openapi_spec_validator import validate
+
+        validate(base)
         check_governance(base)
-        print("Core governance routes valid; no SDK handlers executed.")
+        check_dispatch(base, doc["paths"])
+        print("Core governance and M9 review routes valid; no SDK handlers executed.")
     require(doc["security"] == [{"Bearer": []}], "extensions must require authentication")
     require(set(doc["paths"]) == {"/api/v1/metrics", "/api/v1/events"}, "unexpected paths")
     require(not doc["paths"].keys() & base["paths"].keys(), "extension overlaps core API")
