@@ -1,3 +1,59 @@
+# Dispatch storage, revision 0005
+
+Apply [the offline barrier](../README.md#dispatch-cutover-m9-review) and
+the usual ledger rules. Add `run_finishes` to the table allowlist, and
+`schedules_seek` and `deliveries` to the index allowlist. Existing schedules
+are callbacks. Never synthesize past deliveries or finishes.
+
+### Private input (also used by Redis)
+
+Store `schedules.target_json` and `runs.on_finish_json` as TEXT containing
+one UTF-8 JSON object with the following **snake_case** keys. In Lua requests
+use the object itself as `target` or `on_finish`, not another encoded string.
+
+```json
+{"queue":"bulk","job_type":"fetch","payload_json":"{\"item\":1}","concurrency_key":"shared"}
+```
+
+Require queue and job_type. Always persist payload_json as the original
+validated JSON **string** (default `"{}"`, at most 16384 bytes). Omit absent
+keys. Both forms allow an optional concurrency_key. Only schedules allow
+dedup_key. Only finishes allow `when`, a nonempty array of distinct terminal
+status strings (absent means all four). No other fields. Never expose this
+object via a list, read, receipt, audit or error. Preserve the nested text
+when building the [finish envelope](../README.md#one-finish-per-terminal-generation).
+
+### Atomic operations
+
+Keep the locking rules below. PostgreSQL serializes each Schedule mutation
+on its row (for create, use a conditional insert and check the result).
+Take the Schedule before checking the live scheduler term under lock and
+before reserving the independent Job. Recheck revision, time, kind, enabled,
+pause and occurrence under lock. On active-key conflict lock and validate the
+owner, not just its key. A manual receipt is a retained ScheduleRun with
+the deterministic request ID and exact binding. Commit admission, completed
+ScheduleRun, summary and automatic high-water mark together. Keep the mark
+and kind through retirement; clear the private input and due cursor. Retain
+the existing calendar columns for the row constraints, never project them
+on a tombstone or reuse them as new inputs.
+
+For indexed discovery, filter on `enabled AND NOT paused AND NOT deleted
+AND next_run_at IS NOT NULL` before the cutoff and exclusive tuple seek.
+Order by next_run_at then bytewise ID (`id COLLATE "C"` on PostgreSQL, also
+in the seek), LIMIT 1–64. Do not use a nullable cursor OR on the first page.
+For deliveries use the existing history retention and the partial index
+predicate `delivery_outcome IS NOT NULL`.
+
+For member settlement take Run → Jobs → Attempts in stable order. Under the
+Run lock, derive one final state after **all** member changes. On a configured
+terminal edge increment terminal_generation once, insert the immutable
+summary (NULL job_id means skipped) and, if selected, admit the standalone
+Job before commit. Prune generations ≤ current − 16. A failed admission
+aborts the entire write. Reopening retains the generation and summaries.
+Deleting the source cascades to its summaries only. Neither receipt has a
+foreign key to its independent Job: left join the current status, returning
+null after cleanup. See [retention](../retention.md#dispatch-history-m9-review).
+
 # Governance storage, revision 0004
 
 Follow the [cutover and ledger rules](../README.md#governance-cutover).

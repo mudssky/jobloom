@@ -261,6 +261,108 @@ class Governance:
         self.assertEqual(self.query("""SELECT next_allowed_at,cooldown_until FROM jobloom_resource_limits
             ORDER BY resource_key""").fetchall(), [(None, None), (None, None), (t(100), None)])
 
+    def test_dispatch_upgrade_and_seek(self):
+        self.upgrade("0004")
+        t = self.stamp
+        self.query("""WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4161)
+            INSERT INTO jobloom_schedules(id,name,interval_seconds,next_run_at,updated_at)
+            SELECT 's'||CAST(i+1000 AS TEXT),'name',10,CASE WHEN i<66 THEN ? ELSE ? END,? FROM n""",
+                   t(20), t(4000), t(0))
+        self.query("UPDATE jobloom_schedules SET revision=7,paused=TRUE WHERE id='s2000'")
+        self.query("CREATE TABLE host (v INTEGER)")
+        self.query("CREATE INDEX idx_jobloom_deliveries ON host (v)")
+        with self.assertRaises(self.collision):
+            self.upgrade("0005")
+        self.query("DROP INDEX idx_jobloom_deliveries")
+        self.upgrade("0005")
+        self.assertEqual(self.query("""SELECT target_kind,target_json,revision,paused,deleted,next_run_at
+            FROM jobloom_schedules WHERE id='s2000'""").fetchone(), ("callback", None, 7, True, False, t(4000)))
+        c = self.collation
+        due = f"""SELECT next_run_at,id FROM jobloom_schedules
+            WHERE enabled AND NOT paused AND NOT deleted AND next_run_at IS NOT NULL
+            AND next_run_at<=? AND (next_run_at,id{c})>(?,?)
+            ORDER BY next_run_at,id{c} LIMIT 64"""
+        page = self.query(due, t(20), t(0), "").fetchall()
+        self.assertEqual((len(page), page[-1]), (64, (t(20), "s1063")))
+        self.assertEqual(self.query(due, t(20), *page[-1]).fetchall(), [(t(20), "s1064"), (t(20), "s1065")])
+        if self.dialect == "postgres":
+            self.query("VACUUM ANALYZE jobloom_schedules")
+        plan = str(self.query(self.explain + due, t(20), *page[-1]).fetchall())
+        self.assertIn("idx_" + PREFIX + "schedules_seek", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+        self.assertNotIn("Sort Key", plan)
+        self.query("UPDATE jobloom_schedules SET paused=TRUE WHERE id='s1064'")
+        self.query("""UPDATE jobloom_schedules SET deleted=TRUE,enabled=FALSE,retired_once=TRUE,
+            revision=2,next_run_at=NULL WHERE id='s1065'""")
+        self.assertEqual(self.query(due, t(20), *page[-1]).fetchall(), [])
+        self.query("UPDATE jobloom_schedules SET paused=FALSE WHERE id='s1064'")
+        self.assertEqual(self.query(due, t(20), *page[-1]).fetchall(), [(t(20), "s1064")])
+        # A large tied backlog should also seek directly when loading dispatch inputs.
+        self.query("UPDATE jobloom_schedules SET next_run_at=? WHERE NOT deleted", t(20))
+        if self.dialect == "postgres":
+            self.query("ANALYZE jobloom_schedules")
+        full = due.replace("SELECT next_run_at,id", "SELECT *")
+        plan = str(self.query(self.explain + full, t(20), *page[-1]).fetchall())
+        self.assertIn("idx_" + PREFIX + "schedules_seek", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+        self.assertNotIn("Sort Key", plan)
+
+    def test_delivery_receipt_and_atomic_rollback(self):
+        self.upgrade("0004", "0005")
+        t = self.stamp
+        self.query("""INSERT INTO jobloom_schedules
+            (id,name,interval_seconds,updated_at,target_kind,target_json,next_run_at)
+            VALUES ('s','s',1,?,'enqueue','{}',?)""", t(0), t(1))
+        receipt = """INSERT INTO jobloom_schedule_runs
+            (id,schedule_id,trigger_source,instance_id,status,scheduled_for,started_at,
+             finished_at,schedule_revision,delivery_outcome,job_id)
+            VALUES (?,'s','schedule','a','completed',?,?,?,1,'enqueued',?)"""
+        self.query(receipt, "old", t(0), t(0), t(0), "removed")
+        # A conflicting tick rolls back both the Job admission and cursor.
+        self.db.execute("BEGIN")
+        self.query("UPDATE jobloom_schedules SET next_run_at=? WHERE id='s'", t(1001))
+        self.query("""INSERT INTO jobloom_jobs(id,job_type,run_at,created_at,updated_at)
+            VALUES ('j','fetch',?,?,?)""", t(1), t(1), t(1))
+        with self.assertRaises(self.integrity_error):
+            self.query(receipt, "other", t(0), t(1), t(1), "j")
+        self.db.execute("ROLLBACK")
+        self.assertEqual(self.query("SELECT count(*) FROM jobloom_jobs").fetchone(), (0,))
+        self.assertEqual(self.query("SELECT next_run_at FROM jobloom_schedules").fetchone(), (t(1),))
+        with self.assertRaises(self.integrity_error):
+            self.query(receipt, "bad", t(1), t(1), t(1), None)
+        with self.assertRaises(self.integrity_error):
+            self.query("UPDATE jobloom_schedules SET target_json=NULL")
+        with self.assertRaises(self.integrity_error):
+            self.query("UPDATE jobloom_schedules SET deleted=TRUE")
+        self.query("""UPDATE jobloom_schedules SET enabled=FALSE,deleted=TRUE,retired_once=TRUE,
+            revision=revision+1,target_json=NULL,next_run_at=NULL WHERE id='s' AND revision=1""")
+        stale = self.query("UPDATE jobloom_schedules SET paused=TRUE WHERE id='s' AND revision=1")
+        self.assertEqual(stale.rowcount, 0)
+        self.assertEqual(self.query("SELECT job_id FROM jobloom_schedule_runs").fetchone(), ("removed",))
+
+    def test_finish_identity_and_independent_job(self):
+        self.upgrade("0004", "0005")
+        t = self.stamp
+        self.query("""INSERT INTO jobloom_jobs (id,job_type,run_at,created_at,updated_at)
+            VALUES ('j','report',?,?,?)""", t(1), t(1), t(1))
+        insert = """INSERT INTO jobloom_run_finishes
+            (run_id,terminal_generation,status,total_items,completed_items,failed_items,cancelled_items,finished_at,job_id)
+            VALUES (?,?,'failed',1,0,?,0,?,'j')"""
+        for rid in ("source", "copy"):
+            self.query("""INSERT INTO jobloom_runs (id,task_type,created_at,updated_at,on_finish_json)
+                VALUES (?,'fetch',?,?,'{}')""", rid, t(0), t(0))
+            self.query(insert, rid, 1, 1, t(1))
+        for gen, n in ((1, 1), (0, 1), (2, 0)):
+            with self.assertRaises(self.integrity_error):
+                self.query(insert, "source", gen, n, t(2))
+        self.query(insert, "source", 9007199254740993, 1, t(3))
+        self.query("DELETE FROM jobloom_runs WHERE id='copy'")
+        self.assertEqual(self.query("""SELECT terminal_generation FROM jobloom_run_finishes
+            ORDER BY terminal_generation""").fetchall(), [(1,), (9007199254740993,)])
+        self.query("DELETE FROM jobloom_runs WHERE id='source'")
+        self.assertEqual(self.query("SELECT count(*) FROM jobloom_run_finishes").fetchone(), (0,))
+        self.assertEqual(self.query("SELECT id,run_id FROM jobloom_jobs").fetchone(), ("j", None))
+
     def test_governance_bounds(self):
         self.upgrade("0004")
         t = self.stamp

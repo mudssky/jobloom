@@ -24,6 +24,11 @@ var SQLite0003 string
 //go:embed sqlite_0004.sql
 var SQLite0004 string
 
+// SQLite0005 adds Enqueue dispatch and independent Run finishes.
+//
+//go:embed sqlite_0005.sql
+var SQLite0005 string
+
 // Postgres is the canonical PostgreSQL revision 0001 before identifier rendering.
 //
 //go:embed postgres.sql
@@ -43,6 +48,11 @@ var Postgres0003 string
 //
 //go:embed postgres_0004.sql
 var Postgres0004 string
+
+// Postgres0005 adds Enqueue dispatch and independent Run finishes.
+//
+//go:embed postgres_0005.sql
+var Postgres0005 string
 
 // Redis is the standalone v1 Lua dispatcher.
 //
