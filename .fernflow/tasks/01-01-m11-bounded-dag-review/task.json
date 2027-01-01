@@ -3,7 +3,7 @@
   "name": "m11-bounded-dag-review",
   "title": "M11：有界静态 DAG 与 WebUI 只读执行图设计评审",
   "description": "用跨类型菱形依赖图评估静态 depends_on 的价值、执行语义和成本，并评审 WebUI 如何展示每次执行及阻塞原因。仅形成设计决策，不实现 API、调度逻辑或界面。",
-  "status": "planning",
+  "status": "review",
   "dev_type": null,
   "scope": "design",
   "package": null,
@@ -37,7 +37,8 @@
         "01-01-lightweight-durable-steps-and-deps"
       ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-11-bounded-dag"
+      "milestone": "v0-11-bounded-dag",
+      "hold_reason": "M11 设计评审建议暂缓：已有方案覆盖所查场景，保留条件与成本依据；是否启动 DAG 仅在后续另行确认，不定版本、不拆实现。"
     }
   }
 }
