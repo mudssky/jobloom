@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>方案 C · 织布机三轨驾驶舱 · JobLoom</title>
+  <style>
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-400.woff2") format("woff2");font-weight:400;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-500.woff2") format("woff2");font-weight:500;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-600.woff2") format("woff2");font-weight:600;font-display:swap}
+    @font-face{font-family:"IBM Plex Mono";src:url("../../webui/prototype/fonts/plex-mono-400.woff2") format("woff2");font-weight:400;font-display:swap}
+
+    :root[data-theme="light"] {
+      --bg:#f4f6f9; --surface:#ffffff; --surface-alt:#f8fafc; --border:#e2e8f0; --border-strong:#cbd5e1;
+      --header-bg:#0f172a; --header-fg:#f8fafc; --header-muted:#94a3b8;
+      --text:#0f172a; --muted:#475569; --faint:#64748b;
+      --teal:#0d9488; --teal-soft:#ccfbf1;
+      --indigo:#4f46e5; --indigo-soft:#e0e7ff;
+      --amber:#d97706; --amber-soft:#fef3c7;
+      --rose:#e11d48; --rose-soft:#ffe4e6;
+      --emerald:#059669; --emerald-soft:#d1fae5;
+    }
+    :root[data-theme="dark"] {
+      --bg:#0b1120; --surface:#111827; --surface-alt:#172033; --border:#1f2937; --border-strong:#334155;
+      --header-bg:#020617; --header-fg:#f8fafc; --header-muted:#94a3b8;
+      --text:#f1f5f9; --muted:#94a3b8; --faint:#64748b;
+      --teal:#2dd4bf; --teal-soft:rgba(45,212,191,.15);
+      --indigo:#818cf8; --indigo-soft:rgba(129,140,248,.16);
+      --amber:#fbbf24; --amber-soft:rgba(251,191,36,.15);
+      --rose:#fb7185; --rose-soft:rgba(251,113,133,.15);
+      --emerald:#34d399; --emerald-soft:rgba(52,211,153,.15);
+    }
+
+    * { box-sizing:border-box; margin:0; }
+    body {
+      background:var(--bg); color:var(--text);
+      font:400 13.5px/1.5 "IBM Plex Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      font-variant-numeric:tabular-nums; min-height:100vh;
+    }
+    code, .mono { font-family:"IBM Plex Mono",ui-monospace,monospace; font-size:12px; }
+    button, select, input { font:inherit; color:inherit; }
+    button { background:none; border:0; cursor:pointer; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+
+    /* Loom Header Ribbon */
+    .ribbon {
+      background:var(--header-bg); color:var(--header-fg); padding:0 24px;
+      height:54px; display:flex; align-items:center; gap:18px; position:sticky; top:0; z-index:20;
+      border-bottom:1px solid rgba(255,255,255,.08);
+    }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:600; font-size:15px; }
+    .brand-tag { font-size:11px; padding:2px 7px; border-radius:99px; background:rgba(45,212,191,.18); color:#5eead4; font-weight:500; }
+    .nav { display:flex; gap:4px; }
+    .nav-btn { padding:6px 12px; border-radius:6px; color:var(--header-muted); font-size:13px; font-weight:500; }
+    .nav-btn:hover { color:#fff; background:rgba(255,255,255,.07); }
+    .nav-btn.active { color:#fff; background:rgba(255,255,255,.14); }
+    .ribbon-right { margin-left:auto; display:flex; align-items:center; gap:10px; }
+    .ribbon-select, .ribbon-btn {
+      height:30px; padding:0 10px; border-radius:6px; border:1px solid rgba(255,255,255,.16);
+      background:rgba(255,255,255,.06); color:#f8fafc; font-size:12px;
+    }
+    .ribbon-select option { color:#0f172a; background:#fff; }
+
+    .container { max-width:1360px; margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:18px; }
+
+    /* Federation Service Strip */
+    .svc-strip { display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; }
+    .svc-card {
+      background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:12px 14px;
+      display:flex; align-items:center; justify-content:space-between; gap:12px; text-align:left; transition:all .15s;
+    }
+    .svc-card:hover { border-color:var(--border-strong); transform:translateY(-1px); }
+    .svc-card.active { border-color:var(--teal); box-shadow:0 0 0 2px var(--teal-soft); }
+    .svc-card.degraded { border-color:var(--amber); }
+    .svc-name { font-weight:600; font-size:14px; display:flex; align-items:center; gap:8px; }
+    .svc-meta { font-size:12px; color:var(--faint); margin-top:2px; }
+    .pill { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:99px; font-size:11px; font-weight:600; white-space:nowrap; }
+    .pill.good { background:var(--emerald-soft); color:var(--emerald); }
+    .pill.warn { background:var(--amber-soft); color:var(--amber); }
+    .pill.bad { background:var(--rose-soft); color:var(--rose); }
+    .pill.teal { background:var(--teal-soft); color:var(--teal); }
+    .pill.indigo { background:var(--indigo-soft); color:var(--indigo); }
+    .pill.muted { background:var(--surface-alt); color:var(--muted); border:1px solid var(--border); }
+
+    /* Track Sections — The 3 Loom Tracks */
+    .track { background:var(--surface); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+    .track-head {
+      padding:13px 18px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:12px;
+      background:var(--surface-alt);
+    }
+    .track-num {
+      width:22px; height:22px; border-radius:6px; display:inline-grid; place-items:center;
+      font-size:11px; font-weight:700; background:var(--indigo-soft); color:var(--indigo); margin-right:8px;
+    }
+    .track-title { font-size:14px; font-weight:600; display:flex; align-items:center; }
+    .track-sub { font-size:12px; color:var(--faint); margin-left:10px; font-weight:400; }
+
+    /* Track 1: Queue Warp Lanes */
+    .warp-list { padding:8px 18px 14px; display:flex; flex-direction:column; gap:10px; }
+    .warp-row {
+      display:grid; grid-template-columns:190px minmax(0, 1fr) 260px; align-items:center; gap:16px;
+      padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--surface-alt);
+    }
+    .warp-bar {
+      height:14px; border-radius:99px; overflow:hidden; display:flex; background:var(--border); position:relative;
+    }
+    .warp-bar button { height:100%; padding:0; min-width:0; transition:opacity .12s; }
+    .warp-bar button:hover { opacity:.82; }
+    .w-run { background:var(--teal); }
+    .w-pend { background:var(--indigo); opacity:.78; }
+    .w-retry { background:var(--amber); }
+    .w-dead { background:var(--rose); }
+    .warp-nums { display:flex; justify-content:flex-end; gap:12px; font-size:12px; }
+    .warp-nums button { display:flex; flex-direction:column; align-items:flex-end; }
+    .warp-nums small { font-size:10px; color:var(--faint); }
+
+    /* Track 2: Batch Lineage Tree */
+    .lineage-wrap { padding:14px 18px; display:flex; flex-direction:column; gap:12px; }
+    .run-node {
+      border:1px solid var(--border); border-radius:10px; padding:12px 14px; background:var(--surface-alt);
+      display:grid; grid-template-columns:240px minmax(0, 1fr) auto; align-items:center; gap:16px;
+    }
+    .run-child {
+      margin-left:34px; position:relative; border-color:var(--indigo); background:var(--surface);
+    }
+    .run-child::before {
+      content:""; position:absolute; left:-20px; top:-14px; width:16px; height:36px;
+      border-left:2px solid var(--indigo); border-bottom:2px solid var(--indigo); border-bottom-left-radius:8px;
+    }
+    .prog-wrap { display:flex; flex-direction:column; gap:5px; }
+    .prog-bar { height:9px; border-radius:99px; background:var(--border); overflow:hidden; display:flex; }
+    .prog-ok { background:var(--teal); }
+    .prog-dead { background:var(--rose); }
+    .prog-cancel { background:var(--faint); }
+    .prog-meta { display:flex; justify-content:space-between; font-size:11.5px; color:var(--muted); }
+    .run-acts { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+
+    /* Track 3: Schedule Beat Timeline (-15m to +90m) */
+    .beat-wrap { padding:16px 18px 20px; }
+    .beat-axis {
+      position:relative; height:128px; margin-top:6px; border-radius:10px;
+      background:var(--surface-alt); border:1px solid var(--border); overflow:hidden;
+    }
+    .beat-grid {
+      position:absolute; inset:0; display:grid; grid-template-columns:repeat(7, 1fr); pointer-events:none;
+    }
+    .beat-col { border-right:1px dashed var(--border); padding:6px 8px; font-size:11px; color:var(--faint); }
+    .beat-now {
+      position:absolute; top:0; bottom:0; left:14.28%; width:2px; background:var(--teal); z-index:2;
+    }
+    .beat-now::after {
+      content:"NOW 14:32"; position:absolute; top:4px; left:6px; font-size:10px; font-weight:700;
+      color:var(--teal); white-space:nowrap; font-family:"IBM Plex Mono",monospace;
+    }
+    .beat-pin {
+      position:absolute; transform:translateX(-50%); padding:5px 10px; border-radius:99px;
+      border:1px solid var(--border-strong); background:var(--surface); box-shadow:0 3px 10px rgba(0,0,0,.08);
+      display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:500; white-space:nowrap; z-index:3;
+      transition:transform .12s;
+    }
+    .beat-pin:hover { transform:translateX(-50%) scale(1.04); border-color:var(--teal); z-index:5; }
+    .beat-pin.delayed { border-color:var(--amber); background:var(--amber-soft); color:var(--amber); }
+    .beat-pin.running { border-color:var(--teal); background:var(--teal-soft); color:var(--teal); }
+    .beat-list { margin-top:12px; display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:10px; }
+    .sched-mini {
+      padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--surface-alt);
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+    }
+
+    /* Buttons & Tables */
+    .btn {
+      height:28px; padding:0 10px; border-radius:6px; font-size:12px; font-weight:500;
+      border:1px solid var(--border-strong); background:var(--surface); display:inline-flex; align-items:center; gap:5px;
+    }
+    .btn:hover:not(:disabled) { border-color:var(--teal); color:var(--teal); }
+    .btn.primary { background:var(--teal); color:#fff; border-color:transparent; }
+    .btn.primary:hover:not(:disabled) { opacity:.9; color:#fff; }
+    .btn.danger { color:var(--rose); border-color:var(--rose-soft); background:var(--rose-soft); }
+
+    table { width:100%; border-collapse:collapse; }
+    th, td { padding:10px 14px; text-align:left; border-bottom:1px solid var(--border); }
+    th { font-size:11px; text-transform:uppercase; color:var(--faint); background:var(--surface-alt); }
+    tbody tr:hover { background:var(--surface-alt); }
+
+    .toast {
+      position:fixed; right:20px; bottom:20px; padding:10px 16px; border-radius:8px;
+      background:#0f172a; color:#f8fafc; font-size:12.5px; box-shadow:0 12px 30px rgba(0,0,0,.3); z-index:99;
+    }
+    .toast.err { background:#9f1239; }
+
+    @media (max-width: 960px) {
+      .svc-strip { grid-template-columns:1fr; }
+      .warp-row, .run-node { grid-template-columns:1fr; }
+      .ribbon { flex-wrap:wrap; height:auto; padding:10px 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="ribbon" id="ribbon"></header>
+  <main class="container" id="main"></main>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="../../webui/prototype/model.js"></script>
+  <script>
+    "use strict";
+    let db = Demo.create(false);
+    // Pre-create one real child rerun lineage so users immediately see JobLoom's lineage strength!
+    (() => {
+      const cat = db.services.find(s => s.id === "catalog");
+      const src = cat.runs.find(r => r.title === "周刊归档补采");
+      if (src) Demo.apply(db, "operator", { service: "catalog", kind: "runs", ids: [src.id], action: "rerun-failed" });
+    })();
+
+    const st = { view: "cockpit", scope: "all", role: "operator", theme: "light", filterQueue: "", filterStatus: "", toastTimer: null };
+    const services = () => st.scope === "all" ? db.services : db.services.filter(s => s.id === st.scope);
+    const svc = id => db.services.find(s => s.id === id);
+    const all = k => services().flatMap(s => s[k]);
+    const esc = s => String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+
+    function toast(msg, err = false) {
+      const el = document.getElementById("toast");
+      clearTimeout(st.toastTimer);
+      el.textContent = msg;
+      el.className = "toast" + (err ? " err" : "");
+      el.hidden = false;
+      st.toastTimer = setTimeout(() => el.hidden = true, 3200);
+    }
+
+    function queueRows() {
+      const out = [];
+      for (const s of services()) {
+        const m = new Map();
+        for (const j of s.jobs) { if (!m.has(j.queue)) m.set(j.queue, []); m.get(j.queue).push(j); }
+        for (const [q, jobs] of m) out.push({ service: s.id, queue: q, ...Demo.counts(jobs) });
+      }
+      return out;
+    }
+
+    function renderRibbon() {
+      const dead = all("jobs").filter(j => j.status === "dead").length;
+      document.getElementById("ribbon").innerHTML = `
+        <div class="brand">
+          <img src="../../webui/prototype/loom.svg" width="24" height="24" alt="" style="filter:brightness(1.7)">
+          <span>JobLoom</span>
+          <span class="brand-tag">织布机驾驶舱 C</span>
+        </div>
+        <nav class="nav">
+          <button class="nav-btn ${st.view==="cockpit"?"active":""}" data-view="cockpit">三轨驾驶舱</button>
+          <button class="nav-btn ${st.view==="dlq"?"active":""}" data-view="dlq">死信箱 (${dead})</button>
+          <button class="nav-btn ${st.view==="jobs"?"active":""}" data-view="jobs">任务明细</button>
+        </nav>
+        <div class="ribbon-right">
+          <select class="ribbon-select" id="roleSel">
+            <option value="reader" ${st.role==="reader"?"selected":""}>权限: 只读</option>
+            <option value="controller" ${st.role==="controller"?"selected":""}>权限: 控制员</option>
+            <option value="operator" ${st.role==="operator"?"selected":""}>权限: 运维员（可直接点重跑/运行）</option>
+          </select>
+          <button class="ribbon-btn" id="themeBtn">${st.theme==="light"?"☾ 暗色":"☀ 浅色"}</button>
+        </div>
+      `;
+    }
+
+    function renderSvcStrip() {
+      return `
+        <section class="svc-strip">
+          ${db.services.map(s => {
+            const c = Demo.counts(s.jobs);
+            const isSel = st.scope === s.id;
+            return `
+              <div class="svc-card ${isSel?"active":""} ${s.degraded?"degraded":""}">
+                <button data-scope="${isSel?"all":s.id}" style="text-align:left;flex:1">
+                  <div class="svc-name">
+                    <span>${s.name}</span>
+                    <span class="pill ${s.degraded?"warn":"good"}">${s.degraded ? (s.recovery==="offline"?"Redis 断连 · 本地回退":"排空中") : "正常"}</span>
+                  </div>
+                  <div class="svc-meta mono">${s.instance_id} · ${Demo.labels[s.backend_mode]} · ${Demo.labels[s.leadership]}</div>
+                  <div class="svc-meta">运行 ${c.running} · 待执行 ${c.pending} · 死信 <b style="color:${c.dead?"var(--rose)":"inherit"}">${c.dead}</b></div>
+                </button>
+                ${s.degraded ? `<button class="btn" data-recover="${s.id}">${s.recovery==="offline"?"恢复 Redis":"完成排空"}</button>` : `<button class="btn" data-scope="${isSel?"all":s.id}">${isSel?"全部服务":"聚焦"}</button>`}
+              </div>`;
+          }).join("")}
+        </section>
+      `;
+    }
+
+    function renderTrack1Queues() {
+      const rows = queueRows();
+      return `
+        <section class="track">
+          <div class="track-head">
+            <div class="track-title"><span class="track-num">1</span>队列织线水位<span class="track-sub">直接由 ops/v1 queue_stats 实时渲染 · 点击色块直达筛选</span></div>
+            <div style="display:flex;gap:12px;font-size:12px;color:var(--muted)">
+              <span><b style="color:var(--teal)">●</b> 运行中</span>
+              <span><b style="color:var(--indigo)">●</b> 待执行</span>
+              <span><b style="color:var(--amber)">●</b> 重试</span>
+              <span><b style="color:var(--rose)">●</b> 死信</span>
+            </div>
+          </div>
+          <div class="warp-list">
+            ${rows.map(r => {
+              const active = Math.max(1, r.running + r.pending + r.retry_wait + r.dead);
+              return `
+                <div class="warp-row">
+                  <div>
+                    <code style="font-weight:600;color:var(--teal)">${r.queue}</code>
+                    <div style="font-size:11.5px;color:var(--faint)">${svc(r.service).name} · 累计完成 ${r.completed}</div>
+                  </div>
+                  <div class="warp-bar">
+                    ${r.running ? `<button class="w-run" style="width:${r.running/active*100}%" data-jump="${r.service}:${r.queue}:running" title="运行中 ${r.running}"></button>` : ""}
+                    ${r.pending ? `<button class="w-pend" style="width:${r.pending/active*100}%" data-jump="${r.service}:${r.queue}:pending" title="待执行 ${r.pending}"></button>` : ""}
+                    ${r.retry_wait ? `<button class="w-retry" style="width:${r.retry_wait/active*100}%" data-jump="${r.service}:${r.queue}:retry_wait" title="重试 ${r.retry_wait}"></button>` : ""}
+                    ${r.dead ? `<button class="w-dead" style="width:${r.dead/active*100}%" data-jump="${r.service}:${r.queue}:dead" title="死信 ${r.dead}"></button>` : ""}
+                  </div>
+                  <div class="warp-nums mono">
+                    <button data-jump="${r.service}:${r.queue}:running"><small>运行</small><b style="color:var(--teal)">${r.running}</b></button>
+                    <button data-jump="${r.service}:${r.queue}:pending"><small>待执行</small><b>${r.pending}</b></button>
+                    <button data-jump="${r.service}:${r.queue}:retry_wait"><small>重试</small><b style="color:${r.retry_wait?"var(--amber)":"var(--faint)"}">${r.retry_wait}</b></button>
+                    <button data-jump="${r.service}:${r.queue}:dead"><small>死信</small><b style="color:${r.dead?"var(--rose)":"var(--faint)"}">${r.dead}</b></button>
+                  </div>
+                </div>`;
+            }).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderTrack2Lineage() {
+      const runs = all("runs");
+      const parents = runs.filter(r => !r.parent_run_id);
+      const childrenOf = (service, pid) => runs.filter(r => r.service === service && r.parent_run_id === pid);
+
+      const renderNode = (r, isChild = false) => {
+        const s = Demo.summary(r), sv = svc(r.service);
+        const okW = (s.completed / Math.max(1, s.total) * 100).toFixed(1);
+        const deadW = (s.dead / Math.max(1, s.total) * 100).toFixed(1);
+        const canW = (s.cancelled / Math.max(1, s.total) * 100).toFixed(1);
+        const whyCtrl = Demo.reason(sv, st.role, false);
+        const whyRep = Demo.reason(sv, st.role, true);
+        const stKey = r.control_status === "paused" ? "paused" : s.status;
+        return `
+          <div class="run-node ${isChild?"run-child":""}">
+            <div>
+              <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span>${esc(r.title)}</span>
+                ${isChild ? `<span class="pill indigo">${r.rerun_kind==="clone"?"克隆子批次":"失败重跑子批次"}</span>` : ""}
+              </div>
+              <div class="mono" style="color:var(--faint);margin-top:2px">${sv.name} · ${r.id} · ${r.queue}</div>
+            </div>
+            <div class="prog-wrap">
+              <div class="prog-bar">
+                <div class="prog-ok" style="width:${okW}%"></div>
+                <div class="prog-dead" style="width:${deadW}%"></div>
+                <div class="prog-cancel" style="width:${canW}%"></div>
+              </div>
+              <div class="prog-meta mono">
+                <span>完成 ${s.completed} · 运行 ${s.running}/${r.run_concurrency} · 死信 ${s.dead} · 共 ${s.total}</span>
+                <span class="pill ${stKey==="completed"?"good":stKey==="running"?"teal":stKey==="paused"?"warn":stKey==="cancelled"?"muted":"bad"}">${Demo.labels[stKey]}</span>
+              </div>
+            </div>
+            <div class="run-acts">
+              ${!s.finished ? `<button class="btn" data-act="runs:${r.service}:${r.id}:${r.control_status==="paused"?"resume":"pause"}" ${whyCtrl?"disabled":""}>${r.control_status==="paused"?"恢复":"暂停"}</button>` : ""}
+              ${s.dead ? `<button class="btn primary" data-act="runs:${r.service}:${r.id}:rerun-failed" ${whyRep?"disabled":""}>重跑失败 (${s.dead})</button>` : ""}
+              <button class="btn" data-act="runs:${r.service}:${r.id}:clone" ${whyRep?"disabled":""}>克隆</button>
+            </div>
+          </div>`;
+      };
+
+      return `
+        <section class="track">
+          <div class="track-head">
+            <div class="track-title"><span class="track-num">2</span>批次泳道与父子重跑血缘<span class="track-sub">点击「重跑失败」或「克隆」可直接看到子批次挂到父批次下方</span></div>
+          </div>
+          <div class="lineage-wrap">
+            ${parents.map(p => renderNode(p, false) + childrenOf(p.service, p.id).map(c => renderNode(c, true)).join("")).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderTrack3Timeline() {
+      const scheds = all("schedules").slice().sort((a,b) => a.next_run_at - b.next_run_at);
+      // Window: -15m to +90m (105m total)
+      const activePins = scheds.filter(t => !t.paused && (t.next_run_at - db.now) <= 90 * Demo.minute);
+      return `
+        <section class="track">
+          <div class="track-head">
+            <div class="track-title"><span class="track-num">3</span>定时调度节拍轴（-15m ～ +90m）<span class="track-sub">一眼识别延迟触发与即将到来的 Cron 节拍 · 点击胶囊可立即运行</span></div>
+          </div>
+          <div class="beat-wrap">
+            <div class="beat-axis" style="height:${Math.max(132, 42 + activePins.length * 34)}px">
+              <div class="beat-grid">
+                <div class="beat-col">-15m</div><div class="beat-col"></div><div class="beat-col">+15m</div>
+                <div class="beat-col">+30m</div><div class="beat-col">+45m</div><div class="beat-col">+60m</div><div class="beat-col">+75m~90m</div>
+              </div>
+              <div class="beat-now"></div>
+              ${activePins.map((t, idx) => {
+                const mins = (t.next_run_at - db.now) / Demo.minute;
+                const pct = Math.max(8, Math.min(90, ((mins + 15) / 105) * 100));
+                const top = 34 + idx * 34;
+                const running = t.history.some(h => h.status === "running");
+                const delayed = mins < 0;
+                return `
+                  <button class="beat-pin ${running?"running":delayed?"delayed":""}" style="left:${pct}%;top:${top}px" data-act="schedules:${t.service}:${t.id}:run" title="点击立即运行（202）">
+                    <span>${delayed ? "⚠" : running ? "●" : "⏱"}</span>
+                    <span>${esc(t.name)}</span>
+                    <span class="mono" style="opacity:.75">${running?"运行中":mins<0?`延迟 ${Math.round(-mins)}m`:`+${Math.round(mins)}m`}</span>
+                  </button>`;
+              }).join("")}
+            </div>
+            <div class="beat-list">
+              ${scheds.map(t => {
+                const sv = svc(t.service);
+                const why = Demo.reason(sv, st.role, false);
+                const running = t.history.some(h => h.status === "running");
+                return `
+                  <div class="sched-mini">
+                    <div>
+                      <div style="font-weight:600">${esc(t.name)} ${t.paused?`<span class="pill muted">已暂停</span>`:running?`<span class="pill teal">运行中</span>`:""}</div>
+                      <div class="mono" style="color:var(--faint)">${sv.name} · ${t.cron_expr || `每 ${t.interval_seconds/60}m`} · ${t.mode.toUpperCase()}</div>
+                    </div>
+                    <div style="display:flex;gap:5px">
+                      <button class="btn primary" data-act="schedules:${t.service}:${t.id}:run" ${why?"disabled":""}>Run</button>
+                      <button class="btn" data-act="schedules:${t.service}:${t.id}:${t.paused?"resume":"pause"}" ${why?"disabled":""}>${t.paused?"恢复":"暂停"}</button>
+                    </div>
+                  </div>`;
+              }).join("")}
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderJobsTable(isDlq) {
+      const rows = all("jobs").filter(j => {
+        if (isDlq) return j.status === "dead";
+        if (st.filterQueue && `${j.service}:${j.queue}` !== st.filterQueue) return false;
+        if (st.filterStatus && j.status !== st.filterStatus) return false;
+        return true;
+      }).slice(0, 40);
+      return `
+        <section class="track">
+          <div class="track-head">
+            <div class="track-title">${isDlq ? "死信箱" : "任务明细"} <span class="track-sub">${st.filterQueue ? `筛选: ${st.filterQueue} · ${st.filterStatus||"全部"}` : `展示 ${rows.length} 条`}</span></div>
+            <button class="btn" data-view="cockpit">← 返回三轨驾驶舱</button>
+          </div>
+          <table>
+            <thead><tr><th>任务 ID</th><th>服务 · 队列</th><th>类型 · 批次</th><th>状态</th><th>最后错误码</th><th>操作</th></tr></thead>
+            <tbody>
+              ${rows.map(j => {
+                const sv = svc(j.service);
+                const run = sv.runs.find(r => r.id === j.run_id);
+                const why = Demo.reason(sv, st.role, true) || (run?.control_status === "cancelled" ? "所属批次已取消" : "");
+                return `
+                  <tr>
+                    <td class="mono">${j.id}</td>
+                    <td>${sv.name} · <code style="color:var(--teal)">${j.queue}</code></td>
+                    <td class="mono">${j.job_type}${j.run_id?` · ${j.run_id}`:""}</td>
+                    <td><span class="pill ${j.status==="completed"?"good":j.status==="dead"?"bad":j.status==="running"?"teal":"muted"}">${Demo.labels[j.status]}</span></td>
+                    <td class="mono" style="color:var(--rose)">${j.history.at(-1)?.error_code || "—"}</td>
+                    <td>
+                      ${j.status==="dead" ? `<button class="btn primary" data-act="jobs:${j.service}:${j.id}:retry" ${why?"disabled":""} title="${why}">重放</button>` :
+                        !Demo.terminal.has(j.status) ? `<button class="btn danger" data-act="jobs:${j.service}:${j.id}:cancel" ${Demo.reason(sv,st.role,false)?"disabled":""}>取消</button>` : "—"}
+                    </td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </section>
+      `;
+    }
+
+    function render() {
+      document.documentElement.dataset.theme = st.theme;
+      renderRibbon();
+      const main = document.getElementById("main");
+      main.innerHTML = renderSvcStrip() + (
+        st.view === "cockpit"
+          ? renderTrack1Queues() + renderTrack2Lineage() + renderTrack3Timeline()
+          : renderJobsTable(st.view === "dlq")
+      );
+    }
+
+    document.addEventListener("click", e => {
+      const t = e.target.closest("[data-view],[data-scope],[data-jump],[data-act],[data-recover],#themeBtn");
+      if (!t) return;
+      if (t.id === "themeBtn") { st.theme = st.theme === "light" ? "dark" : "light"; render(); }
+      else if (t.dataset.view) { st.view = t.dataset.view; st.filterQueue = ""; st.filterStatus = ""; render(); }
+      else if (t.dataset.scope) { st.scope = t.dataset.scope; render(); }
+      else if (t.dataset.jump) {
+        const [s, q, status] = t.dataset.jump.split(":");
+        st.view = status === "dead" ? "dlq" : "jobs";
+        st.filterQueue = `${s}:${q}`; st.filterStatus = status; render();
+      }
+      else if (t.dataset.recover) {
+        const s = svc(t.dataset.recover);
+        if (s.recovery === "offline") { s.recovery = "draining"; s.leadership = "single"; toast("Redis 已恢复，本地任务排空中"); }
+        else { s.recovery = "normal"; s.degraded = false; s.backend_mode = "redis"; toast("排空完成，恢复正常"); }
+        Demo.reconcile(db, s); render();
+      }
+      else if (t.dataset.act) {
+        const [kind, service, id, action] = t.dataset.act.split(":");
+        const res = Demo.apply(db, st.role, { kind, service, ids: [id], action });
+        if (res.error) return toast(`操作拒绝：${res.error}`, true);
+        if (res.child) toast(`已长出子批次 ${res.child.id}（查看血缘树）`);
+        else if (res.accepted) {
+          toast(`202 已受理手动运行 ${res.accepted.id}`);
+          const run = res.accepted, sv = svc(service);
+          setTimeout(() => { Demo.settle(db, sv, run); render(); toast(`手动运行 ${run.id} 完成`); }, 1200);
+        } else toast("状态已更新");
+        render();
+      }
+    });
+    document.addEventListener("change", e => {
+      if (e.target.id === "roleSel") { st.role = e.target.value; render(); }
+    });
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JobLoom WebUI 多方案原型对比台（A / B / C / D）</title>
+  <style>
+    * { box-sizing:border-box; margin:0; }
+    body {
+      font:400 13px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      background:#090d12; color:#e2e8f0; height:100vh; display:flex; flex-direction:column; overflow:hidden;
+    }
+    button { font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
+    .dock {
+      height:46px; flex:none; padding:0 14px; display:flex; align-items:center; gap:10px;
+      background:#0f172a; border-bottom:1px solid #1e293b;
+    }
+    .dock-title { font-weight:600; font-size:13px; color:#94a3b8; white-space:nowrap; padding-right:8px; border-right:1px solid #1e293b; }
+    .variants { display:flex; gap:4px; overflow-x:auto; }
+    .v-btn {
+      height:30px; padding:0 11px; border-radius:6px; font-size:12.5px; color:#94a3b8; white-space:nowrap;
+      display:inline-flex; align-items:center; gap:6px; border:1px solid transparent; transition:all .12s;
+    }
+    .v-btn:hover { color:#f8fafc; background:#1e293b; }
+    .v-btn.active { color:#f8fafc; background:#1e293b; border-color:#38bdf8; font-weight:600; }
+    .v-tag { font-size:10px; padding:1px 5px; border-radius:4px; background:rgba(56,189,248,.18); color:#7dd3fc; }
+
+    .dock-right { margin-left:auto; display:flex; align-items:center; gap:6px; }
+    .mode-group { display:inline-flex; background:#020617; border:1px solid #1e293b; border-radius:6px; padding:2px; gap:2px; }
+    .m-btn { height:24px; padding:0 9px; border-radius:4px; font-size:12px; color:#94a3b8; }
+    .m-btn.active { background:#1e293b; color:#f8fafc; font-weight:500; }
+    .act-btn {
+      height:28px; padding:0 10px; border-radius:6px; border:1px solid #334155; background:#1e293b;
+      color:#e2e8f0; font-size:12px; white-space:nowrap; text-decoration:none; display:inline-flex; align-items:center;
+    }
+    .act-btn:hover { border-color:#64748b; }
+
+    .stage {
+      flex:1; min-height:0; display:flex; align-items:stretch; justify-content:center;
+      background:#090d12; overflow:hidden;
+    }
+    .stage.mobile { padding:16px; }
+    .stage.embed { padding:16px; }
+
+    .frame-shell { flex:1; display:flex; min-width:0; min-height:0; position:relative; }
+    .stage.mobile .frame-shell { flex:none; width:390px; border-radius:20px; overflow:hidden; border:6px solid #1e293b; box-shadow:0 24px 60px rgba(0,0,0,.6); }
+    .stage.embed .frame-shell { max-width:1420px; border-radius:12px; overflow:hidden; border:1px solid #334155; box-shadow:0 24px 60px rgba(0,0,0,.5); }
+
+    /* Simulated Host App Sidebar */
+    .host-rail {
+      width:210px; flex:none; background:#18181b; border-right:1px solid #27272a; padding:16px 12px;
+      display:none; flex-direction:column; gap:6px; color:#a1a1aa;
+    }
+    .stage.embed .host-rail { display:flex; }
+    .host-logo { font-weight:600; color:#f4f4f5; padding:4px 8px 14px; font-size:14px; border-bottom:1px solid #27272a; margin-bottom:6px; }
+    .host-item { padding:7px 10px; border-radius:6px; font-size:12.5px; }
+    .host-item.active { background:#27272a; color:#f4f4f5; font-weight:500; }
+    .host-hint { margin-top:auto; font-size:11px; color:#71717a; padding:8px; background:#09090b; border-radius:6px; line-height:1.5; }
+
+    iframe { flex:1; width:100%; height:100%; border:0; background:#fff; }
+
+    dialog {
+      background:#0f172a; color:#e2e8f0; border:1px solid #334155; border-radius:12px; padding:0;
+      width:min(820px, 94vw); box-shadow:0 24px 60px rgba(0,0,0,.65);
+    }
+    dialog::backdrop { background:rgba(0,0,0,.65); backdrop-filter:blur(2px); }
+    .dlg-h { padding:14px 18px; border-bottom:1px solid #1e293b; display:flex; justify-content:space-between; align-items:center; font-weight:600; font-size:14px; }
+    .dlg-b { padding:16px 18px; overflow:auto; max-height:72vh; }
+    table { width:100%; border-collapse:collapse; font-size:12.5px; }
+    th, td { padding:10px 12px; border-bottom:1px solid #1e293b; text-align:left; vertical-align:top; }
+    th { color:#94a3b8; font-weight:600; background:#020617; }
+    .good { color:#34d399; } .warn { color:#fbbf24; }
+  </style>
+</head>
+<body>
+  <header class="dock">
+    <div class="dock-title">JobLoom 原型选型台</div>
+    <div class="variants" id="vBar">
+      <button class="v-btn active" data-v="a">A · 清朗工作台 <span class="v-tag">Codex 原版</span></button>
+      <button class="v-btn" data-v="b">B · 精密观测台 <span class="v-tag">暗/亮 + 分栏</span></button>
+      <button class="v-btn" data-v="c">C · 织布机驾驶舱 <span class="v-tag">血缘 + 节拍轴</span></button>
+      <button class="v-btn" data-v="d">D · 瑞士纸感极简 <span class="v-tag">⌘K + 嵌入式</span></button>
+    </div>
+    <div class="dock-right">
+      <div class="mode-group" title="模拟不同承载场景">
+        <button class="m-btn active" data-m="full">独立满屏</button>
+        <button class="m-btn" data-m="embed">模拟宿主内嵌</button>
+        <button class="m-btn" data-m="mobile">移动端 390px</button>
+      </div>
+      <button class="act-btn" id="matrixBtn">优劣对比表</button>
+      <a class="act-btn" id="openRaw" href="../../webui/prototype/index.html" target="_blank">单独打开 ↗</a>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <div class="frame-shell">
+      <aside class="host-rail">
+        <div class="host-logo">宿主应用（嵌入式模拟）</div>
+        <div class="host-item">音乐库 / 媒体列表</div>
+        <div class="host-item">插件中心</div>
+        <div class="host-item active">后台任务（JobLoom）</div>
+        <div class="host-item">系统设置</div>
+        <div class="host-hint">切到「方案 A」可以看到双侧栏挤压效果；切到「B / C / D」可对比无侧栏嵌入式贴合度。</div>
+      </aside>
+      <iframe id="viewer" src="../../webui/prototype/index.html"></iframe>
+    </div>
+  </main>
+
+  <dialog id="matrixDlg">
+    <div class="dlg-h"><span>JobLoom WebUI 4 方案横向对比（同源离线数据）</span><button class="act-btn" id="closeMatrix">关闭</button></div>
+    <div class="dlg-b">
+      <table>
+        <thead>
+          <tr><th>维度</th><th>A · Codex 原版</th><th>B · 精密观测台</th><th>C · 织布机驾驶舱</th><th>D · 瑞士纸感极简</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>视觉风格</b></td>
+            <td>Cloudflare / Linear 浅色后台</td>
+            <td>Datadog / Raycast 暗色精密仪器（可切浅色）</td>
+            <td>Temporal / River 现代工作流（可切暗色）</td>
+            <td>Vercel / Notion 暖纸极简（可切碳黑）</td>
+          </tr>
+          <tr>
+            <td><b>Ops v1 接口对齐</b></td>
+            <td><span class="warn">60 柱历史图缺对应后端聚合接口</span></td>
+            <td><span class="good">100% 仅用现有 ops/v1 真实字段</span></td>
+            <td><span class="good">100% 仅用现有 ops/v1 真实字段</span></td>
+            <td><span class="good">100% 仅用现有 ops/v1 真实字段</span></td>
+          </tr>
+          <tr>
+            <td><b>嵌入宿主应用</b></td>
+            <td><span class="warn">有 228px 左侧栏，易双侧栏套娃</span></td>
+            <td><span class="good">无左侧栏，顶部轻导航直接贴合</span></td>
+            <td><span class="good">无左侧栏，顶部功能带直接贴合</span></td>
+            <td><span class="good">最佳！零边框视觉侵略性最低</span></td>
+          </tr>
+          <tr>
+            <td><b>运维排查效率</b></td>
+            <td>点击开抽屉 / 弹窗，流程稳妥</td>
+            <td><span class="good">最高！左表右常驻检视，点行秒看</span></td>
+            <td><span class="good">批次父子血缘 + Cron 节拍轴一眼看清</span></td>
+            <td>行内手风琴展开 + ⌘K 命令面板直达</td>
+          </tr>
+          <tr>
+            <td><b>最适合定位</b></td>
+            <td>独立运维后台、偏传统 SaaS 审美</td>
+            <td>开发者日常盯控 & 死信/任务高频排查</td>
+            <td>开源主视觉招牌（GitHub README 记忆点）</td>
+            <td>作为宿主应用内的轻量嵌入式任务面板</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <script>
+    const urls = {
+      a: "../../webui/prototype/index.html",
+      b: "b-observatory.html",
+      c: "c-loom-cockpit.html",
+      d: "d-swiss-minimal.html",
+    };
+    const viewer = document.getElementById("viewer");
+    const openRaw = document.getElementById("openRaw");
+    const stage = document.getElementById("stage");
+    const dlg = document.getElementById("matrixDlg");
+
+    document.getElementById("vBar").addEventListener("click", e => {
+      const btn = e.target.closest("[data-v]");
+      if (!btn) return;
+      document.querySelectorAll(".v-btn").forEach(b => b.classList.toggle("active", b === btn));
+      const u = urls[btn.dataset.v];
+      viewer.src = u;
+      openRaw.href = u;
+    });
+
+    document.querySelector(".mode-group").addEventListener("click", e => {
+      const btn = e.target.closest("[data-m]");
+      if (!btn) return;
+      document.querySelectorAll(".m-btn").forEach(b => b.classList.toggle("active", b === btn));
+      stage.className = "stage" + (btn.dataset.m === "full" ? "" : " " + btn.dataset.m);
+    });
+
+    document.getElementById("matrixBtn").addEventListener("click", () => dlg.showModal());
+    document.getElementById("closeMatrix").addEventListener("click", () => dlg.close());
+  </script>
+</body>
+</html>

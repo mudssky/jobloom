@@ -1,0 +1,888 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>方案 B · 精密观测台 · JobLoom</title>
+  <style>
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-400.woff2") format("woff2");font-weight:400;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-500.woff2") format("woff2");font-weight:500;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-600.woff2") format("woff2");font-weight:600;font-display:swap}
+    @font-face{font-family:"IBM Plex Mono";src:url("../../webui/prototype/fonts/plex-mono-400.woff2") format("woff2");font-weight:400;font-display:swap}
+
+    :root[data-theme="dark"] {
+      --bg:#0a0e13; --panel:#10161f; --panel-2:#151d28; --hover:#1a2433; --selected:#162836;
+      --border:#1f2a38; --border-strong:#2c3b4f;
+      --text:#e6edf3; --muted:#8b9bb0; --faint:#5d6f85;
+      --accent:#2dd4bf; --accent-soft:rgba(45,212,191,.13);
+      --good:#34d399; --good-soft:rgba(52,211,153,.13);
+      --warn:#f59e0b; --warn-soft:rgba(245,158,11,.14);
+      --bad:#fb7185; --bad-soft:rgba(251,113,133,.14);
+      --info:#38bdf8; --info-soft:rgba(56,189,248,.13);
+      --btn-primary:#2dd4bf; --btn-primary-fg:#052e2b;
+    }
+    :root[data-theme="light"] {
+      --bg:#f2f5f8; --panel:#ffffff; --panel-2:#f7f9fb; --hover:#eef3f7; --selected:#e2f2f5;
+      --border:#dce3ea; --border-strong:#c2cdd8;
+      --text:#111c24; --muted:#566675; --faint:#7a8b9b;
+      --accent:#0f766e; --accent-soft:rgba(15,118,110,.10);
+      --good:#15803d; --good-soft:rgba(21,128,61,.10);
+      --warn:#b45309; --warn-soft:rgba(180,83,9,.11);
+      --bad:#be123c; --bad-soft:rgba(190,18,60,.10);
+      --info:#0369a1; --info-soft:rgba(3,105,161,.10);
+      --btn-primary:#0f766e; --btn-primary-fg:#ffffff;
+    }
+
+    * { box-sizing:border-box; margin:0; }
+    body {
+      background:var(--bg); color:var(--text);
+      font:400 13px/1.45 "IBM Plex Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      font-variant-numeric:tabular-nums;
+      height:100vh; overflow:hidden; display:flex; flex-direction:column;
+    }
+    code, .mono { font-family:"IBM Plex Mono",ui-monospace,monospace; font-size:12px; }
+    button, input, select { font:inherit; color:inherit; }
+    button { background:none; border:0; cursor:pointer; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+
+    /* Slim Top Observatory Bar — Zero Left Sidebar! */
+    .topbar {
+      height:48px; flex:none; display:flex; align-items:center; gap:12px; padding:0 16px;
+      background:var(--panel); border-bottom:1px solid var(--border);
+    }
+    .brand { display:flex; align-items:center; gap:8px; font-weight:600; font-size:14px; letter-spacing:-.2px; padding-right:10px; border-right:1px solid var(--border); }
+    .brand-mark { width:22px; height:22px; display:grid; place-items:center; border-radius:5px; background:var(--accent-soft); color:var(--accent); font-weight:700; font-size:12px; font-family:"IBM Plex Mono",monospace; }
+
+    .tabs { display:flex; align-items:center; gap:2px; }
+    .tab {
+      height:30px; padding:0 11px; border-radius:5px; display:inline-flex; align-items:center; gap:6px;
+      color:var(--muted); font-weight:500; transition:all .12s;
+    }
+    .tab:hover { background:var(--hover); color:var(--text); }
+    .tab.active { background:var(--selected); color:var(--accent); }
+    .badge { padding:1px 6px; border-radius:99px; font-size:11px; font-weight:600; }
+    .badge.bad { background:var(--bad-soft); color:var(--bad); }
+    .badge.warn { background:var(--warn-soft); color:var(--warn); }
+
+    .top-right { margin-left:auto; display:flex; align-items:center; gap:8px; }
+    .pill-group { display:inline-flex; background:var(--panel-2); border:1px solid var(--border); border-radius:6px; padding:2px; gap:2px; }
+    .scope-btn {
+      height:24px; padding:0 9px; border-radius:4px; font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:5px;
+    }
+    .scope-btn:hover { color:var(--text); }
+    .scope-btn.active { background:var(--panel); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.15); font-weight:500; }
+    .dot { width:6px; height:6px; border-radius:50%; display:inline-block; flex:none; }
+    .dot.good { background:var(--good); }
+    .dot.accent { background:var(--accent); }
+    .dot.warn { background:var(--warn); }
+    .dot.bad { background:var(--bad); }
+    .dot.info { background:var(--info); }
+    .dot.muted { background:var(--faint); }
+
+    .ctrl-btn, .ctrl-select {
+      height:28px; padding:0 9px; border-radius:5px; border:1px solid var(--border);
+      background:var(--panel-2); color:var(--text); font-size:12px; display:inline-flex; align-items:center; gap:6px;
+    }
+    .ctrl-btn:hover { border-color:var(--border-strong); background:var(--hover); }
+    .kbd { font-size:10px; padding:1px 4px; border-radius:3px; border:1px solid var(--border-strong); color:var(--muted); }
+
+    /* Degraded Alert Strip */
+    .alert-strip {
+      flex:none; display:flex; align-items:center; gap:10px; padding:7px 16px;
+      background:var(--warn-soft); border-bottom:1px solid rgba(245,158,11,.28); color:var(--warn); font-size:12px;
+    }
+    .alert-strip b { font-weight:600; }
+    .alert-strip .strip-act { margin-left:auto; display:flex; gap:8px; }
+
+    /* Telemetry Strip (5 compact KPI tiles) */
+    .kpi-strip {
+      flex:none; display:grid; grid-template-columns:repeat(5, 1fr);
+      border-bottom:1px solid var(--border); background:var(--panel);
+    }
+    .kpi {
+      padding:10px 16px; border-right:1px solid var(--border); display:flex; align-items:baseline; justify-content:space-between;
+      text-align:left; transition:background .12s;
+    }
+    .kpi:last-child { border-right:0; }
+    .kpi:hover { background:var(--hover); }
+    .kpi-label { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; }
+    .kpi-val { font-size:20px; font-weight:600; font-family:"IBM Plex Mono",monospace; }
+    .kpi-val.bad { color:var(--bad); }
+
+    /* Master-Detail Split Workspace */
+    .workspace {
+      flex:1; min-height:0; display:grid; grid-template-columns:minmax(0, 1fr) 390px;
+    }
+    .master { overflow:auto; padding:14px 16px; display:flex; flex-direction:column; gap:14px; }
+    .inspector {
+      border-left:1px solid var(--border); background:var(--panel); overflow:auto;
+      display:flex; flex-direction:column;
+    }
+
+    /* Panels & Tables */
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:7px; overflow:hidden; }
+    .card-head {
+      padding:9px 12px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:8px;
+      background:var(--panel-2);
+    }
+    .card-title { font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); display:flex; align-items:center; gap:8px; }
+
+    .grid-2 { display:grid; grid-template-columns:1.35fr 1fr; gap:14px; }
+
+    table { width:100%; border-collapse:collapse; }
+    th {
+      text-align:left; padding:7px 12px; font-size:11px; font-weight:600; color:var(--faint);
+      border-bottom:1px solid var(--border); text-transform:uppercase; letter-spacing:.35px; background:var(--panel-2);
+      position:sticky; top:0; z-index:1;
+    }
+    td { padding:8px 12px; border-bottom:1px solid var(--border); vertical-align:middle; }
+    tr:last-child td { border-bottom:0; }
+    tbody tr { transition:background .1s; cursor:pointer; }
+    tbody tr:hover { background:var(--hover); }
+    tbody tr.selected { background:var(--selected); }
+
+    /* Real ops/v1 Stacked Queue Pressure Bar */
+    .stack-bar { height:8px; width:100%; min-width:120px; border-radius:4px; overflow:hidden; display:flex; background:var(--panel-2); border:1px solid var(--border); }
+    .seg-run { background:var(--accent); }
+    .seg-pend { background:var(--info); opacity:.7; }
+    .seg-retry { background:var(--warn); }
+    .seg-dead { background:var(--bad); }
+
+    .tag {
+      display:inline-flex; align-items:center; gap:5px; padding:2px 7px; border-radius:4px;
+      font-size:11px; font-weight:500; white-space:nowrap;
+    }
+    .tag.good { background:var(--good-soft); color:var(--good); }
+    .tag.warn { background:var(--warn-soft); color:var(--warn); }
+    .tag.bad { background:var(--bad-soft); color:var(--bad); }
+    .tag.info { background:var(--info-soft); color:var(--info); }
+    .tag.accent { background:var(--accent-soft); color:var(--accent); }
+    .tag.muted { background:var(--panel-2); color:var(--muted); border:1px solid var(--border); }
+
+    /* Filter Bar */
+    .filterbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .search-in {
+      flex:1; min-width:180px; height:30px; padding:0 10px; border-radius:5px;
+      border:1px solid var(--border); background:var(--panel); color:var(--text); font-size:12px;
+    }
+    .search-in:focus { outline:1px solid var(--accent); border-color:var(--accent); }
+
+    .btn {
+      height:28px; padding:0 10px; border-radius:5px; font-size:12px; font-weight:500;
+      display:inline-flex; align-items:center; gap:5px; border:1px solid var(--border-strong); background:var(--panel-2);
+    }
+    .btn:hover:not(:disabled) { background:var(--hover); }
+    .btn.primary { background:var(--btn-primary); color:var(--btn-primary-fg); border-color:transparent; font-weight:600; }
+    .btn.danger { background:var(--bad-soft); color:var(--bad); border-color:rgba(251,113,133,.35); }
+    .btn.sm { height:24px; padding:0 8px; font-size:11px; }
+
+    /* Inspector */
+    .insp-head { padding:12px 14px; border-bottom:1px solid var(--border); background:var(--panel-2); }
+    .insp-sub { font-size:11px; color:var(--muted); display:flex; align-items:center; gap:6px; margin-bottom:4px; }
+    .insp-title { font-size:15px; font-weight:600; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .insp-body { padding:14px; display:flex; flex-direction:column; gap:14px; flex:1; }
+    .kv-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px 12px; }
+    .kv { background:var(--panel-2); border:1px solid var(--border); border-radius:5px; padding:7px 9px; }
+    .kv dt { font-size:10px; color:var(--faint); text-transform:uppercase; letter-spacing:.3px; margin-bottom:2px; }
+    .kv dd { font-size:12px; font-weight:500; word-break:break-all; }
+    .insp-section-title { font-size:11px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; margin-bottom:6px; }
+    .timeline { display:flex; flex-direction:column; gap:6px; }
+    .tl-item { padding:8px 10px; border:1px solid var(--border); border-radius:5px; background:var(--panel-2); }
+    .tl-top { display:flex; align-items:center; justify-content:space-between; margin-bottom:3px; }
+    .tl-meta { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; }
+    .insp-foot { padding:10px 14px; border-top:1px solid var(--border); background:var(--panel-2); display:flex; gap:8px; flex-wrap:wrap; }
+    .note-box { font-size:11px; color:var(--muted); padding:8px 10px; border-radius:5px; background:var(--panel-2); border:1px dashed var(--border-strong); line-height:1.5; }
+    .warn-box { font-size:11px; color:var(--warn); padding:8px 10px; border-radius:5px; background:var(--warn-soft); border:1px solid rgba(245,158,11,.25); line-height:1.5; }
+
+    /* Bulk bar */
+    .bulk-bar {
+      display:flex; align-items:center; gap:10px; padding:8px 12px; border-radius:6px;
+      background:var(--selected); border:1px solid var(--accent); font-size:12px;
+    }
+
+    /* Dialog & Toast */
+    dialog {
+      background:var(--panel); color:var(--text); border:1px solid var(--border-strong); border-radius:8px;
+      padding:0; width:min(480px, 92vw); box-shadow:0 20px 50px rgba(0,0,0,.45);
+    }
+    dialog::backdrop { background:rgba(0,0,0,.55); backdrop-filter:blur(2px); }
+    .dlg-head { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; font-weight:600; }
+    .dlg-body { padding:14px 16px; display:flex; flex-direction:column; gap:10px; max-height:60vh; overflow:auto; }
+    .dlg-foot { padding:10px 16px; border-top:1px solid var(--border); display:flex; justify-content:flex-end; gap:8px; background:var(--panel-2); }
+    .receipt-row { display:flex; align-items:center; justify-content:space-between; padding:6px 8px; border:1px solid var(--border); border-radius:4px; background:var(--panel-2); font-size:12px; }
+    .toast {
+      position:fixed; right:16px; bottom:16px; z-index:99; padding:9px 14px; border-radius:6px;
+      background:var(--panel-2); border:1px solid var(--accent); color:var(--text); font-size:12px;
+      box-shadow:0 10px 30px rgba(0,0,0,.35);
+    }
+    .toast.err { border-color:var(--bad); color:var(--bad); }
+
+    @media (max-width: 1024px) {
+      body { height:auto; overflow:auto; }
+      .workspace { grid-template-columns:1fr; }
+      .inspector { border-left:0; border-top:1px solid var(--border); }
+      .grid-2 { grid-template-columns:1fr; }
+      .kpi-strip { grid-template-columns:repeat(3, 1fr); }
+      .topbar { flex-wrap:wrap; height:auto; padding:8px 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar" id="topbar"></header>
+  <div id="alertHost"></div>
+  <section class="kpi-strip" id="kpis"></section>
+  <div class="workspace">
+    <main class="master" id="master"></main>
+    <aside class="inspector" id="inspector"></aside>
+  </div>
+  <dialog id="dlg"></dialog>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="../../webui/prototype/model.js"></script>
+  <script>
+    "use strict";
+    let db = Demo.create(false);
+    const state = {
+      view: "overview", // overview | jobs | dlq | runs | schedules
+      scope: "all",     // all | catalog | media | index
+      role: "reader",   // reader | controller | operator
+      theme: "dark",
+      term: "", status: "", queue: "",
+      selected: null,   // { kind, service, id }
+      checked: new Set(),
+      toastTimer: null,
+    };
+
+    const roleLabels = { reader: "只读", controller: "控制员", operator: "运维员" };
+    const esc = s => String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    const services = () => state.scope === "all" ? db.services : db.services.filter(s => s.id === state.scope);
+    const svc = id => db.services.find(s => s.id === id);
+    const fmt = n => new Intl.NumberFormat("zh-CN").format(n);
+    const fmtTime = ms => !ms ? "—" : new Date(ms + 8 * 3600000).toISOString().slice(5, 19).replace("T", " ");
+    const relMin = ms => {
+      const diff = Math.round((ms - db.now) / Demo.minute);
+      if (diff === 0) return "即将触发";
+      return diff > 0 ? `${diff} 分钟后` : `延迟 ${-diff} 分钟`;
+    };
+    const tone = st => ({
+      completed: "good", active: "good", normal: "good",
+      running: "accent", pending: "info",
+      retry_wait: "warn", paused: "warn", partial_failed: "warn", degraded: "warn",
+      dead: "bad", failed: "bad", cancelled: "muted", lost: "bad"
+    }[st] || "muted");
+
+    function showToast(msg, err = false) {
+      const el = document.getElementById("toast");
+      clearTimeout(state.toastTimer);
+      el.textContent = msg;
+      el.className = "toast" + (err ? " err" : "");
+      el.hidden = false;
+      state.toastTimer = setTimeout(() => el.hidden = true, 3200);
+    }
+
+    function allItems(kind) { return services().flatMap(s => s[kind]); }
+
+    function ensureSelected() {
+      if (state.selected) {
+        const s = svc(state.selected.service);
+        if (s && services().includes(s) && s[state.selected.kind]?.some(x => x.id === state.selected.id)) return;
+      }
+      if (state.view === "runs") {
+        const r = allItems("runs")[0];
+        state.selected = r ? { kind: "runs", service: r.service, id: r.id } : null;
+      } else if (state.view === "schedules") {
+        const t = allItems("schedules")[0];
+        state.selected = t ? { kind: "schedules", service: t.service, id: t.id } : null;
+      } else {
+        const dead = allItems("jobs").find(j => j.status === "dead") || allItems("jobs")[0];
+        state.selected = dead ? { kind: "jobs", service: dead.service, id: dead.id } : null;
+      }
+    }
+
+    function queueRows() {
+      const rows = [];
+      for (const s of services()) {
+        const byQ = new Map();
+        for (const j of s.jobs) {
+          if (!byQ.has(j.queue)) byQ.set(j.queue, []);
+          byQ.get(j.queue).push(j);
+        }
+        for (const [q, jobs] of byQ) rows.push({ service: s.id, queue: q, ...Demo.counts(jobs), total: jobs.length });
+      }
+      return rows;
+    }
+
+    function renderTopbar() {
+      const deadCount = allItems("jobs").filter(j => j.status === "dead").length;
+      const degradedCount = db.services.filter(s => s.degraded).length;
+      document.getElementById("topbar").innerHTML = `
+        <div class="brand">
+          <span class="brand-mark">JL</span>
+          <span>JobLoom</span>
+          <span class="tag accent">观测台 B</span>
+        </div>
+        <nav class="tabs">
+          <button class="tab ${state.view==="overview"?"active":""}" data-view="overview">运行概览</button>
+          <button class="tab ${state.view==="jobs"?"active":""}" data-view="jobs">任务队列</button>
+          <button class="tab ${state.view==="dlq"?"active":""}" data-view="dlq">死信箱 ${deadCount?`<span class="badge bad">${deadCount}</span>`:""}</button>
+          <button class="tab ${state.view==="runs"?"active":""}" data-view="runs">批次运行</button>
+          <button class="tab ${state.view==="schedules"?"active":""}" data-view="schedules">定时调度</button>
+        </nav>
+        <div class="top-right">
+          <div class="pill-group" title="服务范围切换">
+            <button class="scope-btn ${state.scope==="all"?"active":""}" data-scope="all">全部 (${db.services.length})</button>
+            ${db.services.map(s => `
+              <button class="scope-btn ${state.scope===s.id?"active":""}" data-scope="${s.id}">
+                <span class="dot ${s.degraded?"warn":"good"}"></span>${s.name}
+              </button>`).join("")}
+          </div>
+          <select class="ctrl-select" id="roleSel" title="演示权限角色">
+            <option value="reader" ${state.role==="reader"?"selected":""}>角色: 只读</option>
+            <option value="controller" ${state.role==="controller"?"selected":""}>角色: 控制员</option>
+            <option value="operator" ${state.role==="operator"?"selected":""}>角色: 运维员</option>
+          </select>
+          <button class="ctrl-btn" id="cmdBtn">搜索 <span class="kbd">⌘K</span></button>
+          <button class="ctrl-btn" id="themeBtn">${state.theme==="dark"?"☀ 浅色":"☾ 暗色"}</button>
+        </div>
+      `;
+    }
+
+    function renderAlertAndKPIs() {
+      const degraded = services().filter(s => s.degraded);
+      document.getElementById("alertHost").innerHTML = degraded.map(s => `
+        <div class="alert-strip">
+          <span class="dot warn"></span>
+          <span><b>${s.name} (${s.instance_id}) 处于降级态：${Demo.labels[s.backend_mode]}</b> · ${s.recovery==="offline"?"Redis 断连，仅可丢弃新任务在本地执行，远端批次与调度暂停写入。":"Redis 已重连，新任务恢复发往远端，本机旧任务排空中。"}</span>
+          <div class="strip-act">
+            <button class="btn sm" data-recover="${s.id}">${s.recovery==="offline"?"模拟 Redis 恢复":"模拟排空完成"}</button>
+          </div>
+        </div>
+      `).join("");
+
+      const c = Demo.counts(allItems("jobs"));
+      const items = [
+        ["pending", "待执行", "info", "jobs"],
+        ["running", "运行中", "accent", "jobs"],
+        ["retry_wait", "等待重试", "warn", "jobs"],
+        ["dead", "死信积压", "bad", "dlq"],
+        ["completed", "已完成", "good", "jobs"],
+      ];
+      document.getElementById("kpis").innerHTML = items.map(([k, label, t, target]) => `
+        <button class="kpi" data-kpi="${target}:${k}">
+          <span class="kpi-label"><span class="dot ${t}"></span>${label}</span>
+          <span class="kpi-val ${k==="dead"&&c[k]?"bad":""}">${fmt(c[k])}</span>
+        </button>
+      `).join("");
+    }
+
+    function renderOverview() {
+      const qRows = queueRows();
+      const runs = allItems("runs").filter(r => !Demo.summary(r).finished);
+      const scheds = allItems("schedules").slice().sort((a,b) => a.next_run_at - b.next_run_at);
+      return `
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">队列实时水位（100% 来自 ops/v1 queue_stats · 零虚构时序接口）</span>
+            <span class="mono" style="color:var(--muted);display:inline-flex;gap:10px;align-items:center">
+              <span><b style="color:var(--accent)">■</b> 运行中</span>
+              <span><b style="color:var(--info)">■</b> 待执行</span>
+              <span><b style="color:var(--warn)">■</b> 重试</span>
+              <span><b style="color:var(--bad)">■</b> 死信</span>
+            </span>
+          </div>
+          <table>
+            <thead>
+              <tr><th>队列</th><th>服务</th><th>当前状态分布</th><th>待执行</th><th>运行中</th><th>重试</th><th>死信</th></tr>
+            </thead>
+            <tbody>
+              ${qRows.map(r => {
+                const active = Math.max(1, r.pending + r.running + r.retry_wait + r.dead);
+                const pRun = (r.running / active * 100).toFixed(1);
+                const pPend = (r.pending / active * 100).toFixed(1);
+                const pRet = (r.retry_wait / active * 100).toFixed(1);
+                const pDead = (r.dead / active * 100).toFixed(1);
+                return `
+                  <tr data-jump-queue="${r.service}:${r.queue}">
+                    <td><code style="color:var(--accent)">${r.queue}</code></td>
+                    <td style="color:var(--muted)">${svc(r.service).name}</td>
+                    <td>
+                      <div class="stack-bar" title="运行 ${r.running} / 待执行 ${r.pending} / 重试 ${r.retry_wait} / 死信 ${r.dead}">
+                        <div class="seg-run" style="width:${pRun}%"></div>
+                        <div class="seg-pend" style="width:${pPend}%"></div>
+                        <div class="seg-retry" style="width:${pRet}%"></div>
+                        <div class="seg-dead" style="width:${pDead}%"></div>
+                      </div>
+                    </td>
+                    <td class="mono">${r.pending}</td>
+                    <td class="mono" style="color:var(--accent)">${r.running}</td>
+                    <td class="mono" style="color:${r.retry_wait?"var(--warn)":"var(--faint)"}">${r.retry_wait}</td>
+                    <td class="mono" style="color:${r.dead?"var(--bad)":"var(--faint)"};font-weight:${r.dead?600:400}">${r.dead}</td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">活动批次 (${runs.length})</span>
+              <button class="btn sm" data-view="runs">全部批次 →</button>
+            </div>
+            <table>
+              <thead><tr><th>批次</th><th>进度</th><th>状态</th></tr></thead>
+              <tbody>
+                ${runs.map(r => {
+                  const s = Demo.summary(r);
+                  const pct = Math.round(s.done / Math.max(1, s.total) * 100);
+                  const sel = state.selected?.kind==="runs" && state.selected.id===r.id && state.selected.service===r.service;
+                  return `
+                    <tr class="${sel?"selected":""}" data-select="runs:${r.service}:${r.id}">
+                      <td>
+                        <div style="font-weight:500">${esc(r.title)}</div>
+                        <div class="mono" style="color:var(--faint)">${svc(r.service).name} · ${r.id}</div>
+                      </td>
+                      <td>
+                        <div style="display:flex;align-items:center;gap:8px">
+                          <div class="stack-bar" style="width:90px;min-width:70px"><div class="seg-run" style="width:${pct}%"></div></div>
+                          <span class="mono">${pct}%</span>
+                        </div>
+                      </td>
+                      <td><span class="tag ${tone(r.control_status==="paused"?"paused":s.status)}">${Demo.labels[r.control_status==="paused"?"paused":s.status]}</span></td>
+                    </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">定时调度与服务健康</span>
+              <button class="btn sm" data-view="schedules">全部调度 →</button>
+            </div>
+            <table>
+              <thead><tr><th>调度</th><th>下次触发</th><th>失败</th></tr></thead>
+              <tbody>
+                ${scheds.slice(0, 5).map(t => {
+                  const sel = state.selected?.kind==="schedules" && state.selected.id===t.id && state.selected.service===t.service;
+                  const delayed = !t.paused && t.next_run_at < db.now;
+                  return `
+                    <tr class="${sel?"selected":""}" data-select="schedules:${t.service}:${t.id}">
+                      <td>
+                        <div style="font-weight:500">${esc(t.name)}</div>
+                        <div class="mono" style="color:var(--faint)">${svc(t.service).name} · ${t.cron_expr || `每 ${t.interval_seconds/60}m`}</div>
+                      </td>
+                      <td style="color:${delayed?"var(--warn)":"var(--muted)"};white-space:nowrap">${t.paused?"已暂停":relMin(t.next_run_at)}</td>
+                      <td class="mono" style="color:${t.consecutive_failures?"var(--bad)":"var(--faint)"}">${t.consecutive_failures}</td>
+                    </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderJobsList(isDlq) {
+      let rows = allItems("jobs").filter(j => {
+        if (isDlq && j.status !== "dead") return false;
+        if (!isDlq && state.status && j.status !== state.status) return false;
+        if (state.queue && `${j.service}:${j.queue}` !== state.queue) return false;
+        if (state.term) {
+          const hay = `${j.id} ${j.job_type} ${j.queue} ${j.run_id} ${svc(j.service).name}`.toLowerCase();
+          if (!hay.includes(state.term.toLowerCase())) return false;
+        }
+        return true;
+      }).slice(0, 45);
+
+      const qOpts = queueRows();
+      const bulkHtml = isDlq && state.checked.size ? `
+        <div class="bulk-bar">
+          <span>已选 <b>${state.checked.size}</b> 条死信（同服务安全边界）</span>
+          <button class="btn primary sm" id="bulkReplayBtn">批量重放所选</button>
+          <button class="btn sm" id="clearCheckBtn">清空勾选</button>
+        </div>` : "";
+
+      return `
+        <div class="filterbar">
+          <input class="search-in" id="filterTerm" placeholder="按任务 ID、类型、队列或批次筛选…" value="${esc(state.term)}">
+          ${!isDlq ? `
+            <select class="ctrl-select" id="filterStatus">
+              <option value="">全部状态</option>
+              ${Demo.states.map(st => `<option value="${st}" ${state.status===st?"selected":""}>${Demo.labels[st]}</option>`).join("")}
+            </select>` : ""}
+          <select class="ctrl-select" id="filterQueue">
+            <option value="">全部队列</option>
+            ${qOpts.map(q => `<option value="${q.service}:${q.queue}" ${state.queue===`${q.service}:${q.queue}`?"selected":""}>${q.queue} (${svc(q.service).name})</option>`).join("")}
+          </select>
+        </div>
+        ${bulkHtml}
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">${isDlq ? "死信箱（勾选后可在右侧核对或批量重放）" : "任务列表（点击任意行在右侧实时检视）"}</span>
+            <span class="mono" style="color:var(--muted)">展示 ${rows.length} 条</span>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                ${isDlq ? `<th style="width:32px"></th>` : ""}
+                <th>任务 ID / 类型</th><th>服务 · 队列</th><th>状态</th><th>尝试</th><th>错误码</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map(j => {
+                const key = `${j.service}:${j.id}`;
+                const sel = state.selected?.kind==="jobs" && state.selected.id===j.id && state.selected.service===j.service;
+                const lastErr = j.history.at(-1)?.error_code || "—";
+                return `
+                  <tr class="${sel?"selected":""}" data-select="jobs:${j.service}:${j.id}">
+                    ${isDlq ? `<td><input type="checkbox" data-chk="${key}" ${state.checked.has(key)?"checked":""}></td>` : ""}
+                    <td>
+                      <code style="color:var(--text);font-weight:500">${j.id}</code>
+                      <div style="font-size:11px;color:var(--muted)">${j.job_type}${j.run_id?` · ${j.run_id}`:""}</div>
+                    </td>
+                    <td><span>${svc(j.service).name}</span><div class="mono" style="color:var(--faint)">${j.queue}</div></td>
+                    <td><span class="tag ${tone(j.status)}">${Demo.labels[j.status]}</span></td>
+                    <td class="mono">${j.attempts}/${j.max_attempts}</td>
+                    <td class="mono" style="color:${lastErr!=="—"?"var(--bad)":"var(--faint)"}">${lastErr}</td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderRunsList() {
+      const rows = allItems("runs").filter(r => !state.term || `${r.title} ${r.id} ${r.queue}`.toLowerCase().includes(state.term.toLowerCase()));
+      return `
+        <div class="filterbar">
+          <input class="search-in" id="filterTerm" placeholder="搜索批次名称、ID 或队列…" value="${esc(state.term)}">
+        </div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">批次运行列表 (${rows.length})</span></div>
+          <table>
+            <thead><tr><th>批次 / 服务</th><th>进度</th><th>成功 / 失败 / 总计</th><th>状态</th></tr></thead>
+            <tbody>
+              ${rows.map(r => {
+                const s = Demo.summary(r);
+                const pct = Math.round(s.done / Math.max(1, s.total) * 100);
+                const sel = state.selected?.kind==="runs" && state.selected.id===r.id && state.selected.service===r.service;
+                const st = r.control_status === "paused" ? "paused" : s.status;
+                return `
+                  <tr class="${sel?"selected":""}" data-select="runs:${r.service}:${r.id}">
+                    <td>
+                      <div style="font-weight:500">${esc(r.title)} ${r.parent_run_id?`<span class="tag accent">子批次 ← ${r.parent_run_id}</span>`:""}</div>
+                      <div class="mono" style="color:var(--faint)">${svc(r.service).name} · ${r.id} · ${r.queue}</div>
+                    </td>
+                    <td>
+                      <div style="display:flex;align-items:center;gap:8px">
+                        <div class="stack-bar" style="width:100px"><div class="seg-run" style="width:${pct}%"></div></div>
+                        <span class="mono">${pct}%</span>
+                      </div>
+                    </td>
+                    <td class="mono"><span style="color:var(--good)">${s.completed}</span> / <span style="color:${s.dead?"var(--bad)":"var(--faint)"}">${s.dead}</span> / ${s.total}</td>
+                    <td><span class="tag ${tone(st)}">${Demo.labels[st]}</span></td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderSchedulesList() {
+      const rows = allItems("schedules").filter(t => !state.term || `${t.name} ${t.id}`.toLowerCase().includes(state.term.toLowerCase()));
+      return `
+        <div class="filterbar">
+          <input class="search-in" id="filterTerm" placeholder="搜索调度名称或 ID…" value="${esc(state.term)}">
+        </div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">定时调度 (${rows.length})</span></div>
+          <table>
+            <thead><tr><th>调度 / 服务</th><th>规则 · 模式</th><th>下次触发</th><th>状态</th></tr></thead>
+            <tbody>
+              ${rows.map(t => {
+                const sel = state.selected?.kind==="schedules" && state.selected.id===t.id && state.selected.service===t.service;
+                const running = t.history.some(h => h.status === "running");
+                const st = t.paused ? "paused" : running ? "running" : t.consecutive_failures ? "failed" : "active";
+                return `
+                  <tr class="${sel?"selected":""}" data-select="schedules:${t.service}:${t.id}">
+                    <td>
+                      <div style="font-weight:500">${esc(t.name)}</div>
+                      <div class="mono" style="color:var(--faint)">${svc(t.service).name} · ${t.id}</div>
+                    </td>
+                    <td class="mono">${t.cron_expr || `每 ${t.interval_seconds/60} 分钟`} · ${t.mode.toUpperCase()}</td>
+                    <td style="color:${!t.paused && t.next_run_at < db.now ? "var(--warn)" : "var(--muted)"}">${t.paused ? "已暂停" : relMin(t.next_run_at)}</td>
+                    <td><span class="tag ${tone(st)}">${Demo.labels[st]}</span></td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderInspector() {
+      ensureSelected();
+      const host = document.getElementById("inspector");
+      if (!state.selected) {
+        host.innerHTML = `<div class="insp-body"><div class="note-box">点击左侧任意任务、批次或调度查看实时详情。</div></div>`;
+        return;
+      }
+      const { kind, service, id } = state.selected;
+      const s = svc(service);
+      const row = s[kind].find(x => x.id === id);
+      if (!row) return;
+
+      if (kind === "jobs") {
+        const run = s.runs.find(r => r.id === row.run_id);
+        const dead = row.status === "dead";
+        const active = !Demo.terminal.has(row.status);
+        const whyRetry = Demo.reason(s, state.role, true) || (run?.control_status === "cancelled" ? "所属批次已取消，不可单条重试" : "");
+        const whyCancel = Demo.reason(s, state.role, false);
+        host.innerHTML = `
+          <div class="insp-head">
+            <div class="insp-sub"><span class="dot ${s.degraded?"warn":"good"}"></span>${s.name} · ${s.instance_id} · ${Demo.labels[s.backend_mode]}</div>
+            <div class="insp-title"><code>${row.id}</code><span class="tag ${tone(row.status)}">${Demo.labels[row.status]}</span></div>
+          </div>
+          <div class="insp-body">
+            <dl class="kv-grid">
+              <div class="kv"><dt>任务类型</dt><dd class="mono">${row.job_type}</dd></div>
+              <div class="kv"><dt>所属队列</dt><dd class="mono">${row.queue}</dd></div>
+              <div class="kv"><dt>尝试次数</dt><dd class="mono">${row.attempts} / ${row.max_attempts}</dd></div>
+              <div class="kv"><dt>Fencing Token</dt><dd class="mono">${row.fencing_token}</dd></div>
+              <div class="kv"><dt>计划执行</dt><dd class="mono">${fmtTime(row.run_at)}</dd></div>
+              <div class="kv"><dt>结束时间</dt><dd class="mono">${fmtTime(row.finished_at)}</dd></div>
+            </dl>
+            ${run ? `<button class="btn" data-select="runs:${service}:${run.id}" style="justify-content:space-between"><span>所属批次：${esc(run.title)}</span><code style="color:var(--accent)">${run.id} →</code></button>` : ""}
+            ${whyRetry && dead ? `<div class="warn-box">${whyRetry}</div>` : ""}
+            <div>
+              <div class="insp-section-title">尝试时间线 (${row.history.length})</div>
+              <div class="timeline">
+                ${row.history.length ? [...row.history].reverse().map(h => `
+                  <div class="tl-item">
+                    <div class="tl-top"><span class="mono">Attempt #${h.attempt_no}</span><span class="tag ${tone(h.status)}">${Demo.labels[h.status]}</span></div>
+                    <div class="tl-meta"><span>阶段: ${h.phase}</span><span class="mono" style="color:${h.error_code?"var(--bad)":"var(--faint)"}">${h.error_code || "OK"}</span></div>
+                  </div>`).join("") : `<div class="note-box">尚未被 Worker 领取。</div>`}
+              </div>
+            </div>
+            <div class="note-box">安全脱敏视图：遵循 Ops v1 规范，不暴露业务 payload、原始异常堆栈与租约凭据。</div>
+          </div>
+          <div class="insp-foot">
+            ${dead ? `<button class="btn primary" data-act="jobs:${service}:${row.id}:retry" ${whyRetry?"disabled":""}>重新入队</button>` : ""}
+            ${active ? `<button class="btn danger" data-act="jobs:${service}:${row.id}:cancel" ${whyCancel?"disabled":""}>取消任务</button>` : ""}
+            <button class="btn" data-copy="${row.id}">复制 ID</button>
+          </div>
+        `;
+      } else if (kind === "runs") {
+        const sum = Demo.summary(row);
+        const pct = Math.round(sum.done / Math.max(1, sum.total) * 100);
+        const whyCtrl = Demo.reason(s, state.role, false);
+        const whyReplay = Demo.reason(s, state.role, true);
+        host.innerHTML = `
+          <div class="insp-head">
+            <div class="insp-sub"><span class="dot ${s.degraded?"warn":"good"}"></span>${s.name} · 批次 ${row.id}</div>
+            <div class="insp-title"><span>${esc(row.title)}</span><span class="tag ${tone(row.control_status==="paused"?"paused":sum.status)}">${Demo.labels[row.control_status==="paused"?"paused":sum.status]}</span></div>
+          </div>
+          <div class="insp-body">
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:5px;font-size:12px"><span>完成进度</span><span class="mono">${sum.done} / ${sum.total} (${pct}%)</span></div>
+              <div class="stack-bar" style="height:10px"><div class="seg-run" style="width:${pct}%"></div></div>
+            </div>
+            <dl class="kv-grid">
+              <div class="kv"><dt>已完成</dt><dd class="mono" style="color:var(--good)">${sum.completed}</dd></div>
+              <div class="kv"><dt>失败死信</dt><dd class="mono" style="color:${sum.dead?"var(--bad)":"var(--muted)"}">${sum.dead}</dd></div>
+              <div class="kv"><dt>并发上限</dt><dd class="mono">${sum.running} / ${row.run_concurrency}</dd></div>
+              <div class="kv"><dt>控制状态</dt><dd>${Demo.labels[row.control_status]}</dd></div>
+            </dl>
+            ${row.parent_run_id ? `<button class="btn" data-select="runs:${service}:${row.parent_run_id}">查看来源父批次 ${row.parent_run_id} →</button>` : ""}
+            ${whyCtrl ? `<div class="warn-box">${whyCtrl}（右上角切至「控制员/运维员」可试操作）</div>` : ""}
+            <div class="note-box">重跑失败项 / 克隆均创建独立子批次，原批次历史与尝试记录保持不变。</div>
+          </div>
+          <div class="insp-foot">
+            ${!sum.finished ? `
+              <button class="btn primary" data-act="runs:${service}:${row.id}:${row.control_status==="paused"?"resume":"pause"}" ${whyCtrl?"disabled":""}>${row.control_status==="paused"?"恢复批次":"暂停批次"}</button>
+              <button class="btn danger" data-act="runs:${service}:${row.id}:cancel" ${whyCtrl?"disabled":""}>取消批次</button>
+            ` : ""}
+            ${sum.dead ? `<button class="btn" data-act="runs:${service}:${row.id}:rerun-failed" ${whyReplay?"disabled":""}>重跑失败项 (${sum.dead})</button>` : ""}
+            <button class="btn" data-act="runs:${service}:${row.id}:clone" ${whyReplay?"disabled":""}>克隆批次</button>
+          </div>
+        `;
+      } else {
+        const why = Demo.reason(s, state.role, false);
+        host.innerHTML = `
+          <div class="insp-head">
+            <div class="insp-sub"><span class="dot ${s.degraded?"warn":"good"}"></span>${s.name} · 调度 ${row.id}</div>
+            <div class="insp-title"><span>${esc(row.name)}</span><span class="tag ${tone(row.paused?"paused":"active")}">${row.paused?"已暂停":"已启用"}</span></div>
+          </div>
+          <div class="insp-body">
+            <dl class="kv-grid">
+              <div class="kv"><dt>触发规则</dt><dd class="mono">${row.cron_expr || `每 ${row.interval_seconds/60}m`}</dd></div>
+              <div class="kv"><dt>时区 / 模式</dt><dd class="mono">${row.timezone} · ${row.mode.toUpperCase()}</dd></div>
+              <div class="kv"><dt>下次触发</dt><dd>${row.paused?"已暂停":relMin(row.next_run_at)}</dd></div>
+              <div class="kv"><dt>连续失败</dt><dd class="mono" style="color:${row.consecutive_failures?"var(--bad)":"var(--good)"}">${row.consecutive_failures} 次</dd></div>
+            </dl>
+            ${why ? `<div class="warn-box">${why}</div>` : ""}
+            <div>
+              <div class="insp-section-title">最近执行历史 (${row.history.length})</div>
+              <div class="timeline">
+                ${row.history.map(h => `
+                  <div class="tl-item">
+                    <div class="tl-top"><span>${Demo.labels[h.trigger_source]}触发</span><span class="tag ${tone(h.status)}">${Demo.labels[h.status]}</span></div>
+                    <div class="tl-meta"><code>${h.id}</code><span>${fmtTime(h.started_at)}</span></div>
+                  </div>`).join("")}
+              </div>
+            </div>
+          </div>
+          <div class="insp-foot">
+            <button class="btn primary" data-act="schedules:${service}:${row.id}:run" ${why?"disabled":""}>立即运行 (202)</button>
+            <button class="btn" data-act="schedules:${service}:${row.id}:${row.paused?"resume":"pause"}" ${why?"disabled":""}>${row.paused?"恢复调度":"暂停调度"}</button>
+          </div>
+        `;
+      }
+    }
+
+    function executeAction(cmd) {
+      const res = Demo.apply(db, state.role, cmd);
+      if (res.error) {
+        showToast(`操作被拒绝：${res.error}`, true);
+        return;
+      }
+      if (res.child) {
+        state.selected = { kind: "runs", service: cmd.service, id: res.child.id };
+        showToast(`已创建独立子批次 ${res.child.id}`);
+      } else if (res.accepted) {
+        showToast(`202 已受理手动运行，排期不变`);
+        const run = res.accepted, s = svc(cmd.service);
+        setTimeout(() => { Demo.settle(db, s, run); render(); showToast(`手动调度 ${run.id} 已完成`); }, 1200);
+      } else if (res.items) {
+        const dlg = document.getElementById("dlg");
+        const ok = res.items.filter(i => !i.error).length;
+        dlg.innerHTML = `
+          <div class="dlg-head"><span>批量重放逐项回执</span><button class="btn sm" id="closeDlg">关闭</button></div>
+          <div class="dlg-body">
+            <div style="font-size:12px;color:var(--muted)">已入队 <b>${ok}</b> 项，失败 <b>${res.items.length - ok}</b> 项（单条失败不回滚已成功项）。</div>
+            ${res.items.map(i => `<div class="receipt-row"><code>${i.id}</code><span class="tag ${i.error?"bad":"good"}">${i.error || "已重新入队"}</span></div>`).join("")}
+          </div>
+          <div class="dlg-foot"><button class="btn primary" id="closeDlg2">完成</button></div>
+        `;
+        dlg.showModal();
+        state.checked.clear();
+      } else {
+        showToast("操作已生效");
+      }
+      render();
+    }
+
+    function openCmdPalette() {
+      const dlg = document.getElementById("dlg");
+      const all = [
+        ...allItems("jobs").slice(0, 8).map(j => ({ label: `${j.id} · ${j.job_type}`, sub: `${svc(j.service).name} · ${j.queue}`, sel: `jobs:${j.service}:${j.id}` })),
+        ...allItems("runs").map(r => ({ label: `${r.title} (${r.id})`, sub: `${svc(r.service).name} · 批次`, sel: `runs:${r.service}:${r.id}` })),
+        ...allItems("schedules").map(t => ({ label: `${t.name} (${t.id})`, sub: `${svc(t.service).name} · 调度`, sel: `schedules:${t.service}:${t.id}` })),
+      ];
+      dlg.innerHTML = `
+        <div class="dlg-head"><span>快速定位（只读索引）</span><button class="btn sm" id="closeDlg">Esc</button></div>
+        <div class="dlg-body">
+          <input class="search-in" id="cmdInput" placeholder="输入任务 ID、批次或调度名称…" autofocus>
+          <div id="cmdList" style="display:flex;flex-direction:column;gap:4px"></div>
+        </div>
+      `;
+      const draw = q => {
+        const hits = all.filter(x => !q || `${x.label} ${x.sub}`.toLowerCase().includes(q.toLowerCase())).slice(0, 10);
+        document.getElementById("cmdList").innerHTML = hits.map(h => `
+          <button class="receipt-row" data-cmd-sel="${h.sel}" style="width:100%;text-align:left">
+            <span>${esc(h.label)}</span><span style="color:var(--faint);font-size:11px">${esc(h.sub)}</span>
+          </button>`).join("") || `<div class="note-box">没有匹配项</div>`;
+      };
+      dlg.showModal();
+      draw("");
+      document.getElementById("cmdInput").addEventListener("input", e => draw(e.target.value));
+    }
+
+    function render() {
+      document.documentElement.dataset.theme = state.theme;
+      renderTopbar();
+      renderAlertAndKPIs();
+      const master = document.getElementById("master");
+      if (state.view === "overview") master.innerHTML = renderOverview();
+      else if (state.view === "jobs") master.innerHTML = renderJobsList(false);
+      else if (state.view === "dlq") master.innerHTML = renderJobsList(true);
+      else if (state.view === "runs") master.innerHTML = renderRunsList();
+      else master.innerHTML = renderSchedulesList();
+      renderInspector();
+    }
+
+    document.addEventListener("click", e => {
+      const t = e.target.closest("[data-view],[data-scope],[data-select],[data-act],[data-kpi],[data-jump-queue],[data-recover],[data-copy],[data-cmd-sel],#themeBtn,#cmdBtn,#bulkReplayBtn,#clearCheckBtn,#closeDlg,#closeDlg2");
+      if (!t) return;
+      if (t.id === "themeBtn") { state.theme = state.theme === "dark" ? "light" : "dark"; render(); }
+      else if (t.id === "cmdBtn") openCmdPalette();
+      else if (t.id === "closeDlg" || t.id === "closeDlg2") document.getElementById("dlg").close();
+      else if (t.dataset.cmdSel) {
+        const [kind, service, id] = t.dataset.cmdSel.split(":");
+        state.selected = { kind, service, id };
+        document.getElementById("dlg").close();
+        render();
+      }
+      else if (t.dataset.view) { state.view = t.dataset.view; state.status = ""; state.queue = ""; state.term = ""; render(); }
+      else if (t.dataset.scope) { state.scope = t.dataset.scope; state.checked.clear(); render(); }
+      else if (t.dataset.kpi) {
+        const [v, st] = t.dataset.kpi.split(":");
+        state.view = v; state.status = v === "dlq" ? "" : st; render();
+      }
+      else if (t.dataset.jumpQueue) { state.view = "jobs"; state.queue = t.dataset.jumpQueue; state.status = ""; render(); }
+      else if (t.dataset.select) {
+        if (e.target.matches("input[type=checkbox]")) return;
+        const [kind, service, id] = t.dataset.select.split(":");
+        state.selected = { kind, service, id };
+        render();
+      }
+      else if (t.dataset.act) {
+        const [kind, service, id, action] = t.dataset.act.split(":");
+        executeAction({ kind, service, ids: [id], action });
+      }
+      else if (t.dataset.recover) {
+        const s = svc(t.dataset.recover);
+        if (s.recovery === "offline") { s.recovery = "draining"; s.leadership = "single"; showToast("Redis 已重连，进入本地任务排空期"); }
+        else { s.recovery = "normal"; s.degraded = false; s.backend_mode = "redis"; showToast("排空完成，服务恢复正常"); }
+        Demo.reconcile(db, s);
+        render();
+      }
+      else if (t.dataset.copy) { navigator.clipboard?.writeText(t.dataset.copy); showToast("已复制 " + t.dataset.copy); }
+      else if (t.id === "clearCheckBtn") { state.checked.clear(); render(); }
+      else if (t.id === "bulkReplayBtn") {
+        const arr = [...state.checked];
+        const service = arr[0].split(":")[0];
+        executeAction({ kind: "jobs", service, action: "retry", bulk: true, ids: arr.map(x => x.split(":")[1]) });
+      }
+    });
+
+    document.addEventListener("change", e => {
+      if (e.target.id === "roleSel") { state.role = e.target.value; render(); }
+      else if (e.target.id === "filterStatus") { state.status = e.target.value; render(); }
+      else if (e.target.id === "filterQueue") { state.queue = e.target.value; render(); }
+      else if (e.target.dataset.chk) {
+        const k = e.target.dataset.chk;
+        if (e.target.checked) {
+          const first = state.checked.values().next().value;
+          if (first && first.split(":")[0] !== k.split(":")[0]) { e.target.checked = false; return showToast("跨服务死信不能混选，请在同一服务内勾选", true); }
+          state.checked.add(k);
+        } else state.checked.delete(k);
+        render();
+      }
+    });
+
+    document.addEventListener("input", e => {
+      if (e.target.id === "filterTerm") { state.term = e.target.value; render(); document.getElementById("filterTerm")?.focus(); }
+    });
+
+    document.addEventListener("keydown", e => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmdPalette(); }
+    });
+
+    render();
+  </script>
+</body>
+</html>

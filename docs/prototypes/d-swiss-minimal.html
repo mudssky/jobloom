@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>方案 D · 瑞士纸感极简 · JobLoom</title>
+  <style>
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-400.woff2") format("woff2");font-weight:400;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-500.woff2") format("woff2");font-weight:500;font-display:swap}
+    @font-face{font-family:"IBM Plex Sans";src:url("../../webui/prototype/fonts/plex-sans-600.woff2") format("woff2");font-weight:600;font-display:swap}
+    @font-face{font-family:"IBM Plex Mono";src:url("../../webui/prototype/fonts/plex-mono-400.woff2") format("woff2");font-weight:400;font-display:swap}
+
+    :root[data-theme="paper"] {
+      --bg:#faf9f6; --surface:#ffffff; --hover:#f2f0ea; --line:#e6e3db; --line-strong:#d4cfc4;
+      --ink:#18181b; --muted:#71717a; --faint:#a1a1aa;
+      --good:#15803d; --warn:#b45309; --bad:#be123c; --accent:#18181b;
+      --btn-bg:#18181b; --btn-fg:#faf9f6;
+    }
+    :root[data-theme="carbon"] {
+      --bg:#111111; --surface:#18181b; --hover:#202024; --line:#27272a; --line-strong:#3f3f46;
+      --ink:#f4f4f5; --muted:#a1a1aa; --faint:#71717a;
+      --good:#4ade80; --warn:#fbbf24; --bad:#fb7185; --accent:#f4f4f5;
+      --btn-bg:#f4f4f5; --btn-fg:#111111;
+    }
+
+    * { box-sizing:border-box; margin:0; }
+    body {
+      background:var(--bg); color:var(--ink);
+      font:400 14px/1.6 "IBM Plex Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      font-variant-numeric:tabular-nums;
+      -webkit-font-smoothing:antialiased;
+    }
+    code, .mono { font-family:"IBM Plex Mono",ui-monospace,monospace; font-size:12.5px; }
+    button, input, select { font:inherit; color:inherit; }
+    button { background:none; border:0; cursor:pointer; }
+    button:disabled { opacity:.38; cursor:not-allowed; }
+
+    .wrap { max-width:980px; margin:0 auto; padding:28px 28px 72px; }
+
+    /* Quiet Editorial Top Row */
+    .head {
+      display:flex; align-items:center; justify-content:space-between; gap:16px;
+      padding-bottom:18px; border-bottom:1px solid var(--line);
+    }
+    .title-area { display:flex; align-items:baseline; gap:12px; }
+    .title-area h1 { font-size:20px; font-weight:600; letter-spacing:-.4px; }
+    .title-area span { font-size:12px; color:var(--muted); }
+    .head-actions { display:flex; align-items:center; gap:8px; }
+
+    .cmd-trigger {
+      height:32px; padding:0 12px; border-radius:99px; border:1px solid var(--line-strong);
+      background:var(--surface); color:var(--muted); font-size:12.5px;
+      display:inline-flex; align-items:center; gap:10px; min-width:210px; justify-content:space-between;
+    }
+    .cmd-trigger:hover { border-color:var(--ink); color:var(--ink); }
+    .kbd { font-family:"IBM Plex Mono",monospace; font-size:11px; padding:1px 5px; border-radius:4px; border:1px solid var(--line-strong); }
+
+    .ghost-btn {
+      height:32px; padding:0 10px; border-radius:6px; font-size:12.5px; color:var(--muted);
+      border:1px solid transparent; display:inline-flex; align-items:center; gap:6px;
+    }
+    .ghost-btn:hover { background:var(--hover); color:var(--ink); }
+    .solid-btn {
+      height:30px; padding:0 12px; border-radius:6px; font-size:12.5px; font-weight:500;
+      background:var(--btn-bg); color:var(--btn-fg); display:inline-flex; align-items:center; gap:6px;
+    }
+    .outline-btn {
+      height:30px; padding:0 12px; border-radius:6px; font-size:12.5px; font-weight:500;
+      border:1px solid var(--line-strong); background:var(--surface); display:inline-flex; align-items:center; gap:6px;
+    }
+    .outline-btn:hover:not(:disabled) { border-color:var(--ink); }
+
+    /* Subnav: Hairline Tabs + Service Switch */
+    .subnav {
+      display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+      padding:14px 0 0; border-bottom:1px solid var(--line);
+    }
+    .nav-tabs { display:flex; gap:20px; }
+    .nav-tab {
+      padding:0 0 11px; font-size:13.5px; color:var(--muted); position:relative; font-weight:500;
+      display:inline-flex; align-items:center; gap:6px;
+    }
+    .nav-tab:hover { color:var(--ink); }
+    .nav-tab.active { color:var(--ink); }
+    .nav-tab.active::after {
+      content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px; background:var(--ink);
+    }
+    .svc-pills { display:flex; gap:6px; padding-bottom:10px; }
+    .svc-pill {
+      padding:2px 9px; border-radius:99px; font-size:12px; color:var(--muted);
+      border:1px solid transparent; display:inline-flex; align-items:center; gap:5px;
+    }
+    .svc-pill:hover { background:var(--hover); color:var(--ink); }
+    .svc-pill.active { border-color:var(--line-strong); background:var(--surface); color:var(--ink); font-weight:500; }
+
+    .dot { width:6px; height:6px; border-radius:50%; display:inline-block; flex:none; }
+    .dot.good { background:var(--good); }
+    .dot.warn { background:var(--warn); }
+    .dot.bad { background:var(--bad); }
+    .dot.muted { background:var(--faint); }
+
+    /* Editorial Notice Line */
+    .notice-line {
+      margin-top:20px; padding:10px 14px; border-left:2px solid var(--warn); background:var(--surface);
+      border-top:1px solid var(--line); border-right:1px solid var(--line); border-bottom:1px solid var(--line);
+      display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:13px;
+    }
+
+    /* Swiss Typographic Metrics — No Boxes, Pure Hairlines */
+    .metrics {
+      display:grid; grid-template-columns:repeat(5, 1fr); gap:16px;
+      padding:24px 0; border-bottom:1px solid var(--line);
+    }
+    .metric { text-align:left; }
+    .metric-k { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:6px; }
+    .metric-v { font-size:28px; font-weight:600; letter-spacing:-1px; margin-top:4px; line-height:1.1; }
+    .metric-v.bad { color:var(--bad); }
+
+    /* Sections */
+    .sec { padding:26px 0 4px; }
+    .sec-head { display:flex; align-items:baseline; justify-content:space-between; margin-bottom:12px; }
+    .sec-head h2 { font-size:13px; font-weight:600; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+    .sec-head span { font-size:12px; color:var(--faint); }
+
+    /* Clean Hairline List + Inline Accordion */
+    .list { border-top:1px solid var(--line); }
+    .row-wrap { border-bottom:1px solid var(--line); }
+    .row {
+      width:100%; display:grid; grid-template-columns:minmax(0, 1.5fr) minmax(0, 1fr) auto; align-items:center; gap:16px;
+      padding:12px 6px; text-align:left; transition:background .1s;
+    }
+    .row:hover { background:var(--hover); }
+    .row-main { font-weight:500; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .row-sub { font-size:12px; color:var(--muted); margin-top:1px; }
+    .row-right { display:flex; align-items:center; gap:12px; justify-content:flex-end; font-size:12.5px; }
+
+    /* Inline Expanded Drawer — No Popups Needed! */
+    .expand {
+      padding:14px 16px 18px; background:var(--surface); border-top:1px dashed var(--line);
+      display:flex; flex-direction:column; gap:12px;
+    }
+    .expand-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; font-size:12.5px; }
+    .expand-grid dt { font-size:11px; color:var(--faint); }
+    .expand-grid dd { font-weight:500; margin-top:2px; }
+    .expand-acts { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding-top:4px; }
+
+    .mini-bar { width:100px; height:4px; border-radius:99px; background:var(--line); overflow:hidden; display:inline-block; vertical-align:middle; }
+    .mini-bar i { display:block; height:100%; background:var(--ink); }
+
+    /* Command Palette */
+    dialog {
+      background:var(--surface); color:var(--ink); border:1px solid var(--line-strong); border-radius:12px;
+      padding:0; width:min(540px, 92vw); box-shadow:0 24px 60px rgba(0,0,0,.22); margin-top:10vh;
+    }
+    dialog::backdrop { background:rgba(0,0,0,.35); backdrop-filter:blur(2px); }
+    .cmd-in {
+      width:100%; padding:14px 16px; border:0; border-bottom:1px solid var(--line);
+      background:transparent; font-size:14px; outline:none;
+    }
+    .cmd-list { max-height:360px; overflow:auto; padding:8px; display:flex; flex-direction:column; gap:2px; }
+    .cmd-item {
+      width:100%; padding:9px 12px; border-radius:7px; text-align:left;
+      display:flex; align-items:center; justify-content:space-between; font-size:13px;
+    }
+    .cmd-item:hover { background:var(--hover); }
+    .cmd-cat { font-size:11px; color:var(--faint); }
+
+    .toast {
+      position:fixed; left:50%; bottom:20px; transform:translateX(-50%);
+      padding:8px 16px; border-radius:99px; background:var(--ink); color:var(--bg);
+      font-size:12.5px; box-shadow:0 10px 30px rgba(0,0,0,.2);
+    }
+
+    @media (max-width: 720px) {
+      .wrap { padding:16px 14px 48px; }
+      .metrics { grid-template-columns:repeat(3, 1fr); }
+      .row { grid-template-columns:1fr; gap:6px; }
+      .expand-grid { grid-template-columns:1fr 1fr; }
+      .cmd-trigger { min-width:auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="app"></div>
+  <dialog id="cmdDlg"></dialog>
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="../../webui/prototype/model.js"></script>
+  <script>
+    "use strict";
+    let db = Demo.create(false);
+    const st = { view: "overview", scope: "all", role: "operator", theme: "paper", openId: "", toastTimer: null };
+    const services = () => st.scope === "all" ? db.services : db.services.filter(s => s.id === st.scope);
+    const svc = id => db.services.find(s => s.id === id);
+    const all = k => services().flatMap(s => s[k]);
+    const esc = s => String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    const fmt = n => new Intl.NumberFormat("zh-CN").format(n);
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      clearTimeout(st.toastTimer);
+      el.textContent = msg;
+      el.hidden = false;
+      st.toastTimer = setTimeout(() => el.hidden = true, 2800);
+    }
+
+    function queueRows() {
+      const out = [];
+      for (const s of services()) {
+        const m = new Map();
+        for (const j of s.jobs) { if (!m.has(j.queue)) m.set(j.queue, []); m.get(j.queue).push(j); }
+        for (const [q, jobs] of m) out.push({ service: s.id, queue: q, ...Demo.counts(jobs) });
+      }
+      return out;
+    }
+
+    function renderOverview() {
+      const c = Demo.counts(all("jobs"));
+      const qRows = queueRows();
+      const runs = all("runs").filter(r => !Demo.summary(r).finished);
+      const scheds = all("schedules").slice().sort((a,b) => a.next_run_at - b.next_run_at);
+      return `
+        <section class="metrics">
+          <button class="metric" data-view="jobs"><div class="metric-k"><span class="dot muted"></span>待执行</div><div class="metric-v">${fmt(c.pending)}</div></button>
+          <button class="metric" data-view="jobs"><div class="metric-k"><span class="dot good"></span>运行中</div><div class="metric-v">${fmt(c.running)}</div></button>
+          <button class="metric" data-view="jobs"><div class="metric-k"><span class="dot warn"></span>等待重试</div><div class="metric-v">${fmt(c.retry_wait)}</div></button>
+          <button class="metric" data-view="dlq"><div class="metric-k"><span class="dot bad"></span>死信</div><div class="metric-v ${c.dead?"bad":""}">${fmt(c.dead)}</div></button>
+          <button class="metric" data-view="jobs"><div class="metric-k"><span class="dot good"></span>已完成</div><div class="metric-v">${fmt(c.completed)}</div></button>
+        </section>
+
+        <section class="sec">
+          <div class="sec-head"><h2>队列</h2><span>点击任意行原地展开或筛选</span></div>
+          <div class="list">
+            ${qRows.map(q => `
+              <div class="row-wrap">
+                <button class="row" data-view="${q.dead?"dlq":"jobs"}">
+                  <div>
+                    <div class="row-main"><code style="font-weight:600">${q.queue}</code><span style="font-size:12px;color:var(--muted)">${svc(q.service).name}</span></div>
+                  </div>
+                  <div class="mono" style="color:var(--muted)">待执行 ${q.pending} · 运行 ${q.running} · 重试 ${q.retry_wait}</div>
+                  <div class="row-right">
+                    <span class="mono" style="color:${q.dead?"var(--bad)":"var(--faint)"}">${q.dead ? `${q.dead} 死信` : "无死信"}</span>
+                    <span style="color:var(--faint)">→</span>
+                  </div>
+                </button>
+              </div>`).join("")}
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-head"><h2>活动批次</h2><span>点击展开原地控制</span></div>
+          <div class="list">
+            ${runs.map(r => renderRunRow(r)).join("")}
+          </div>
+        </section>
+
+        <section class="sec">
+          <div class="sec-head"><h2>定时调度</h2><span>点击展开执行历史或立即触发</span></div>
+          <div class="list">
+            ${scheds.slice(0, 5).map(t => renderSchedRow(t)).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderRunRow(r) {
+      const s = Demo.summary(r), sv = svc(r.service);
+      const pct = Math.round(s.done / Math.max(1, s.total) * 100);
+      const key = `run:${r.service}:${r.id}`;
+      const open = st.openId === key;
+      const whyCtrl = Demo.reason(sv, st.role, false);
+      const whyRep = Demo.reason(sv, st.role, true);
+      return `
+        <div class="row-wrap">
+          <button class="row" data-toggle="${key}">
+            <div>
+              <div class="row-main">${esc(r.title)} <span class="mono" style="color:var(--faint)">${r.id}</span></div>
+              <div class="row-sub">${sv.name} · ${r.queue}</div>
+            </div>
+            <div>
+              <span class="mini-bar"><i style="width:${pct}%"></i></span>
+              <span class="mono" style="margin-left:8px;color:var(--muted)">${s.done}/${s.total} (${pct}%)</span>
+            </div>
+            <div class="row-right">
+              ${s.dead ? `<span class="mono" style="color:var(--bad);font-size:12px">${s.dead} 死信</span>` : ""}
+              <span style="color:var(--muted)">${Demo.labels[r.control_status==="paused"?"paused":s.status]}</span>
+              <span style="color:var(--faint)">${open?"−":"+"}</span>
+            </div>
+          </button>
+          ${open ? `
+            <div class="expand">
+              <dl class="expand-grid">
+                <div><dt>并发槽位</dt><dd class="mono">${s.running} / ${r.run_concurrency}</dd></div>
+                <div><dt>已完成</dt><dd class="mono">${s.completed}</dd></div>
+                <div><dt>失败死信</dt><dd class="mono" style="color:${s.dead?"var(--bad)":"inherit"}">${s.dead}</dd></div>
+                <div><dt>控制状态</dt><dd>${Demo.labels[r.control_status]}</dd></div>
+              </dl>
+              <div class="expand-acts">
+                ${!s.finished ? `<button class="solid-btn" data-act="runs:${r.service}:${r.id}:${r.control_status==="paused"?"resume":"pause"}" ${whyCtrl?"disabled":""}>${r.control_status==="paused"?"恢复批次":"暂停批次"}</button>` : ""}
+                ${s.dead ? `<button class="outline-btn" data-act="runs:${r.service}:${r.id}:rerun-failed" ${whyRep?"disabled":""}>仅重跑失败项 (${s.dead})</button>` : ""}
+                <button class="outline-btn" data-act="runs:${r.service}:${r.id}:clone" ${whyRep?"disabled":""}>克隆批次</button>
+                ${whyCtrl ? `<span style="font-size:12px;color:var(--warn)">${whyCtrl}</span>` : ""}
+              </div>
+            </div>` : ""}
+        </div>`;
+    }
+
+    function renderSchedRow(t) {
+      const sv = svc(t.service);
+      const key = `sched:${t.service}:${t.id}`;
+      const open = st.openId === key;
+      const mins = Math.round((t.next_run_at - db.now) / Demo.minute);
+      const why = Demo.reason(sv, st.role, false);
+      const running = t.history.some(h => h.status === "running");
+      return `
+        <div class="row-wrap">
+          <button class="row" data-toggle="${key}">
+            <div>
+              <div class="row-main"><span class="dot ${t.paused?"muted":mins<0?"warn":"good"}"></span>${esc(t.name)}</div>
+              <div class="row-sub mono">${sv.name} · ${t.cron_expr || `每 ${t.interval_seconds/60}m`} · ${t.mode.toUpperCase()}</div>
+            </div>
+            <div style="color:${!t.paused && mins<0 ? "var(--warn)" : "var(--muted)"}">${t.paused ? "已暂停" : running ? "手动执行中…" : mins < 0 ? `延迟 ${-mins} 分钟` : `${mins} 分钟后`}</div>
+            <div class="row-right">
+              <span style="color:var(--faint)">${open?"−":"+"}</span>
+            </div>
+          </button>
+          ${open ? `
+            <div class="expand">
+              <dl class="expand-grid">
+                <div><dt>调度 ID</dt><dd class="mono">${t.id}</dd></div>
+                <div><dt>时区</dt><dd class="mono">${t.timezone}</dd></div>
+                <div><dt>连续失败</dt><dd class="mono">${t.consecutive_failures}</dd></div>
+                <div><dt>最近记录</dt><dd class="mono">${t.history[0]?.status || "—"}</dd></div>
+              </dl>
+              <div class="expand-acts">
+                <button class="solid-btn" data-act="schedules:${t.service}:${t.id}:run" ${why?"disabled":""}>立即运行 (202)</button>
+                <button class="outline-btn" data-act="schedules:${t.service}:${t.id}:${t.paused?"resume":"pause"}" ${why?"disabled":""}>${t.paused?"恢复调度":"暂停调度"}</button>
+                ${why ? `<span style="font-size:12px;color:var(--warn)">${why}</span>` : ""}
+              </div>
+            </div>` : ""}
+        </div>`;
+    }
+
+    function renderJobs(isDlq) {
+      const rows = all("jobs").filter(j => !isDlq || j.status === "dead").slice(0, 35);
+      return `
+        <section class="sec">
+          <div class="sec-head"><h2>${isDlq ? "死信箱" : "任务队列"}</h2><span>点击任意行原地展开尝试记录与操作</span></div>
+          <div class="list">
+            ${rows.map(j => {
+              const sv = svc(j.service);
+              const run = sv.runs.find(r => r.id === j.run_id);
+              const key = `job:${j.service}:${j.id}`;
+              const open = st.openId === key;
+              const whyRetry = Demo.reason(sv, st.role, true) || (run?.control_status === "cancelled" ? "所属批次已取消，不可单条重放" : "");
+              return `
+                <div class="row-wrap">
+                  <button class="row" data-toggle="${key}">
+                    <div>
+                      <div class="row-main"><span class="dot ${j.status==="dead"?"bad":j.status==="running"?"good":"muted"}"></span><code>${j.id}</code><span style="color:var(--muted);font-weight:400">${j.job_type}</span></div>
+                      <div class="row-sub">${sv.name} · ${j.queue}${j.run_id?` · ${j.run_id}`:""}</div>
+                    </div>
+                    <div class="mono" style="color:${j.history.at(-1)?.error_code?"var(--bad)":"var(--muted)"}">${j.history.at(-1)?.error_code || Demo.labels[j.status]}</div>
+                    <div class="row-right"><span class="mono" style="color:var(--faint)">${j.attempts}/${j.max_attempts}</span><span>${open?"−":"+"}</span></div>
+                  </button>
+                  ${open ? `
+                    <div class="expand">
+                      <dl class="expand-grid">
+                        <div><dt>状态</dt><dd>${Demo.labels[j.status]}</dd></div>
+                        <div><dt>Fencing Token</dt><dd class="mono">${j.fencing_token}</dd></div>
+                        <div><dt>阶段</dt><dd>${j.history.at(-1)?.phase || "—"}</dd></div>
+                        <div><dt>尝试历史</dt><dd class="mono">${j.history.length} 条</dd></div>
+                      </dl>
+                      <div class="expand-acts">
+                        ${j.status==="dead" ? `<button class="solid-btn" data-act="jobs:${j.service}:${j.id}:retry" ${whyRetry?"disabled":""}>重新入队</button>` : ""}
+                        ${!Demo.terminal.has(j.status) ? `<button class="outline-btn" data-act="jobs:${j.service}:${j.id}:cancel" ${Demo.reason(sv,st.role,false)?"disabled":""}>取消任务</button>` : ""}
+                        ${whyRetry && j.status==="dead" ? `<span style="font-size:12px;color:var(--warn)">${whyRetry}</span>` : ""}
+                      </div>
+                    </div>` : ""}
+                </div>`;
+            }).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    function openCommandPalette() {
+      const dlg = document.getElementById("cmdDlg");
+      const actions = [
+        { label: "切换到：死信箱", cat: "导航", fn: () => { st.view = "dlq"; } },
+        { label: "切换到：活动批次", cat: "导航", fn: () => { st.view = "runs"; } },
+        { label: "切换到：定时调度", cat: "导航", fn: () => { st.view = "schedules"; } },
+        { label: `切换主题（当前：${st.theme==="paper"?"纸白":"碳黑"}）`, cat: "外观", fn: () => { st.theme = st.theme === "paper" ? "carbon" : "paper"; } },
+        { label: "切换角色：只读 / 运维员", cat: "权限", fn: () => { st.role = st.role === "reader" ? "operator" : "reader"; } },
+        { label: "演练：推进媒体处理 Redis 恢复/排空", cat: "故障演练", fn: () => {
+          const s = svc("media");
+          if (s.recovery === "offline") { s.recovery = "draining"; s.leadership = "single"; toast("Redis 已重连，进入排空期"); }
+          else { s.recovery = "normal"; s.degraded = false; s.backend_mode = "redis"; toast("排空完成，服务恢复正常"); }
+          Demo.reconcile(db, s);
+        }},
+        ...all("schedules").map(t => ({ label: `调度 · ${t.name} (${svc(t.service).name})`, cat: "定位", fn: () => { st.view = "schedules"; st.openId = `sched:${t.service}:${t.id}`; } })),
+        ...all("runs").map(r => ({ label: `批次 · ${r.title} (${r.id})`, cat: "定位", fn: () => { st.view = "runs"; st.openId = `run:${r.service}:${r.id}`; } })),
+      ];
+      dlg.innerHTML = `<input class="cmd-in" id="cmdIn" placeholder="输入命令、服务、批次或调度… (Esc 关闭)" autofocus><div class="cmd-list" id="cmdItems"></div>`;
+      const draw = q => {
+        const hits = actions.filter(a => !q || `${a.label} ${a.cat}`.toLowerCase().includes(q.toLowerCase()));
+        document.getElementById("cmdItems").innerHTML = hits.map((h, i) => `
+          <button class="cmd-item" data-cmd-idx="${i}"><span>${esc(h.label)}</span><span class="cmd-cat">${h.cat}</span></button>`).join("");
+        dlg._hits = hits;
+      };
+      dlg.showModal();
+      draw("");
+      document.getElementById("cmdIn").addEventListener("input", e => draw(e.target.value));
+    }
+
+    function render() {
+      document.documentElement.dataset.theme = st.theme;
+      const dead = all("jobs").filter(j => j.status === "dead").length;
+      const degraded = services().filter(s => s.degraded);
+      document.getElementById("app").innerHTML = `
+        <header class="head">
+          <div class="title-area">
+            <h1>JobLoom</h1>
+            <span>瑞士纸感极简 D · 无侧栏 · 适合无缝嵌入宿主应用</span>
+          </div>
+          <div class="head-actions">
+            <button class="cmd-trigger" id="cmdBtn"><span>搜索或执行命令…</span><span class="kbd">⌘K</span></button>
+            <button class="ghost-btn" id="roleBtn">${st.role==="reader"?"只读":"运维员"}</button>
+            <button class="ghost-btn" id="themeBtn">${st.theme==="paper"?"碳黑":"纸白"}</button>
+          </div>
+        </header>
+
+        <nav class="subnav">
+          <div class="nav-tabs">
+            <button class="nav-tab ${st.view==="overview"?"active":""}" data-view="overview">概览</button>
+            <button class="nav-tab ${st.view==="dlq"?"active":""}" data-view="dlq">死信箱 (${dead})</button>
+            <button class="nav-tab ${st.view==="runs"?"active":""}" data-view="runs">批次</button>
+            <button class="nav-tab ${st.view==="schedules"?"active":""}" data-view="schedules">调度</button>
+            <button class="nav-tab ${st.view==="jobs"?"active":""}" data-view="jobs">全部任务</button>
+          </div>
+          <div class="svc-pills">
+            <button class="svc-pill ${st.scope==="all"?"active":""}" data-scope="all">全部服务</button>
+            ${db.services.map(s => `
+              <button class="svc-pill ${st.scope===s.id?"active":""}" data-scope="${s.id}">
+                <span class="dot ${s.degraded?"warn":"good"}"></span>${s.name}
+              </button>`).join("")}
+          </div>
+        </nav>
+
+        ${degraded.map(s => `
+          <div class="notice-line">
+            <span><b>${s.name}</b> 已降级为本地回退（${s.recovery==="offline"?"Redis 断连":"排空中"}），远端写入暂停。</span>
+            <button class="outline-btn" data-recover="${s.id}">${s.recovery==="offline"?"模拟恢复":"完成排空"}</button>
+          </div>`).join("")}
+
+        ${st.view === "overview" ? renderOverview()
+          : st.view === "runs" ? `<section class="sec"><div class="sec-head"><h2>全部批次</h2><span>点击原地展开</span></div><div class="list">${all("runs").map(renderRunRow).join("")}</div></section>`
+          : st.view === "schedules" ? `<section class="sec"><div class="sec-head"><h2>全部定时调度</h2><span>点击原地展开</span></div><div class="list">${all("schedules").map(renderSchedRow).join("")}</div></section>`
+          : renderJobs(st.view === "dlq")}
+      `;
+    }
+
+    document.addEventListener("click", e => {
+      const t = e.target.closest("[data-view],[data-scope],[data-toggle],[data-act],[data-recover],[data-cmd-idx],#cmdBtn,#themeBtn,#roleBtn");
+      if (!t) return;
+      if (t.id === "cmdBtn") openCommandPalette();
+      else if (t.id === "themeBtn") { st.theme = st.theme === "paper" ? "carbon" : "paper"; render(); }
+      else if (t.id === "roleBtn") { st.role = st.role === "reader" ? "operator" : "reader"; toast(`已切换为${st.role==="reader"?"只读":"运维员"}`); render(); }
+      else if (t.dataset.cmdIdx !== undefined) {
+        const dlg = document.getElementById("cmdDlg");
+        dlg._hits[Number(t.dataset.cmdIdx)].fn();
+        dlg.close(); render();
+      }
+      else if (t.dataset.view) { st.view = t.dataset.view; st.openId = ""; render(); }
+      else if (t.dataset.scope) { st.scope = t.dataset.scope; st.openId = ""; render(); }
+      else if (t.dataset.toggle) { st.openId = st.openId === t.dataset.toggle ? "" : t.dataset.toggle; render(); }
+      else if (t.dataset.recover) {
+        const s = svc(t.dataset.recover);
+        if (s.recovery === "offline") { s.recovery = "draining"; s.leadership = "single"; toast("Redis 已恢复，进入排空期"); }
+        else { s.recovery = "normal"; s.degraded = false; s.backend_mode = "redis"; toast("排空完成"); }
+        Demo.reconcile(db, s); render();
+      }
+      else if (t.dataset.act) {
+        const [kind, service, id, action] = t.dataset.act.split(":");
+        const res = Demo.apply(db, st.role, { kind, service, ids: [id], action });
+        if (res.error) return toast(`拒绝：${res.error}`);
+        if (res.child) { st.view = "runs"; st.openId = `run:${service}:${res.child.id}`; toast(`已创建子批次 ${res.child.id}`); }
+        else if (res.accepted) {
+          toast(`202 已受理手动运行`);
+          const run = res.accepted, sv = svc(service);
+          setTimeout(() => { Demo.settle(db, sv, run); render(); toast(`手动运行已完成`); }, 1200);
+        } else toast("操作已生效");
+        render();
+      }
+    });
+    document.addEventListener("keydown", e => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCommandPalette(); }
+    });
+    render();
+  </script>
+</body>
+</html>
