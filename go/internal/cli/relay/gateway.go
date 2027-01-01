@@ -35,8 +35,9 @@ func permissions(raw string) (grants, bool) {
 }
 
 type service struct {
-	ID       string `json:"id"`
-	BasePath string `json:"base_path"`
+	ID          string          `json:"id"`
+	BasePath    string          `json:"base_path"`
+	Permissions []jl.Permission `json:"permissions"`
 }
 
 type target struct {
@@ -75,7 +76,7 @@ func NewDirect(reader http.Handler, getenv func(string) string) (http.Handler, e
 	if err != nil || reader == nil {
 		return nil, jl.ErrInvalidArgument
 	}
-	g.services = []service{{ID: "local"}}
+	g.services = []service{{ID: "local", Permissions: []jl.Permission{jl.OpsRead}}}
 	g.reader = reader
 	return g, nil
 }
@@ -104,8 +105,16 @@ func NewFederation(endpoints string, allowWrites bool, getenv func(string) strin
 		if !ok || err != nil {
 			return nil, jl.ErrInvalidArgument
 		}
-		g.services = append(g.services, service{ID: id, BasePath: "/services/" + id})
-		g.targets[id] = target{client: c, grants: scope}
+		t := target{client: c, grants: scope}
+		g.targets[id] = t
+		// Grants and targets are fixed for the lifetime of this gateway.
+		s := service{ID: id, BasePath: "/services/" + id, Permissions: []jl.Permission{}}
+		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance, jl.OpsDispatch} {
+			if g.allowsCaller(p) && t.allows(p) {
+				s.Permissions = append(s.Permissions, p)
+			}
+		}
+		g.services = append(g.services, s)
 	}
 	return g, nil
 }
@@ -127,25 +136,6 @@ func (g *gateway) allowsCaller(permission jl.Permission) bool {
 
 func (t target) allows(permission jl.Permission) bool {
 	return t.client != nil && t.grants[permission] && (permission == jl.OpsRead || t.client.token != "")
-}
-
-func (g *gateway) inventory() []byte {
-	type entry struct {
-		service
-		Permissions []jl.Permission `json:"permissions"`
-	}
-	rows := make([]entry, 0, len(g.services))
-	for _, s := range g.services {
-		hints := []jl.Permission{}
-		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance, jl.OpsDispatch} {
-			if g.allowsCaller(p) && (g.reader != nil && p == jl.OpsRead || g.targets[s.ID].allows(p)) {
-				hints = append(hints, p)
-			}
-		}
-		rows = append(rows, entry{s, hints})
-	}
-	payload, _ := json.Marshal(map[string][]entry{"services": rows})
-	return payload
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -182,9 +172,6 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 		}
 		if r.Header.Get("Content-Encoding") != "" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 			return failure(jl.ErrInvalidArgument)
-		}
-		if r.URL.RawQuery == "permissions=1" {
-			return http.StatusOK, g.inventory(), nil
 		}
 		if r.URL.RawQuery != "" {
 			return failure(jl.ErrInvalidArgument)

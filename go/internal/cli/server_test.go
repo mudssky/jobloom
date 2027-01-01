@@ -104,8 +104,8 @@ func TestLoopbackViewer(t *testing.T) {
 	request(proxied, "/services/catalog/api/v1/jobs/x/retry", "POST", token, "", "", 403, "forbidden")
 	for _, base := range []string{directURL, proxied} {
 		request(base, "/jobloom-config.json", "GET", "", "", "", 200, `"source":"gateway"`)
-		request(base, "/services?permissions=1", "GET", "", "", "", 401, "unauthorized")
-		request(base, "/services?permissions=1", "GET", token, "", "", 200, `"permissions":["ops:read"]`)
+		request(base, "/services", "GET", "", "", "", 401, "unauthorized")
+		request(base, "/services", "GET", token, "", "", 200, `"permissions":["ops:read"]`)
 		request(base, "/", "GET", "", "wrong.invalid", "", 403, "forbidden")
 		request(base, "/", "GET", "", "", "https://example.org", 403, "forbidden")
 		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/")

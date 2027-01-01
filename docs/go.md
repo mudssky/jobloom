@@ -150,7 +150,7 @@ export JOBLOOM_DSN=sqlite:queue.db
 ./jobloom ui --endpoints "catalog=$CATALOG_BASE,media=$MEDIA_BASE"
 ```
 
-`GET /services` 只列出 ID 与相对挂载路径；显式查询 `?permissions=1` 额外返回该调用方与目标共同允许的权限提示。直连的服务为 `local`，路径 `/api/v1/...`，始终只读；联邦请求使用 `/services/{id}/api/v1/...`，不会将浏览器凭据、Cookie 转发给上游。静态页面不携带密钥，可以在登录前显示；服务清单与 API 单独鉴权。
+`GET /services` 不接受查询参数。每个服务只列出 ID、相对挂载路径和调用方与目标共同允许的权限提示。直连的服务为 `local`，路径 `/api/v1/...`，始终只读；联邦请求使用 `/services/{id}/api/v1/...`，不会将浏览器凭据、Cookie 转发给上游。静态页面不携带密钥，可以在登录前显示；服务清单与 API 单独鉴权。
 
 - `JOBLOOM_UI_TOKEN` 为调用方 Bearer 凭据，设置后清单和读取都须鉴权。每个上游单独配置，如 `JOBLOOM_UPSTREAM_CATALOG_TOKEN`。
 - 调用方 `JOBLOOM_UI_SCOPES` 与上游 `JOBLOOM_UPSTREAM_CATALOG_SCOPES` 各自默认仅 `ops:read`，使用逗号分隔。联邦写操作要求 `--allow-writes`、双方凭据和双方对应授权同时满足，且只发给选中的一个服务。写入结果未知时先核对该服务，不盲重试。完整路径、分页和权限见 [Ops 契约](../spec/v1/ops.md)。

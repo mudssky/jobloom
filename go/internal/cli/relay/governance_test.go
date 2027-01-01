@@ -36,7 +36,7 @@ func TestGovernanceFederationRequiresBothGrants(t *testing.T) {
 	const target = `{"queue":"bulk","job_type":"fetch"}`
 	const replay = `{"targets":[{"id":"j","fencing_token":"9007199254740993"}]}`
 	g := gateway(all, all)
-	if body := request(t, g, "GET", "/services?permissions=1", "PRIVATE_UI", "", 200); !strings.Contains(body, "ops:maintenance") {
+	if body := request(t, g, "GET", "/services", "PRIVATE_UI", "", 200); !strings.Contains(body, "ops:maintenance") {
 		t.Fatal("maintenance grant missing from inventory")
 	}
 	for _, op := range []struct{ path, body, permission string }{

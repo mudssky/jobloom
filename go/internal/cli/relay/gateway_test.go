@@ -134,13 +134,10 @@ func TestFederationIsolation(t *testing.T) {
 	request(t, h, "GET", "/services", "PRIVATE_A", "", 401)
 	request(t, h, "GET", "/services?permissions=1", "PRIVATE_A", "", 401)
 	request(t, h, "GET", "/services/alpha/api/v1/jobs", "wrong", "", 401)
-	if got := call("GET", "/services", "", 200); got != `{"services":[{"id":"alpha","base_path":"/services/alpha"},{"id":"service2","base_path":"/services/service2"}]}` {
-		t.Fatal("inventory revealed an endpoint or lost configured order")
-	}
-	if got := call("GET", "/services?permissions=1", "", 200); got != `{"services":[{"id":"alpha","base_path":"/services/alpha","permissions":["ops:read","ops:control"]},{"id":"service2","base_path":"/services/service2","permissions":["ops:read","ops:replay"]}]}` {
+	if got := call("GET", "/services", "", 200); got != `{"services":[{"id":"alpha","base_path":"/services/alpha","permissions":["ops:read","ops:control"]},{"id":"service2","base_path":"/services/service2","permissions":["ops:read","ops:replay"]}]}` {
 		t.Fatal("unexpected scope disclosure or grants")
 	}
-	for _, q := range []string{"permissions=1&permissions=1", "permissions=0", "url=x", "permissions=1&extra=y"} {
+	for _, q := range []string{"permissions=1", "permissions=0", "url=x"} {
 		call("GET", "/services?"+q, "", 400)
 	}
 	a, b := "/services/alpha/api/v1/jobs", "/services/service2/api/v1/jobs"
@@ -222,10 +219,7 @@ func TestDirectReader(t *testing.T) {
 	must(t, err)
 	request(t, h, "GET", "/services", "", "", 401)
 	got := request(t, h, "GET", "/services", "PRIVATE_UI", "", 200)
-	if got != `{"services":[{"id":"local","base_path":""}]}` {
-		t.Fatal("unexpected direct inventory")
-	}
-	if request(t, h, "GET", "/services?permissions=1", "PRIVATE_UI", "", 200) != `{"services":[{"id":"local","base_path":"","permissions":["ops:read"]}]}` {
+	if got != `{"services":[{"id":"local","base_path":"","permissions":["ops:read"]}]}` {
 		t.Fatal("direct access must never advertise a mutation")
 	}
 	request(t, h, "GET", "/api/v1/health", "PRIVATE_UI", "", 200)
@@ -259,7 +253,7 @@ func TestInventoryExcludesDisabledMutations(t *testing.T) {
 			"JOBLOOM_UPSTREAM_A_TOKEN": tc.upstream, "JOBLOOM_UPSTREAM_A_SCOPES": all}
 		g, err := NewFederation("a=https://example.org", tc.writes, cfg.get)
 		must(t, err)
-		if got := request(t, g, "GET", "/services?permissions=1", tc.caller, "", 200); got != `{"services":[{"id":"a","base_path":"/services/a","permissions":["ops:read"]}]}` {
+		if got := request(t, g, "GET", "/services", tc.caller, "", 200); got != `{"services":[{"id":"a","base_path":"/services/a","permissions":["ops:read"]}]}` {
 			t.Fatal("inventory over-claimed permission")
 		}
 	}

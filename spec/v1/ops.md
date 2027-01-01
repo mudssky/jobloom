@@ -312,7 +312,7 @@ Job execution. The new operations expose the distinction explicitly.
 steps endpoint. It is unpaged and accepts no query. Check read access
 before lookup or validation, including at every federation hop. Available
 on read-only mounts without handlers. A 404 means route/capability absent;
-an existing Job with no checkpoints is not an old host. Return 200 with
+an existing Job with no checkpoints still has this capability. Return 200 with
 one closed `JobSteps` object from a single consistent read:
 
 ```json
@@ -367,12 +367,13 @@ details in diagnostic output.
 comma-separated list of `id=baseURL` entries. Bare URLs use positional IDs
 `service1`, `service2`, etc. IDs are unique and match
 `^[a-z][a-z0-9_]{0,31}$`. The server exposes a GET inventory at
-`/services`: `{"services":[{"id":"books","base_path":"/services/books"}]}`.
+`/services`: `{"services":[{"id":"books","base_path":"/services/books","permissions":["ops:read"]}]}`.
 For a direct reader the sole ID is `local` with empty base_path. Federated
-routes are `/services/{id}/api/v1/...`. The inventory never contains
-upstream URLs or secrets. The [browser console](webui.md) uses the opt-in
-`GET /services?permissions=1` variant for per-target display hints. The
-inventory without a query is unchanged. The static entry and its bootstrap
+routes are `/services/{id}/api/v1/...`. This is one closed inventory:
+no query parameters, alternate shapes, upstream URLs or secrets.
+`permissions` is required on each entry, including when empty. These
+[browser hints](webui.md) never replace server authorization.
+The static entry and its bootstrap
 are separate from authorization on this inventory and all API routes.
 
 - `JOBLOOM_UI_TOKEN` enables caller Bearer authentication, including reads

@@ -54,7 +54,7 @@ func TestDispatchFederationSeparatesAuthority(t *testing.T) {
 		}
 	}
 	g := gateway(writable, writable, true)
-	if !strings.Contains(request(t, g, "GET", "/services?permissions=1", "PRIVATE_UI", "", 200), "ops:dispatch") {
+	if !strings.Contains(request(t, g, "GET", "/services", "PRIVATE_UI", "", 200), "ops:dispatch") {
 		t.Fatal("missing dispatch capability hint")
 	}
 	request(t, g, "POST", left+"declare?scope=beta", "PRIVATE_UI", declare, 400)
