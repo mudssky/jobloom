@@ -9,9 +9,37 @@ const { paths } = spec
 const client = (send) => new JobLoomOpsClient('/mount/', {fetch: send})
 
 test('every operationId reaches the declared method + path, preserving mount and IDs', async () => {
+  const id = 's #房间'
+  const target = { id, expected_revision: 1 }
+  const intent = { ...target, request_id: 'a'.repeat(32) }
+  const calendar = { interval_seconds: 60, timezone: 'UTC', mode: 'cas' }
+  const destination = { queue: 'bulk', job_type: 'fetch' }
+  const commands = {
+    declareSchedule: { id, expected_revision: 0, ...calendar, ...destination, input: { page: 1 } },
+    setSchedulePaused: { ...target, paused: true },
+    unregisterSchedule: target,
+    dispatchScheduleNow: intent,
+  }
+  // Supply closed, request-bound responses independently of path order.
+  // A generic {} would test rejection before reaching the remaining routes.
+  const schedule = { id, name: id, ...calendar, enabled: true, paused: false,
+    allow_concurrent: false, consecutive_failures: 0 }
+  const live = { id, revision: 1, kind: 'enqueue', deleted: false, ...destination, schedule }
+  const receipt = { id: 'srun_' + intent.request_id, schedule_id: id, revision: 1,
+    started_at: '2026-01-01T00:00:00.000Z', scheduled_for: null, trigger_source: 'manual',
+    job_id: 'job-1', job_status: 'pending', outcome: 'enqueued' }
   const calls = []
   const c = client(async (url, init) => {
     calls.push({url, ...init})
+    if (url.endsWith('/schedules/definitions')) return Response.json({ definitions: [live] })
+    if (url.endsWith('/schedules/declare')) return Response.json(live)
+    if (url.endsWith('/schedules/set-paused')) {
+      return Response.json({ ...live, revision: 2, schedule: { ...schedule, paused: true } })
+    }
+    if (url.endsWith('/schedules/unregister')) return Response.json({ id, kind: 'enqueue', deleted: true, revision: 2 })
+    if (url.endsWith('/schedules/dispatch')) return Response.json(receipt)
+    if (url.endsWith('/deliveries')) return Response.json({ deliveries: [receipt] })
+    if (url.endsWith('/finishes')) return Response.json({ finishes: [], truncated: false })
     if (url.endsWith('/queues/pauses')) return Response.json({ pauses: [] })
     if (url.endsWith('/queues/pause') || url.endsWith('/queues/resume')) {
       return Response.json({ ...JSON.parse(init.body), paused: url.endsWith('/pause') })
@@ -24,11 +52,13 @@ test('every operationId reaches the declared method + path, preserving mount and
   let n = 0
   for (const [path, methods] of Object.entries(paths)) {
     for (const [method, op] of Object.entries(methods)) {
-      const id = 's #房间'
       let args = []
       let expectedBody
       if (path.includes('{id}')) {
         args = [id]
+      } else if (Object.hasOwn(commands, op.operationId)) {
+        expectedBody = commands[op.operationId]
+        args = [expectedBody]
       } else if (op.operationId === 'retryJobs') {
         args = [['j1', 'j2']]
         expectedBody = { job_ids: ['j1', 'j2'] }
@@ -56,7 +86,7 @@ test('every operationId reaches the declared method + path, preserving mount and
       if (op.requestBody) assert.deepEqual(JSON.parse(call.body), expectedBody)
     }
   }
-  assert.equal(n, 29)
+  assert.equal(n, 36)
   assert.deepEqual(errorCodes, spec.components.schemas.ErrorResponse.properties.code.enum)
 })
 
