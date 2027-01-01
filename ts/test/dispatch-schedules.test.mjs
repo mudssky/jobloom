@@ -464,12 +464,9 @@ dispatch('C64', async (t, f) => {
     taskType: 'work', items: [{}], onFinish: { queue: 'reports', jobType: 'finish' },
   }), unavailable)
   assert.equal(submit.mock.callCount(), 0)
-  const def = { id: 'cb', intervalSeconds: 60 }
-  await peer.upsertSchedule(def, await store.now())
-  let calls = 0
-  await callbacks.registerSchedule(def, () => { calls++ })
-  assert.equal(await callbacks.tick(), 1)
-  assert.equal(calls, 1)
+  const upsert = t.mock.method(store, 'upsertSchedule')
+  await assert.rejects(callbacks.registerSchedule({ id: 'cb', intervalSeconds: 60 }, () => {}), unavailable)
+  assert.equal(upsert.mock.callCount(), 0)
   const entered = Promise.withResolvers(), resume = Promise.withResolvers()
   await seedDue(t, f, [declare('held')])
   const waiting = scheduler(store, { authorizeDispatch: async () => {
@@ -483,4 +480,4 @@ dispatch('C64', async (t, f) => {
   resume.resolve()
   assert.equal(await tick, 0)
   assert.deepEqual(await peer.listJobs(), [])
-}, 'revision changes during authorization and unsupported legacy backends')
+}, 'revision changes during authorization and missing indexed discovery')

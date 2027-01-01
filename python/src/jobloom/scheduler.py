@@ -91,6 +91,7 @@ class Scheduler:
         handler: ScheduleHandler,
         expected: int | None = None,
     ) -> ScheduleState:
+        self.app._capability("list_due_schedules")
         options = {}
         if expected is not None:
             self.app._capability("unregister_schedule")
@@ -268,28 +269,13 @@ class Scheduler:
                 await renew
 
     async def _pass(self, epoch: int) -> int:
-        due_page = getattr(self.store, "list_due_schedules", None)
-        if callable(due_page):
-            if self._cutoff is None:
-                self._cutoff = await self.store.now()
-            if self.app._stopped(epoch):
-                return 0
-            states = await due_page(
-                self._cutoff, limit=self._page_size, after=self._after
-            )
-            require(len(states) <= self._page_size, "internal_error")
-        else:
-            # Compatibility applies only to pre-dispatch callback stores.
-            require(self.app._dispatch.policy is None, "backend_unavailable")
-            now = await self.store.now()
-            states = [
-                s
-                for s in await self.store.list_schedules()
-                if s.enabled
-                and not s.paused
-                and s.next_run_at is not None
-                and s.next_run_at <= now
-            ]
+        due_page = self.app._capability("list_due_schedules")
+        if self._cutoff is None:
+            self._cutoff = await self.store.now()
+        if self.app._stopped(epoch):
+            return 0
+        states = await due_page(self._cutoff, limit=self._page_size, after=self._after)
+        require(len(states) <= self._page_size, "internal_error")
         dispatched = 0
         for state in states:
             if self.app._stopped(epoch) or not self.available():
@@ -318,7 +304,7 @@ class Scheduler:
                     self.app._emit(Observation("error", code=exc.code))
                     continue
                 raise
-        if len(states) < self._page_size or not callable(due_page):
+        if len(states) < self._page_size:
             self._cutoff, self._after = None, None
         return dispatched
 

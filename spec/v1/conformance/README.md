@@ -145,8 +145,9 @@ registry is needed for automatic or manual Enqueue.
   and recreation update discovery atomically.
 - **C64.** Also run the two heterogeneous CAS actors in parallel. Stop
   admission during a page and switch policy between discovery and dispatch.
-  Recheck the stored revision under lock. Legacy callback-only adapters
-  may keep their previous path; unsupported dispatch must fail closed.
+  Recheck the stored revision under lock. Remove indexed due discovery
+  from a store that still supports ordinary callback writes. Registration
+  must fail before writing, without falling back to the Ops inventory.
 - **C65–C68.** Check the entire frozen finish envelope on the actual
   independent Job including counts, timestamp and generation. Count both
   enqueued and skipped summaries. Force both orders of the C67 race.

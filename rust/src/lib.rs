@@ -523,8 +523,8 @@ impl JobLoom {
         Ok(count)
     }
 
-    /// Store the definition before publishing its callback locally. A failed
-    /// upsert must not replace a working handler in this process.
+    /// Require indexed due pages and store the definition before publishing
+    /// its callback locally. A failed upsert cannot replace a working handler.
     pub async fn register_schedule<F, Fut>(
         &self,
         def: ScheduleDef,
@@ -564,6 +564,10 @@ impl JobLoom {
         handler: ScheduleHandlerFn,
     ) -> Result<ScheduleState> {
         let def = def.normalized()?;
+        // Callback discovery needs a due index, not Enqueue permission.
+        self.backend
+            .dispatch_store()
+            .ok_or_else(crate::dispatch::unsupported)?;
         let now = self.backend.now().await?;
         let next = def.next_after(now, now)?;
         let mut state = if let Some(expected) = expected {

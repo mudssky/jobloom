@@ -1551,7 +1551,7 @@ scenarios:
     applies_to: *all
     summary: Heterogeneous CAS callbacks and a separately authorized dispatcher share storage, not local privileges.
     clock: *t0
-    actors: [a, b, allowed, denied]
+    actors: [a, b, allowed, denied, unindexed]
     initial_state:
       schedules:
         left: &callbackDue {kind: callback, revision: 1, interval_seconds: 10, next_run_at_ms: 0}
@@ -1560,7 +1560,9 @@ scenarios:
       callbacks: {a: [left], b: [right]}
       dispatchers: {allowed: [s]}
       rejected_input: {denied: {page: 1}}
+      missing_capabilities: {unindexed: [list_due_schedules]}
     steps:
+      - {at_ms: 0, actor: unindexed, op: register_schedule, schedule: unsupported, interval_seconds: 10, expect: {error: backend_unavailable, written: false}}
       - {at_ms: 0, actor: denied, op: tick, expect: {dispatched: 0}}
       - {at_ms: 0, actor: a, op: tick, expect: {dispatched: 1}}
       - {at_ms: 0, actor: b, op: tick, expect: {dispatched: 1}}
@@ -1569,6 +1571,7 @@ scenarios:
       - {at_ms: 2, actor: allowed, op: tick, expect: {dispatched: 0}}
     expected:
       callback_owners: {left: a, right: b}
+      scheduler_inventory_calls: 0
       schedules: {s: {occurrences_ms: [0], next_run_at_ms: 10000}}
       job_count: 1
       worker_claims: 0

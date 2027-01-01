@@ -194,7 +194,7 @@ class RunFinishHistory:
 
 
 class DispatchStore(Protocol):
-    """Optional capability; legacy readers and callback stores need not implement it."""
+    """Scheduling capability. Even callback-only schedulers need list_due_schedules."""
 
     async def declare_schedule(
         self,

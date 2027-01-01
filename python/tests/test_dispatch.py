@@ -428,8 +428,15 @@ async def test_C63_due_cursor_ties_and_ineligible_page(case: Case, monkeypatch):
     await tiny.shutdown()
 
 
-async def test_C64_heterogeneous_callbacks_and_target_policy(case: Case):
+async def test_C64_heterogeneous_callbacks_and_target_policy(case: Case, monkeypatch):
     store = case.store
+    with monkeypatch.context() as adapter:
+        adapter.setattr(store, "list_due_schedules", None)
+        with pytest.raises(JobLoomError, match="backend_unavailable"):
+            await JobLoom(store).register_schedule(
+                ScheduleDef.every("unsupported", 10), lambda: None
+            )
+        assert not await case.peer.list_schedules()
     actors = JobLoom(store), JobLoom(case.peer)
     called = []
     allowed, denied = dispatcher(case.peer), dispatcher(store, lambda _: False)
@@ -502,26 +509,14 @@ async def test_idle_leader_survives_slow_page_and_stops_before_next_dispatch():
     assert not app._background and not await store.list_jobs()
 
 
-async def test_older_adapter_callback_only_and_unsupported_dispatch():
-    class Callbacks(MemoryBackend):
-        list_due_schedules = declare_schedule = dispatch_schedule = (
-            list_run_finishes
-        ) = None
-
-    legacy = Callbacks()
-    old, newer = JobLoom(legacy), dispatcher(legacy)
-    definition = ScheduleDef.every("old", 10)
-    called = []
-    await legacy.upsert_schedule(definition, await legacy.now())
-    await old.register_schedule(definition, lambda: called.append(1))
-    assert await old.tick() == 1
-    await old.shutdown()
-    assert called == [1]
+async def test_unsupported_dispatch_rejects_before_writing():
+    store = MemoryBackend()
+    store.declare_schedule = None
     with pytest.raises(JobLoomError, match="backend_unavailable"):
-        await newer.declare_schedule(
+        await dispatcher(store).declare_schedule(
             ScheduleDef.every("new", 1), TARGET, expected_revision=0
         )
-    assert len(await legacy.list_schedules()) == 1
+    assert not await store.list_schedules()
 
 
 async def test_sweep_continues_after_last_inspected_row_on_failure_and_stops_on_shutdown():

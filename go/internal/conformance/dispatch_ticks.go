@@ -687,10 +687,16 @@ func mixedDispatch(s *scenario) {
 	stop.page(s, 1)
 	stop.stop(s)
 	s.want(stop.attempts.Load() == 0, "shutdown admitted next operation")
-	legacy := dispatcher(struct{ jl.Backend }{s.Store})
-	_, err = legacy.DeclareSchedule(s.ctx, declaration("unsupported"))
+	unindexed := struct{ jl.Backend }{s.Store}
+	callbacks := jl.New(jl.WithBackend(unindexed))
+	_, err = callbacks.RegisterSchedule(s.ctx, jl.Every("unsupported", 10*time.Second), func(context.Context) (string, error) { return "", nil })
 	s.code(err, "backend_unavailable")
-	s.code(legacy.Start(s.ctx), "backend_unavailable")
+	_, err = s.Peer.GetSchedule(s.ctx, "unsupported")
+	s.code(err, "not_found")
+	unsupported := dispatcher(unindexed)
+	_, err = unsupported.DeclareSchedule(s.ctx, declaration("unsupported"))
+	s.code(err, "backend_unavailable")
+	s.code(unsupported.Start(s.ctx), "backend_unavailable")
 	s.totals(1, 0)
 	// A lost result ends this pass; inspect only the unread tail on the
 	// next tick rather than retrying or skipping the rest of this page.

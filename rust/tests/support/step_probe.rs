@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-struct Probe {
+pub(super) struct Probe {
     db: Store,
     enabled: AtomicBool,
     lookups: AtomicUsize,
@@ -49,14 +49,21 @@ impl StepStore for Probe {
     }
 }
 
+impl Probe {
+    /// Forward the base backend operations without optional capabilities.
+    pub(super) fn new(db: Store) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            enabled: AtomicBool::new(false),
+            lookups: AtomicUsize::new(0),
+            loads: AtomicUsize::new(0),
+            commits: AtomicUsize::new(0),
+        })
+    }
+}
+
 pub async fn c85_step_capability_and_plain_fast_path(f: Fixture) {
-    let db = Arc::new(Probe {
-        db: f.store,
-        enabled: AtomicBool::new(false),
-        lookups: AtomicUsize::new(0),
-        loads: AtomicUsize::new(0),
-        commits: AtomicUsize::new(0),
-    });
+    let db = Probe::new(f.store);
     let app = JobLoom::with_backend("probe", db.clone());
     app.register_job("fetch", |ctx, job| async move {
         match job.payload_json.as_str().unwrap() {

@@ -317,6 +317,12 @@ def check_dispatch_vector(case, code, scenarios):
                 and pages == [64, 2, 64] and state["future_count"] == 4096
                 and expected["due_page_requests"] == [1, 1, 1] and expected["scheduler_inventory_calls"] == 0,
                 "C63: missing bounded progress past an ineligible page")
+    elif code == "C64":
+        require(state["missing_capabilities"]["unindexed"] == ["list_due_schedules"]
+                and any(s["actor"] == "unindexed" and s["op"] == "register_schedule"
+                        and s["expect"] == {"error": "backend_unavailable", "written": False} for s in steps)
+                and expected["scheduler_inventory_calls"] == 0,
+                "C64: missing refusal of unbounded callback discovery")
     elif code == "C66":
         generations = [r["terminal_generation"] for r in expected["finishes"]["r"]]
         require(generations == ["2", "1"] and expected["distinct_pending_finish_jobs"] == 2,

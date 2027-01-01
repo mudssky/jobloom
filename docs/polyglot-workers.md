@@ -88,6 +88,10 @@ applied a change. The default fallback poll is 2 s with LISTEN, 1 s without.
 For different sets of local schedule callbacks in one namespace, use the
 default CAS mode. The single `scheduler` lease does not route work: only
 use leader mode when every contender can run every leader-mode callback.
+Custom adapters must support [indexed due pages](../spec/v1/sdk.md#bounded-due-discovery)
+even for callback-only scheduling. Registration fails before saving a
+callback if this capability is missing. There is no full-list fallback.
+Ordinary Workers and Ops readers do not need this capability.
 
 The scheduler also renews leadership. At startup, `leader_ttl` must cover
 at least three scheduler intervals. The default TTL (15 s) supports both

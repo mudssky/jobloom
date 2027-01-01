@@ -111,12 +111,12 @@ scheduler or maintenance lease.
 
 Use separate optional store capabilities for [atomic dispatch and
 finishes](README.md#19-declarative-dispatch-and-run-finishes-m9).
-Do not widen a required callback, reader or third-party backend interface.
-An old adapter can run the existing callback-only loop on its original
-layout, never interpret new rows or emulate an admission with two calls.
-Reject explicitly requested unsupported capabilities with
-`backend_unavailable` before changing state. An incompatible stored version
-is `invalid_state_transition`. Preserve the browser-safe TS root.
+Ordinary Workers and readers do not need scheduling capabilities. All
+schedulers, including callback-only ones, require indexed due discovery.
+Reject a missing capability with `backend_unavailable` **before** persisting
+a callback or starting an authorized dispatcher. Never scan the Ops list
+as a substitute or emulate admission with two calls. An incompatible
+stored layout is `invalid_state_transition`. Preserve the browser-safe TS root.
 
 - Keep `register_schedule` for callbacks and support an explicit expected
   revision for guarded registration. Keep the old Run Now API callback-only.
@@ -143,7 +143,7 @@ is `invalid_state_transition`. Preserve the browser-safe TS root.
 
 ### Bounded due discovery
 
-Built-in scheduler ticks must **not** call the complete Ops inventory.
+Scheduler ticks must **not** call the complete Ops inventory.
 Use one indexed page per tick, across both modes and kinds. Use defaults
 and bounds below in every language; track the continuation in the local
 scheduler, never on the Schedule itself.
@@ -190,8 +190,8 @@ page, not in Ops. Use **no** per-future-schedule or per-skipped-row fetch.
 ## Step capabilities (M10)
 
 Follow [§1.10](README.md#110-job-step-checkpoints-m10) and the shared
-[step fixtures](conformance/steps.json). Preserve old handler signatures
-and third-party backend compatibility. Provide separate optional step
+[step fixtures](conformance/steps.json). Use the Job handler's existing
+execution context. Provide separate optional step
 read and owner capabilities (or equivalent default trait methods). The
 absence of either owner operation fails **before** user code. Ordinary
 Jobs must not require them. Do not add a registry lookup or extra I/O to

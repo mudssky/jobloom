@@ -847,6 +847,14 @@ pub async fn c63_due_cursor_ties_and_ineligible_page(f: Fixture) {
 
 pub async fn c64_heterogeneous_callbacks_and_target_policy(f: Fixture) {
     let b = &f.store;
+    let unindexed = JobLoom::with_backend("unindexed", step_probe::Probe::new(b.clone()));
+    error(
+        unindexed
+            .register_schedule(ScheduleDef::every("unsupported", 10), || async { Ok(None) })
+            .await,
+        "backend_unavailable",
+    );
+    error(b.get_schedule("unsupported").await, "not_found");
     let a = JobLoom::with_backend("a", b.clone());
     let c = JobLoom::with_backend("b", b.clone());
     let due = f.now().await + Duration::milliseconds(500);

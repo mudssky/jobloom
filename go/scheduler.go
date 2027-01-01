@@ -346,17 +346,16 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	var rows []ScheduleState
-	var err error
-	store, bounded := s.backend.(DueScheduleStore)
-	if bounded {
-		rows, err = store.ListDueSchedules(ctx, *sweep)
-	} else {
-		// Only legacy callback-only stores lack the optional seek interface.
-		rows, err = s.backend.ListSchedules(ctx)
+	store, ok := s.backend.(DueScheduleStore)
+	if !ok {
+		return ErrBackendUnavailable
 	}
+	rows, err := store.ListDueSchedules(ctx, *sweep)
 	if err != nil {
 		return err
+	}
+	if len(rows) > sweep.Limit {
+		return ErrInternal
 	}
 	for _, state := range rows {
 		if ctx.Err() != nil {
@@ -385,7 +384,7 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 			return err
 		}
 	}
-	if !bounded || len(rows) < sweep.Limit {
+	if len(rows) < sweep.Limit {
 		*sweep = DueScheduleFilter{}
 	}
 	return nil

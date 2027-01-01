@@ -166,7 +166,7 @@ func (l *Loom) RegisterJob(jobType string, fn JobHandler, opts ...JobOption) err
 }
 
 // RegisterSchedule publishes a definition and binds its local callback.
-// A failed upsert must not replace an already-working handler.
+// It requires DueScheduleStore. A failed registration never replaces a working handler.
 func (l *Loom) RegisterSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler) (ScheduleState, error) {
 	return l.bindSchedule(ctx, def, fn, nil)
 }
@@ -181,6 +181,9 @@ func (l *Loom) bindSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHan
 	def, err := def.Normalize()
 	if err != nil || fn == nil {
 		return ScheduleState{}, ErrInvalidArgument
+	}
+	if _, ok := l.backend.(DueScheduleStore); !ok {
+		return ScheduleState{}, ErrBackendUnavailable
 	}
 	l.registerSchedule.Lock()
 	defer l.registerSchedule.Unlock()

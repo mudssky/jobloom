@@ -4,7 +4,7 @@ use super::RuntimeOptions;
 use crate::{
     CancellationToken, DispatchAction, DispatchRequest, DueCursor, DueSchedules, JobLoom,
     JobLoomError, LeaderGuard, LeadershipState, Result, ScheduleClaim, ScheduleKind, ScheduleMode,
-    ScheduleRecord, ScheduleRun,
+    ScheduleRun,
 };
 use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
@@ -252,52 +252,18 @@ impl JobLoom {
         if stop.is_cancelled() {
             return Ok(stats);
         }
-        let rows = if let Some(dispatch) = self.backend.dispatch_store() {
-            stats.due_page_requests = 1;
-            dispatch
-                .list_due_schedules(DueSchedules {
-                    cutoff,
-                    limit,
-                    after: sweep.after.clone(),
-                })
-                .await?
-        } else {
-            // Callback-only third-party adapters on their own layout may
-            // retain the legacy inventory path. Built-ins never enter it.
-            if self.dispatch_policy.is_some() {
-                return Err(crate::dispatch::unsupported());
-            }
-            let mut records: Vec<_> = self
-                .backend
-                .list_schedules()
-                .await?
-                .into_iter()
-                .filter(|s| {
-                    s.enabled
-                        && !s.paused
-                        && s.next_run_at.is_some_and(|at| {
-                            at <= cutoff
-                                && sweep
-                                    .after
-                                    .as_ref()
-                                    .is_none_or(|c| (at, &s.def.id) > (c.next_run_at, &c.id))
-                        })
-                })
-                .map(|state| ScheduleRecord {
-                    state,
-                    target_kind: ScheduleKind::Callback,
-                    target: None,
-                    deleted: false,
-                    retired_once: false,
-                    last_scheduled_for: None,
-                })
-                .collect();
-            records.sort_unstable_by(|a, b| {
-                (a.next_run_at, &a.def.id).cmp(&(b.next_run_at, &b.def.id))
-            });
-            records.truncate(limit);
-            records
-        };
+        let dispatch = self
+            .backend
+            .dispatch_store()
+            .ok_or_else(crate::dispatch::unsupported)?;
+        stats.due_page_requests = 1;
+        let rows = dispatch
+            .list_due_schedules(DueSchedules {
+                cutoff,
+                limit,
+                after: sweep.after.clone(),
+            })
+            .await?;
         if rows.len() > limit {
             return Err(crate::dispatch::corrupt());
         }

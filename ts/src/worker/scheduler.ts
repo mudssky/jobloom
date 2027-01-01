@@ -4,7 +4,6 @@ import { nextAfter, normalizeSchedule } from './calendar.js'
 import { JobLoomError, scheduleOwner } from './domain.js'
 import type { Backend, LeaderGuard, ScheduleDef, ScheduleOutcome, ScheduleResult, ScheduleRun } from './domain.js'
 import type { Dispatcher } from './dispatcher.js'
-import type { StoredSchedule } from './dispatch.js'
 import { leased } from './lease.js'
 import type { ScheduleHandler } from './policy.js'
 import { check, integer } from './validation.js'
@@ -49,6 +48,7 @@ export class Scheduler {
   async register(input: ScheduleDef, handler: ScheduleHandler, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     check(typeof handler === 'function')
+    check(typeof this.backend.listDueSchedules === 'function', 'backend_unavailable')
     if (expectedRevision !== undefined) {
       check(this.backend.unregisterSchedule, 'backend_unavailable')
       integer(expectedRevision, 0)
@@ -172,18 +172,19 @@ export class Scheduler {
     else if (this.#guard) await this.release()
     if (admission.aborted) return 0
 
-    const indexed = !!this.backend.listDueSchedules
+    check(typeof this.backend.listDueSchedules === 'function', 'backend_unavailable')
     this.#cutoff ??= await this.backend.now()
     if (admission.aborted) return 0
-    const rows = indexed
-      ? await this.backend.listDueSchedules!({ cutoff: this.#cutoff, after: this.#after, limit: this.dispatcher.pageSize })
-      : await this.backend.listSchedules() // compatibility only: pre-dispatch callback stores
+    const rows = await this.backend.listDueSchedules({
+      cutoff: this.#cutoff, after: this.#after, limit: this.dispatcher.pageSize,
+    })
+    check(rows.length <= this.dispatcher.pageSize, 'internal_error')
     let admitted = 0
     for (const s of rows) {
       if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
       if (!s.enabled || s.deleted || s.paused || s.nextRunAt === undefined || s.nextRunAt > this.#cutoff) continue
       // An error/stop after inspection must not skip the rest of an unread page.
-      if (indexed) this.#after = { ms: s.nextRunAt, id: s.id }
+      this.#after = { ms: s.nextRunAt, id: s.id }
       // Inspect first, so a retired alias on an old row cannot block the
       // next tuple. Only this calendar error is row-local, never a read error.
       check(typeof s.timezone === 'string', 'internal_error')
@@ -194,7 +195,7 @@ export class Scheduler {
       const binding = this.#handlers.get(s.id), enqueue = s.targetKind === 'enqueue'
       if (enqueue) {
         if (!this.dispatcher.enabled || (s.mode === 'leader' && !this.dispatcher.leader) ||
-          !await this.dispatcher.approve(s as StoredSchedule, 'schedule')) continue
+          !await this.dispatcher.approve(s, 'schedule')) continue
       } else if (!binding || binding.revision !== s.revision || (!s.allowConcurrent && s.runningRunId)) continue
       if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
       const leader = s.mode === 'leader' ? this.#guard : undefined
@@ -229,7 +230,7 @@ export class Scheduler {
         throw error
       }
     }
-    if (!indexed || rows.length < this.dispatcher.pageSize) this.resetSweep()
+    if (rows.length < this.dispatcher.pageSize) this.resetSweep()
     return admitted
   }
 
