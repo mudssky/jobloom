@@ -128,6 +128,31 @@ def health_view(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def config_view(entry: Any) -> dict[str, Any]:
+    view: dict[str, Any] = {
+        "scope_type": entry.scope_type,
+        "scope_id": entry.scope_id,
+        "namespace": entry.namespace,
+        "config": entry.config_json,
+        "revision": entry.revision,
+        "updated_at": stamp(entry.updated_at),
+    }
+    if entry.updated_by is not None:
+        view["updated_by"] = entry.updated_by
+    return view
+
+
+def config_schema_view(schema: Any) -> dict[str, Any]:
+    view: dict[str, Any] = {
+        "namespace": schema.namespace,
+        "schema": schema.schema_json,
+        "updated_at": stamp(schema.updated_at),
+    }
+    if schema.description is not None:
+        view["description"] = schema.description
+    return view
+
+
 def problem(exc: BaseException) -> tuple[int, dict[str, str]]:
     code = (
         exc.code

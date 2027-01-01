@@ -8,6 +8,7 @@ from dataclasses import MISSING
 from typing import Any, TypeVar
 
 from .. import transitions as tx
+from ..config import RUNTIME_NAMESPACE, ConfigEntry, ConfigSchema
 from ..contracts import BackendMode, DatabaseNamingConfig, ScheduleDef
 from ..errors import require
 from ..models import (
@@ -35,7 +36,7 @@ from ..models import (
     prepare_batch,
 )
 from ..retention import _DISABLED, CleanupResult, RetentionPolicy
-from . import cleanup, jobs, read, schedules, workers
+from . import cleanup, configs, jobs, read, schedules, workers
 from .layout import Layout
 from .session import Session, retry_busy
 
@@ -55,6 +56,10 @@ class SQLStore:
         self._layout = Layout(self.mode == BackendMode.POSTGRES, naming)
         self._read_only = read_only
         self._closed = False
+        self._notify = False
+
+    def _fire_wakeup(self) -> None:
+        pass
 
     def _session(self) -> AbstractAsyncContextManager[Session]:
         raise NotImplementedError
@@ -93,12 +98,15 @@ class SQLStore:
     ) -> T:
         self._writable()
         try:
+            q.notify = self._notify
             await q.execute("BEGIN" if q.pg else "BEGIN IMMEDIATE")
             if q.pg:
                 await q.execute("""SELECT set_config('lock_timeout','5s',true)
                     WHERE current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '5 s'""")
             value = await fn(q, *args, **kwargs)
             await q.execute("COMMIT")
+            if q.woke:
+                self._fire_wakeup()
             return value
         except BaseException:
             # Includes cancellation while aiosqlite is still executing BEGIN
@@ -511,3 +519,80 @@ class SQLStore:
         """List all configured shared resource limits ordered by resource_key ASC."""
         async with self._session() as q:
             return await workers.list_resource_limits(q)
+
+    async def upsert_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        config: dict[str, Any],
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+        expected_revision: int | None = None,
+        updated_by: str | None = None,
+    ) -> ConfigEntry:
+        """Create or update a dynamic config entry with optional optimistic CAS."""
+        return await self._write(
+            configs.upsert_config,
+            scope_type,
+            scope_id,
+            config,
+            namespace=namespace,
+            expected_revision=expected_revision,
+            updated_by=updated_by,
+        )
+
+    async def delete_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> bool:
+        """Delete a dynamic config entry if present."""
+        return await self._write(configs.delete_config, scope_type, scope_id, namespace)
+
+    async def get_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> ConfigEntry | None:
+        """Fetch one dynamic config entry or None if absent."""
+        async with self._session() as q:
+            return await configs.get_config(q, scope_type, scope_id, namespace)
+
+    async def list_configs(
+        self,
+        *,
+        namespace: str | None = None,
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+    ) -> list[ConfigEntry]:
+        """List matching dynamic config entries ordered by (namespace, scope_type, scope_id) ASC."""
+        async with self._session() as q:
+            return await configs.list_configs(
+                q, namespace=namespace, scope_type=scope_type, scope_id=scope_id
+            )
+
+    async def upsert_config_schema(
+        self,
+        namespace: str,
+        schema: dict[str, Any],
+        *,
+        description: str | None = None,
+    ) -> ConfigSchema:
+        """Persist a JSON Schema for a custom dynamic config namespace."""
+        return await self._write(
+            configs.upsert_config_schema, namespace, schema, description
+        )
+
+    async def get_config_schema(self, namespace: str) -> ConfigSchema | None:
+        """Fetch one registered config schema or None if absent."""
+        async with self._session() as q:
+            return await configs.get_config_schema(q, namespace)
+
+    async def list_config_schemas(self) -> list[ConfigSchema]:
+        """List all registered custom config schemas ordered by namespace ASC."""
+        async with self._session() as q:
+            return await configs.list_config_schemas(q)

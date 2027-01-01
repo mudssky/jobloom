@@ -67,14 +67,15 @@ async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
     )
     seen = set()
 
-    async def call(pattern, identifier="", status=200, body=b""):
+    async def call(pattern, identifier="", status=200, body=b"", method=None):
         path = "/mount/api/v1/" + pattern.replace("{id}", quote(identifier, safe=""))
+        verb = method or ("POST" if pattern in _WRITES else "GET")
         code, data, _ = await http(
             admin,
             path,
             root="/mount",
             token=token,
-            method="POST" if pattern in _WRITES else "GET",
+            method=verb,
             body=body,
             chunk=3 if body else 0,
         )
@@ -138,7 +139,25 @@ async def test_all_eighteen_routes_and_detached_manual_execution(case: Case):
     assert [r["ok"] for r in results] == [True, False, False]
     assert results[1]["error"]["code"] == "not_found"
     assert results[2]["error"]["code"] == "invalid_state_transition"
-    assert seen == _READS.union(_WRITES) and len(seen) == 19
+    cfg_raw = json.dumps(
+        {
+            "scope_type": "queue",
+            "scope_id": "default",
+            "namespace": "runtime",
+            "config": {"global_limit": 2},
+        }
+    ).encode()
+    upserted = await call("configs", body=cfg_raw, method="POST")
+    assert upserted["revision"] == 1
+    listed = await call("configs", method="GET")
+    assert len(listed["configs"]) == 1
+    schemas = await call("config-schemas", method="GET")
+    assert any(s["namespace"] == "runtime" for s in schemas["schemas"])
+    del_raw = json.dumps(
+        {"scope_type": "queue", "scope_id": "default", "namespace": "runtime"}
+    ).encode()
+    assert (await call("configs/delete", body=del_raw, method="POST"))["deleted"] is True
+    assert seen == _READS.union(_WRITES) and len(seen) == 22
 
 
 async def test_independent_grants_before_resource_access():

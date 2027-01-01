@@ -114,6 +114,16 @@ class Session:
         self.cache = layout.tables["cache"]
         self.workers = layout.tables["workers"]
         self.resource_limits = layout.tables["resource_limits"]
+        self.configs = layout.tables["configs"]
+        self.config_schemas = layout.tables["config_schemas"]
+        self.channel = layout.channel
+        self.notify = False
+        self.woke = False
+
+    async def wake(self) -> None:
+        self.woke = True
+        if self.pg and self.notify:
+            await self.execute("SELECT pg_notify(?,'')", self.channel)
 
     def lock(self, skip: bool = False) -> str:
         if not self.pg:

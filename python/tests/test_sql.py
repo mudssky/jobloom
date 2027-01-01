@@ -206,7 +206,7 @@ async def test_simultaneous_first_startup(database: Database):
             await scalar(
                 conn, f"SELECT count(*) FROM {database.table('schema_migrations')}"
             )
-            == 2
+            == 3
         )
 
 

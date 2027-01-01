@@ -1,5 +1,12 @@
 """JobLoom v1 async SDK. No database driver or web framework is required."""
 
+from .config import (
+    BUILTIN_RUNTIME_SCHEMA,
+    ConfigEntry,
+    ConfigSchema,
+    EffectiveConfig,
+    builtin_runtime_config_schema,
+)
 from .contracts import (
     BackendMode,
     CachePolicy,
@@ -55,6 +62,7 @@ from .webhook import WebhookConfig, WebhookStatus
 __all__ = [
     "ASGIApp",
     "Attempt",
+    "BUILTIN_RUNTIME_SCHEMA",
     "Backend",
     "BackendMode",
     "CacheEntry",
@@ -63,7 +71,10 @@ __all__ = [
     "ClaimedJob",
     "CleanupResult",
     "CleanupStore",
+    "ConfigEntry",
+    "ConfigSchema",
     "DatabaseNamingConfig",
+    "EffectiveConfig",
     "EnqueueOutcome",
     "EnqueueRequest",
     "ExecutionResult",
@@ -105,6 +116,7 @@ __all__ = [
     "WorkerStatus",
     "WorkerStore",
     "bearer_auth",
+    "builtin_runtime_config_schema",
     "current_context",
     "set_phase",
 ]

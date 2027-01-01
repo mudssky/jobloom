@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote_to_bytes
 
 from . import views
+from .config import (
+    CONFIG_SCOPE_TYPES,
+    RUNTIME_NAMESPACE,
+    builtin_runtime_config_schema,
+    valid_config_namespace,
+)
 from .errors import JobLoomError, fail, require
 from .models import JOB_STATES, RUN_STATES, WORKER_STATUSES, valid_id, valid_text
 from .store import OpsReader
@@ -30,7 +36,15 @@ _LISTS = {
     "jobs/{id}/attempts": ("list_attempts", "attempt", "attempts", ()),
     "schedules/{id}/runs": ("list_schedule_runs", "execution", "runs", ()),
 }
-_READS = {"health", "queues/stats", "schedules", "workers", *_LISTS}
+_READS = {
+    "health",
+    "queues/stats",
+    "schedules",
+    "workers",
+    "configs",
+    "config-schemas",
+    *_LISTS,
+}
 _WRITES = {
     "jobs/{id}/cancel": (CONTROL, "cancel_job", "job", 200),
     "jobs/{id}/retry": (REPLAY, "retry_dead_job", "job", 200),
@@ -43,6 +57,8 @@ _WRITES = {
     "schedules/{id}/pause": (CONTROL, "pause_schedule", "schedule", 200),
     "schedules/{id}/resume": (CONTROL, "resume_schedule", "schedule", 200),
     "schedules/{id}/run": (CONTROL, "accept_schedule_now", "execution", 202),
+    "configs": (CONTROL, "upsert_config", "config", 200),
+    "configs/delete": (CONTROL, "delete_config", "config_delete", 200),
 }
 _ESCAPE = re.compile(rb"%(?![0-9a-fA-F]{2})")
 
@@ -211,6 +227,76 @@ def _worker_query(raw: bytes) -> dict[str, str]:
     return params
 
 
+def _config_query(raw: bytes) -> dict[str, str]:
+    if not raw:
+        return {}
+    require(not _ESCAPE.search(raw))
+    try:
+        pairs = parse_qsl(
+            raw.decode("ascii"),
+            keep_blank_values=True,
+            strict_parsing=True,
+            errors="strict",
+            max_num_fields=4,
+        )
+    except ValueError:
+        fail("invalid_argument")
+    params = dict(pairs)
+    require(
+        len(params) == len(pairs)
+        and params.keys() <= {"namespace", "scope_type", "scope_id"}
+    )
+    require(all(valid_text(v) for v in params.values()))
+    if "namespace" in params:
+        require(valid_config_namespace(params["namespace"]))
+    if "scope_type" in params:
+        require(params["scope_type"] in CONFIG_SCOPE_TYPES)
+    return params
+
+
+async def _json_object_body(scope: Scope, receive: Receive) -> dict[str, Any]:
+    limit = 65536
+    lengths = _headers(scope, b"content-length")
+    if lengths:
+        require(
+            len(lengths) == 1
+            and re.fullmatch(rb"[0-9]{1,8}", lengths[0]) is not None
+            and int(lengths[0]) <= limit
+        )
+    require(not _headers(scope, b"content-encoding"))
+    types = _headers(scope, b"content-type")
+    if types:
+        require(
+            len(types) == 1
+            and types[0].split(b";")[0].strip().lower() == b"application/json"
+        )
+    buf = bytearray()
+    while True:
+        msg = await receive()
+        require(msg.get("type") == "http.request")
+        chunk = msg.get("body", b"")
+        require(len(buf) + len(chunk) <= limit)
+        buf.extend(chunk)
+        if not msg.get("more_body", False):
+            break
+    require(not lengths or len(buf) == int(lengths[0]))
+    require(bool(buf))
+
+    def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in items:
+            require(k not in out)
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(buf.decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        fail("invalid_argument")
+    require(isinstance(data, dict))
+    return data
+
+
 async def _body(scope: Scope, receive: Receive, batch: bool) -> list[str]:
     limit = 65536 if batch else 0
     lengths = _headers(scope, b"content-length")
@@ -313,7 +399,26 @@ class ASGIApp:
                     for w in await self.reader.list_workers(**params)
                 ]
             }
+        if path == "configs":
+            params = _config_query(query)
+            require(hasattr(self.reader, "list_configs"), "backend_unavailable")
+            return {
+                "configs": [
+                    views.config_view(c)
+                    for c in await self.reader.list_configs(**params)
+                ]
+            }
         require(not query)
+        if path == "config-schemas":
+            require(hasattr(self.reader, "list_config_schemas"), "backend_unavailable")
+            stored = await self.reader.list_config_schemas()
+            by_ns = {s.namespace: s for s in stored}
+            by_ns[RUNTIME_NAMESPACE] = builtin_runtime_config_schema()
+            return {
+                "schemas": [
+                    views.config_schema_view(by_ns[k]) for k in sorted(by_ns)
+                ]
+            }
         if path == "health":
             if self.health is not None:
                 return views.health_view(self.health())
@@ -364,6 +469,39 @@ class ASGIApp:
         permission, operation, view, status = _WRITES[path]
         await self._allow(scope, permission)
         require(not query)
+        if operation == "upsert_config":
+            body = await _json_object_body(scope, receive)
+            require(
+                body.keys()
+                <= {
+                    "scope_type",
+                    "scope_id",
+                    "namespace",
+                    "config",
+                    "expected_revision",
+                    "updated_by",
+                }
+            )
+            require("scope_type" in body and "scope_id" in body and "config" in body)
+            entry = await self.controller.upsert_config(
+                body["scope_type"],
+                body["scope_id"],
+                body["config"],
+                namespace=body.get("namespace") or RUNTIME_NAMESPACE,
+                expected_revision=body.get("expected_revision"),
+                updated_by=body.get("updated_by"),
+            )
+            return status, views.config_view(entry)
+        if operation == "delete_config":
+            body = await _json_object_body(scope, receive)
+            require(body.keys() <= {"scope_type", "scope_id", "namespace"})
+            require("scope_type" in body and "scope_id" in body)
+            deleted = await self.controller.delete_config(
+                body["scope_type"],
+                body["scope_id"],
+                namespace=body.get("namespace") or RUNTIME_NAMESPACE,
+            )
+            return status, {"deleted": deleted}
         ids = await _body(scope, receive, operation == "batch")
         if operation == "batch":
             return status, await self._batch(ids)

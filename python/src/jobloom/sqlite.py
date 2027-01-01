@@ -56,6 +56,7 @@ class SQLiteBackend(SQLStore):
         require(not memory or not read_only)
         store = cls(naming, read_only)
         store._lock = asyncio.Lock()
+        store._wakeup_event: asyncio.Event | None = None if read_only else asyncio.Event()
         mode = "ro" if read_only else "rwc" if auto_migrate else "rw"
         try:
             import aiosqlite
@@ -85,6 +86,14 @@ class SQLiteBackend(SQLStore):
             await store.close()
             raise
         return store
+
+    @property
+    def wakeup_event(self) -> asyncio.Event | None:
+        return self._wakeup_event
+
+    def _fire_wakeup(self) -> None:
+        if self._wakeup_event is not None:
+            self._wakeup_event.set()
 
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[Session]:

@@ -54,8 +54,12 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
     raw_0002 = (
         files("jobloom").joinpath("assets").joinpath(f"{dialect}_0002.sql").read_bytes()
     )
+    raw_0003 = (
+        files("jobloom").joinpath("assets").joinpath(f"{dialect}_0003.sql").read_bytes()
+    )
     sum_0001 = hashlib.sha256(raw_0001).hexdigest()
     sum_0002 = hashlib.sha256(raw_0002).hexdigest()
+    sum_0003 = hashlib.sha256(raw_0003).hexdigest()
 
     # Check upgrade_sql includes both 0001 and 0002 checksums and tables.
     bootstrap = driver.upgrade_sql(naming=database.naming)
@@ -111,11 +115,11 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
 
     # Verify both checksums are recorded in schema_migrations.
     async with database.native() as conn:
-        assert await scalar(conn, f"SELECT count(*) FROM {revisions}") == 2
+        assert await scalar(conn, f"SELECT count(*) FROM {revisions}") == 3
         cur = await conn.execute(f"SELECT version, checksum FROM {revisions} ORDER BY version")
         rows = await cur.fetchall()
         await cur.close()
-        assert rows == [("0001", sum_0001), ("0002", sum_0002)]
+        assert rows == [("0001", sum_0001), ("0002", sum_0002), ("0003", sum_0003)]
 
     # Subsequent non-migrating and read-only opens now succeed.
     async with await database.open(auto_migrate=False) as store:

@@ -20,7 +20,7 @@ from ..models import (
     SubmitRunRequest,
     snapshot_json,
 )
-from . import workers
+from . import configs, workers
 from .session import Session
 
 _ACTIVE_SQL = "status IN ('pending','retry_wait','running')"
@@ -33,6 +33,7 @@ async def admit(q: Session, request: EnqueueRequest) -> EnqueueOutcome:
     job = tx.pending(request, await q.now())
     for _ in range(4):
         if await q.insert([job], ignore=True):
+            await q.wake()
             return EnqueueOutcome(job)
         if request.submission_id:
             rows = await q.records(
@@ -65,6 +66,8 @@ async def batch(q: Session, requests: list[EnqueueRequest]) -> list[Job]:
     now = await q.now()
     jobs = [tx.pending(r, now) for r in requests]
     await q.insert(jobs)
+    if jobs:
+        await q.wake()
     return jobs
 
 
@@ -80,6 +83,7 @@ async def submit(
     run = tx.new_run(request, now, parent, kind, reason)
     await q.insert([run])
     await q.insert([tx.pending(r, now, run.id) for r in requests])
+    await q.wake()
     return run
 
 
@@ -236,6 +240,9 @@ async def claim(
     types: list[str] | None,
 ) -> list[ClaimedJob]:
     if types is not None and not types:
+        return []
+    limit = await configs.clamp_global_limit(q, queue, limit)
+    if limit <= 0:
         return []
     cutoff = await q.now()
     after = None

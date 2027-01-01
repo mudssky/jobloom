@@ -18,6 +18,21 @@ from dataclasses import MISSING, replace
 from typing import Any
 
 from .calendar import stamp, wall_ms
+from .config import (
+    BUILTIN_RUNTIME_SCHEMA,
+    GLOBAL_SCOPE_ID,
+    RUNTIME_NAMESPACE,
+    ConfigEntry,
+    ConfigSchema,
+    EffectiveConfig,
+    builtin_runtime_config_schema,
+    merge_config_patch,
+    normalize_config_object,
+    normalize_scope,
+    valid_config_namespace,
+    validate_config_against_schema,
+    validate_config_schema,
+)
 from .contracts import (
     BackendMode,
     CachePolicy,
@@ -56,6 +71,18 @@ _RETRY = RetryPolicy()
 _CACHE = CachePolicy()
 
 
+def _backend_default_intervals(backend: Backend) -> tuple[int, int]:
+    mode = getattr(backend, "mode", BackendMode.MEMORY)
+    if mode == BackendMode.SQLITE:
+        return 750, 2000
+    if mode == BackendMode.POSTGRES:
+        notify = bool(getattr(backend, "notify_enabled", False))
+        return (2000 if notify else 1000), 2000
+    if mode in (BackendMode.REDIS, BackendMode.REDIS_MEMORY_FALLBACK):
+        return 500, 2000
+    return 250, 1000
+
+
 class JobLoom:
     """A producer, handler registry and opt-in supervised runtime on one event loop."""
 
@@ -69,8 +96,8 @@ class JobLoom:
         queues: Sequence[str] | None = None,
         concurrency: int = 1,
         lease_ms: int = 30000,
-        poll_interval_ms: int = 250,
-        scheduler_interval_ms: int = 1000,
+        poll_interval_ms: int | None = None,
+        scheduler_interval_ms: int | None = None,
         rescue_interval_ms: int = 5000,
         leader_ttl_ms: int = 15000,
         shutdown_timeout_ms: int = 30000,
@@ -98,24 +125,41 @@ class JobLoom:
             )
         self._queues = tuple(queues) if queues else ()
         self._rotation = 0
+        self.backend = backend if backend is not None else MemoryBackend()
+        default_poll, default_sched = _backend_default_intervals(self.backend)
+        resolved_poll = default_poll if poll_interval_ms is None else poll_interval_ms
+        resolved_sched = (
+            default_sched if scheduler_interval_ms is None else scheduler_interval_ms
+        )
         check_int(concurrency, maximum=4096)
         for ms in (
             lease_ms,
-            poll_interval_ms,
-            scheduler_interval_ms,
+            resolved_poll,
+            resolved_sched,
             rescue_interval_ms,
             leader_ttl_ms,
             shutdown_timeout_ms,
         ):
             check_int(ms, maximum=86_400_000)
-        require(lease_ms >= 3 and leader_ttl_ms >= scheduler_interval_ms * 3)
-        self.backend = backend if backend is not None else MemoryBackend()
+        require(lease_ms >= 3 and leader_ttl_ms >= resolved_sched * 3)
         self.instance_id = instance_id or new_id("inst")
         self.service_name = service_name
         self.queue, self.concurrency, self.lease_ms = queue, concurrency, lease_ms
+        self.poll_interval_ms = resolved_poll
+        self.scheduler_interval_ms = resolved_sched
+        self._leader_ttl_ms = leader_ttl_ms
         self._slots = asyncio.Semaphore(concurrency)
-        self._poll = poll_interval_ms / 1000
-        self._tick = scheduler_interval_ms / 1000
+        self._poll = resolved_poll / 1000
+        self._tick = resolved_sched / 1000
+        self._dyn_poll = self._poll
+        self._dyn_tick = self._tick
+        self._local_limit = concurrency
+        self._in_flight = 0
+        self._draining = False
+        self._spawned_workers = 0
+        self._config_subscribers: dict[str, list[Callable[[EffectiveConfig], Any]]] = {}
+        self._config_wake = asyncio.Event()
+        self._slot_release = asyncio.Event()
         self._rescue = rescue_interval_ms / 1000
         self._grace = shutdown_timeout_ms / 1000
         self._scheduler_only = scheduler_only
@@ -511,15 +555,143 @@ class JobLoom:
             and hasattr(self.backend, "deregister_worker")
         )
 
+    def _supports_configs(self) -> bool:
+        return (
+            hasattr(self.backend, "get_config")
+            and hasattr(self.backend, "list_configs")
+            and hasattr(self.backend, "list_config_schemas")
+        )
+
+    async def upsert_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        config: dict[str, Any],
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+        expected_revision: int | None = None,
+        updated_by: str | None = None,
+    ) -> ConfigEntry:
+        """Validate against secret guard and built-in/registered schema, then persist."""
+        require(hasattr(self.backend, "upsert_config"), "backend_unavailable")
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        canonical = normalize_config_object(config)
+        enforce_required = st == "global"
+        if ns == RUNTIME_NAMESPACE:
+            validate_config_against_schema(
+                canonical, BUILTIN_RUNTIME_SCHEMA, enforce_required=enforce_required
+            )
+        else:
+            schema = await self.backend.get_config_schema(ns)
+            if schema is not None:
+                validate_config_against_schema(
+                    canonical, schema.schema_json, enforce_required=enforce_required
+                )
+        return await self.backend.upsert_config(
+            st,
+            sid,
+            canonical,
+            namespace=ns,
+            expected_revision=expected_revision,
+            updated_by=updated_by,
+        )
+
+    async def delete_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> bool:
+        """Delete a dynamic config entry."""
+        require(hasattr(self.backend, "delete_config"), "backend_unavailable")
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        return await self.backend.delete_config(st, sid, namespace=ns)
+
+    async def list_configs(
+        self,
+        *,
+        namespace: str | None = None,
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+    ) -> list[ConfigEntry]:
+        """List matching dynamic config entries."""
+        require(hasattr(self.backend, "list_configs"), "backend_unavailable")
+        return await self.backend.list_configs(
+            namespace=namespace, scope_type=scope_type, scope_id=scope_id
+        )
+
+    async def get_effective_config(
+        self,
+        namespace: str = RUNTIME_NAMESPACE,
+        *,
+        service_name: str | None = None,
+        queue: str | None = None,
+        worker_id: str | None = None,
+    ) -> EffectiveConfig:
+        """Resolve global < service < queue < worker config using RFC 7396 merge."""
+        require(hasattr(self.backend, "get_config"), "backend_unavailable")
+        require(valid_config_namespace(namespace))
+        svc = self.service_name if service_name is None else service_name
+        qname = self.queue if queue is None else queue
+        wid = self.instance_id if worker_id is None else worker_id
+        merged: dict[str, Any] = {}
+        rev_sum = 0
+        for st, sid in (
+            ("global", GLOBAL_SCOPE_ID),
+            ("service", svc),
+            ("queue", qname),
+            ("worker", wid),
+        ):
+            if not sid:
+                continue
+            entry = await self.backend.get_config(st, sid, namespace=namespace)
+            if entry is not None:
+                merged = merge_config_patch(merged, entry.config_json)
+                rev_sum += entry.revision
+        return EffectiveConfig(namespace=namespace, config=merged, revision=rev_sum)
+
+    async def register_config_schema(
+        self,
+        namespace: str,
+        schema: dict[str, Any],
+        *,
+        description: str | None = None,
+    ) -> ConfigSchema:
+        """Register a custom JSON Schema for write validation and UI form rendering."""
+        require(hasattr(self.backend, "upsert_config_schema"), "backend_unavailable")
+        require(valid_config_namespace(namespace) and namespace != RUNTIME_NAMESPACE)
+        if description is not None:
+            require(valid_text(description))
+        canonical = validate_config_schema(schema)
+        return await self.backend.upsert_config_schema(
+            namespace, canonical, description=description
+        )
+
+    async def list_config_schemas(self) -> list[ConfigSchema]:
+        """List the built-in runtime schema alongside all registered custom schemas."""
+        require(hasattr(self.backend, "list_config_schemas"), "backend_unavailable")
+        stored = await self.backend.list_config_schemas()
+        by_ns = {s.namespace: s for s in stored}
+        by_ns[RUNTIME_NAMESPACE] = builtin_runtime_config_schema()
+        return [by_ns[k] for k in sorted(by_ns)]
+
+    def on_config_change(
+        self, namespace: str, callback: Callable[[EffectiveConfig], Any]
+    ) -> None:
+        """Subscribe to hot-reloaded effective config changes for namespace."""
+        require(valid_config_namespace(namespace) and callable(callback))
+        self._config_subscribers.setdefault(namespace, []).append(callback)
+
     async def _register_worker(self) -> None:
         await self.backend.upsert_worker(
             self.instance_id,
             service_name=self.service_name,
             queues=self._worker_queues(),
             job_types=self._worker_job_types(),
-            concurrency=self.concurrency,
+            concurrency=self._local_limit,
             metadata_json=self._worker_metadata,
-            status=WorkerStatus.ONLINE,
+            status=WorkerStatus.DRAINING if self._draining else WorkerStatus.ONLINE,
             ttl_ms=self.lease_ms,
         )
         self._worker_registered = True
@@ -531,11 +703,11 @@ class JobLoom:
         try:
             await self.backend.heartbeat_worker(
                 self.instance_id,
-                status=WorkerStatus.ONLINE,
+                status=WorkerStatus.DRAINING if self._draining else WorkerStatus.ONLINE,
                 ttl_ms=self.lease_ms,
                 queues=self._worker_queues(),
                 job_types=self._worker_job_types(),
-                concurrency=self.concurrency,
+                concurrency=self._local_limit,
             )
         except JobLoomError as exc:
             if exc.code == "not_found":
@@ -556,6 +728,146 @@ class JobLoom:
             except Exception as exc:  # noqa: BLE001 - isolate backend failures
                 self._emit(Observation("error", code=error_code(exc)))
 
+    async def _wait_events(self, timeout: float, *events: asyncio.Event | None) -> None:
+        active = [ev for ev in events if ev is not None]
+        if not active:
+            await asyncio.sleep(timeout)
+            return
+        tasks = [asyncio.create_task(ev.wait()) for ev in active]
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                with suppress(Exception):
+                    t.result()
+        except BaseException:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    async def _worker_loop(self, stop: asyncio.Event) -> None:
+        wakeup: asyncio.Event | None = getattr(self.backend, "wakeup_event", None)
+        while not stop.is_set():
+            if self._draining:
+                self._config_wake.clear()
+                await self._wait_events(self._dyn_poll, stop, self._config_wake)
+                continue
+            if self._in_flight >= self._local_limit:
+                self._slot_release.clear()
+                self._config_wake.clear()
+                await self._wait_events(
+                    self._dyn_poll, stop, self._slot_release, self._config_wake
+                )
+                continue
+            self._in_flight += 1
+            try:
+                result = await self._run_once()
+            except Exception as exc:  # noqa: BLE001 - isolate backend failures
+                self._emit(Observation("error", code=error_code(exc)))
+                result = 0
+            finally:
+                self._in_flight -= 1
+                self._slot_release.set()
+            if result:
+                continue
+            if wakeup is not None and wakeup.is_set():
+                wakeup.clear()
+            self._config_wake.clear()
+            await self._wait_events(self._dyn_poll, stop, self._config_wake, wakeup)
+
+    async def _scheduler_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.tick()
+            except Exception as exc:  # noqa: BLE001
+                self._emit(Observation("error", code=error_code(exc)))
+            self._config_wake.clear()
+            await self._wait_events(self._dyn_tick, stop, self._config_wake)
+
+    def _apply_runtime_config(
+        self, cfg: dict[str, Any], stop: asyncio.Event | None, workers_enabled: bool
+    ) -> None:
+        local_limit = self.concurrency
+        val = cfg.get("local_limit")
+        if type(val) is int and 1 <= val <= 4096:
+            local_limit = val
+        draining = bool(cfg.get("draining", False))
+        poll = self._poll
+        poll_ms = cfg.get("poll_interval_ms")
+        if type(poll_ms) is int and 1 <= poll_ms <= 86_400_000:
+            poll = poll_ms / 1000
+        tick = self._tick
+        sched_ms = cfg.get("scheduler_interval_ms")
+        if (
+            type(sched_ms) is int
+            and 1 <= sched_ms <= 86_400_000
+            and sched_ms * 3 <= self._leader_ttl_ms
+        ):
+            tick = sched_ms / 1000
+        self._local_limit = local_limit
+        self._draining = draining
+        self._dyn_poll = poll
+        self._dyn_tick = tick
+        if workers_enabled and stop is not None and not stop.is_set():
+            while self._spawned_workers < local_limit:
+                self._spawned_workers += 1
+                self._spawn(self._worker_loop(stop))
+        self._config_wake.set()
+        self._slot_release.set()
+
+    async def _sync_configs_once(
+        self,
+        revs: dict[str, int],
+        stop: asyncio.Event | None,
+        workers_enabled: bool,
+    ) -> None:
+        namespaces = [RUNTIME_NAMESPACE] + [
+            ns for ns in self._config_subscribers if ns != RUNTIME_NAMESPACE
+        ]
+        for ns in namespaces:
+            if stop is not None and stop.is_set():
+                return
+            try:
+                eff = await self.get_effective_config(ns)
+            except Exception as exc:  # noqa: BLE001
+                self._emit(Observation("error", code=error_code(exc)))
+                continue
+            if ns in revs and revs[ns] == eff.revision:
+                continue
+            revs[ns] = eff.revision
+            if ns == RUNTIME_NAMESPACE:
+                self._apply_runtime_config(eff.config, stop, workers_enabled)
+            for cb in list(self._config_subscribers.get(ns, ())):
+                try:
+                    res = cb(eff)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:  # noqa: BLE001
+                    self._emit(Observation("error", code=error_code(exc)))
+
+    async def _config_watch_loop(
+        self,
+        revs: dict[str, int],
+        stop: asyncio.Event,
+        workers_enabled: bool,
+    ) -> None:
+        period = max(0.05, min(self.lease_ms / 3000, 5.0))
+        wakeup: asyncio.Event | None = getattr(self.backend, "wakeup_event", None)
+        while not stop.is_set():
+            await self._wait_events(period, stop, wakeup)
+            if stop.is_set():
+                return
+            if wakeup is not None and wakeup.is_set():
+                wakeup.clear()
+                self._config_wake.set()
+            await self._sync_configs_once(revs, stop, workers_enabled)
+
     async def start(self, stop: asyncio.Event | None = None) -> None:
         """Run workers, scheduling and lease recovery until stop or cancellation."""
         require(self._stop is None and not self._stopping, "already_exists")
@@ -563,21 +875,32 @@ class JobLoom:
         require(isinstance(stop, asyncio.Event))
         self._stop = stop
         self._done.clear()
+        self._local_limit = self.concurrency
+        self._in_flight = 0
+        self._draining = False
+        self._dyn_poll = self._poll
+        self._dyn_tick = self._tick
+        self._spawned_workers = 0
+        workers_enabled = bool(self._executor.jobs and not self._scheduler_only)
         try:
             if self._scheduler.available():
                 await self.prepare()
+            if self._supports_configs():
+                revs: dict[str, int] = {}
+                await self._sync_configs_once(revs, stop, workers_enabled)
+                self._spawn(self._config_watch_loop(revs, stop, workers_enabled))
             if not self._scheduler_only and self._supports_workers():
                 try:
                     await self._register_worker()
                 except Exception as exc:  # noqa: BLE001 - retry on heartbeat loop if backend is offline
                     self._emit(Observation("error", code=error_code(exc)))
                 self._spawn(self._worker_heartbeat_loop(stop))
-            if self._executor.jobs and not self._scheduler_only:
-                for _ in range(self.concurrency):
-                    self._spawn(
-                        self._loop(self._run_once, self._poll, stop, worker=True)
-                    )
-            self._spawn(self._loop(self.tick, self._tick, stop))
+            if workers_enabled:
+                target = max(self._local_limit, self.concurrency)
+                while self._spawned_workers < target:
+                    self._spawned_workers += 1
+                    self._spawn(self._worker_loop(stop))
+            self._spawn(self._scheduler_loop(stop))
             self._spawn(self._loop(self._reconcile, self._rescue, stop))
             await stop.wait()
         finally:

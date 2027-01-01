@@ -12,6 +12,18 @@ from typing import Any, TypeVar
 
 from . import transitions as tx
 from .calendar import MAX_MS, instant, wall_ms
+from .config import (
+    GLOBAL_SCOPE_ID,
+    RUNTIME_NAMESPACE,
+    ConfigEntry,
+    ConfigSchema,
+    extract_runtime_global_limit,
+    normalize_config_object,
+    normalize_scope,
+    valid_config_namespace,
+    valid_scope_type,
+    validate_config_schema,
+)
 from .contracts import BackendMode, ScheduleDef
 from .errors import require
 from .models import (
@@ -95,6 +107,8 @@ class MemoryBackend:
         self._cache: dict[str, tuple[CacheEntry, int | None]] = {}
         self._workers: dict[str, Worker] = {}
         self._resource_limits: dict[str, ResourceLimit] = {}
+        self._configs: dict[tuple[str, str, str], ConfigEntry] = {}
+        self._config_schemas: dict[str, ConfigSchema] = {}
 
     async def now(self) -> int:
         """Return the authoritative millisecond timestamp."""
@@ -203,6 +217,9 @@ class MemoryBackend:
         async with self._lock:
             now = self._clock()
             until = tx.deadline(now, lease_ms)
+            limit = self._clamp_global_limit(queue, limit)
+            if limit <= 0:
+                return []
             out = []
             selected, key_next = self._waiting.take(
                 self._jobs,
@@ -910,4 +927,144 @@ class MemoryBackend:
             return [
                 deepcopy(self._resource_limits[k])
                 for k in sorted(self._resource_limits)
+            ]
+
+    def _clamp_global_limit(self, queue: str, limit: int) -> int:
+        q_row = self._configs.get((RUNTIME_NAMESPACE, "queue", queue))
+        if q_row is not None:
+            cap = extract_runtime_global_limit(q_row.config_json)
+            if cap is not None:
+                running = sum(
+                    1
+                    for jid in self._running
+                    if jid in self._jobs and self._jobs[jid].queue == queue
+                )
+                rem = cap - running
+                if rem <= 0:
+                    return 0
+                limit = min(limit, rem)
+        g_row = self._configs.get((RUNTIME_NAMESPACE, "global", GLOBAL_SCOPE_ID))
+        if g_row is not None:
+            cap = extract_runtime_global_limit(g_row.config_json)
+            if cap is not None:
+                rem = cap - len(self._running)
+                if rem <= 0:
+                    return 0
+                limit = min(limit, rem)
+        return limit
+
+    async def upsert_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        config: dict[str, Any],
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+        expected_revision: int | None = None,
+        updated_by: str | None = None,
+    ) -> ConfigEntry:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        if updated_by is not None:
+            require(valid_text(updated_by))
+        if expected_revision is not None:
+            check_int(expected_revision, minimum=0)
+        canonical = normalize_config_object(config)
+        async with self._lock:
+            now = self._clock()
+            key = (ns, st, sid)
+            prev = self._configs.get(key)
+            cur = prev.revision if prev is not None else 0
+            if expected_revision is not None:
+                require(cur == expected_revision, "invalid_state_transition")
+            entry = ConfigEntry(
+                scope_type=st,
+                scope_id=sid,
+                namespace=ns,
+                config_json=canonical,
+                revision=cur + 1,
+                updated_by=updated_by,
+                updated_at=now,
+            )
+            self._configs[key] = entry
+            return deepcopy(entry)
+
+    async def delete_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> bool:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        async with self._lock:
+            return self._configs.pop((ns, st, sid), None) is not None
+
+    async def get_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> ConfigEntry | None:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        async with self._lock:
+            entry = self._configs.get((ns, st, sid))
+            return deepcopy(entry) if entry is not None else None
+
+    async def list_configs(
+        self,
+        *,
+        namespace: str | None = None,
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+    ) -> list[ConfigEntry]:
+        if namespace is not None:
+            require(valid_config_namespace(namespace))
+        if scope_type is not None:
+            require(valid_scope_type(scope_type))
+        if scope_id is not None:
+            require(valid_text(scope_id))
+        async with self._lock:
+            rows = [
+                deepcopy(entry)
+                for (ns, st, sid), entry in sorted(self._configs.items())
+                if (namespace is None or ns == namespace)
+                and (scope_type is None or st == scope_type)
+                and (scope_id is None or sid == scope_id)
+            ]
+            return rows
+
+    async def upsert_config_schema(
+        self,
+        namespace: str,
+        schema: dict[str, Any],
+        *,
+        description: str | None = None,
+    ) -> ConfigSchema:
+        require(valid_config_namespace(namespace))
+        if description is not None:
+            require(valid_text(description))
+        canonical = validate_config_schema(schema)
+        async with self._lock:
+            now = self._clock()
+            entry = ConfigSchema(
+                namespace=namespace,
+                schema_json=canonical,
+                description=description,
+                updated_at=now,
+            )
+            self._config_schemas[namespace] = entry
+            return deepcopy(entry)
+
+    async def get_config_schema(self, namespace: str) -> ConfigSchema | None:
+        require(valid_config_namespace(namespace))
+        async with self._lock:
+            entry = self._config_schemas.get(namespace)
+            return deepcopy(entry) if entry is not None else None
+
+    async def list_config_schemas(self) -> list[ConfigSchema]:
+        async with self._lock:
+            return [
+                deepcopy(self._config_schemas[k])
+                for k in sorted(self._config_schemas)
             ]

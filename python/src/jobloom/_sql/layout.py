@@ -25,6 +25,7 @@ _TABLES_0001 = (
     "leader_leases",
     "cache",
 )
+_TABLES_0002 = (*_TABLES_0001, "workers", "resource_limits")
 
 
 class Layout:
@@ -42,11 +43,13 @@ class Layout:
         self.prefix = naming.table_prefix or "jobloom_"
         self.namespace = f"{self.schema or ''}:{self.prefix}"
         self.migration_key = "jobloom:migrate:" + self.namespace
+        self.channel = "jlq_" + hashlib.sha256(self.namespace.encode()).hexdigest()[:32]
         assets = files("jobloom").joinpath("assets")
         revisions: list[tuple[str, str, str]] = []
         for version, filename in (
             ("0001", dialect + ".sql"),
             ("0002", dialect + "_0002.sql"),
+            ("0003", dialect + "_0003.sql"),
         ):
             raw = assets.joinpath(filename).read_bytes()
             checksum = hashlib.sha256(raw).hexdigest()
@@ -140,10 +143,16 @@ class Layout:
         if rows == expected:
             require(present == set(_LOGICAL_TABLES), "invalid_state_transition")
             return
+        if rows == expected[:2]:
+            require(present == set(_TABLES_0002), "invalid_state_transition")
+            require(migrate, "invalid_state_transition")
+            version, checksum, ddl = self.revisions[2]
+            await self._apply_revision(q, version, checksum, ddl)
+            return
         if rows == expected[:1]:
             require(present == set(_TABLES_0001), "invalid_state_transition")
             require(migrate, "invalid_state_transition")
-            version, checksum, ddl = self.revisions[1]
-            await self._apply_revision(q, version, checksum, ddl)
+            for version, checksum, ddl in self.revisions[1:]:
+                await self._apply_revision(q, version, checksum, ddl)
             return
         fail("invalid_state_transition")

@@ -9,6 +9,7 @@ from functools import cache as memoize
 from typing import Any, TypeVar, get_type_hints
 
 from ..calendar import MAX_MS, instant
+from ..config import ConfigEntry, ConfigSchema, valid_config_namespace, valid_scope_type
 from ..errors import JobLoomError, fail, require
 from ..models import (
     JOB_STATES,
@@ -285,6 +286,52 @@ def resource_limit_required(raw: dict) -> ResourceLimit:
 
 def resource_limit(raw: dict | None) -> ResourceLimit | None:
     return None if raw is None else resource_limit_required(raw)
+
+
+def config_entry_required(raw: dict) -> ConfigEntry:
+    require(type(raw) is dict)
+    st, sid, ns = raw["scope_type"], raw["scope_id"], raw["namespace"]
+    require(valid_scope_type(st) and valid_text(sid) and valid_config_namespace(ns))
+    cfg = _business(raw["config_json"])
+    require(isinstance(cfg, dict))
+    rev = check_int(raw["revision"], 1, MAX_MS)
+    upd_by = raw.get("updated_by")
+    if upd_by is not None:
+        require(valid_text(upd_by))
+    return ConfigEntry(
+        scope_type=st,
+        scope_id=sid,
+        namespace=ns,
+        config_json=cfg,
+        revision=rev,
+        updated_by=upd_by,
+        updated_at=instant(raw["updated_at"]),
+    )
+
+
+def config_entry(raw: dict | None) -> ConfigEntry | None:
+    return None if raw is None else config_entry_required(raw)
+
+
+def config_schema_required(raw: dict) -> ConfigSchema:
+    require(type(raw) is dict)
+    ns = raw["namespace"]
+    require(valid_config_namespace(ns))
+    schema = _business(raw["schema_json"])
+    require(isinstance(schema, dict))
+    desc = raw.get("description")
+    if desc is not None:
+        require(valid_text(desc))
+    return ConfigSchema(
+        namespace=ns,
+        schema_json=schema,
+        description=desc,
+        updated_at=instant(raw["updated_at"]),
+    )
+
+
+def config_schema(raw: dict | None) -> ConfigSchema | None:
+    return None if raw is None else config_schema_required(raw)
 
 
 def outcome(raw: dict) -> EnqueueOutcome:

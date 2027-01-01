@@ -9,6 +9,16 @@ from typing import Any
 
 from .. import transitions as tx
 from ..calendar import MAX_MS, instant
+from ..config import (
+    RUNTIME_NAMESPACE,
+    ConfigEntry,
+    ConfigSchema,
+    normalize_config_object,
+    normalize_scope,
+    valid_config_namespace,
+    valid_scope_type,
+    validate_config_schema,
+)
 from ..contracts import ScheduleDef
 from ..errors import require
 from ..models import (
@@ -501,4 +511,111 @@ class SharedStore:
         """List all shared resource limits ordered by resource_key ASC."""
         return await self._link.call(
             "list_resource_limits", {}, wire.many(wire.resource_limit_required)
+        )
+
+    async def upsert_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        config: dict[str, Any],
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+        expected_revision: int | None = None,
+        updated_by: str | None = None,
+    ) -> ConfigEntry:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        if updated_by is not None:
+            require(valid_text(updated_by))
+        if expected_revision is not None:
+            check_int(expected_revision, minimum=0)
+        canonical = normalize_config_object(config)
+        args: dict[str, Any] = {
+            "scope_type": st,
+            "scope_id": sid,
+            "namespace": ns,
+            "config_json": encode_json(canonical),
+        }
+        if expected_revision is not None:
+            args["expected_revision"] = expected_revision
+        if updated_by is not None:
+            args["updated_by"] = updated_by
+        return await self._link.call("upsert_config", args, wire.config_entry_required)
+
+    async def delete_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> bool:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        return await self._link.call(
+            "delete_config",
+            {"scope_type": st, "scope_id": sid, "namespace": ns},
+            wire.boolean,
+        )
+
+    async def get_config(
+        self,
+        scope_type: str,
+        scope_id: str | None,
+        *,
+        namespace: str = RUNTIME_NAMESPACE,
+    ) -> ConfigEntry | None:
+        st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        return await self._link.call(
+            "get_config",
+            {"scope_type": st, "scope_id": sid, "namespace": ns},
+            wire.config_entry,
+        )
+
+    async def list_configs(
+        self,
+        *,
+        namespace: str | None = None,
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+    ) -> list[ConfigEntry]:
+        if namespace is not None:
+            require(valid_config_namespace(namespace))
+        if scope_type is not None:
+            require(valid_scope_type(scope_type))
+        if scope_id is not None:
+            require(valid_text(scope_id))
+        return await self._link.call(
+            "list_configs",
+            {"namespace": namespace, "scope_type": scope_type, "scope_id": scope_id},
+            wire.many(wire.config_entry_required),
+        )
+
+    async def upsert_config_schema(
+        self,
+        namespace: str,
+        schema: dict[str, Any],
+        *,
+        description: str | None = None,
+    ) -> ConfigSchema:
+        require(valid_config_namespace(namespace))
+        if description is not None:
+            require(valid_text(description))
+        canonical = validate_config_schema(schema)
+        args: dict[str, Any] = {
+            "namespace": namespace,
+            "schema_json": encode_json(canonical),
+        }
+        if description is not None:
+            args["description"] = description
+        return await self._link.call(
+            "upsert_config_schema", args, wire.config_schema_required
+        )
+
+    async def get_config_schema(self, namespace: str) -> ConfigSchema | None:
+        require(valid_config_namespace(namespace))
+        return await self._link.call(
+            "get_config_schema", {"namespace": namespace}, wire.config_schema
+        )
+
+    async def list_config_schemas(self) -> list[ConfigSchema]:
+        return await self._link.call(
+            "list_config_schemas", {}, wire.many(wire.config_schema_required)
         )

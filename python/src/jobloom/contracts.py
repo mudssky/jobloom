@@ -42,6 +42,8 @@ _LOGICAL_TABLES = (
     "cache",
     "workers",
     "resource_limits",
+    "configs",
+    "config_schemas",
 )
 
 

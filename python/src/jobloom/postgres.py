@@ -43,15 +43,23 @@ class PostgresBackend(SQLStore):
         auto_migrate: bool = False,
         read_only: bool = False,
         pool_size: int = 4,
+        enable_listen_notify: bool | None = None,
     ) -> PostgresBackend:
         """Verify or explicitly initialize a namespace; acquire connections lazily."""
         require(
             valid_text(dsn) and type(auto_migrate) is bool and type(read_only) is bool
         )
-        require(not (read_only and auto_migrate))
+        if enable_listen_notify is not None:
+            require(type(enable_listen_notify) is bool)
+        notify = (not read_only) if enable_listen_notify is None else enable_listen_notify
+        require(not (read_only and (auto_migrate or notify)))
         check_int(pool_size, maximum=256)
         store = cls(naming, read_only)
         store._dsn = dsn
+        store._notify = notify
+        store._wakeup_event: asyncio.Event | None = asyncio.Event() if notify else None
+        store._listener_task: asyncio.Task[None] | None = None
+        store._listener_conn: Any = None
         store._pool: asyncio.LifoQueue[Session | None] = asyncio.LifoQueue(pool_size)
         for _ in range(pool_size):
             store._pool.put_nowait(None)
@@ -60,10 +68,80 @@ class PostgresBackend(SQLStore):
         store._terms: dict[tuple[str, int], _Term] = {}
         try:
             await store._prepare(auto_migrate)
+            if notify:
+                listener = await store._listen_connect()
+                store._listener_conn = listener
+                store._listener_task = asyncio.create_task(store._listen_loop(listener))
         except BaseException:
             await store.close()
             raise
         return store
+
+    @property
+    def notify_enabled(self) -> bool:
+        return self._notify
+
+    @property
+    def wakeup_event(self) -> asyncio.Event | None:
+        return self._wakeup_event
+
+    def _fire_wakeup(self) -> None:
+        if self._wakeup_event is not None:
+            self._wakeup_event.set()
+
+    async def _listen_connect(self) -> Any:
+        q = await self._connect()
+        try:
+            await q.execute(f'LISTEN "{self._layout.channel}"')
+        except BaseException:
+            await q.connection.close()
+            raise
+        return q.connection
+
+    async def _listen_loop(self, conn: Any) -> None:
+        """Listen on the namespace PG channel and coalesce wakeups; reconnect with backoff."""
+        backoff = 0.1
+        cur = conn
+        try:
+            while not self._closed:
+                if cur is not None:
+                    self._listener_conn = cur
+                    try:
+                        async for _ in cur.notifies():
+                            backoff = 0.1
+                            self._fire_wakeup()
+                            if self._closed:
+                                return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - listener reconnects independently
+                        pass
+                    finally:
+                        self._listener_conn = None
+                        try:
+                            await cur.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        cur = None
+                if self._closed:
+                    return
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)
+                if self._closed:
+                    return
+                try:
+                    cur = await self._listen_connect()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    cur = None
+        finally:
+            if cur is not None:
+                try:
+                    await cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._listener_conn = None
 
     async def _connect(self) -> Session:
         try:
@@ -217,6 +295,18 @@ class PostgresBackend(SQLStore):
         await asyncio.shield(self._closing)
 
     async def _shutdown(self) -> None:
+        if self._listener_task is not None:
+            self._listener_task.cancel()
+            if self._listener_conn is not None:
+                try:
+                    await self._listener_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                await self._listener_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._listener_task = None
         terms = list(self._terms.values())
         for term in terms:
             term.guard.lost.set()
