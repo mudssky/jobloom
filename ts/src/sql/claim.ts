@@ -17,13 +17,8 @@ interface Candidate {
   runAt: number
 }
 
-export interface ClaimScan {
-  previous?: { head: string; after: Candidate }
-  next?: ClaimScan['previous']
-}
-
 async function candidates(q: Session, req: Request, now: number, limit: number,
-  { key, excludeRun, after }: { key?: string | null; excludeRun?: string; after?: Candidate } = {}) {
+  { key, excludeRun, excludeKeys }: { key?: string | null; excludeRun?: string; excludeKeys?: string[] } = {}) {
   const args: Value[] = [req.queue, q.stamp(now), q.stamp(now)]
   let sql = 'SELECT j.id,j.run_id,j.concurrency_key,j.priority,j.run_at FROM ' + q.t.jobs + ' j ' +
     "WHERE j.queue=? AND j.status IN ('pending','retry_wait') AND j.run_at<=? " +
@@ -44,9 +39,11 @@ async function candidates(q: Session, req: Request, now: number, limit: number,
     sql += ' AND j.concurrency_key' + q.collation + '=?'
     args.push(key)
   }
-  if (after) {
-    sql += ' AND (j.priority<? OR (j.priority=? AND (j.run_at,j.id' + q.collation + ')>(?,?)))'
-    args.push(after.priority, after.priority, q.stamp(after.runAt), after.id)
+  if (excludeKeys) {
+    // NOT IN by itself also discards the unkeyed stream.
+    sql += ' AND (j.concurrency_key IS NULL OR j.concurrency_key' + q.collation +
+      ' NOT IN ' + marks(excludeKeys.length) + ')'
+    args.push(...excludeKeys)
   }
   sql += ' ORDER BY j.priority DESC,j.run_at,j.id' + q.collation + ' LIMIT ?'
   args.push(limit)
@@ -59,28 +56,24 @@ async function candidates(q: Session, req: Request, now: number, limit: number,
 interface Discovery {
   rows: Candidate[]
   prefix: number
-  alternate?: boolean
-  continuation?: boolean
+  excluded?: string[]
 }
 
-/** Re-read half a budget in strict priority order. For a homogeneous A
- * prefix seek at most 24 alternate streams in jobs_key_claim; never rank an
- * incomplete key inventory. High cardinality gets a bounded priority cursor
- * instead, valid only while the same head and its closed gate are re-proven. */
-async function discover(q: Session, req: Request, now: number, scan: ClaimScan): Promise<Discovery> {
-  const page = claimBudget(req.limit) / 2
-  const rows = await candidates(q, req, now, page)
-  const result = { rows, prefix: rows.length }
-  if (rows.length < page) return result
-  const first = rows[0]!, parent = first.runId
-  if (!first.key) {
-    // An unkeyed Run with few free slots can fill the entire priority page.
-    if (parent && rows.every(row => row.runId === parent && !row.key)) {
-      rows.push(...await candidates(q, req, now, page, { excludeRun: parent }))
-    }
-    return result
-  }
-  if (!rows.every(row => row.key === first.key)) return result
+/** Count only the named closed streams. This is a hint during discovery
+ * and a live predicate in the final UPDATE. A PostgreSQL settlement can
+ * release capacity without taking the resource lock held by this claim. */
+function closedCount(q: Session, count: number) {
+  return 'SELECT count(*) AS closed_count FROM ' + q.t.resource_limits + ' l WHERE l.resource_key IN ' +
+    marks(count) + ' AND (l.next_allowed_at>' + q.live + ' OR l.cooldown_until>' + q.live +
+    ' OR (l.max_concurrency IS NOT NULL AND (SELECT count(*) FROM ' + q.t.jobs +
+    " WHERE status='running' AND concurrency_key=l.resource_key)>=l.max_concurrency))"
+}
+
+/** Merge indexed heads only if the key inventory is complete. Otherwise
+ * start from current priority order twice: skipping A first can still find
+ * a long B stream, so also look beyond it. Neither seek carries a cursor
+ * across claims, where insertion, due time or a resumed Run can change rank. */
+async function alternateHeads(q: Session, req: Request, now: number, excluded: string[]) {
   const col = 'concurrency_key' + q.collation
   const keys: (string | null)[] = [null]
   while (keys.length <= 24) {
@@ -91,17 +84,41 @@ async function discover(q: Session, req: Request, now: number, scan: ClaimScan):
     if (!next) {
       const heads: Candidate[] = []
       for (const key of keys) {
-        if (key !== first.key) heads.push(...await candidates(q, req, now, 1, { key }))
+        if (key === null || !excluded.includes(key)) heads.push(...await candidates(q, req, now, 1, { key }))
       }
-      rows.push(...heads.sort((a, b) => b.priority - a.priority || a.runAt - b.runAt || compare(a.id, b.id)))
-      return { ...result, alternate: true }
+      return heads.sort((a, b) => b.priority - a.priority || a.runAt - b.runAt || compare(a.id, b.id))
     }
     keys.push(String(next.concurrency_key))
   }
-  const prior = scan.previous
-  const after = prior?.head === first.id && prior.after.key === first.key ? prior.after : rows.at(-1)
-  rows.push(...await candidates(q, req, now, page, { after }))
-  return { ...result, continuation: true }
+  const heads = await candidates(q, req, now, 1, { excludeKeys: excluded })
+  const key = heads[0]?.key
+  if (key) heads.push(...await candidates(q, req, now, 1, { excludeKeys: [...excluded, key] }))
+  return heads
+}
+
+/** The initial half-budget leaves room for either a second Run page or
+ * up to 24 keyed heads (including NULL), never an unbounded inventory. */
+async function discover(q: Session, req: Request, now: number): Promise<Discovery> {
+  const page = claimBudget(req.limit) / 2
+  const rows = await candidates(q, req, now, page)
+  const result = { rows, prefix: rows.length }
+  if (rows.length < page) return result
+  const parent = rows[0]!.runId
+  if (parent && rows.every(row => row.runId === parent && !row.key)) {
+    rows.push(...await candidates(q, req, now, page, { excludeRun: parent }))
+    return result
+  }
+  const keys = new Set<string>()
+  for (const row of rows) {
+    if (!row.key) return result
+    keys.add(row.key)
+    if (keys.size > 16) return result
+  }
+  const excluded = [...keys]
+  const hint = await q.one(closedCount(q, excluded.length), excluded)
+  if (Number(hint.closed_count) !== excluded.length) return result
+  rows.push(...await alternateHeads(q, req, now, excluded))
+  return { ...result, excluded }
 }
 
 interface Gate {
@@ -152,7 +169,8 @@ async function lockParents(q: Session, rows: Candidate[]) {
   return parents
 }
 
-async function assign(q: Session, { job, parent }: Pair, req: Request, now: number): Promise<ClaimedJob | undefined> {
+async function assign(q: Session, { job, parent }: Pair, req: Request, now: number,
+  skipped?: string[]): Promise<ClaimedJob | undefined> {
   const previous = job.status, fencingToken = (BigInt(job.fencingToken) + 1n).toString()
   const attempt: Attempt = {
     id: newId('att'), jobId: job.id, workerId: req.workerId, attemptNo: fencingToken,
@@ -168,12 +186,13 @@ async function assign(q: Session, { job, parent }: Pair, req: Request, now: numb
   job.updatedAt = now
   job.status = 'running'
   job.phase = undefined
+  const proof = skipped ? ' AND (' + closedCount(q, skipped.length) + ')=?' : ''
   const changed = await q.exec('UPDATE ' + q.t.jobs + " SET status='running',attempts=?,fencing_token=?,active_attempt_id=?," +
     'locked_by=?,locked_until=?,started_at=?,updated_at=?,phase=NULL WHERE id=? AND status=?' +
-    ' AND (expires_at IS NULL OR expires_at>' + q.live + ')',
+    ' AND (expires_at IS NULL OR expires_at>' + q.live + ')' + proof,
   [job.attempts, fencingToken, attempt.id, req.workerId, q.stamp(job.lockedUntil), q.stamp(job.startedAt),
-    q.stamp(now), job.id, previous])
-  if (!changed) return // start expiry elapsed while the statement was in flight
+    q.stamp(now), job.id, previous, ...(skipped ? [...skipped, skipped.length] : [])])
+  if (!changed) return // start expired or a skipped gate opened; no Attempt was spent
   await q.change('INSERT INTO ' + q.t.attempts +
     ' (id,job_id,attempt_no,fencing_token,worker_id,started_at,execution_deadline) VALUES (?,?,?,?,?,?,?)',
   [attempt.id, job.id, fencingToken, fencingToken, req.workerId, q.stamp(now), q.stamp(attempt.executionDeadline)])
@@ -183,31 +202,37 @@ async function assign(q: Session, { job, parent }: Pair, req: Request, now: numb
 
 /** Locate without reserving; never acquire a resource after a Run/Job. Quota
  * preflight shares parent snapshots and includes earlier picks in the batch. */
-export async function claim(q: Session, req: Request, scan: ClaimScan) {
-  scan.next = undefined
+export async function claim(q: Session, req: Request) {
   const out: ClaimedJob[] = []
   if (req.acceptedJobTypes?.length === 0) return out
   const limit = await clampGlobalLimit(q, req.queue, req.limit)
   if (limit <= 0) return out
   await q.advisory('queue_pauses', req.queue, true)
   if (await q.first('SELECT id FROM ' + q.t.queue_pauses + ' WHERE queue=? AND job_type IS NULL', [req.queue])) return out
-  const { rows, prefix, alternate, continuation } = await discover(q, req, await q.now(), scan)
+  const { rows, prefix, excluded } = await discover(q, req, await q.now())
   if (!rows.length) return out
   const gates = await lockGates(q, rows)
   const parents = await lockParents(q, rows)
   const reserved = new Map<string, number>(), chosen: Pair[] = []
   const cutoff = await q.now()
-  const first = rows[0]!, headGate = first.key && gates.get(first.key)
-  const blocked = headGate && !gateOpen(headGate.limit, headGate.running, cutoff)
+  const closed = (at: number) => excluded?.every(key => {
+    const gate = gates.get(key)
+    return gate && !gateOpen(gate.limit, gate.running, at)
+  })
   let unseenTail = false
   for (const [i, row] of rows.entries()) {
-    if (unseenTail || (i >= prefix && (alternate || continuation) && !blocked)) break
+    if (unseenTail) break
+    const alternate = !!excluded && i >= prefix
+    if (alternate && i === prefix && (chosen.length || !closed(cutoff))) break
     const gate = row.key ? gates.get(row.key) : undefined
-    if (gate && !gateOpen(gate.limit, gate.running, cutoff, gate.next)) continue
+    if (gate && !gateOpen(gate.limit, gate.running, cutoff, gate.next)) {
+      if (alternate) excluded.push(row.key!)
+      continue
+    }
     // Only a closed resource excludes the entire stream. Once its head is
     // eligible, even a skipped Run/Job lock or stale row leaves a successor
     // that may outrank the next stream. Yield rather than guessing its rank.
-    unseenTail = alternate === true && i >= prefix
+    unseenTail = alternate
     const parent = row.runId ? parents.get(row.runId) : undefined
     if (row.runId && (!parent || parent.controlStatus !== 'active' || parent.finishedAt !== undefined ||
         parent.runningItems + (reserved.get(parent.id) ?? 0) >= parent.runConcurrency)) continue
@@ -226,13 +251,11 @@ export async function claim(q: Session, req: Request, scan: ClaimScan) {
     chosen.push({ job, parent })
     if (chosen.length >= limit) break
   }
-  if (!chosen.length) {
-    if (continuation && blocked && rows.length > prefix && rows.every(row => row.key === first.key)) {
-      scan.next = { head: first.id, after: rows.at(-1)! }
-    }
-    return out
-  }
+  if (!chosen.length) return out
   const lockedAt = await q.now()
+  // A timed gate may have opened during a lock wait. Revalidate the full
+  // skipped set, including any later closed heads, before assigning a slot.
+  if (unseenTail && !closed(lockedAt)) return out
   deadline(lockedAt, req.leaseMs)
   for (const { job } of chosen) {
     if (expired(job, lockedAt)) continue
@@ -245,7 +268,7 @@ export async function claim(q: Session, req: Request, scan: ClaimScan) {
     if (job.runAt > now || expired(job, now)) continue
     const gate = job.concurrencyKey && gates.get(job.concurrencyKey)
     if (gate && !gateOpen(gate.limit, gate.running - 1, now)) continue
-    const assigned = await assign(q, pair, req, now)
+    const assigned = await assign(q, pair, req, now, unseenTail ? excluded : undefined)
     if (!assigned) continue
     out.push(assigned)
     if (gate && gate.limit.minIntervalMs) {

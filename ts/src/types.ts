@@ -275,6 +275,7 @@ export interface DeclareScheduleRequest {
   name?: string
   interval_seconds?: number
   cron_expr?: string
+  /** The Ops client normalizes IANA aliases before sending a declaration. */
   timezone?: string
   mode?: 'cas' | 'leader'
 }

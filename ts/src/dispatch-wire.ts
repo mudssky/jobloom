@@ -1,4 +1,5 @@
 import { isOrdinal } from './ordinal.js'
+import { normalizeTimezone } from './timezone.js'
 import type {
   DeclareScheduleRequest, DispatchScheduleRequest, RunFinishHistory, ScheduleDefinition, ScheduleDefinitions,
   ScheduleDelivery, ScheduleView, SetSchedulePausedRequest, UnregisterScheduleRequest,
@@ -26,6 +27,28 @@ const intent = (s: unknown) => typeof s === 'string' && /^[a-f0-9]{32}$/.test(s)
 
 export type DispatchWrite = DeclareScheduleRequest | UnregisterScheduleRequest | DispatchScheduleRequest | SetSchedulePausedRequest
 
+/** Check a parsed declaration's input object, not the outer request. Each
+ * object has at most 128 members. The input starts at depth 1, and every
+ * nested value including array elements and null must be at depth ≤8.
+ * Raw byte limits, duplicate keys and sensitive content are separate checks. */
+export function validDispatchInputShape(value: unknown): boolean {
+  function valid(item: unknown, depth: number): boolean {
+    if (depth > 8) return false
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') return true
+    if (typeof item === 'number') return Number.isFinite(item)
+    if (typeof item !== 'object') return false
+    if (Array.isArray(item)) {
+      for (const child of item) if (!valid(child, depth + 1)) return false
+      return true
+    }
+    const prototype = Object.getPrototypeOf(item)
+    if (prototype !== Object.prototype && prototype !== null) return false
+    const children = Object.values(item)
+    return children.length <= 128 && children.every(child => valid(child, depth + 1))
+  }
+  return !!value && typeof value === 'object' && !Array.isArray(value) && valid(value, 1)
+}
+
 export function validWrite(path: string, request: DispatchWrite) {
   if (!request || !id(request.id) || !revision(request.expected_revision, path === 'declare' ? 0 : 1)) return false
   const keys = ['id', 'expected_revision']
@@ -39,8 +62,8 @@ export function validWrite(path: string, request: DispatchWrite) {
     case 'declare': {
       const r = request as DeclareScheduleRequest
       return exact(r, [...keys, 'name', 'queue', 'job_type', 'input', 'mode', 'timezone', 'interval_seconds', 'cron_expr']) &&
-        name(r.queue) && name(r.job_type) && !!r.input && typeof r.input === 'object' && !Array.isArray(r.input) &&
-        (r.name === undefined || name(r.name)) && (r.timezone === undefined || name(r.timezone)) &&
+        name(r.queue) && name(r.job_type) && validDispatchInputShape(r.input) &&
+        (r.name === undefined || name(r.name)) && (r.timezone === undefined || !!normalizeTimezone(r.timezone)) &&
         (r.mode === undefined || r.mode === 'cas' || r.mode === 'leader') &&
         (r.cron_expr === undefined ? revision(r.interval_seconds!) : name(r.cron_expr) && r.interval_seconds === undefined)
     }
@@ -91,9 +114,10 @@ export function matchesDefinition(row: ScheduleDefinition, request: DispatchWrit
   if (row.revision !== expected + 1) return false
   if (!('input' in request)) return row.deleted
   const s = row.schedule
-  return !!s && !row.deleted && row.queue === request.queue && row.job_type === request.job_type &&
+  const timezone = s && normalizeTimezone(s.timezone)
+  return !!s && !!timezone && !row.deleted && row.queue === request.queue && row.job_type === request.job_type &&
     s.name === (request.name ?? request.id) && s.mode === (request.mode ?? 'cas') &&
-    s.timezone === (request.timezone ?? 'UTC') && (s.interval_seconds ?? undefined) === request.interval_seconds &&
+    timezone === normalizeTimezone(request.timezone ?? 'UTC') && (s.interval_seconds ?? undefined) === request.interval_seconds &&
     (s.cron_expr ?? undefined) === request.cron_expr
 }
 

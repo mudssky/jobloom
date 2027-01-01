@@ -1,4 +1,5 @@
 import { nextAfter } from '../worker/calendar.js'
+import { normalizeTimezone } from '../timezone.js'
 import {
   declaration, definitionOf, dispatchRequest, dueQuery, observed,
 } from '../worker/dispatch.js'
@@ -35,7 +36,7 @@ function deliveries(q: Session) {
 async function dispatch(q: Session, r: DispatchRequest): Promise<ScheduleDelivery> {
   const s = await definition(q, r.scheduleId)
   observed(s, r.expectedRevision, 'enqueue')
-  check(s.enabled && s.target, 'invalid_state_transition')
+  check(s.enabled && s.target && normalizeTimezone(s.timezone), 'invalid_state_transition')
   const automatic = r.triggerSource === 'schedule'
   const leader = automatic && s.mode === 'leader' ? await lockLeader(q, r.leader, r.instanceId) : undefined
   const now = await q.now()

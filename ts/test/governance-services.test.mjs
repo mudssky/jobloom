@@ -14,6 +14,41 @@ import { proxy } from './redis-proxy.mjs'
 import { pgFixture, postgresEnabled } from './sql-fixture.mjs'
 
 if (postgresEnabled) {
+  test('postgres C42 release of a skipped alternate before assignment preserves its priority', async t => {
+    const { store, peer } = await pgFixture(t)
+    const holder = async key => {
+      await store.setResourceLimit({ resourceKey: key, maxConcurrency: 1 })
+      await store.enqueue({ jobType: 'fetch', queue: 'hold', concurrencyKey: key })
+      return (await store.claim({ ...controls, queue: 'hold' }))[0].owner
+    }
+    await holder('Z')
+    const release = await holder('A')
+    const job = (concurrencyKey, priority) => ({ jobType: 'fetch', concurrencyKey, priority })
+    const [target] = await store.enqueueBatch([
+      job('M', 1), ...Array(128).fill(job('Z', 3)), ...Array(128).fill(job('A', 2)),
+      ...Array.from({ length: 27 }, (_, i) => job('tail-' + i, 0)),
+    ])
+    const exec = Session.prototype.exec, batches = []
+    let released = false
+    // Settlement releases capacity without locking the resource row. Commit
+    // it on a second connection immediately before reserving the alternate.
+    const probe = t.mock.method(Session.prototype, 'exec', async function (sql, args) {
+      if (sql.includes('ordered_keys')) batches.push(args.slice(1))
+      if (!released && sql.startsWith('UPDATE ' + this.t.jobs + " SET status='running'")) {
+        released = true
+        await peer.complete(release)
+      }
+      return exec.call(this, sql, args)
+    })
+    const claimed = await store.claim(controls)
+    probe.mock.restore()
+    assert.equal(released, true)
+    assert.deepEqual(batches, [['A', 'M', 'Z']])
+    assert.deepEqual(claimed.map(r => r.job.id), [])
+    assert.equal((await peer.getJob(target.id)).attempts, 0)
+    assert.equal((await store.claim(controls))[0].job.concurrencyKey, 'A')
+  })
+
   test('postgres C42 a locked alternate head cannot authorize skipping its unseen successors',
     { timeout: 15000 }, async t => {
       const { store, peer, pool, schema } = await pgFixture(t)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { JobLoomOpsClient } from 'jobloom'
+import { JobLoomOpsClient, validDispatchInputShape } from 'jobloom'
 import { createFetchHandler, createReadOnlyHandler, JobLoom } from 'jobloom/worker'
 import { declare, dispatch, fetchTarget, finish, forbidden, scheduler, seedDue, seedGeneration } from './dispatch-fixture.mjs'
 import { changed, controls } from './governance-fixture.mjs'
@@ -110,24 +110,41 @@ dispatch('C73', async (t, { store, peer }, vector) => {
 dispatch('C73', async (t, { store, peer }) => {
   // Grant both authorization layers so a policy denial cannot mask a
   // malformed request. The storage boundary must never see a rejected input.
-  const serve = createFetchHandler(scheduler(store), writable)
+  const authorizeDispatch = t.mock.fn(() => true)
+  const serve = createFetchHandler(scheduler(store, { authorizeDispatch }), writable)
   const create = (id, input) => serve(request('schedules/declare', 'POST', { ...declaration, id, input }))
   const writes = t.mock.method(store, 'declareSchedule')
   assert.ok(inputs.invalid.length && inputs.valid.length)
-  for (const [i, input] of inputs.invalid.entries()) {
+  const { max_depth: depth, max_object_members: width } = inputs.limits
+  const wide = n => Object.fromEntries(Array.from({ length: n }, (_, i) => ['k' + i, i]))
+  const deep = (n, leaf) => {
+    for (let level = n; level > 1; level--) leaf = level % 2 ? [leaf] : { value: leaf }
+    return leaf
+  }
+  const rejected = [wide(width + 1), { nested: [wide(width + 1)] }, deep(depth + 1, null), deep(depth + 1, 1)]
+  for (const input of rejected) {
+    assert.equal(validDispatchInputShape(input), false)
+    assert.throws(() => client(serve).declareSchedule({ ...declaration, input }), TypeError)
+  }
+  for (const [i, input] of [...inputs.invalid, ...rejected].entries()) {
     const response = await create('invalid-' + i, input)
     assert.equal(response.status, 400, 'dispatch input ' + i)
     assert.equal((await response.json()).code, 'invalid_argument')
   }
+  assert.equal(authorizeDispatch.mock.callCount(), 0)
   assert.equal(writes.mock.callCount(), 0)
   assert.deepEqual(await peer.listScheduleDefinitions(), [])
   assert.deepEqual(await peer.listJobs(), [])
-  for (const [i, input] of inputs.valid.entries()) {
+  const accepted = [...inputs.valid, wide(width), { nested: [wide(width), wide(width)] },
+    { many: Array(width + 1).fill(null) }, deep(depth, null), deep(depth, 1)]
+  for (const [i, input] of accepted.entries()) {
+    assert.equal(validDispatchInputShape(input), true)
     const response = await create('valid-' + i, input)
     assert.equal(response.status, 200)
     sanitized(await response.text())
   }
-  assert.equal(writes.mock.callCount(), inputs.valid.length)
+  assert.equal(authorizeDispatch.mock.callCount(), accepted.length)
+  assert.equal(writes.mock.callCount(), accepted.length)
 }, 'shared dispatch input guard runs before declaration')
 
 dispatch('C74', async (t, f) => {

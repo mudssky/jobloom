@@ -1,4 +1,5 @@
 import { nextAfter, normalizeSchedule } from './calendar.js'
+import { calendarView, normalizeTimezone } from '../timezone.js'
 import type {
   LeaderGuard, LeaderLock, ScheduleClaim, ScheduleDef, ScheduleOwner, ScheduleResult, ScheduleRun,
   ScheduleStore, StorePage,
@@ -59,7 +60,8 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
   async upsertSchedule(input: ScheduleDef, initialNext?: number, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     if (initialNext !== undefined) instant(initialNext)
-    const now = this.time(), prev = this.#schedules.get(def.id)
+    const now = this.time(), saved = this.#schedules.get(def.id)
+    const prev = saved && calendarView(saved)
     check(!prev || prev.targetKind === 'callback', 'invalid_state_transition')
     if (expectedRevision !== undefined) integer(expectedRevision, 0)
     if (prev?.retiredOnce || expectedRevision !== undefined) {
@@ -85,11 +87,14 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
   }
 
   /** Private detached state for host authorization. */
-  async getDispatchState(id: string) { return structuredClone(this.#schedules.get(resource(id))) }
+  async getDispatchState(id: string) {
+    const row = this.#schedules.get(resource(id))
+    return row && structuredClone(calendarView(row))
+  }
 
   /** Seek a single bounded page of private records. */
   async listDueSchedules(query: DueQuery) {
-    return this.#due.page(query, this.time()).map(id => structuredClone(this.#definition(id)))
+    return this.#due.page(query, this.time()).map(id => structuredClone(calendarView(this.#definition(id))))
   }
 
   /** Tombstones appear only on an exact lookup. */
@@ -167,7 +172,7 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
   async dispatchSchedule(request: DispatchRequest): Promise<ScheduleDelivery> {
     const r = dispatchRequest(request), row = this.#definition(r.scheduleId), now = this.time()
     observed(row, r.expectedRevision, 'enqueue')
-    check(row.enabled && row.target, 'invalid_state_transition')
+    check(row.enabled && row.target && normalizeTimezone(row.timezone), 'invalid_state_transition')
     const manual = r.triggerSource === 'manual'
     const id = manual ? 'srun_' + r.requestId : newId('srun')
     if (!manual) {
@@ -220,7 +225,7 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
     const now = this.time(), s = this.#definition(req.scheduleId)
     const until = deadline(now, req.leaseMs)
     text(req.instanceId)
-    check(s.enabled && !s.deleted && s.targetKind === 'callback', 'invalid_state_transition')
+    check(s.enabled && !s.deleted && s.targetKind === 'callback' && normalizeTimezone(s.timezone), 'invalid_state_transition')
     if (s.retiredOnce || req.expectedRevision !== undefined) observed(s, req.expectedRevision!)
     const ticks = this.#ticks.get(s.id)!
     if (req.triggerSource === 'schedule') {

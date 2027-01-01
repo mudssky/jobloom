@@ -182,6 +182,7 @@ export interface ScheduleDef {
   /** Exactly one of cronExpr (5 or 6 numeric fields) and intervalSeconds is required. */
   cronExpr?: string
   intervalSeconds?: number
+  /** Name or alias from the pinned IANA catalog. Only omission defaults to UTC. */
   timezone?: string
   mode?: 'cas' | 'leader'
   allowConcurrent?: boolean

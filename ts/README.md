@@ -73,8 +73,9 @@ Ctrl+C. Keep this demo local; its file write and admission are not atomic.
 
 ## Ops client — `jobloom`
 
-Zero runtime dependencies. Use a Web Fetch implementation (Node 20+ or a
-browser). The package root is a management client, not a Worker.
+Zero runtime dependencies. Use Web Fetch and JSON module imports (Node
+20.10+ or a compatible browser/bundler). The package root is a management
+client, not a Worker.
 
 ```ts
 import { JobLoomOpsClient } from 'jobloom'
@@ -108,10 +109,20 @@ has no associated Job. Keep `terminal_generation` as a decimal string.
 On older services continue using `listSchedules()` and `listScheduleRuns(id)`;
 missing extensions are not empty histories or permission to retry a write.
 
+For schedule editors, `scheduleTimezones` is a sorted list of canonical
+names. `normalizeTimezone(name)` resolves supported aliases and ASCII case
+or returns `undefined` for unknown names. The root imports the name catalog
+only, not calendar rules. `validDispatchInputShape(input)` checks a parsed
+declaration's input object: at most 128 members per object, depth 1 for
+`input`, depth 8 maximum including array elements, scalars and nulls. It
+does not replace server-side checks on the original bytes, duplicate keys,
+sensitive content or host authorization.
+
 ## Async runtime — `jobloom/worker`
 
-Use Node 22+ or Bun with Web Crypto, Fetch, AbortSignal and IANA time zone
-support. The default backend is **isolated, volatile Memory**. Keep a reference
+Use Node 22+ or Bun with Web Crypto, Fetch and AbortSignal. Only non-UTC
+Cron needs the packaged transition table, loaded on first use. The default
+backend is **isolated, volatile Memory**. Keep a reference
 to the same backend when sharing it between producers, a Worker and Ops.
 The host owns the backend's lifetime.
 
@@ -167,6 +178,19 @@ const batch = await app.submitRun({
   and marks the active Attempt lost, without wrapping that token.
 
 ### Declarative schedules and independent finish Jobs
+
+All calendars use the packaged [IANA catalog and rules](../spec/v1/timezone/README.md)
+instead of the host's ICU or system zone database. Omit `timezone` for UTC.
+Do not trim names or supply ambiguous abbreviations such as CST. Aliases
+normalize before registration, policy checks and receipt comparison.
+Intervals keep their elapsed-time cadence. Cron skips missing wall times
+and uses only the first occurrence of repeated ones. Roll out a catalog
+update to all calendar writers together; reads do not rewrite old rows.
+An unknown stored timezone remains visible in Ops. Its due entry emits an
+`invalid_state_transition` observation without firing or blocking the rest
+of the page. To pause or retire an affected Enqueue, review the current
+revision and authorize the original spelling. To replace it, also authorize
+the proposed canonical spelling.
 
 Keep `registerSchedule` for a local callback. To admit a Job without
 running application code on the scheduler, use a **different ID** and
@@ -253,6 +277,9 @@ await app.resumeJobType('bulk', 'fetch')
 
 - Pauses are idempotent, allow admission and leave in-flight work, other
   scopes and Run controls untouched. Inspect them with `app.listQueuePauses()`.
+- SQL claims reconsider current priority on each call. A bounded probe may
+  skip whole closed resource streams; reopening a gate, resuming a Run or
+  making a higher-priority Job due is not hidden by a prior scan cursor.
 - An upstream 429 may justify `await app.cooldownResource('origin', 5000)`.
   This explicitly extends a configured resource's shared deadline, even
   without a minimum interval. A Job's `RetryAfter` does not. Replacing the
@@ -590,7 +617,8 @@ try {
 
 `npm ci`, `npm run typecheck`, `npm test` and `npm pack --dry-run`.
 The native tests read the repository's v1 vectors; the distributed package
-contains eight SQL migration files and the Redis dispatcher, not the test harness.
+contains the SQL migrations, Redis dispatcher and pinned timezone assets,
+not the test harness.
 By default the worker suites use Memory and real temporary SQLite files.
 The PostgreSQL suite additionally requires `JOBLOOM_TEST_EPHEMERAL=1` and
 `JOBLOOM_TEST_PG_DSN` pointing to a disposable server. It creates and removes

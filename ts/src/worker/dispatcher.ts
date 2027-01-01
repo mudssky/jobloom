@@ -1,4 +1,5 @@
 import { nextAfter } from './calendar.js'
+import { normalizeTimezone } from '../timezone.js'
 import { declaration, intent, observed, policyTarget, targetInput } from './dispatch.js'
 import type {
   DispatchAuthorization, DispatchOptions, ScheduleDeclaration, ScheduleDelivery, StoredSchedule, StoredTarget,
@@ -39,12 +40,16 @@ export class Dispatcher {
   get enabled() { return !!this.#authorize && this.backend.governanceEnabled !== false }
 
   async #allowed(action: DispatchAuthorization['action'], subject: DispatchAuthorization['subject'],
-    def: ScheduleDef, target: StoredTarget, revision: number, paused: boolean) {
+    def: ScheduleDef & { timezone: string }, target: StoredTarget, revision: number, paused: boolean) {
     if (!this.#authorize) return false
-    const { id, name, mode, timezone, intervalSeconds, cronExpr, description } = def
+    const { id, name, mode, intervalSeconds, cronExpr, description } = def
+    const timezone = normalizeTimezone(def.timezone)
+    // Explicit repair still authorizes the original text and proposed
+    // replacement separately. Never submit a fire with an unknown zone.
+    check(timezone || (subject === 'current' && action !== 'manual' && action !== 'schedule'), 'invalid_state_transition')
     const input: DispatchAuthorization = {
       serviceName: this.serviceName, namespace: this.namespace, action, subject, revision, paused,
-      id, name, mode, timezone, intervalSeconds, cronExpr, description, target: policyTarget(target),
+      id, name, mode, timezone: timezone ?? def.timezone, intervalSeconds, cronExpr, description, target: policyTarget(target),
     }
     try { return await this.#authorize(input) === true } catch { return false }
   }

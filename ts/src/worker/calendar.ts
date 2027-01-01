@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+import { normalizeTimezone } from '../timezone.js'
 import { JobLoomError } from './domain.js'
 import type { ScheduleDef } from './domain.js'
 import { check, instant, integer, optional, resource, text } from './validation.js'
@@ -32,25 +34,14 @@ function cron(expr: string) {
   }
 }
 
-function formatter(timezone: string): Intl.DateTimeFormat {
-  check(/^[A-Za-z][\w.+/-]*$/.test(timezone) && timezone !== 'Local')
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone, year: 'numeric', month: 'numeric', day: 'numeric',
-      hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
-    })
-  } catch {
-    throw new JobLoomError('invalid_argument')
-  }
-}
-
 export function normalizeSchedule(def: ScheduleDef) {
   check(def && (def.cronExpr === undefined) !== (def.intervalSeconds === undefined))
   const id = resource(def.id), name = text(def.name ?? id)
-  const timezone = text(def.timezone ?? 'UTC'), mode = def.mode ?? 'cas'
+  const timezone = def.timezone === undefined ? 'UTC' : normalizeTimezone(def.timezone)
+  check(timezone)
+  const mode = def.mode ?? 'cas'
   const allowConcurrent = def.allowConcurrent ?? false
   check((mode === 'cas' || mode === 'leader') && typeof allowConcurrent === 'boolean')
-  if (timezone !== 'UTC') formatter(timezone)
   if (def.cronExpr !== undefined) cron(def.cronExpr)
   else integer(def.intervalSeconds!)
   return {
@@ -59,47 +50,60 @@ export function normalizeSchedule(def: ScheduleDef) {
   }
 }
 
-function zoneOffset(format: Intl.DateTimeFormat, utc: number): number {
-  const p: Record<string, number> = {}
-  for (const part of format.formatToParts(utc)) if (part.type !== 'literal') p[part.type] = Number(part.value)
-  return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!) - utc
+interface CalendarRules {
+  cycle: number
+  period: number
+  tables: number[][]
+  zones: Readonly<Record<string, number[]>>
 }
 
-// Project a synthetic local calendar day onto constant-offset UTC intervals.
-// A gap has no interval. For folds, consume each wall reading only in its first
-// interval, even if that real instant is already behind the caller's cursor.
-function* segments(day: number, zone?: Intl.DateTimeFormat) {
+// nextAfter is synchronous. Leave the transition tables unopened for
+// ordinary consumers and for UTC or fixed-rate schedules.
+let loaded: CalendarRules | undefined
+function rules(): CalendarRules {
+  return loaded ??= createRequire(import.meta.url)('../../contracts/timezone-rules.json')
+}
+
+/** Find the constant-offset UTC segment containing this second. Tables are
+ * [initial offset, transition, new offset, ...]. Rebase only the lookup to
+ * the repeating Gregorian cycle, never the persisted UTC occurrence. */
+function segment(zone: number[], utc: number) {
+  const { cycle, period, tables } = rules()
+  const second = Math.floor(utc / SECOND)
+  const recurring = second >= cycle
+  const at = recurring ? cycle + (second - cycle) % period : second
+  const table = tables[zone[recurring ? 1 : 0]!]!
+  let lo = 0, hi = (table.length - 1) / 2
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (table[2 * mid + 1]! <= at) lo = mid + 1
+    else hi = mid
+  }
+  const next = table[2 * lo + 1] ?? (recurring ? cycle + period : cycle)
+  return { offset: table[2 * lo]! * SECOND, end: (second + next - at) * SECOND }
+}
+
+// Every offset is less than a day. Project the neighboring UTC segments
+// onto this wall day in UTC order. A gap has no projection. For folds,
+// mark the earlier projection covered *before* testing the caller's cursor.
+function* segments(day: number, zone?: number[]) {
   if (!zone) { yield { from: day, until: day + DAY, offset: 0 }; return }
-  let start = day - DAY, covered = day, offset = zoneOffset(zone, start)
-  const end = day + 2 * DAY
-  while (start < end && covered < day + DAY) {
-    let stop = start
-    // Locate transitions at second precision; do not assume a one-hour shift.
-    while (stop < end) {
-      const sample = Math.min(stop + 6 * HOUR, end)
-      if (zoneOffset(zone, sample) === offset) { stop = sample; continue }
-      let hi = sample
-      while (hi - stop > SECOND) {
-        const mid = stop + Math.floor((hi - stop) / (2 * SECOND)) * SECOND
-        if (zoneOffset(zone, mid) === offset) stop = mid
-        else hi = mid
-      }
-      stop = hi
-      break
-    }
-    const from = Math.max(covered, start + offset), until = Math.min(day + DAY, stop + offset)
+  let start = day - DAY, covered = day
+  while (start < day + 2 * DAY && covered < day + DAY) {
+    const { offset, end } = segment(zone, start)
+    const from = Math.max(covered, start + offset), until = Math.min(day + DAY, end + offset)
     if (until > from) yield { from, until, offset }
     covered = Math.max(covered, until)
-    start = stop
-    offset = zoneOffset(zone, start)
+    start = end
   }
 }
 
 function nextCron(expr: string, timezone: string, now: number) {
   const plan = cron(expr)
-  const zone = timezone === 'UTC' ? undefined : formatter(timezone)
+  const zone = timezone === 'UTC' ? undefined : rules().zones[timezone]
+  check(timezone === 'UTC' || zone, 'internal_error')
   const current = Math.floor(now / SECOND) * SECOND
-  const wall = current + (zone ? zoneOffset(zone, current) : 0)
+  const wall = current + (zone ? segment(zone, current).offset : 0)
   const today = Math.floor(wall / DAY) * DAY
   // The eight-year leap-day gap across a non-leap century is valid. An
   // impossible date such as February 30 must still terminate promptly.

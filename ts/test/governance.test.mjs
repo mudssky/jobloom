@@ -114,13 +114,13 @@ async function meter(t, f) {
     t.mock.method(Session.prototype, 'rows', async function (sql, args) {
       const result = await rows.call(this, sql, args)
       if (sql.startsWith('SELECT j.id,j.run_id,j.concurrency_key')) inspected += result.length
-      if (sql.startsWith('SELECT concurrency_key FROM')) lookups++
+      if (sql.startsWith('SELECT concurrency_key FROM') || sql.startsWith('SELECT count(*) AS closed_count')) lookups++
       return result
     })
   }
-  return async () => {
+  return async (options = {}) => {
     inspected = promoted = lookups = 0
-    const rows = await f.peer.claim({ ...controls, limit: 1 })
+    const rows = await f.peer.claim({ ...controls, limit: 1, ...options })
     await barrier()
     assert.ok(inspected > 0, 'no observed candidate reads')
     return { rows, inspected, promoted, lookups }
@@ -184,7 +184,7 @@ governance('C42', async (t, name, vector) => {
     assert.equal((await peer.claim(controls))[0].job.concurrencyKey, 'A')
   })
   for (const shape of corpus.shapes) {
-    await t.test('high cardinality continuation: ' + shape, async ctx => {
+    await t.test('high cardinality priority probe: ' + shape, async ctx => {
       const f = await setup(ctx, name)
       const { store, peer } = f
       const n = 513
@@ -205,15 +205,123 @@ governance('C42', async (t, name, vector) => {
       }
       assert.equal(winner?.job.concurrencyKey, 'B')
       await peer.complete(winner.owner)
-      // A typed claim uses its own continuation. Opening A mid-scan must
-      // discard it before the lower priority tail is considered again.
+      // Opening A must put it back ahead of the lower-priority tail.
       const [started] = await peer.claim(request)
       if (started) await peer.complete(started.owner)
       await store.complete(owner.owner)
       assert.equal((await peer.claim(request))[0].job.concurrencyKey, 'A')
     })
   }
+  await mixedWindows(t, name, corpus)
 })
+
+async function mixedWindows(t, name, corpus) {
+  const { keys, winner, per_key: sizes, max_calls: rounds } = corpus.mixed
+  const { head, tail, other_keys: count, priorities: [high, middle, low, last] } = corpus.reopen
+  const [a, b] = keys
+  const filler = Array.from({ length: count }, (_, i) => ({ concurrencyKey: 'tail-' + i, priority: -1 }))
+  const keyed = (concurrencyKey, priority) => ({ concurrencyKey, priority })
+  const push = (store, items) => store.enqueueBatch(items.map(item => ({ ...fetchJob, ...item })))
+  async function hold(store, resources) {
+    for (const resourceKey of resources) {
+      await store.setResourceLimit({ resourceKey, maxConcurrency: 1 })
+      await store.enqueue({ ...fetchJob, queue: 'other', concurrencyKey: resourceKey })
+    }
+    assert.equal((await store.claim({ ...controls, queue: 'other', limit: resources.length })).length, resources.length)
+  }
+  async function probe(ctx, claim, options = {}) {
+    const { rows, inspected, promoted, lookups } = await claim(options)
+    assert.ok(inspected <= corpus.candidate_budget)
+    assert.ok(rows.length <= corpus.limit)
+    ctx.diagnostic(JSON.stringify({ inspected, promoted, lookups }))
+    return rows[0]
+  }
+
+  for (const shape of corpus.shapes) for (const size of sizes) for (const grouped of [false, true]) {
+    const label = [shape, grouped ? 'grouped' : 'alternating', size].join(' ')
+    await t.test('two closed streams: ' + label, async ctx => {
+      const f = await setup(ctx, name), { store, peer } = f
+      await hold(store, keys)
+      // Distinct priorities force the intended order even at identical run_at.
+      const items = Array.from({ length: size * 2 }, (_, i) =>
+        keyed(grouped ? (i < size ? a : b) : keys[i % 2], size * 2 - i))
+      items.push(keyed(winner, 0))
+      // Exercise both a complete key inventory and its high-cardinality fallback.
+      if (size > head) items.push(...filler)
+      if (shape === 'run') await store.submitRun({ taskType: 'fetch', items })
+      else await push(store, items)
+      const claim = await meter(ctx, f)
+      let selected
+      for (let i = 0; !selected && i < rounds; i++) selected = await probe(ctx, claim)
+      assert.equal(selected?.job.concurrencyKey, winner)
+      assert.equal((await peer.queueStats()).find(r => r.queue === 'default').pending, items.length - 1)
+      assert.ok((await peer.listJobs({ queue: 'default', status: 'pending', limit: 200 })).every(j => j.attempts === 0))
+    })
+  }
+
+  for (const change of ['type', 'run', 'insert', 'due']) {
+    await t.test('reconsider a higher-ranked gap on ' + change, async ctx => {
+      const f = await setup(ctx, name), { store, peer, at } = f
+      await hold(store, [a])
+      const another = { ...fetchJob, ...keyed(winner, last) }
+      await push(store, [...Array(head).fill(keyed(a, high)), ...Array(tail).fill(keyed(a, low)), another, ...filler])
+      const claim = await meter(ctx, f), filter = { acceptedJobTypes: ['fetch', 'priority'] }
+      // Use an unkeyed winner in two branches to catch NOT IN dropping NULL.
+      const x = { jobType: 'priority', priority: middle, concurrencyKey: change === 'type' || change === 'due' ? 'X' : undefined }
+      let resume
+      if (change === 'type') {
+        await store.pauseJobType('default', x.jobType)
+        await store.enqueue(x)
+        resume = () => store.resumeJobType('default', x.jobType)
+      } else if (change === 'run') {
+        const run = await store.submitRun({ taskType: x.jobType, items: [{ priority: x.priority }] })
+        await store.pauseRun(run.id)
+        resume = () => store.resumeRun(run.id)
+      } else if (change === 'due') {
+        const runAt = await store.now() + (f.controlled ? 1 : 900)
+        await store.enqueue({ ...x, runAt })
+        resume = () => at(runAt)
+      } else resume = () => store.enqueue(x)
+      const first = await probe(ctx, claim, filter)
+      if (first) {
+        assert.equal(first.job.concurrencyKey, winner)
+        await peer.complete(first.owner)
+        await store.enqueue(another)
+      }
+      await resume()
+      const second = await probe(ctx, claim, filter)
+      assert.equal(second?.job.jobType, x.jobType)
+      assert.equal(second?.job.priority, middle)
+      assert.equal(second?.job.concurrencyKey, x.concurrencyKey)
+    })
+  }
+  if (name !== 'sqlite' && name !== 'postgres') return
+  await t.test('recheck a timed second stream after the final lock wait', async ctx => {
+    const f = await setup(ctx, name), { store, peer, at } = f
+    await hold(store, [a])
+    await store.setResourceLimit({ resourceKey: b, maxConcurrency: 1 })
+    await push(store, [...Array(head).fill(keyed(a, high)), ...Array(tail).fill(keyed(b, low)), ...filler])
+    const { job: c } = await store.enqueue({ ...fetchJob, ...keyed(winner, last) })
+    const claim = await meter(ctx, f)
+    const first = Session.prototype.first
+    let waited = false
+    const until = await store.cooldownResource(b, 600)
+    // The two priority probes skipped A and then A+B. Delay only after C
+    // was locked in the real transaction; B opens before final assignment.
+    ctx.mock.method(Session.prototype, 'first', async function (sql, args, ...rest) {
+      const result = await first.call(this, sql, args, ...rest)
+      if (!waited && args?.[0] === c.id && sql.includes(' FROM ' + this.t.jobs + ' WHERE id=?')) {
+        waited = true
+        await at(until)
+      }
+      return result
+    })
+    assert.equal(await probe(ctx, claim), undefined)
+    assert.ok(waited)
+    assert.equal((await peer.getJob(c.id)).attempts, 0)
+    assert.equal((await probe(ctx, claim)).job.concurrencyKey, b)
+  })
+}
 
 governance('C43', async (_t, { store, peer }) => {
   const key = 'A', set = limit => store.setResourceLimit({ resourceKey: key, ...limit })

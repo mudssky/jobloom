@@ -1,4 +1,5 @@
 import { isOrdinal } from '../ordinal.js'
+import { normalizeTimezone } from '../timezone.js'
 import type {
   AttemptView, ConfigSchemaView, ConfigView, DeadJobView, HealthSnapshot, JobView, QueuePauseView, QueueStatsView, RunView,
   ScheduleRunView, ScheduleView, WorkerView,
@@ -62,7 +63,8 @@ export function runView(r: Run): RunView {
 
 export function scheduleView(s: Omit<ScheduleState, 'updatedAt'>): ScheduleView {
   return {
-    id: s.id, name: s.name, timezone: s.timezone, mode: s.mode, cron_expr: s.cronExpr, interval_seconds: s.intervalSeconds,
+    id: s.id, name: s.name, timezone: normalizeTimezone(s.timezone) ?? s.timezone, mode: s.mode,
+    cron_expr: s.cronExpr, interval_seconds: s.intervalSeconds,
     allow_concurrent: s.allowConcurrent, enabled: s.enabled, paused: s.paused, running_run_id: s.runningRunId,
     next_run_at: optional(s.nextRunAt), last_run_at: optional(s.lastRunAt), last_status: s.lastStatus,
     last_duration_ms: s.lastDurationMs, consecutive_failures: s.consecutiveFailures,

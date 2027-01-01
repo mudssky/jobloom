@@ -3,6 +3,7 @@ import {
 } from './dispatch-wire.js'
 import type { DispatchWrite } from './dispatch-wire.js'
 import { isOrdinal } from './ordinal.js'
+import { calendarView, normalizeTimezone } from './timezone.js'
 import { errorCodes } from './types.js'
 import type {
   DeclareScheduleRequest, DispatchScheduleRequest, RunFinishHistory, ScheduleDefinition, ScheduleDefinitionQuery,
@@ -16,6 +17,8 @@ import type {
 } from './types.js'
 
 export * from './types.js'
+export { normalizeTimezone, scheduleTimezones } from './timezone.js'
+export { validDispatchInputShape } from './dispatch-wire.js'
 
 /** An API or transport failure without the upstream's untrusted response body. */
 export class JobLoomApiError extends Error {
@@ -85,8 +88,13 @@ function dispatchBody(path: string, input: DispatchWrite) {
       return value
     })
     if (new TextEncoder().encode(raw).length > 16384) throw new RangeError('Input exceeds 16 KiB')
+    if (input.timezone !== undefined) return boundedBody({ ...input, timezone: normalizeTimezone(input.timezone) })
   }
   return boundedBody(input)
+}
+
+function definitionView(row: ScheduleDefinition) {
+  return row.schedule ? { ...row, schedule: calendarView(row.schedule) } : row
 }
 
 function validScope(target: QueuePauseTarget) {
@@ -180,8 +188,9 @@ export class JobLoomOpsClient {
   }
 
   /** List schedules in stable identifier order. */
-  listSchedules(): Promise<{ schedules: ScheduleView[] }> {
-    return this.#request('/schedules')
+  async listSchedules(): Promise<{ schedules: ScheduleView[] }> {
+    const result = await this.#request<{ schedules: ScheduleView[] }>('/schedules')
+    return { ...result, schedules: result.schedules?.map(calendarView) }
   }
 
   /** Accept a manual run; poll listScheduleRuns for its outcome. */
@@ -191,12 +200,12 @@ export class JobLoomOpsClient {
 
   /** Suspend automatic firing. */
   pauseSchedule(id: string): Promise<ScheduleView> {
-    return this.#request(`/schedules/${segment(id)}/pause`, 'POST')
+    return this.#request<ScheduleView>(`/schedules/${segment(id)}/pause`, 'POST').then(calendarView)
   }
 
   /** Re-enable automatic firing. */
   resumeSchedule(id: string): Promise<ScheduleView> {
-    return this.#request(`/schedules/${segment(id)}/resume`, 'POST')
+    return this.#request<ScheduleView>(`/schedules/${segment(id)}/resume`, 'POST').then(calendarView)
   }
 
   /** Page through retained executions, newest first. */
@@ -211,6 +220,7 @@ export class JobLoomOpsClient {
     if (id !== undefined) segment(id)
     return this.#request<ScheduleDefinitions>('/schedules/definitions' + queryString(query, ['id']), 'GET',
       undefined, value => validDefinitions(value, id))
+      .then(({ definitions }) => ({ definitions: definitions.map(definitionView) }))
   }
 
   /** Send a full approved Enqueue definition. Never resubmit a stale revision. */
@@ -232,7 +242,7 @@ export class JobLoomOpsClient {
     const body = dispatchBody(path, input)
     const sent = JSON.parse(body) as DispatchWrite
     return this.#request<ScheduleDefinition>('/schedules/' + path, 'POST', body,
-      row => matchesDefinition(row, sent))
+      row => matchesDefinition(row, sent)).then(definitionView)
   }
 
   /** Confirm just this manual intent. A lost response never generates a new ID. */

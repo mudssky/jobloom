@@ -1,4 +1,5 @@
 import { isOrdinal } from '../ordinal.js'
+import { calendarView } from '../timezone.js'
 import type { ConfigScopeType } from '../types.js'
 import { validConfigNamespace, validScopeType } from '../worker/config.js'
 import type {
@@ -106,7 +107,7 @@ export function privateSchedule(value: unknown) {
     check(typeof target.queue === 'string' && typeof target.job_type === 'string' && typeof target.payload_json === 'string')
     s.target = target as unknown as StoredTarget
   }
-  return s
+  return calendarView(s)
 }
 
 export function schedule(value: unknown): ScheduleState { return publicState(privateSchedule(value)) }
@@ -120,7 +121,7 @@ export function definition(value: unknown): ScheduleDefinition {
       'id name mode timezone allow_concurrent enabled paused consecutive_failures',
       'cron_expr interval_seconds running_run_id next_run_at last_run_at last_status last_duration_ms')
     check(nested.id === r.id)
-    r.schedule = { ...nested, revision: r.revision }
+    r.schedule = calendarView({ ...nested, revision: r.revision })
   }
   return r
 }

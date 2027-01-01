@@ -1,4 +1,5 @@
 import { isOrdinal } from '../ordinal.js'
+import { calendarView } from '../timezone.js'
 import { JobLoomError } from '../worker/domain.js'
 import type { Attempt, Job, JsonValue, ResourceLimit, Run, ScheduleRun, Worker } from '../worker/domain.js'
 import type { RunFinish, ScheduleDelivery, StoredSchedule } from '../worker/dispatch.js'
@@ -83,7 +84,7 @@ function decode<T>(row: Row, list: string): T {
 export const job = (row: Row) => decode<Job>(row, fields.jobs)
 export const attempt = (row: Row) => decode<Attempt>(row, fields.attempts)
 export const run = (row: Row) => decode<Run>(row, fields.runs)
-export const schedule = (row: Row) => decode<StoredSchedule>(row, fields.schedules)
+export const schedule = (row: Row) => calendarView(decode<StoredSchedule>(row, fields.schedules))
 export function delivery(row: Row): ScheduleDelivery {
   const item = decode<ScheduleDelivery>(row, 'id schedule_id revision trigger_source scheduled_for started_at outcome job_id')
   return { ...item, jobStatus: row.job_status as ScheduleDelivery['jobStatus'] }

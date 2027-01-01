@@ -15,7 +15,6 @@ import {
 import { admit, insertJobs, lockPair, lookup, pending } from './admission.js'
 import type { Pair } from './admission.js'
 import { claim } from './claim.js'
-import type { ClaimScan } from './claim.js'
 import { cleanup } from './cleanup.js'
 import * as configs from './configs.js'
 import { marks } from './driver.js'
@@ -137,20 +136,9 @@ export abstract class SqlBackend extends SqlRuns implements Backend, BatchEnqueu
     })
   }
 
-  readonly #scans = new Map<string, NonNullable<ClaimScan['previous']>>()
-
   async claim(request: ClaimRequest) {
     const input = normalizeClaim(request)
-    const scope = JSON.stringify([input.queue, input.acceptedJobTypes?.sort()])
-    const scan: ClaimScan = { previous: this.#scans.get(scope) }
-    const result = await this.driver.run(true, q => claim(q, input, scan))
-    // A failed or uncertain transaction cannot advance local progress.
-    this.#scans.delete(scope)
-    if (scan.next) {
-      if (this.#scans.size >= 64) this.#scans.delete(this.#scans.keys().next().value!)
-      this.#scans.set(scope, scan.next)
-    }
-    return result
+    return this.driver.run(true, q => claim(q, input))
   }
 
   async heartbeat(owner: JobOwner, leaseMs?: number, phase?: string) {

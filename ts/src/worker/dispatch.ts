@@ -1,4 +1,5 @@
 import type { JobStatus, RunStatus } from '../types.js'
+import { calendarView } from '../timezone.js'
 import { normalizeSchedule } from './calendar.js'
 import { JobLoomError } from './domain.js'
 import type { JsonValue, LeaderGuard, Run, ScheduleDef, ScheduleState, StorePage } from './domain.js'
@@ -269,7 +270,7 @@ export function dueQuery(query: DueQuery) {
 }
 
 export function publicState({ target: _, ...state }: StoredSchedule): ScheduleState {
-  return state
+  return calendarView(state)
 }
 
 export function definitionOf(s: StoredSchedule): ScheduleDefinition {
@@ -283,7 +284,7 @@ export function definitionOf(s: StoredSchedule): ScheduleDefinition {
   }
   return {
     id, revision, kind, deleted,
-    schedule: { ...schedule, revision },
+    schedule: calendarView({ ...schedule, revision }),
     ...(s.target && { queue: s.target.queue, jobType: s.target.job_type }),
   }
 }
