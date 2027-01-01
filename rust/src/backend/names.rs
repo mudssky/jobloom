@@ -2,36 +2,57 @@
 //! need bind parameters; quoting a qualified name as one string is invalid.
 use crate::{DatabaseNamingConfig, JobLoomError, Result};
 
-// Keep the identifier allowlist and migration catalog check in DDL order.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(super) const TABLES_0001: &[&str] = &[
-    "schema_migrations",
-    "runs",
-    "jobs",
-    "attempts",
-    "schedules",
-    "schedule_runs",
-    "leader_leases",
-    "cache",
+// One ordered catalog drives both the namespace allowlist and migration checks.
+// Do not embed SQL in a build without either SQL driver.
+pub(super) struct Revision {
+    pub(super) tables: &'static [&'static str],
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(super) sql: (&'static str, &'static str, &'static str),
+}
+
+pub(super) const REVISIONS: &[Revision] = &[
+    Revision {
+        tables: &[
+            "schema_migrations",
+            "runs",
+            "jobs",
+            "attempts",
+            "schedules",
+            "schedule_runs",
+            "leader_leases",
+            "cache",
+        ],
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        sql: (
+            "0001",
+            include_str!("../../contracts/sqlite.sql"),
+            include_str!("../../contracts/postgres.sql"),
+        ),
+    },
+    Revision {
+        tables: &["workers", "resource_limits"],
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        sql: (
+            "0002",
+            include_str!("../../contracts/sqlite_0002.sql"),
+            include_str!("../../contracts/postgres_0002.sql"),
+        ),
+    },
+    Revision {
+        tables: &["configs", "config_schemas"],
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        sql: (
+            "0003",
+            include_str!("../../contracts/sqlite_0003.sql"),
+            include_str!("../../contracts/postgres_0003.sql"),
+        ),
+    },
 ];
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(super) const TABLES_0002: &[&str] = &["workers", "resource_limits"];
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub(super) const TABLES_0003: &[&str] = &["configs", "config_schemas"];
-pub(super) const TABLES: &[&str] = &[
-    "schema_migrations",
-    "runs",
-    "jobs",
-    "attempts",
-    "schedules",
-    "schedule_runs",
-    "leader_leases",
-    "cache",
-    "workers",
-    "resource_limits",
-    "configs",
-    "config_schemas",
-];
+
+pub(super) fn tables() -> impl Iterator<Item = &'static str> {
+    REVISIONS.iter().flat_map(|r| r.tables.iter().copied())
+}
+
 const INDEXES: &[&str] = &[
     "idx_runs_status_created",
     "idx_runs_recent",
@@ -102,9 +123,8 @@ impl DatabaseNamingConfig {
         };
         validate(&prefix)?;
         // PostgreSQL silently truncates identifiers beyond NAMEDATALEN - 1.
-        if TABLES
-            .iter()
-            .chain(INDEXES)
+        if tables()
+            .chain(INDEXES.iter().copied())
             .any(|name| prefix.len() + name.len() > 63)
         {
             return Err(invalid());
@@ -126,7 +146,7 @@ impl DatabaseNames {
 
     /// Qualified, separately quoted SQL table name (e.g. logical "jobs").
     pub fn table(&self, logical: &str) -> Result<String> {
-        if !TABLES.contains(&logical) {
+        if !tables().any(|name| name == logical) {
             return Err(invalid());
         }
         let table = format!(r#""{}{logical}""#, self.prefix);

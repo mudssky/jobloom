@@ -7,7 +7,7 @@ import re
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
-from ..contracts import _LOGICAL_TABLES, DatabaseNamingConfig
+from ..contracts import _LOGICAL_TABLES, _SQL_REVISIONS, DatabaseNamingConfig
 from ..errors import fail, require
 
 if TYPE_CHECKING:
@@ -15,17 +15,6 @@ if TYPE_CHECKING:
 
 _TOKEN = re.compile(r"\b(idx_|uq_)?jobloom_([a-z0-9_]+)\b")
 SQLITE_CLOCK = "(CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER))"
-_TABLES_0001 = (
-    "schema_migrations",
-    "jobs",
-    "attempts",
-    "runs",
-    "schedules",
-    "schedule_runs",
-    "leader_leases",
-    "cache",
-)
-_TABLES_0002 = (*_TABLES_0001, "workers", "resource_limits")
 
 
 class Layout:
@@ -46,20 +35,15 @@ class Layout:
         self.channel = "jlq_" + hashlib.sha256(self.namespace.encode()).hexdigest()[:32]
         assets = files("jobloom").joinpath("assets")
         revisions: list[tuple[str, str, str]] = []
-        for version, filename in (
-            ("0001", dialect + ".sql"),
-            ("0002", dialect + "_0002.sql"),
-            ("0003", dialect + "_0003.sql"),
-        ):
-            raw = assets.joinpath(filename).read_bytes()
+        for version in _SQL_REVISIONS:
+            suffix = "" if version == "0001" else "_" + version
+            raw = assets.joinpath(f"{dialect}{suffix}.sql").read_bytes()
             checksum = hashlib.sha256(raw).hexdigest()
             ddl = _TOKEN.sub(self._replace, raw.decode()).replace(
                 " IF NOT EXISTS ", " "
             )
             revisions.append((version, checksum, ddl))
         self.revisions = tuple(revisions)
-        self.checksum = self.revisions[0][1]
-        self.ddl = self.revisions[0][2]
 
     def _replace(self, match: re.Match) -> str:
         index, logical = match.groups()
@@ -129,30 +113,23 @@ class Layout:
             query = f"SELECT name FROM sqlite_schema WHERE type='table' AND name IN ({marks})"
         found_rows = await q.rows(query, *names)
         present = {row[0][len(self.prefix) :] for row in found_rows}
-        table = self.tables["schema_migrations"]
-        expected = [(v, c) for v, c, _ in self.revisions]
-        if not present:
-            require(migrate, "invalid_state_transition")
-            for version, checksum, ddl in self.revisions:
-                await self._apply_revision(q, version, checksum, ddl)
-            return
-        require("schema_migrations" in present, "invalid_state_transition")
-        rows = await q.rows(
-            f"SELECT version,checksum FROM {table} ORDER BY version{q.collation}"
-        )
-        if rows == expected:
-            require(present == set(_LOGICAL_TABLES), "invalid_state_transition")
-            return
-        if rows == expected[:2]:
-            require(present == set(_TABLES_0002), "invalid_state_transition")
-            require(migrate, "invalid_state_transition")
-            version, checksum, ddl = self.revisions[2]
+        installed = await self._verified_prefix(q, present)
+        require(migrate or installed == len(self.revisions), "invalid_state_transition")
+        for version, checksum, ddl in self.revisions[installed:]:
             await self._apply_revision(q, version, checksum, ddl)
-            return
-        if rows == expected[:1]:
-            require(present == set(_TABLES_0001), "invalid_state_transition")
-            require(migrate, "invalid_state_transition")
-            for version, checksum, ddl in self.revisions[1:]:
-                await self._apply_revision(q, version, checksum, ddl)
-            return
-        fail("invalid_state_transition")
+
+    async def _verified_prefix(self, q: Session, present: set[str]) -> int:
+        if not present:
+            return 0
+        require("schema_migrations" in present, "invalid_state_transition")
+        table = self.tables["schema_migrations"]
+        rows = await q.rows(
+            f"SELECT version,checksum FROM {table} ORDER BY version{q.collation} LIMIT ?",
+            len(self.revisions) + 1,
+        )
+        installed = len(rows)
+        expected = [(v, digest) for v, digest, _ in self.revisions[:installed]]
+        require(installed > 0 and rows == expected, "invalid_state_transition")
+        tables = {name for version, _ in expected for name in _SQL_REVISIONS[version]}
+        require(present == tables, "invalid_state_transition")
+        return installed

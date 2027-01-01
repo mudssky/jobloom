@@ -1,4 +1,4 @@
-"""Conformance C31-C34, 0001->0002 migrations, /api/v1/workers, and handler ergonomics."""
+"""Worker registry, migration, resource limits and handler conformance."""
 
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ def test_naming_includes_revision_0002_tables():
 
 
 @pytest.mark.asyncio
-async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Database):
-    """A preexisting 0001 database upgrades additively to 0002 without data loss."""
+async def test_upgrade_from_0001_preserves_existing_data(database: Database):
+    """Verify that all subsequent migrations preserve the baseline job."""
     dialect = "postgres" if database.pg else "sqlite"
     driver = PostgresBackend if database.pg else SQLiteBackend
     raw_0001 = files("jobloom").joinpath("assets").joinpath(f"{dialect}.sql").read_bytes()
@@ -61,9 +61,8 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
     sum_0002 = hashlib.sha256(raw_0002).hexdigest()
     sum_0003 = hashlib.sha256(raw_0003).hexdigest()
 
-    # Check upgrade_sql includes both 0001 and 0002 checksums and tables.
     bootstrap = driver.upgrade_sql(naming=database.naming)
-    assert sum_0001 in bootstrap and sum_0002 in bootstrap
+    assert all(digest in bootstrap for digest in (sum_0001, sum_0002, sum_0003))
     assert database.table("workers") in bootstrap
     assert database.table("resource_limits") in bootstrap
 
@@ -83,7 +82,7 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
             f"INSERT INTO {revisions} (version,checksum,applied_at) "
             f"VALUES ('0001','{sum_0001}',{clock_sql})"
         )
-        # Seed a legacy 0001 job row before upgrading to 0002.
+        # Seed a legacy job before applying the remaining revisions.
         await conn.execute(
             f"INSERT INTO {jobs} "
             f"(id,queue,job_type,priority,payload_json,status,max_attempts,attempts,"
@@ -98,7 +97,7 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
     with pytest.raises(JobLoomError, match="invalid_state_transition"):
         await database.open(read_only=True)
 
-    # Opening with auto_migrate=True upgrades cleanly to 0002 and keeps legacy data.
+    # Opening with auto_migrate=True upgrades and keeps legacy data.
     async with await database.open(auto_migrate=True) as store:
         legacy = await store.get_job("job_legacy")
         assert legacy.id == "job_legacy" and legacy.concurrency_key is None
@@ -113,7 +112,7 @@ async def test_upgrade_from_0001_to_0002_preserves_existing_data(database: Datab
         rl = await store.set_resource_limit("site:a", max_concurrency=2)
         assert rl.max_concurrency == 2
 
-    # Verify both checksums are recorded in schema_migrations.
+    # Verify the entire ledger, including each original checksum.
     async with database.native() as conn:
         assert await scalar(conn, f"SELECT count(*) FROM {revisions}") == 3
         cur = await conn.execute(f"SELECT version, checksum FROM {revisions} ORDER BY version")

@@ -125,9 +125,13 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
     raw.exec('CREATE TABLE old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
     assert.equal(raw.prepare("SELECT name FROM sqlite_schema WHERE name='old_schema_migrations'").get(), undefined)
-    raw.exec("INSERT INTO suite_schema_migrations VALUES('0004','future',0)")
+    raw.exec("INSERT INTO suite_schema_migrations VALUES('9999','future',0)")
     await assert.rejects(open({ autoMigrate: true }), { code: 'invalid_state_transition' })
-    raw.exec("DELETE FROM suite_schema_migrations WHERE version='0004'; UPDATE suite_schema_migrations SET checksum='mismatch' WHERE version='0002'")
+    // A valid ledger prefix is insufficient if later tables already exist.
+    raw.exec("DELETE FROM suite_schema_migrations WHERE version IN ('9999','0003')")
+    await assert.rejects(open({ autoMigrate: true }), { code: 'invalid_state_transition' })
+    raw.prepare("INSERT INTO suite_schema_migrations VALUES('0003',?,0)").run(ledger[2].checksum)
+    raw.exec("UPDATE suite_schema_migrations SET checksum='mismatch' WHERE version='0002'")
     await assert.rejects(open(), { code: 'invalid_state_transition' })
     await assert.rejects(open({ readOnly: true }), { code: 'invalid_state_transition' })
     assert.equal(raw.prepare("SELECT checksum FROM suite_schema_migrations WHERE version='0002'").get().checksum, 'mismatch')
@@ -135,7 +139,7 @@ test('sqlite migration ledger fingerprints canonical bytes and rejects unversion
   } finally { raw.close() }
 })
 
-test('sqlite upgrades an existing 0001 database to 0002 without losing existing jobs', async t => {
+test('sqlite upgrades an existing 0001 database without losing existing jobs', async t => {
   const { path, open } = await sqliteFixture(t)
   const raw = new DatabaseSync(path)
   try {

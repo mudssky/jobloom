@@ -26,6 +26,39 @@ support::conformance!(fixture, "requires a disposable JOBLOOM_TEST_PG_DSN");
 
 #[tokio::test]
 #[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn migration_rolls_back_on_host_index_collision() {
+    let cfg = config();
+    let pool = sqlx::PgPool::connect(&cfg.dsn).await.unwrap();
+    let schema = cfg.naming.schema.as_deref().unwrap();
+    for sql in [
+        format!("CREATE SCHEMA {schema}"),
+        format!("CREATE TABLE {schema}.host_data(id TEXT)"),
+        format!("CREATE UNIQUE INDEX uq_q_jobs_active_dedup ON {schema}.host_data(id)"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(
+        PostgresBackend::from_pool(pool.clone(), cfg.naming.clone(), true, false)
+            .await
+            .is_err()
+    );
+    let objects = sqlx::query_scalar::<_, String>(
+        "SELECT relname::text FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=$1 AND c.relkind IN ('r','i') ORDER BY relname",
+    )
+    .bind(schema)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(objects, ["host_data", "uq_q_jobs_active_dedup"]);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
 async fn migration_rejects_incomplete_tables_only_in_the_affected_schema() {
     let cfg = config();
     let db = PostgresBackend::connect(cfg.clone()).await.unwrap();

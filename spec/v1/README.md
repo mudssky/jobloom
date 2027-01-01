@@ -288,8 +288,13 @@ even if LISTEN drops. Do not log payloads, URLs, credentials or raw DSNs.
 Explicit upgrade and opt-in auto_migrate share the same migrations. Lock
 per namespace during upgrade, store the lowercase SHA-256 of the unrendered
 canonical SQL bytes with version and applied_at, reject unknown revisions,
-checksum drift and unversioned preexisting JobLoom tables. No silent adoption
-of prototype schemas. CLI read-only access never upgrades. Future revisions
+checksum drift and unversioned preexisting JobLoom tables. Only an empty
+namespace or an exact prefix of the ordered ledger with its complete set of
+known tables is eligible. A missing or precreated later table must fail.
+Apply only the remaining revisions in order, failing on existing objects
+(including a same-named index on a host table) rather than silently skipping
+DDL and recording a false success. Roll back the entire failed upgrade.
+CLI read-only access never upgrades. Future revisions
 are ordered, immutable and additive (expand, backfill, then contract only
 under a compatible version); do not edit a released revision in place.
 Redis keys have a compatible layout revision and must reject unknown writes.

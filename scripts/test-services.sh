@@ -50,9 +50,7 @@ export JOBLOOM_TEST_EPHEMERAL=1
 root=$(cd "$(dirname "$0")/.." && pwd)
 {
     echo 'BEGIN;'
-    cat "$root/spec/v1/schema/postgres.sql"
-    cat "$root/spec/v1/schema/postgres_0002.sql"
-    cat "$root/spec/v1/schema/postgres_0003.sql"
+    cat "$root/spec/v1/schema/postgres.sql" "$root"/spec/v1/schema/postgres_????.sql
     echo 'ROLLBACK;'
 } | docker exec -i "$pg" psql -U postgres -X -q -v ON_ERROR_STOP=1
 "$@"

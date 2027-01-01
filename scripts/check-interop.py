@@ -1,20 +1,24 @@
 """C30: every distinct SDK pair plus an independent read-only CLI on real stores."""
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
+from contract_catalog import revisions
 from disposable import SERVICES, isolated_service
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,12 +148,59 @@ def verify_cli(commands, env, backend, fixture, name):
     require(not (PRIVATE & (job.keys() | attempt.keys())), f"{name}: unsafe CLI projection")
 
 
+def fixture_env(tmp, base, backend):
+    ns = "c30_" + secrets.token_hex(8)
+    return dict(base, JOBLOOM_TEST_EPHEMERAL="1", JOBLOOM_C30_NS=ns,
+                JOBLOOM_C30_FILE=str(tmp / (ns + ".db")), JOBLOOM_C30_BACKEND=backend)
+
+
+def verify_upgrades(tmp, commands, base, backend):
+    """Every SDK must upgrade every prior SQL prefix, independently of its own bootstrap."""
+    scripts = [(v, pair[backend].read_bytes()) for v, pair in revisions(ROOT / "spec/v1/schema").items()]
+    ledger = [(v, hashlib.sha256(data).hexdigest()) for v, data in scripts]
+    sqlite = backend == "sqlite"
+    if sqlite:
+        database_error = sqlite3.Error
+    else:
+        import psycopg
+        database_error = psycopg.Error
+
+    for sdk, n in itertools.product(SDKS, range(1, len(ledger))):
+        env = fixture_env(tmp, base, backend)
+        name = f"{backend}/{sdk} upgrade from {ledger[n - 1][0]}"
+        try:
+            connection = (sqlite3.connect(env["JOBLOOM_C30_FILE"]) if sqlite else
+                          psycopg.connect(env["JOBLOOM_TEST_PG_DSN"]))
+            with closing(connection) as db:
+                if not sqlite:
+                    schema = psycopg.sql.Identifier(env["JOBLOOM_C30_NS"])
+                    db.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(schema))
+                    db.execute(psycopg.sql.SQL("SET search_path TO {}").format(schema))
+                stamp, bind = ("0", "?") if sqlite else ("clock_timestamp()", "%s")
+                for i, (_, raw) in enumerate(scripts[:n]):
+                    # Only checked-in canonical DDL and a fixed test prefix.
+                    ddl = raw.decode().replace("jobloom_", "wire_")
+                    if sqlite:
+                        db.executescript(ddl)
+                    else:
+                        db.execute(ddl)
+                    db.execute(f"INSERT INTO wire_schema_migrations VALUES ({bind},{bind},{stamp})", ledger[i])
+                db.execute(f"INSERT INTO wire_jobs(id,job_type,run_at,created_at,updated_at) "
+                           f"VALUES ('prior','prior',{stamp},{stamp},{stamp})")
+                db.commit()
+                invoke(commands, env, sdk, "produce")
+                rows = db.execute("SELECT version,checksum FROM wire_schema_migrations ORDER BY version").fetchall()
+                require(rows == ledger, f"{name}: unexpected migration ledger")
+                require(db.execute("SELECT id FROM wire_jobs WHERE id='prior'").fetchone() == ("prior",),
+                        f"{name}: preexisting job lost")
+        except database_error:
+            raise SystemExit(f"{name}: SQL fixture failed") from None
+    print(f"{backend}: {len(SDKS) * (len(ledger) - 1)} historical SDK upgrades passed", flush=True)
+
+
 def run_case(tmp, commands, base, backend, producer, consumer):
     name = f"C30 {backend} {producer} -> {consumer}"
-    ns = "c30_" + secrets.token_hex(8)
-    file = str(tmp / (ns + ".db"))
-    env = dict(base, JOBLOOM_TEST_EPHEMERAL="1", JOBLOOM_C30_NS=ns,
-               JOBLOOM_C30_FILE=file, JOBLOOM_C30_BACKEND=backend)
+    env = fixture_env(tmp, base, backend)
     fixture = invoke(commands, env, producer, "produce")
     require(isinstance(fixture.get("id"), str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,255}", fixture["id"])
             and type(fixture.get("at")) is int and 0 <= fixture["at"] < 100_000_000_000_000,
@@ -190,6 +241,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="jobloom-c30-") as work:
         tmp = Path(work)
         commands = build(tmp, base)
+        for backend in backends:
+            if backend != "redis":
+                verify_upgrades(tmp, commands, {**base, **endpoints[backend]}, backend)
         if options.jobs == 1 or len(cases) <= 1:
             reports = [
                 run_case(tmp, commands, {**base, **endpoints[backend]}, backend, producer, consumer)

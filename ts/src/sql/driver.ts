@@ -24,12 +24,15 @@ export interface SqlOptions {
   readOnly?: boolean
 }
 
-const suffixes0001 = [
-  'schema_migrations', 'runs', 'jobs', 'attempts', 'schedules', 'schedule_runs', 'leader_leases', 'cache',
+// The namespace allowlist and ledger checks must advance together.
+const revisions = [
+  { version: '0001', tables: [
+    'schema_migrations', 'runs', 'jobs', 'attempts', 'schedules', 'schedule_runs', 'leader_leases', 'cache',
+  ] },
+  { version: '0002', tables: ['workers', 'resource_limits'] },
+  { version: '0003', tables: ['configs', 'config_schemas'] },
 ] as const
-const suffixes0002 = ['workers', 'resource_limits'] as const
-const suffixes0003 = ['configs', 'config_schemas'] as const
-const suffixes = [...suffixes0001, ...suffixes0002, ...suffixes0003] as const
+const suffixes = revisions.map(r => r.tables).flat()
 type Logical = typeof suffixes[number]
 type Tables = Record<Logical, string>
 
@@ -169,18 +172,16 @@ export abstract class Driver {
 
   async initialize() {
     const { dialect, prefix, schema, autoMigrate } = this.layout
-    const loadRevision = async (filename: string) => {
-      const url = new URL('../../contracts/' + filename, import.meta.url)
+    const plan = await Promise.all(revisions.map(async ({ version, tables }) => {
+      const suffix = version === '0001' ? '' : '_' + version
+      const url = new URL('../../contracts/' + dialect + suffix + '.sql', import.meta.url)
       const bytes = await readFile(url)
       // The ledger fingerprints the untouched release bytes, not rendered names.
       const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))
       const checksum = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('')
       const ddl = this.layout.render(new TextDecoder().decode(bytes))
-      return { checksum, ddl }
-    }
-    const rev1 = await loadRevision(dialect + '.sql')
-    const rev2 = await loadRevision(dialect + '_0002.sql')
-    const rev3 = await loadRevision(dialect + '_0003.sql')
+      return { version, tables, checksum, ddl }
+    }))
     await this.run(autoMigrate, async q => {
       if (q.pg && autoMigrate) {
         await q.rows('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ['jobloom:migrate:' + schema + ':' + prefix])
@@ -199,54 +200,26 @@ export abstract class Driver {
         : "SELECT name FROM sqlite_schema WHERE type='table' AND name IN " + list
       if (q.pg) names.push(schema || null)
       const found = new Set((await q.rows(catalog, names)).map(row => String(row.name)))
-      const c1 = suffixes0001.filter(s => found.has(prefix + s)).length
-      const c2 = suffixes0002.filter(s => found.has(prefix + s)).length
-      const c3 = suffixes0003.filter(s => found.has(prefix + s)).length
-      const applyDdl = async (version: string, checksum: string, ddl: string) => {
+      let installed = 0
+      if (found.size) {
+        check(found.has(prefix + 'schema_migrations'), 'invalid_state_transition')
+        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations +
+          ' ORDER BY version LIMIT ?', [plan.length + 1])
+        installed = ledger.length
+        check(installed > 0 && installed <= plan.length, 'invalid_state_transition')
+        for (const [i, row] of ledger.entries()) {
+          const revision = plan[i]!
+          check(row.version === revision.version && row.checksum === revision.checksum, 'invalid_state_transition')
+          for (const name of revision.tables) check(found.delete(prefix + name), 'invalid_state_transition')
+        }
+        check(!found.size, 'invalid_state_transition')
+      }
+      check(autoMigrate || installed === plan.length, 'invalid_state_transition')
+      for (const { version, checksum, ddl } of plan.slice(installed)) {
         for (const sql of ddl.split(';')) if (sql.trim()) await q.exec(sql)
         await q.change('INSERT INTO ' + q.t.schema_migrations + ' (version,checksum,applied_at) VALUES (?,?,?)',
           [version, checksum, q.stamp(await q.now())])
       }
-      if (c1 === 0 && c2 === 0 && c3 === 0) {
-        check(autoMigrate, 'invalid_state_transition')
-        await applyDdl('0001', rev1.checksum, rev1.ddl)
-        await applyDdl('0002', rev2.checksum, rev2.ddl)
-        await applyDdl('0003', rev3.checksum, rev3.ddl)
-        return
-      }
-      if (c1 === suffixes0001.length && c2 === 0 && c3 === 0) {
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
-        check(ledger.length === 1 && ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum,
-          'invalid_state_transition')
-        check(autoMigrate, 'invalid_state_transition')
-        await applyDdl('0002', rev2.checksum, rev2.ddl)
-        await applyDdl('0003', rev3.checksum, rev3.ddl)
-        return
-      }
-      if (c1 === suffixes0001.length && c2 === suffixes0002.length && c3 === 0) {
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
-        check(
-          ledger.length === 2 &&
-          ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum &&
-          ledger[1]?.version === '0002' && ledger[1].checksum === rev2.checksum,
-          'invalid_state_transition',
-        )
-        check(autoMigrate, 'invalid_state_transition')
-        await applyDdl('0003', rev3.checksum, rev3.ddl)
-        return
-      }
-      if (c1 === suffixes0001.length && c2 === suffixes0002.length && c3 === suffixes0003.length) {
-        const ledger = await q.rows('SELECT version,checksum FROM ' + q.t.schema_migrations + ' ORDER BY version LIMIT 4')
-        check(
-          ledger.length === 3 &&
-          ledger[0]?.version === '0001' && ledger[0].checksum === rev1.checksum &&
-          ledger[1]?.version === '0002' && ledger[1].checksum === rev2.checksum &&
-          ledger[2]?.version === '0003' && ledger[2].checksum === rev3.checksum,
-          'invalid_state_transition',
-        )
-        return
-      }
-      throw new JobLoomError('invalid_state_transition')
     })
   }
 }

@@ -30,21 +30,22 @@ class FallbackPolicy(str, Enum):
     FALLBACK_MEMORY = "fallback_memory"
 
 
-# Shared allowlist in migration namespace query order, not DDL creation order.
-_LOGICAL_TABLES = (
-    "schema_migrations",
-    "jobs",
-    "attempts",
-    "runs",
-    "schedules",
-    "schedule_runs",
-    "leader_leases",
-    "cache",
-    "workers",
-    "resource_limits",
-    "configs",
-    "config_schemas",
-)
+# Only complete prefixes of this ordered catalog can be upgraded.
+_SQL_REVISIONS = {
+    "0001": (
+        "schema_migrations",
+        "runs",
+        "jobs",
+        "attempts",
+        "schedules",
+        "schedule_runs",
+        "leader_leases",
+        "cache",
+    ),
+    "0002": ("workers", "resource_limits"),
+    "0003": ("configs", "config_schemas"),
+}
+_LOGICAL_TABLES = tuple(name for tables in _SQL_REVISIONS.values() for name in tables)
 
 
 @dataclass(frozen=True, slots=True)

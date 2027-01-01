@@ -86,6 +86,11 @@ the retained receipt and attempt, and reads the sanitized HTTP view. A
 third process runs a CLI read without a handler. Live test timestamps are
 rebased with enough headroom for process startup.
 
+Before C30, each SQL adapter also opens every earlier canonical revision
+prefix in a separate test namespace. The harness checks the full ledger
+against the original SQL bytes and verifies that an existing job survived.
+These upgrade probes are additional checks, not C30 direction receipts.
+
 The optional `--evidence-dir DIR` writes a separate report per passing
 direction for `scripts/check-conformance.py --evidence`. A failed or missing
 direction fails the whole gate. Reports include no connection details.

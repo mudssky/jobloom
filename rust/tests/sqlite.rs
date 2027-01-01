@@ -132,6 +132,37 @@ async fn concurrent_writers_share_one_receipt_and_claim_once() {
 }
 
 #[tokio::test]
+async fn migration_rolls_back_on_host_index_collision() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE host_data(id TEXT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE UNIQUE INDEX uq_q_jobs_active_dedup ON host_data(id)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let naming = DatabaseNamingConfig {
+        schema: None,
+        table_prefix: "q_".into(),
+    };
+    assert!(
+        SqliteBackend::from_pool(pool.clone(), naming, true)
+            .await
+            .is_err()
+    );
+    let objects = sqlx::query_scalar::<_, String>("SELECT name FROM sqlite_schema ORDER BY name")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(objects, ["host_data", "uq_q_jobs_active_dedup"]);
+}
+
+#[tokio::test]
 async fn migration_is_opt_in_and_rejects_drift_and_unversioned_tables() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -211,7 +242,7 @@ async fn atomic_batch_rolls_back_earlier_chunks_and_keeps_exact_tokens() {
 }
 
 #[tokio::test]
-async fn upgrades_existing_0001_database_to_0002_and_validates_both_checksums() {
+async fn upgrades_existing_0001_database_and_validates_the_full_ledger() {
     use sha2::{Digest, Sha256};
 
     let dir = tempfile::tempdir().unwrap();

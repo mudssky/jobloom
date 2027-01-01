@@ -199,7 +199,7 @@ func (q session) verifiedPrefix(existing map[string]bool) (int, error) {
 	rows, err := query(q, func(r Row) (applied, error) {
 		var a applied
 		return a, r.Scan(&a.version, &a.sum)
-	}, "SELECT version,checksum FROM "+q.migrations+" ORDER BY version")
+	}, "SELECT version,checksum FROM "+q.migrations+" ORDER BY version LIMIT $1", len(revisions)+1)
 	if err != nil {
 		return 0, err
 	}

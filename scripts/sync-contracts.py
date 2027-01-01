@@ -4,29 +4,33 @@ import hashlib
 import sys
 from pathlib import Path
 
+from contract_catalog import assets
+
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = (
-    "schema/sqlite.sql",
-    "schema/postgres.sql",
-    "schema/sqlite_0002.sql",
-    "schema/postgres_0002.sql",
-    "schema/sqlite_0003.sql",
-    "schema/postgres_0003.sql",
-    "redis/dispatch.lua",
-)
 PACKAGES = ("rust/contracts", "go/internal/contracts", "python/src/jobloom/assets", "ts/contracts")
 
 
 def sync(root: Path, *, write: bool) -> int:
     """Keep resources portable: no package needs access to the source tree."""
     failures = 0
-    for relative in SOURCES:
-        source = root / "spec/v1" / relative
+    spec = root / "spec/v1"
+    sources = assets(spec)
+    for package in PACKAGES:
+        directory = root / package
+        if any(p.is_symlink() for p in (directory, *directory.parents) if p.is_relative_to(root)):
+            raise ValueError(f"Refusing a symlink in {package}")
+        # Never silently ship or remove a migration that only one SDK knows.
+        for path in directory.glob("*"):
+            if path.suffix in {".sql", ".lua"} and path.name not in sources:
+                raise ValueError(f"Unexpected contract: {package}/{path.name}")
+    for source in sources.values():
+        if source.is_symlink():
+            raise ValueError("Refusing a symlink in the canonical contracts")
         data = source.read_bytes()
-        print(hashlib.sha256(data).hexdigest(), relative)
+        print(hashlib.sha256(data).hexdigest(), source.relative_to(spec))
         for package in PACKAGES:
             dest = root / package / source.name
-            if any(path.is_symlink() for path in (dest, *dest.parents) if path.is_relative_to(root)):
+            if dest.is_symlink():
                 raise ValueError(f"Refusing a symlink in {package}")
             if dest.is_file() and dest.read_bytes() == data:
                 continue
@@ -45,5 +49,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--check", action="store_true", help="check without writing (default)")
-    flags.add_argument("--write", action="store_true", help="copy the three authoritative files")
+    flags.add_argument("--write", action="store_true", help="copy canonical SQL revisions and Redis Lua")
     raise SystemExit(sync(ROOT, write=parser.parse_args().write))

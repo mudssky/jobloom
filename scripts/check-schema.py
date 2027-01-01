@@ -5,10 +5,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from contract_catalog import revisions
+
 ROOT = Path(__file__).resolve().parents[1] / "spec/v1/schema"
-DDL = (ROOT / "sqlite.sql").read_text()
-DDL_0002 = (ROOT / "sqlite_0002.sql").read_text()
-DDL_0003 = (ROOT / "sqlite_0003.sql").read_text()
+CATALOG = revisions(ROOT)
+
+
+class RevisionCatalog(unittest.TestCase):
+    def test_missing_dialect_or_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schema = Path(tmp)
+            for name in ("sqlite.sql", "postgres.sql", "sqlite_0003.sql", "postgres_0003.sql"):
+                (schema / name).touch()
+            with self.assertRaises(ValueError):
+                revisions(schema)
+            (schema / "sqlite_0002.sql").touch()
+            with self.assertRaises(ValueError):
+                revisions(schema)
+            (schema / "postgres_0002.sql").touch()
+            self.assertEqual(list(revisions(schema)), ["0001", "0002", "0003"])
 
 
 class StorageContract(unittest.TestCase):
@@ -20,17 +35,31 @@ class StorageContract(unittest.TestCase):
         for db in (self.a, self.b):
             self.addCleanup(db.close)
             db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=20;")
-        self.a.executescript(DDL)
+        self.a.executescript(CATALOG["0001"]["sqlite"].read_text())
 
-    def test_columns_match_postgres(self):
-        postgres = (ROOT / "postgres.sql").read_text()
+    def test_every_prefix_matches_postgres(self):
+        postgres = ""
+        for version, pair in CATALOG.items():
+            with self.subTest(version=version):
+                if version != "0001":
+                    self.a.executescript(pair["sqlite"].read_text())
+                postgres += pair["postgres"].read_text() + "\n"
+                self.assert_catalog(postgres)
+
+    def assert_catalog(self, postgres):
         tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", postgres)
         self.assertEqual(set(tables), {r[0] for r in self.a.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")})
         for table in tables:
             cols = postgres.split(f"EXISTS {table} (", 1)[1].split("\n);", 1)[0]
-            self.assertEqual(re.findall(r"^    ([a-z_]+) ", cols, re.MULTILINE),
-                             [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")])
+            expected = re.findall(r"^    ([a-z_]+) ", cols, re.MULTILINE)
+            expected += re.findall(rf"ALTER TABLE {table} ADD COLUMN(?: IF NOT EXISTS)? ([a-z_]+) ", postgres)
+            self.assertEqual(expected, [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")], table)
+        # Compare the owner and uniqueness, not merely the existence of a name.
+        indexes = re.findall(r"CREATE (UNIQUE )?INDEX IF NOT EXISTS (\w+)\s+ON (\w+)", postgres)
+        actual = {(bool(row[2]), row[1], table) for table in tables
+                  for row in self.a.execute(f"PRAGMA index_list({table})") if row[3] == "c"}
+        self.assertEqual({(bool(unique), name, owner) for unique, name, owner in indexes}, actual)
 
     def test_constraints_and_claim_order(self):
         insert = """INSERT INTO jobloom_jobs
@@ -77,17 +106,8 @@ class StorageContract(unittest.TestCase):
             self.b.execute("BEGIN IMMEDIATE")
         self.assertEqual(self.a.execute("UPDATE jobloom_jobs SET priority=10").rowcount, 1)
 
-    def test_revision_0002_additive_parity_and_invariants(self):
-        self.a.executescript(DDL_0002)
-        postgres = (ROOT / "postgres.sql").read_text() + "\n" + (ROOT / "postgres_0002.sql").read_text()
-        tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", postgres)
-        self.assertEqual(set(tables), {r[0] for r in self.a.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")})
-        for table in tables:
-            cols_block = postgres.split(f"EXISTS {table} (", 1)[1].split("\n);", 1)[0]
-            expected = re.findall(r"^    ([a-z_]+) ", cols_block, re.MULTILINE)
-            expected += re.findall(rf"ALTER TABLE {table} ADD COLUMN(?: IF NOT EXISTS)? ([a-z_]+) ", postgres)
-            self.assertEqual(expected, [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")])
+    def test_revision_0002_invariants(self):
+        self.a.executescript(CATALOG["0002"]["sqlite"].read_text())
 
         # concurrency_key forbids empty string, allows NULL and nonempty text.
         self.a.execute("""INSERT INTO jobloom_jobs
@@ -130,21 +150,9 @@ class StorageContract(unittest.TestCase):
                     (resource_key,max_concurrency,min_interval_ms,updated_at)
                     VALUES (?,?,?,10)""", bad)
 
-    def test_revision_0003_additive_parity_and_invariants(self):
-        self.a.executescript(DDL_0002)
-        self.a.executescript(DDL_0003)
-        postgres = "\n".join(
-            (ROOT / name).read_text()
-            for name in ("postgres.sql", "postgres_0002.sql", "postgres_0003.sql")
-        )
-        tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", postgres)
-        self.assertEqual(set(tables), {r[0] for r in self.a.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")})
-        for table in tables:
-            cols_block = postgres.split(f"EXISTS {table} (", 1)[1].split("\n);", 1)[0]
-            expected = re.findall(r"^    ([a-z_]+) ", cols_block, re.MULTILINE)
-            expected += re.findall(rf"ALTER TABLE {table} ADD COLUMN(?: IF NOT EXISTS)? ([a-z_]+) ", postgres)
-            self.assertEqual(expected, [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")])
+    def test_revision_0003_invariants(self):
+        self.a.executescript(CATALOG["0002"]["sqlite"].read_text())
+        self.a.executescript(CATALOG["0003"]["sqlite"].read_text())
 
         # jobloom_configs constraints.
         self.a.execute("""INSERT INTO jobloom_configs

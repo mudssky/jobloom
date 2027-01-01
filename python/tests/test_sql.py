@@ -62,7 +62,9 @@ async def test_bootstrap_checksum_namespace_and_read_only(database: Database):
         await database.open(read_only=True, auto_migrate=True)
 
 
-@pytest.mark.parametrize("case_id", ["unversioned", "unknown", "checksum", "partial"])
+@pytest.mark.parametrize(
+    "case_id", ["unversioned", "unknown", "checksum", "partial", "ahead", "empty"]
+)
 async def test_reject_incompatible_namespaces(database: Database, case_id):
     if case_id != "unversioned":
         async with await database.open(auto_migrate=True):
@@ -75,6 +77,8 @@ async def test_reject_incompatible_namespaces(database: Database, case_id):
         "unknown": f"UPDATE {revisions} SET version='9999' WHERE version='0002'",
         "checksum": f"UPDATE {revisions} SET checksum='corrupt' WHERE version='0001'",
         "partial": f"DROP TABLE {cache}",
+        "ahead": f"DELETE FROM {revisions} WHERE version='0003'",
+        "empty": f"DELETE FROM {revisions}",
     }[case_id]
     async with database.native() as conn:
         await conn.execute(statement)
