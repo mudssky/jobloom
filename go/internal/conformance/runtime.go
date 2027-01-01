@@ -22,6 +22,7 @@ func RunRuntimeConformance(t *testing.T, factory Factory) {
 		{"C28", coalesced}, {"lease-loss-cancels-worker", workerLease},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := factory(t)
 			if f.Peer == nil {
 				f.Peer = f.Store

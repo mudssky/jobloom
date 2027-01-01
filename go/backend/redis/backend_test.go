@@ -36,7 +36,7 @@ func factory(t *testing.T) conformance.Fixture {
 	return conformance.Fixture{Store: open(t, cfg), Peer: open(t, cfg)}
 }
 
-func TestBackend(t *testing.T) { conformance.RunBackendConformance(t, factory) }
-func TestRuntime(t *testing.T) { conformance.RunRuntimeConformance(t, factory) }
-func TestStorage(t *testing.T) { conformance.RunStorageChecks(t, factory) }
-func TestHTTP(t *testing.T)    { conformance.RunHTTPConformance(t, factory) }
+func TestBackend(t *testing.T) { t.Parallel(); conformance.RunBackendConformance(t, factory) }
+func TestRuntime(t *testing.T) { t.Parallel(); conformance.RunRuntimeConformance(t, factory) }
+func TestStorage(t *testing.T) { t.Parallel(); conformance.RunStorageChecks(t, factory) }
+func TestHTTP(t *testing.T)    { t.Parallel(); conformance.RunHTTPConformance(t, factory) }

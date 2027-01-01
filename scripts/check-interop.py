@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from disposable import SERVICES, isolated_service
@@ -26,6 +28,9 @@ PRIVATE = {
 }
 
 
+PRINT_LOCK = threading.Lock()
+
+
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
@@ -39,7 +44,7 @@ def compile_fixture(command, directory, env, target):
     return proc.stdout
 
 
-def build(tmp, env):
+def build_rust(env):
     """Use Cargo's artifact path even when CARGO_TARGET_DIR is overridden."""
     output = compile_fixture(
         ["cargo", "build", "--locked", "--example", "c30",
@@ -50,15 +55,19 @@ def build(tmp, env):
     rust = next((entry["executable"] for entry in artifacts
                  if entry.get("executable") and entry["target"]["name"] == "c30"), None)
     require(rust, "C30 rust: missing executable")
-    commands = {
-        "rust": [rust],
-        "python": [sys.executable, "-B", str(ROOT / "scripts/interop-python.py")],
-    }
+    return [rust]
+
+
+def build_go(tmp, env):
+    built = {}
     for key, source in (("go", "../scripts/interop-go.go"), ("cli", "./cmd/jobloom")):
         binary = str(tmp / key)
         compile_fixture(["go", "build", "-mod=readonly", "-o", binary, source], ROOT / "go", env, key)
-        commands[key] = [binary]
+        built[key] = [binary]
+    return built
 
+
+def build_ts(tmp, env):
     # Compile the current checkout, not an old dist or a global package.
     # Isolate artifacts from parallel native tests. Self-resolution exercises
     # the package exports; only the selected optional driver gets imported.
@@ -75,7 +84,21 @@ def build(tmp, env):
     (package / "node_modules").symlink_to(source / "node_modules", target_is_directory=True)
     script = package / "interop-ts.mjs"
     shutil.copyfile(ROOT / "scripts/interop-ts.mjs", script)
-    commands["ts"] = [node, str(script)]
+    return [node, str(script)]
+
+
+def build(tmp, env):
+    """Build Rust, Go and TypeScript C30 fixtures concurrently."""
+    commands = {
+        "python": [sys.executable, "-B", str(ROOT / "scripts/interop-python.py")],
+    }
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        rust_future = pool.submit(build_rust, env)
+        go_future = pool.submit(build_go, tmp, env)
+        ts_future = pool.submit(build_ts, tmp, env)
+        commands["rust"] = rust_future.result()
+        commands.update(go_future.result())
+        commands["ts"] = ts_future.result()
     return commands
 
 
@@ -136,7 +159,8 @@ def run_case(tmp, commands, base, backend, producer, consumer):
         result = invoke(commands, env, sdk, action)
         require(result.get("ok") is True and len(result) == 1, f"{name}: {action} failed")
     verify_cli(commands, env, backend, fixture, name)
-    print(name + ": passed", flush=True)
+    with PRINT_LOCK:
+        print(name + ": passed", flush=True)
     return {"spec_version": "v1", "sdk": producer, "peer_sdk": consumer, "backend": backend, "suite": "interop",
             "results": [{"id": "C30", "test": name, "status": "passed"}]}
 
@@ -145,20 +169,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS, help="one store only; sqlite needs no external services")
     parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(8, max(2, os.cpu_count() or 4)),
+        help="concurrent directed SDK/store cases (each case owns an isolated namespace)",
+    )
     options = parser.parse_args()
+    require(options.jobs >= 1, "C30: --jobs must be >= 1")
     backends = (options.backend,) if options.backend else BACKENDS
     # Preflight all requested services before building or admitting any work.
     endpoints = {b: isolated_service(b) if b in SERVICES else {} for b in backends}
     base = {k: v for k, v in os.environ.items() if not k.startswith("JOBLOOM_")}
     base["CGO_ENABLED"] = "0"
+    cases = [
+        (backend, producer, consumer)
+        for backend in backends
+        for producer, consumer in itertools.permutations(SDKS, 2)
+    ]
     with tempfile.TemporaryDirectory(prefix="jobloom-c30-") as work:
         tmp = Path(work)
         commands = build(tmp, base)
-        reports = [
-            run_case(tmp, commands, {**base, **endpoints[backend]}, backend, producer, consumer)
-            for backend in backends
-            for producer, consumer in itertools.permutations(SDKS, 2)
-        ]
+        if options.jobs == 1 or len(cases) <= 1:
+            reports = [
+                run_case(tmp, commands, {**base, **endpoints[backend]}, backend, producer, consumer)
+                for backend, producer, consumer in cases
+            ]
+        else:
+            # Each C30 case sleeps ~2s waiting for a delayed run_at in its own random
+            # SQLite file / Postgres schema / Redis key prefix, so running cases in
+            # parallel cuts wall time without weakening any cross-SDK contract check.
+            with ThreadPoolExecutor(max_workers=min(options.jobs, len(cases))) as pool:
+                reports = list(pool.map(
+                    lambda item: run_case(
+                        tmp, commands, {**base, **endpoints[item[0]]}, item[0], item[1], item[2]
+                    ),
+                    cases,
+                ))
     if options.evidence_dir:
         options.evidence_dir.mkdir(parents=True, exist_ok=True)
         for r in reports:

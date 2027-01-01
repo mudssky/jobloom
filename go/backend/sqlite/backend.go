@@ -18,6 +18,11 @@ import (
 // entire host transaction. Retrying EnqueueInTx on the same snapshot is unsafe.
 var ErrBusySnapshot = sqlstore.ErrBusySnapshot
 
+// testDisableSync is toggled only by package sqlite's TestMain for disposable
+// test databases so local and CI runs avoid per-commit fsync overhead without
+// altering production durability defaults.
+var testDisableSync bool
+
 // Backend owns its pool. Close it after all workers have drained.
 type Backend struct {
 	*sqlstore.Store
@@ -183,6 +188,9 @@ func connectionString(cfg Config) (string, bool, error) {
 	}
 	opts.Add("_pragma", "busy_timeout("+strconv.FormatInt(timeout.Milliseconds(), 10)+")")
 	opts.Add("_pragma", "foreign_keys(1)")
+	if testDisableSync && !memory && !cfg.ReadOnly {
+		opts.Add("_pragma", "synchronous(OFF)")
+	}
 	return path + "?" + opts.Encode(), memory, nil
 }
 

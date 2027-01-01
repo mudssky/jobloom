@@ -159,6 +159,7 @@ func TestCleanupLostReceiptDoesNotAdvanceAgain(t *testing.T) {
 }
 
 func TestC24StaleLeaderAfterDisconnect(t *testing.T) {
+	t.Parallel()
 	cfg := config(t)
 	link, proxy := proxied(t, cfg, true)
 	a, b := open(t, proxy), open(t, cfg)
@@ -228,6 +229,7 @@ func TestC25LostAdmissionReply(t *testing.T) {
 }
 
 func TestC26CutbackDrain(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cfg := config(t)
 	link, proxy := proxied(t, cfg, false)
@@ -345,6 +347,7 @@ func TestC26CutbackDrain(t *testing.T) {
 }
 
 func TestC26RemoteSchedulesResumeDuringLocalDrain(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cfg := config(t)
 	link, proxy := proxied(t, cfg, true)

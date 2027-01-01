@@ -48,7 +48,12 @@ async function download(host, route, dir = mkdtempSync(join(root, 'guest-'))) {
 }
 
 async function run(cwd, command, store) {
-  const env = { ...process.env, GOWORK: 'off', CGO_ENABLED: '0', CARGO_TARGET_DIR: join(root, 'target') }
+  const env = {
+    ...process.env,
+    GOWORK: 'off',
+    CGO_ENABLED: '0',
+    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || join(root, 'target'),
+  }
   for (const key of Object.keys(env)) {
     if (key.startsWith('JOBLOOM_') || ['PYTHONPATH', 'VIRTUAL_ENV', 'NODE_PATH'].includes(key)) delete env[key]
   }

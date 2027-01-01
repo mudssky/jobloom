@@ -31,8 +31,21 @@ func fixture(t *testing.T) conformance.Fixture {
 	return conformance.Fixture{Store: a, Peer: open(t, cfg)}
 }
 func TestConformance(t *testing.T) {
-	conformance.RunBackendConformance(t, fixture)
-	conformance.RunRuntimeConformance(t, fixture)
-	conformance.RunStorageChecks(t, fixture)
-	conformance.RunHTTPConformance(t, fixture)
+	t.Parallel()
+	t.Run("Backend", func(t *testing.T) {
+		t.Parallel()
+		conformance.RunBackendConformance(t, fixture)
+	})
+	t.Run("Runtime", func(t *testing.T) {
+		t.Parallel()
+		conformance.RunRuntimeConformance(t, fixture)
+	})
+	t.Run("Storage", func(t *testing.T) {
+		t.Parallel()
+		conformance.RunStorageChecks(t, fixture)
+	})
+	t.Run("HTTP", func(t *testing.T) {
+		t.Parallel()
+		conformance.RunHTTPConformance(t, fixture)
+	})
 }
