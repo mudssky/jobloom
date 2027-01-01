@@ -1,4 +1,4 @@
--- JobLoom Redis 0001: EVALSHA sha 1 prefix operation request_json.
+-- JobLoom Redis 0002: EVALSHA sha 1 prefix operation request_json.
 -- Standalone only. See ../redis-model.md for layout, wire types and limits.
 -- Validate application inputs before writes: Redis scripts do not roll back.
 local call, encode, decode = redis.call, cjson.encode, cjson.decode
@@ -39,6 +39,10 @@ local function optional(v)
     return text(v)
 end
 
+local function filter_text(v)
+    if v ~= nil then return text(v) end
+end
+
 local function id(v)
     check(not string.find(text(v), '[^!-~]'))
     return v
@@ -77,7 +81,8 @@ end
 local function begin_write()
     if not writing then
         writing = true
-        if not revision then call('SET', p .. 'version', '0001') end
+        -- Keep evidence of initialization even for a cache-only namespace.
+        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0002') end
     end
 end
 
@@ -115,11 +120,12 @@ local function page()
     return number(req.limit, 1, 201, 50), before
 end
 
-local function list(kind, index, filter)
+local function list(kind, index, filter, lower, upper)
     local limit, before = page()
+    if upper and (not before or upper < before) then before = upper end
     -- A residual predicate is used only on bounded Run membership.
     local rows = call('ZREVRANGEBYLEX', index, before and '(' .. before or '+',
-                      '-', 'LIMIT', 0, filter and 1024 or limit)
+                      lower and '[' .. lower or '-', 'LIMIT', 0, filter and 1024 or limit)
     local out = {}
     for _, entry in ipairs(rows) do
         local row = get(kind, row_id(entry))
@@ -130,6 +136,48 @@ local function list(kind, index, filter)
 end
 
 function handlers.time() return now end
+
+local function pause_index(queue)
+    return p .. 'pauses:' .. part(queue)
+end
+
+local function pause_id(queue, kind)
+    return call('HGET', p .. 'pauses:scope', part(queue) .. part(kind))
+end
+
+local function set_pause(typed, paused)
+    local queue, kind = text(req.queue), typed and text(req.job_type) or nil
+    check(typed or req.job_type == nil)
+    local key = paused and id(req.id)
+    local old = pause_id(queue, kind)
+    local scope = part(queue) .. part(kind)
+    if paused and not old then
+        check(call('HEXISTS', p .. 'pauses', key) == 0, 'already_exists')
+        local entry = member(now, key)
+        begin_write()
+        put('pauses', {id=key, queue=queue, job_type=kind, paused_at=now})
+        call('HSET', p .. 'pauses:scope', scope, key)
+        call('ZADD', pause_index(), 0, entry)
+        call('ZADD', pause_index(queue), 0, entry)
+    elseif not paused and old then
+        local row = get('pauses', old)
+        local entry = member(row.paused_at, old)
+        begin_write()
+        call('HDEL', p .. 'pauses', old)
+        call('HDEL', p .. 'pauses:scope', scope)
+        call('ZREM', pause_index(), entry)
+        call('ZREM', pause_index(queue), entry)
+    end
+    return {queue=queue, job_type=kind, paused=paused}
+end
+
+function handlers.pause_queue() return set_pause(false, true) end
+function handlers.resume_queue() return set_pause(false, false) end
+function handlers.pause_job_type() return set_pause(true, true) end
+function handlers.resume_job_type() return set_pause(true, false) end
+function handlers.list_queue_pauses()
+    return list('pauses', pause_index(filter_text(req.queue)))
+end
 
 -- Run summaries and ready-set representation. Only the first ready Job of
 -- each active, unsaturated Run is published in the two outer queue indexes.
@@ -151,6 +199,7 @@ end
 
 local function publish_head(queue, job_type, entry, score)
     local all, typed = ready(queue), ready(queue, job_type)
+    call('HDEL', p .. 'blocked', all, typed)
     if score then
         call('ZADD', all, score, entry)
         call('ZADD', typed, score, entry)
@@ -207,9 +256,11 @@ local function waiting(state)
 end
 
 local function add_waiting(j)
+    if j.expires_at then call('ZADD', p .. 'expiry', j.expires_at, j.id) end
     if j.run_at > now then
         call('ZADD', qkey(j.queue) .. ':delayed', j.run_at, j.id)
     elseif j.run_id then
+        call('HDEL', p .. 'blocked', run_ready(j.run_id))
         call('ZADD', run_ready(j.run_id), -j.priority, member(j.run_at, j.id))
     else
         publish_head(j.queue, j.job_type, member(j.run_at, j.id), -j.priority)
@@ -217,8 +268,10 @@ local function add_waiting(j)
 end
 
 local function remove_waiting(j)
+    if j.expires_at then call('ZREM', p .. 'expiry', j.id) end
     call('ZREM', qkey(j.queue) .. ':delayed', j.id)
     if j.run_id then
+        call('HDEL', p .. 'blocked', run_ready(j.run_id))
         call('ZREM', run_ready(j.run_id), member(j.run_at, j.id))
     else
         publish_head(j.queue, j.job_type, member(j.run_at, j.id))
@@ -241,15 +294,36 @@ local function job_index(queue, kind, status)
     return p .. 'list:' .. part(queue) .. part(kind) .. part(status)
 end
 
-local function index_job(j, status, add)
-    local entry = member(j.created_at, j.id)
+local function dead_index(queue, kind, code)
+    return p .. 'dead:' .. part(queue) .. part(kind) .. part(code)
+end
+
+local function index_four(j, index, field, entry, add)
     local function change(key)
         if add then call('ZADD', key, 0, entry) else call('ZREM', key, entry) end
     end
-    change(job_index(nil, nil, status))
-    change(job_index(j.queue, nil, status))
-    change(job_index(nil, j.job_type, status))
-    change(job_index(j.queue, j.job_type, status))
+    change(index(nil, nil, field))
+    change(index(j.queue, nil, field))
+    change(index(nil, j.job_type, field))
+    change(index(j.queue, j.job_type, field))
+end
+
+local function index_job(j, status, add)
+    index_four(j, job_index, status, member(j.created_at, j.id), add)
+end
+
+local function index_dead(j, add)
+    if j.run_id then return end
+    local entry = member(j.finished_at, j.id)
+    index_four(j, dead_index, nil, entry, add)
+    if j.last_error_code then index_four(j, dead_index, j.last_error_code, entry, add) end
+end
+
+function handlers.preview_dead_jobs()
+    local lower, upper = instant(req.finished_from), instant(req.finished_before)
+    check(not lower or not upper or lower < upper)
+    local index = dead_index(filter_text(req.queue), filter_text(req.job_type), filter_text(req.error_code))
+    return list('jobs', index, nil, lower and member(lower, ''), upper and member(upper, ''))
 end
 
 local function insert(j)
@@ -280,7 +354,10 @@ local function transition(j, target)
     elseif target == 'running' then
         call('ZADD', p .. 'leases', j.locked_until, j.id)
         if j.concurrency_key then call('SADD', p .. 'conc:' .. j.concurrency_key, j.id) end
-    elseif target == 'dead' then call('ZADD', q .. ':dlq', now, j.id) end
+    elseif target == 'dead' then
+        call('ZADD', q .. ':dlq', now, j.id)
+        index_dead(j, true)
+    end
     if j.dedup_key then
         if waiting(target) or target == 'running' then
             call('HSET', q .. ':dedup', j.dedup_key, j.id)
@@ -309,10 +386,17 @@ local function prepare_job(item, key, run, budget)
     return {id=id(key), queue=queue, job_type=kind, run_id=run and run.id,
             item_key=optional(item.item_key), dedup_key=optional(item.dedup_key),
             concurrency_key=optional(item.concurrency_key),
+            execution_timeout_ms=item.execution_timeout_ms ~= nil and number(item.execution_timeout_ms, 1, 86400000) or nil,
+            expires_at=instant(item.expires_at),
             submission_id=optional(item.submission_id), cache_key=optional(item.cache_key),
             trace_parent=optional(item.trace_parent), priority=number(item.priority, -2147483648, max_int, 0),
             payload_json=text(item.payload_json, '{}'), max_attempts=number(budget, 1, max_int, 3),
             attempts=0, fencing_token='0', status='pending', run_at=at, created_at=now, updated_at=now}
+end
+
+local function valid_start(j, clone)
+    check(not j.expires_at or j.expires_at > math.max(now, j.run_at),
+          clone and 'invalid_state_transition' or 'invalid_argument')
 end
 
 local function outcome(j, dedup, bump)
@@ -324,11 +408,13 @@ function handlers.enqueue()
     local q = qkey(j.queue)
     local receipt = j.submission_id and call('HGET', q .. ':receipts', j.submission_id)
     if receipt then return outcome(get('jobs', receipt), true, false) end
+    valid_start(j)
     local current = j.dedup_key and call('HGET', q .. ':dedup', j.dedup_key)
     if current then
         check(not j.submission_id, 'already_exists')
         local found = get('jobs', current)
         local bump = waiting(found.status) and j.priority > found.priority
+            and (not found.expires_at or found.expires_at > now)
         if bump then
             begin_write()
             local at = found.status == 'pending' and math.min(found.run_at, j.run_at) or found.run_at
@@ -342,7 +428,7 @@ function handlers.enqueue()
     return outcome(j, false, false)
 end
 
-local function preflight(jobs)
+local function preflight(jobs, clone)
     local seen = {}
     local function reserve(index, key)
         if not key then return end
@@ -351,6 +437,7 @@ local function preflight(jobs)
         seen[key_id] = true
     end
     for _, j in ipairs(jobs) do
+        valid_start(j, clone)
         local q = qkey(j.queue)
         reserve(p .. 'jobs', j.id)
         reserve(q .. ':dedup', j.dedup_key)
@@ -391,47 +478,76 @@ end
 -- K-way merge of one stream per accepted type (or the whole queue) and
 -- one stream per selected Run. Read all selected tokens BEFORE any claim.
 local function select_jobs(queue, accepted, limit)
-    local streams, chosen = {}, {}
-    local scan_cap = math.max(limit * 16, 64)
-    local scanned = 0
-    local run_free, run_opened, run_picked = {}, {}, {}
-    local limit_cache, key_running, key_picked, key_next = {}, {}, {}, {}
-    local function load_limit(ck)
-        if limit_cache[ck] == nil then
-            limit_cache[ck] = fetch('resource_limits', ck) or false
-        end
-        return limit_cache[ck] or nil
+    local streams, chosen, prefixes = {}, {}, {}
+    local scan_cap, scanned = math.min(4096, math.max(limit * 16, 256)), 0
+    local run_free, paused = {}, {}
+    local limits, running, key_next = {}, {}, {}
+    local function type_paused(kind)
+        if paused[kind] == nil then paused[kind] = pause_id(queue, kind) end
+        return paused[kind]
     end
-    local function key_allowed(ck)
-        if not ck then return true end
-        local rl = load_limit(ck)
-        if not rl then return true end
+    local function key_blocked(key)
+        if not key then return false end
+        if limits[key] == nil then limits[key] = fetch('resource_limits', key) or false end
+        local rl = limits[key]
+        if not rl then return false end
+        if (rl.cooldown_until or 0) > now or (key_next[key] or rl.next_allowed_at or 0) > now then
+            return true
+        end
         if rl.max_concurrency then
-            if key_running[ck] == nil then
-                key_running[ck] = call('SCARD', p .. 'conc:' .. ck)
-            end
-            if key_running[ck] + (key_picked[ck] or 0) >= rl.max_concurrency then
-                return false
-            end
+            running[key] = running[key] or call('SCARD', p .. 'conc:' .. key)
+            return running[key] >= rl.max_concurrency
         end
-        if rl.min_interval_ms then
-            local gate = key_next[ck] or rl.next_allowed_at or 0
-            if gate > now then return false end
-        end
-        return true
+        return false
     end
-    local function advance(key, offset, cap, inner)
-        if offset >= cap then return end
-        local first = call('ZRANGE', key, offset, offset, 'WITHSCORES')
-        if first[1] then
-            streams[#streams + 1] = {key=key, offset=offset, cap=cap, inner=inner,
-                                     entry=first[1], score=tonumber(first[2])}
+
+    -- Only a contiguous prefix with one still-closed gate can be skipped.
+    -- Every change to stream membership or order drops its proof. A Run's
+    -- head cannot stand for the rest of the Run until its tail is proven too.
+    local function advance(s)
+        local first = call('ZRANGE', s.key, s.offset, s.offset, 'WITHSCORES')
+        s.entry = first[1]
+        if s.entry then
+            s.score = tonumber(first[2])
+            streams[#streams + 1] = s
         end
+    end
+    local function open(key, inner)
+        local old = fetch('blocked', key)
+        local s = {key=key, inner=inner, offset=inner and 1 or 0}
+        if old and ((old.kind and type_paused(old.kind)) or (old.resource and key_blocked(old.resource))
+                    or (old.elapsed and old.elapsed <= now)) then
+            s.offset, s.resource, s.kind, s.elapsed = old.offset, old.resource, old.kind, old.elapsed
+        end
+        s.proven, s.start = s.offset, s.offset
+        prefixes[#prefixes + 1] = s
+        advance(s)
+        return s
+    end
+    local function prove(s, j, by_type, by_key, tail)
+        if s.proven ~= s.offset then return end
+        if by_type and not s.resource and not s.elapsed and (not s.kind or s.kind == j.job_type) then
+            s.kind = j.job_type
+        elseif by_key and not s.kind and not s.elapsed and
+               (not s.resource or s.resource == j.concurrency_key) then
+            s.resource = j.concurrency_key
+        elseif j.expires_at and j.expires_at <= now and not s.kind and not s.resource then
+            s.elapsed = math.max(s.elapsed or 0, j.expires_at)
+        else
+            return
+        end
+        if tail then
+            s.tails = s.tails or {}
+            s.tails[#s.tails + 1] = {stream=tail, offset=s.offset}
+        end
+        s.proven = s.offset + 1
     end
     if accepted then
-        for kind in pairs(accepted) do advance(ready(queue, kind), 0, scan_cap) end
+        for kind in pairs(accepted) do
+            if not type_paused(kind) then open(ready(queue, kind)) end
+        end
     else
-        advance(ready(queue), 0, scan_cap)
+        open(ready(queue))
     end
     while #chosen < limit and #streams > 0 and scanned < scan_cap do
         scanned = scanned + 1
@@ -452,32 +568,55 @@ local function select_jobs(queue, accepted, limit)
             reposition(j, j.priority, j.run_at)
             return nil
         end
-        if not best.inner and j.run_id and not run_opened[j.run_id] then
+        local by_type = type_paused(j.job_type)
+        local by_key = not by_type and key_blocked(j.concurrency_key)
+        local tail
+        if not best.inner and j.run_id and not by_type then
             local run = get('runs', j.run_id)
             local free = run.run_concurrency - run.running_items
             check(free > 0 and run.control_status == 'active', 'invalid_state_transition')
             run_free[j.run_id] = free
-            run_opened[j.run_id] = true
-            advance(run_ready(j.run_id), 1, scan_cap, true)
+            tail = open(run_ready(j.run_id), true)
         end
-        advance(best.key, best.offset + 1, best.cap, best.inner)
-        local run_ok = true
-        if j.run_id then
-            run_ok = (run_picked[j.run_id] or 0) < (run_free[j.run_id] or 0)
-        end
-        if run_ok and key_allowed(j.concurrency_key) then
+        if by_type or by_key or (j.expires_at and j.expires_at <= now) then
+            prove(best, j, by_type, by_key, tail)
+        elseif not j.run_id or run_free[j.run_id] > 0 then
+            check(j.attempts < j.max_attempts, 'invalid_state_transition')
+            check(not j.execution_timeout_ms or j.execution_timeout_ms <= max_time - now)
             j.fencing_token = increment(j.fencing_token)
-            if j.run_id then run_picked[j.run_id] = (run_picked[j.run_id] or 0) + 1 end
-            if j.concurrency_key then
-                local rl = load_limit(j.concurrency_key)
-                if rl then
-                    key_picked[j.concurrency_key] = (key_picked[j.concurrency_key] or 0) + 1
-                    if rl.min_interval_ms then
-                        key_next[j.concurrency_key] = now + rl.min_interval_ms
-                    end
+            if j.run_id then run_free[j.run_id] = run_free[j.run_id] - 1 end
+            local ck = j.concurrency_key
+            local rl = ck and limits[ck]
+            if rl then
+                if rl.max_concurrency then running[ck] = running[ck] + 1 end
+                if rl.min_interval_ms and rl.min_interval_ms > 0 then
+                    check(rl.min_interval_ms <= max_time - now)
+                    key_next[ck] = now + rl.min_interval_ms
                 end
             end
             chosen[#chosen + 1] = j
+        end
+        best.offset = best.offset + 1
+        if not best.inner or run_free[j.run_id] > 0 then advance(best) end
+    end
+    -- Delay even optimization writes until all selected tokens and deadline
+    -- arithmetic have passed. Do not use 'again' to spin on a blocked prefix.
+    if scanned == scan_cap then
+        for _, s in ipairs(prefixes) do
+            for _, tail in ipairs(s.tails or {}) do
+                local t = tail.stream
+                if t.entry or t.proven ~= t.offset or (t.offset > 1 and
+                   (t.resource ~= s.resource or t.kind ~= s.kind)) then
+                    s.proven = tail.offset
+                    break
+                end
+                if t.elapsed then s.elapsed = math.max(s.elapsed or 0, t.elapsed) end
+            end
+            if s.proven > s.start then
+                begin_write()
+                call('HSET', p .. 'blocked', s.key, encode({offset=s.proven, resource=s.resource,
+                                                            kind=s.kind, elapsed=s.elapsed}))
+            end
         end
     end
     return chosen, key_next
@@ -526,6 +665,7 @@ function handlers.claim()
         for _, kind in ipairs(array(req.accepted_job_types, 0, 1024)) do accepted[text(kind)] = true end
         if not next(accepted) then return {}, true end
     end
+    if pause_id(queue) then return {}, true end
     if promote(queue) then return {}, true, true end
     limit = clamp_global_limit(queue, limit)
     if limit <= 0 then return {}, true end
@@ -536,9 +676,11 @@ function handlers.claim()
     for i, j in ipairs(chosen) do
         local a = {id='att_' .. j.id .. '_' .. j.fencing_token, job_id=j.id,
                    attempt_no=j.fencing_token, fencing_token=j.fencing_token,
-                   worker_id=worker, status='running', started_at=now}
+                   worker_id=worker, status='running', started_at=now,
+                   execution_deadline=j.execution_timeout_ms and now + j.execution_timeout_ms}
         j.attempts, j.active_attempt_id = j.attempts + 1, a.id
-        j.started_at, j.locked_by, j.locked_until, j.phase = j.started_at or now, worker, due, nil
+        j.started_at, j.locked_by, j.phase = j.started_at or now, worker, nil
+        j.locked_until = math.min(due, a.execution_deadline or due)
         call('LPUSH', attempts(j.id), encode(a))
         call('LTRIM', attempts(j.id), 0, cap - 1)
         transition(j, 'running')
@@ -575,7 +717,8 @@ end
 function handlers.heartbeat()
     local j, a = owner()
     local phase = optional(req.phase)
-    j.locked_until, j.updated_at = math.max(j.locked_until, deadline()), now
+    j.locked_until = math.min(math.max(j.locked_until, deadline()), a.execution_deadline or max_time)
+    j.updated_at = now
     if phase then j.phase, a.phase = phase, phase end
     begin_write()
     call('LSET', attempts(j.id), 0, encode(a))
@@ -599,11 +742,40 @@ function handlers.complete()
     return transition(j, 'completed')
 end
 
+local function expire_job(j)
+    j.last_error_code, j.last_error_message, j.finished_at = 'job_expired', nil, now
+    return transition(j, 'cancelled')
+end
+
+function handlers.expire_jobs()
+    local limit = number(req.limit, 1, 64, 16)
+    local keys = call('ZRANGEBYSCORE', p .. 'expiry', '-inf', now, 'LIMIT', 0, limit)
+    local expired_rows, repairs = {}, {}
+    for _, key in ipairs(keys) do
+        local j = fetch('jobs', key)
+        if j and waiting(j.status) and j.expires_at and j.expires_at <= now then
+            if j.run_id then get('runs', j.run_id) end
+            expired_rows[#expired_rows + 1] = j
+        else
+            repairs[key] = j and waiting(j.status) and j.expires_at or false
+        end
+    end
+    if #keys > 0 then begin_write() end
+    for _, j in ipairs(expired_rows) do expire_job(j) end
+    for key, expiry in pairs(repairs) do
+        if expiry then call('ZADD', p .. 'expiry', expiry, key)
+        else call('ZREM', p .. 'expiry', key) end
+    end
+    return #expired_rows
+end
+
 local function fail(j, a, code, message, retry, lost)
     local allowed = retry ~= nil and j.attempts < j.max_attempts
+    local expired_start = allowed and j.expires_at and j.expires_at <= now
     j.last_error_code, j.last_error_message = code, message
     a.error_code, a.error_message = code, message
-    end_attempt(j, a, lost and 'lost' or (allowed and 'retry' or 'failed'))
+    end_attempt(j, a, lost and 'lost' or (allowed and not expired_start and 'retry' or 'failed'))
+    if expired_start then return expire_job(j) end
     if allowed then
         j.run_at = retry
         return transition(j, 'retry_wait')
@@ -635,7 +807,11 @@ function handlers.rescue_expired_leases()
     for _, key in ipairs(rows) do
         local v = victims[key]
         if v then
-            fail(v.job, v.attempt, 'lease_expired', 'worker lease expired', now, true)
+            if v.attempt.execution_deadline == v.job.locked_until then
+                fail(v.job, v.attempt, 'execution_timeout', 'execution timed out', now, true)
+            else
+                fail(v.job, v.attempt, 'lease_expired', 'worker lease expired', now, true)
+            end
             out[#out + 1] = key
         else
             -- A stale secondary entry is not evidence of ownership loss.
@@ -649,16 +825,20 @@ end
 
 function handlers.retry_dead_job()
     local j = get('jobs', req.job_id)
-    check(j.status == 'dead', 'invalid_state_transition')
+    check(j.status == 'dead' and (not j.expires_at or j.expires_at > now), 'invalid_state_transition')
+    if req.expected_fencing_token ~= nil then
+        check(not j.run_id and token(req.expected_fencing_token) == j.fencing_token, 'invalid_state_transition')
+    end
     if j.run_id then
         check(get('runs', j.run_id).control_status ~= 'cancelled', 'invalid_state_transition')
     end
     if j.dedup_key then
         check(call('HEXISTS', qkey(j.queue) .. ':dedup', j.dedup_key) == 0, 'already_exists')
     end
+    begin_write()
+    index_dead(j, false)
     j.attempts, j.run_at, j.finished_at, j.phase = 0, now, nil, nil
     j.last_error_code, j.last_error_message = nil, nil
-    begin_write()
     return transition(j, 'pending')
 end
 
@@ -679,6 +859,30 @@ end
 
 function handlers.cancel_job()
     local plan = prepare_cancel(get('jobs', req.job_id))
+    begin_write()
+    return cancel(plan)
+end
+
+local function bound_job()
+    local q, key = text(req.queue), text(req.dedup_key)
+    local jid = call('HGET', qkey(q) .. ':dedup', key)
+    if not jid then return nil end
+    local j = get('jobs', jid)
+    check(j.queue == q and j.dedup_key == key and (waiting(j.status) or j.status == 'running'),
+          'invalid_state_transition')
+    return j
+end
+
+function handlers.get_job_by_dedup_key()
+    return bound_job() or cjson.null
+end
+
+function handlers.cancel_by_dedup_key()
+    local expected, proof = id(req.expected_job_id), token(req.expected_fencing_token)
+    local j = bound_job()
+    check(j, 'not_found')
+    check(j.id == expected and j.fencing_token == proof, 'invalid_state_transition')
+    local plan = prepare_cancel(j)
     begin_write()
     return cancel(plan)
 end
@@ -747,7 +951,7 @@ local function commit_run(run, items, clone)
         jobs[i] = prepare_job(item, run.id .. '_j_' .. string.format('%04d', i), run, budget)
         jobs[i].submission_id = nil
     end
-    preflight(jobs)
+    preflight(jobs, clone)
     begin_write()
     run.total_items = #jobs
     save_run(run)
@@ -1116,7 +1320,8 @@ local function removable(entry, policy, run)
         or (j.status == 'completed' or j.status == 'cancelled') and policy.jobs
     if not window or not elapsed(j.finished_at, window, run)
        or (j.submission_id and not elapsed(j.finished_at, policy.receipts, run)) then return end
-    return {id=j.id, queue=j.queue, job_type=j.job_type, status=j.status,
+    return {id=j.id, run_id=j.run_id, queue=j.queue, job_type=j.job_type, status=j.status,
+            finished_at=j.finished_at, last_error_code=j.last_error_code,
             created_at=j.created_at, run_at=j.run_at, dedup_key=j.dedup_key,
             submission_id=j.submission_id}
 end
@@ -1196,6 +1401,7 @@ local function delete_job(j)
     end
     index_job(j, nil, false)
     index_job(j, j.status, false)
+    if j.status == 'dead' then index_dead(j, false) end
     publish_head(j.queue, j.job_type, member(j.run_at, j.id))
     call('ZREM', q .. ':delayed', j.id)
     call('ZREM', q .. ':dlq', j.id)
@@ -1226,13 +1432,48 @@ local function queue_deltas(rows)
     return deltas
 end
 
+-- Discovery and the identity/heartbeat check are in this one script.
+-- Never delete a refreshed worker because of a stale expiry score.
+local function collect_workers(window, limit)
+    local workers = {}
+    if window == 0 then return workers end
+    local rows = call('ZRANGEBYSCORE', p .. 'workers:expiry', '-inf', now - window,
+                      'WITHSCORES', 'LIMIT', 0, limit)
+    for i = 1, #rows, 2 do
+        local wid, observed = rows[i], tonumber(rows[i + 1])
+        local w = fetch('workers', wid)
+        if not w then
+            workers[wid] = {stale=true}
+        else
+            check(w.worker_id == wid and type(w.expires_at) == 'number'
+                  and type(w.last_heartbeat_at) == 'number', 'invalid_state_transition')
+            if w.expires_at ~= observed then
+                workers[wid] = {repair=w.expires_at}
+            elseif w.last_heartbeat_at <= observed and w.expires_at <= now - window then
+                workers[wid] = {remove=true}
+            end
+        end
+    end
+    return workers
+end
+
 function handlers.cleanup()
     local function window(value) return number(value, 0, 315360000000, 0) end
     local plan = {jobs=window(req.jobs_ms), dead=window(req.dead_ms),
                   receipts=window(req.receipts_ms), history=window(req.schedule_runs_ms),
                   limit=number(req.limit, 1, 64, 16), rows={}, runs={}, executions={}}
-    local counts = {jobs=0, runs=0, schedule_runs=0}
-    if not revision or (plan.jobs == 0 and plan.dead == 0 and plan.history == 0) then return counts end
+    local workers_ms = window(req.workers_ms)
+    local counts = {jobs=0, runs=0, schedule_runs=0, workers=0}
+    if req.lock_name ~= nil or req.holder_id ~= nil or req.generation ~= nil then
+        check(req.lock_name == 'maintenance' and matches('maintenance', text(req.holder_id),
+              token(req.generation)), 'fencing_mismatch')
+    else
+        check(not guard('maintenance'), 'fencing_mismatch')
+    end
+    if not revision or (plan.jobs == 0 and plan.dead == 0 and plan.history == 0 and workers_ms == 0) then
+        return counts
+    end
+    local workers = collect_workers(workers_ms, plan.limit)
     local key, positions = p .. 'cleanup:cursors', {}
     local function advance(field, collect)
         local old = call('HGET', key, field)
@@ -1253,11 +1494,22 @@ function handlers.cleanup()
     if plan.jobs > 0 then advance('runs', collect_runs) end
     if plan.history > 0 then advance('schedule_runs', collect_executions) end
     counts.jobs, counts.runs, counts.schedule_runs = #plan.rows, #plan.runs, #plan.executions
-    if counts.jobs == 0 and counts.schedule_runs == 0 and not next(positions) then return counts end
+    if counts.jobs == 0 and counts.schedule_runs == 0 and not next(positions) and not next(workers) then
+        return counts
+    end
     local deltas = queue_deltas(plan.rows)
     -- No policy/eligibility errors past this boundary: Lua isolates commands
     -- but cannot roll back a partial write after a server fault.
     begin_write()
+    for wid, action in pairs(workers) do
+        if action.repair then
+            call('ZADD', p .. 'workers:expiry', action.repair, wid)
+        else
+            if action.remove then counts.workers = counts.workers + call('HDEL', p .. 'workers', wid) end
+            call('ZREM', p .. 'workers:ids', wid)
+            call('ZREM', p .. 'workers:expiry', wid)
+        end
+    end
     for _, j in ipairs(plan.rows) do delete_job(j) end
     for queue, d in pairs(deltas) do
         local stats = qkey(queue) .. ':counts'
@@ -1273,6 +1525,7 @@ function handlers.cleanup()
     for _, r in ipairs(plan.runs) do
         call('ZREM', p .. 'runs:all', r.entry)
         call('ZREM', p .. 'runs:' .. r.status, r.entry)
+        call('HDEL', p .. 'blocked', run_ready(r.id))
         call('UNLINK', run_jobs(r.id), run_ready(r.id))
         call('HDEL', p .. 'runs', r.id)
     end
@@ -1327,6 +1580,14 @@ local function project_worker(w)
     return copy
 end
 
+local function save_worker(w)
+    begin_write()
+    call('HSET', p .. 'workers', w.worker_id, encode(w))
+    call('ZADD', p .. 'workers:ids', 0, w.worker_id)
+    call('ZADD', p .. 'workers:expiry', w.expires_at, w.worker_id)
+    return w
+end
+
 function handlers.upsert_worker()
     local wid = id(req.worker_id)
     local svc = text(req.service_name, 'default')
@@ -1342,10 +1603,7 @@ function handlers.upsert_worker()
         started_at=prev and prev.started_at or now, last_heartbeat_at=now,
         expires_at=status == 'offline' and now or (now + ttl), updated_at=now,
     }
-    begin_write()
-    call('HSET', p .. 'workers', wid, encode(w))
-    call('ZADD', p .. 'workers:ids', 0, wid)
-    return w
+    return save_worker(w)
 end
 
 function handlers.heartbeat_worker()
@@ -1359,14 +1617,14 @@ function handlers.heartbeat_worker()
     if req.job_types_json ~= nil then w.job_types_json = text(req.job_types_json)
     elseif req.job_types ~= nil then w.job_types_json = encode_str_array(req.job_types, 1024) end
     if req.concurrency ~= nil then w.concurrency = number(req.concurrency, 1, 4096) end
-    if req.metadata_json ~= nil then w.metadata_json = optional(req.metadata_json) end
+    if req.metadata_json ~= nil then
+        w.metadata_json = req.metadata_json ~= 'null' and optional(req.metadata_json) or nil
+    end
     w.status = status
     w.last_heartbeat_at = now
     w.expires_at = status == 'offline' and now or (now + ttl)
     w.updated_at = now
-    begin_write()
-    call('HSET', p .. 'workers', wid, encode(w))
-    return w
+    return save_worker(w)
 end
 
 function handlers.deregister_worker()
@@ -1374,8 +1632,7 @@ function handlers.deregister_worker()
     local w = fetch('workers', wid)
     if not w then return false end
     w.status, w.expires_at, w.updated_at = 'offline', now, now
-    begin_write()
-    call('HSET', p .. 'workers', wid, encode(w))
+    save_worker(w)
     return true
 end
 
@@ -1406,7 +1663,8 @@ function handlers.upsert_resource_limit()
     local prev = fetch('resource_limits', rk)
     local rl = {
         resource_key=rk, max_concurrency=mc, min_interval_ms=mi,
-        next_allowed_at=prev and prev.next_allowed_at or nil, updated_at=now,
+        next_allowed_at=mi and mi > 0 and prev and prev.next_allowed_at or nil,
+        cooldown_until=prev and prev.cooldown_until or nil, updated_at=now,
     }
     begin_write()
     call('HSET', p .. 'resource_limits', rk, encode(rl))
@@ -1414,9 +1672,23 @@ function handlers.upsert_resource_limit()
     return rl
 end
 
+function handlers.cooldown_resource()
+    local rk, delay = text(req.resource_key), number(req.delay_ms, 1, 86400000)
+    check(delay <= max_time - now)
+    local rl = get('resource_limits', rk)
+    if not rl.cooldown_until or rl.cooldown_until < now + delay then
+        rl.cooldown_until, rl.updated_at = now + delay, now
+        begin_write()
+        call('HSET', p .. 'resource_limits', rk, encode(rl))
+    end
+    return rl.cooldown_until
+end
+
 function handlers.delete_resource_limit()
     local rk = text(req.resource_key)
-    if call('HEXISTS', p .. 'resource_limits', rk) == 0 then return false end
+    local rl = fetch('resource_limits', rk)
+    if not rl then return false end
+    check(not rl.cooldown_until or rl.cooldown_until <= now, 'invalid_state_transition')
     begin_write()
     call('HDEL', p .. 'resource_limits', rk)
     call('ZREM', p .. 'resource_limits:keys', rk)
@@ -1533,17 +1805,76 @@ function handlers.list_config_schemas()
     return out, true
 end
 
+-- Offline only. Walk one bounded page of an immutable 0001 index per call.
+-- Rebuilding a page is idempotent, even after a lost response. All regular
+-- operations reject 0001; the operator must have fenced old writers first.
+function handlers.upgrade_storage()
+    check(req.from_version == '0001' and req.to_version == '0002')
+    local limit = number(req.limit, 1, 64, 16)
+    if revision == '0002' then return {version=revision, done=true, inspected=0} end
+    check(revision == '0001', 'invalid_state_transition')
+    local state = call('GET', p .. 'upgrade')
+    state = state and decode(state) or {stage=1}
+    local indexes = {job_index(nil, nil, 'dead'), p .. 'workers:ids', p .. 'resource_limits:keys'}
+    local stage, rows = state.stage, {}
+    local index = indexes[stage]
+    if stage > 1 then
+        local source = stage == 2 and 'workers' or 'resource_limits'
+        check(call('HLEN', p .. source) == call('ZCARD', index), 'invalid_state_transition')
+    end
+    local cursor = walk(index, state.cursor, limit, function(entry)
+        local row
+        if stage == 1 then
+            row = fetch('jobs', row_id(entry))
+            check(indexed(row, 'created_at', entry) and row.status == 'dead'
+                  and type(row.finished_at) == 'number', 'invalid_state_transition')
+        elseif stage == 2 then
+            row = fetch('workers', entry)
+            check(row and row.worker_id == entry and type(row.expires_at) == 'number',
+                  'invalid_state_transition')
+        else
+            row = fetch('resource_limits', entry)
+            check(row and row.resource_key == entry, 'invalid_state_transition')
+        end
+        rows[#rows + 1] = row
+        return true
+    end)
+    begin_write()
+    for _, row in ipairs(rows) do
+        if stage == 1 then
+            index_dead(row, true)
+        elseif stage == 2 then
+            call('ZADD', p .. 'workers:expiry', row.expires_at, row.worker_id)
+        elseif row.next_allowed_at and (not row.min_interval_ms or row.min_interval_ms == 0) then
+            row.next_allowed_at = nil
+            call('HSET', p .. 'resource_limits', row.resource_key, encode(row))
+        end
+    end
+    state.cursor = cursor
+    if not cursor then state.stage = stage + 1 end
+    if state.stage <= #indexes then
+        call('SET', p .. 'upgrade', encode(state))
+        return {version=revision, done=false, inspected=#rows}
+    end
+    call('DEL', p .. 'upgrade')
+    call('MSET', p .. 'initialized', '1', p .. 'version', '0002')
+    return {version='0002', done=true, inspected=#rows}
+end
+
 local function dispatch()
     check(#KEYS == 1 and #KEYS[1] <= 128 and KEYS[1]:match('^[%w_%.:%-]+$'))
     check(#ARGV == 2 and handlers[op] and #raw <= 8388608 and raw:match('^%s*{'))
     p = KEYS[1] .. ':v1/'
     revision = call('GET', p .. 'version')
-    check(not revision or revision == '0001', 'invalid_state_transition')
+    check(not revision or revision == '0002' or (op == 'upgrade_storage' and revision == '0001'),
+          'invalid_state_transition')
     if not revision then
         -- A missing marker alongside persistent rows must not silently
         -- reset a namespace (in particular leadership generations).
-        check(call('EXISTS', p .. 'jobs', p .. 'runs', p .. 'schedules',
-                   p .. 'schedule_runs', p .. 'generations') == 0, 'invalid_state_transition')
+        check(call('EXISTS', p .. 'initialized', p .. 'upgrade', p .. 'jobs', p .. 'runs',
+                   p .. 'schedules', p .. 'schedule_runs', p .. 'generations', p .. 'workers',
+                   p .. 'resource_limits', p .. 'configs', p .. 'config_schemas', p .. 'pauses',
+                   p .. 'queues', p .. 'cleanup:cursors') == 0, 'invalid_state_transition')
     end
     local ok, decoded = pcall(decode, raw)
     check(ok)

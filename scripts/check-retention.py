@@ -12,16 +12,16 @@ from disposable import isolated_service
 wire = runpy.run_path(str(Path(__file__).with_name("check-redis.py")))
 owner = wire["owner"]
 MAX_MS = 315360000000
-ZERO = {"jobs": 0, "runs": 0, "schedule_runs": 0}
+ZERO = {"jobs": 0, "runs": 0, "schedule_runs": 0, "workers": 0}
 
 
 class Retention(wire["RedisFixture"]):
     def elapsed(self):
         self.wait_until(self.call("time") + 2)
 
-    def clean(self, jobs=0, runs=0, executions=0, **options):
+    def clean(self, jobs=0, runs=0, executions=0, workers=0, **options):
         self.assertEqual(self.call("cleanup", **options),
-                         {"jobs": jobs, "runs": runs, "schedule_runs": executions})
+                         {"jobs": jobs, "runs": runs, "schedule_runs": executions, "workers": workers})
 
     def fixture(self, table, row):
         """Edit only this test's own fixture; never expose a record edit API."""
@@ -79,6 +79,71 @@ class Retention(wire["RedisFixture"]):
         self.clean(**dict.fromkeys(policy, MAX_MS), now=99999999999999)
         self.clean(jobs=2, runs=1, executions=1, **policy)
         self.assertEqual(self.call("queue_stats"), [])
+
+    def test_maintenance_generation_and_worker_offline_windows(self):
+        # Leader keys also have real Redis TTLs. Keep them beyond this test
+        # while varying the sampled script time around the logical cutoff.
+        base = self.call("time") + 60000
+        self.clock(base)
+        sched = self.call("try_acquire", lock_name="scheduler", holder_id="s", ttl_ms=1000)
+        old = self.call("try_acquire", lock_name="maintenance", holder_id="a", ttl_ms=30)
+        for wid, ttl in [("graceful", 100), ("vanished", 10), ("replaced", 5)]:
+            self.call("upsert_worker", worker_id=wid, ttl_ms=ttl)
+        self.call("enqueue", id="j", job_type="t")
+        running, = self.call("claim", worker_id="vanished")
+        self.clock(base + 1)
+        self.call("deregister_worker", worker_id="graceful")
+        self.clock(base + 20)
+        self.clean(**old)
+        self.clean(**old, workers_ms=20)
+        for invalid in (1.2, -1, MAX_MS+1, True):
+            self.reject("invalid_argument", "cleanup", **old, workers_ms=invalid)
+        self.clock(base + 30)
+        current = self.call("try_acquire", lock_name="maintenance", holder_id="b", ttl_ms=100)
+        self.assertNotEqual(current["generation"], old["generation"])
+        self.clock(base + 31)
+        meta = '{"lang":"en"}'
+        self.call("upsert_worker", worker_id="replaced", queues=["bulk"], job_types=["fetch"],
+                  concurrency=2, metadata_json=meta, ttl_ms=100)
+        for proof in (old, sched, {}):
+            self.reject("fencing_mismatch", "cleanup", **proof, workers_ms=20)
+        self.clean(**current, workers_ms=20, limit=1, workers=1)
+        self.assertEqual([w["worker_id"] for w in self.call("list_workers")], ["replaced", "vanished"])
+        self.clean(**current, workers_ms=20, limit=1, workers=1)
+        self.clean(**current, workers_ms=20, limit=1)
+        self.reject("not_found", "heartbeat_worker", worker_id="vanished")
+        self.call("complete", **owner(running))
+        w = self.call("heartbeat_worker", worker_id="replaced")
+        self.assertEqual((w["started_at"], w["queues_json"], w["job_types_json"], w["concurrency"],
+                          w["metadata_json"]), (base, '["bulk"]', '["fetch"]', 2, meta))
+        w = self.call("heartbeat_worker", worker_id="replaced", queues=[], job_types=[], metadata_json="null")
+        self.assertEqual((w["queues_json"], w["job_types_json"], w.get("metadata_json")), ("[]", "[]", None))
+        self.assertTrue(self.call("renew", **sched, ttl_ms=1000))
+        self.clock(base + 130)
+        self.reject("fencing_mismatch", "cleanup", **current, workers_ms=1)
+        self.clean(workers_ms=1)
+
+    def test_worker_expiry_index_is_bounded_and_rechecks_replacement(self):
+        self.clock(100)
+        self.call("upsert_worker", worker_id="refresh", ttl_ms=100)
+        self.call("upsert_worker", worker_id="race", ttl_ms=1)
+        self.clock(150)
+        expiry = self.namespace + "workers:expiry"
+        self.db.cmd("ZADD", expiry, 10, "removed", 20, "refresh")
+        self.db.cmd("ZADD", self.namespace + "workers:ids", 0, "removed")
+        self.clean(workers_ms=20, limit=1)
+        self.assertEqual(self.db.cmd("ZSCORE", expiry, "refresh"), "20")
+        self.clean(workers_ms=20, limit=1)
+        self.assertEqual(self.db.cmd("ZSCORE", expiry, "refresh"), "200")
+        self.assertIsNone(self.db.cmd("ZSCORE", self.namespace + "workers:ids", "removed"))
+        self.clean(workers_ms=0)
+        results = self.simultaneous([("cleanup", {"workers_ms": 20, "limit": 1}),
+                                     ("upsert_worker", {"worker_id": "race", "ttl_ms": 100})])
+        self.assertIn(results[0]["data"]["workers"], (0, 1))
+        self.assertEqual(results[1]["data"]["expires_at"], 250)
+        self.clean(workers_ms=20)
+        self.assertEqual(self.db.cmd("ZSCORE", expiry, "race"), "250")
+        self.assertEqual([w["worker_id"] for w in self.call("list_workers")], ["race", "refresh"])
 
     def test_independent_windows_and_new_dedup_owner(self):
         queue = "jobs:猫"
@@ -343,7 +408,7 @@ end}
         options = {"jobs_ms": 1, "schedule_runs_ms": 1, "limit": 4}
         replies = self.simultaneous([("cleanup", options)] * 16)
         self.assertEqual([reply["data"] for reply in replies],
-                         [{"jobs": 12, "runs": 4, "schedule_runs": 4}] * 16)
+                         [{"jobs": 12, "runs": 4, "schedule_runs": 4, "workers": 0}] * 16)
         self.assertEqual(self.call("queue_stats"), [])
         self.assertEqual(self.call("list_runs"), [])
         self.assertEqual(self.call("list_schedule_runs", schedule_id="s"), [])

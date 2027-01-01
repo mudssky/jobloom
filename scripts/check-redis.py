@@ -53,12 +53,15 @@ class Connection:
             return [self.read() for _ in range(int(value))]
         raise RuntimeError("Redis rejected the test command; check test DB permissions and Lua syntax")
 
-    def cmd(self, *args):
+    def send(self, *args):
         msg = [b"*%d\r\n" % len(args)]
         for arg in args:
             data = arg if isinstance(arg, bytes) else str(arg).encode()
             msg.extend((b"$%d\r\n" % len(data), data, b"\r\n"))
         self.sock.sendall(b"".join(msg))
+
+    def cmd(self, *args):
+        self.send(*args)
         return self.read()
 
 
@@ -92,6 +95,26 @@ class RedisFixture(unittest.TestCase):
 
     def invoke(self, op, args, db=None):
         return json.loads((db or self.db).cmd("EVALSHA", self.sha, 1, self.prefix, op, json.dumps(args)))
+
+    def clock(self, ms, budget=None):
+        """Override only Redis TIME in a test wrapper, never a production argument."""
+        probe = ""
+        if budget is not None:
+            probe = f"""
+            if cmd == 'HGET' and (...) == KEYS[1] .. ':v1/jobs' then
+                inspected = inspected + 1
+                assert(inspected <= {budget}, 'candidate budget')
+            end
+            """
+        wrapper = f"""
+        local real, inspected = redis, 0
+        local redis = {{call=function(cmd, ...)
+            if cmd == 'TIME' then return {{{ms // 1000}, {ms % 1000 * 1000}}} end
+            {probe}
+            return real.call(cmd, ...)
+        end}}
+        """
+        self.sha = self.db.cmd("SCRIPT", "LOAD", wrapper.encode() + SCRIPT)
 
     def call(self, op, **args):
         result = self.invoke(op, args)
@@ -478,6 +501,328 @@ redis.call('SET', KEYS[1] .. ':v1/cache:edge', 'null', 'PXAT', ms)
         self.reject("invalid_state_transition", "enqueue", id="j3", job_type="t")
         self.db.cmd("SET", self.namespace + "version", "unknown")
         self.reject("invalid_state_transition", "enqueue", id="j3", job_type="t")
+
+
+class Governance(RedisFixture):
+    def test_missing_or_unknown_marker_cannot_be_bootstrapped_by_a_reader(self):
+        marker = self.namespace + "version"
+        self.assertEqual(self.call("list_queue_pauses"), [])
+        self.assertIsNone(self.db.cmd("GET", marker))
+        self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
+        self.call("upsert_worker", worker_id="w")
+        self.assertEqual(self.db.cmd("GET", marker), "0002")
+        self.db.cmd("DEL", marker, self.namespace + "initialized")
+        self.reject("invalid_state_transition", "pause_queue", queue="q", id="p")
+        self.assertIsNone(self.db.cmd("GET", marker))
+        self.db.cmd("SET", marker, "0003")
+        self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
+        self.assertEqual(self.db.cmd("GET", marker), "0003")
+
+    def test_offline_upgrade_is_paged_and_preserves_proofs(self):
+        p = self.namespace
+        self.clock(100)
+        self.call("enqueue", id="j", job_type="t", submission_id="kept")
+        j = self.call("get_job", job_id="j")
+        j["fencing_token"] = "9007199254740993"
+        self.db.cmd("HSET", p+"jobs", "j", json.dumps(j))
+        # Recreate just the 0001 indexes. No 0002 worker/dead indexes or sentinel.
+        for i in range(3):
+            name = f"i{i}"
+            w = {"worker_id": name, "started_at": 1, "last_heartbeat_at": 1, "expires_at": 10}
+            self.db.cmd("HSET", p+"workers", name, json.dumps(w))
+            self.db.cmd("ZADD", p+"workers:ids", 0, name)
+            rl = {"resource_key": name, "max_concurrency": 1, "next_allowed_at": 200}
+            if i:
+                rl["min_interval_ms"] = i - 1
+            self.db.cmd("HSET", p+"resource_limits", name, json.dumps(rl))
+            self.db.cmd("ZADD", p+"resource_limits:keys", 0, name)
+            dead = dict(j, id=name, status="dead", finished_at=101+i, last_error_code="busy")
+            self.db.cmd("HSET", p+"jobs", name, json.dumps(dead))
+            self.db.cmd("ZADD", p+"list:--4:dead", 0, f"{100:014}{name}")
+        self.db.cmd("DEL", p+"initialized")
+        self.db.cmd("SET", p+"version", "0001")
+        upgrade = {"from_version": "0001", "to_version": "0002", "limit": 1}
+        self.reject("invalid_state_transition", "time")
+        self.reject("invalid_argument", "upgrade_storage", **{**upgrade, "limit": 65})
+        self.assertIsNone(self.db.cmd("GET", p+"upgrade"))
+        for i in range(9):
+            self.assertEqual(self.db.cmd("GET", p+"version"), "0001")
+            self.reject("invalid_state_transition", "claim", worker_id="w")
+            result = self.call("upgrade_storage", **upgrade)
+            self.assertEqual((result["inspected"], result["done"]), (1, i == 8))
+        self.assertEqual(self.db.cmd("GET", p+"version"), "0002")
+        self.assertIsNone(self.db.cmd("GET", p+"upgrade"))
+        self.assertEqual(self.call("upgrade_storage", **upgrade), {"version": "0002", "done": True, "inspected": 0})
+        self.assertEqual([r.get("next_allowed_at") for r in self.call("list_resource_limits")], [None, None, 200])
+        self.assertEqual(len(self.call("preview_dead_jobs", error_code="busy")), 3)
+        self.assertEqual(self.call("cleanup", workers_ms=1)["workers"], 3)
+        self.assertEqual(self.call("enqueue", id="new", submission_id="kept", job_type="t")["job"], j)
+        self.assertEqual(self.call("claim", worker_id="w")[0]["job"]["fencing_token"], "9007199254740994")
+
+    def test_scopes_are_independent_idempotent_and_atomic_with_claim(self):
+        self.clock(10)
+        scope = {"queue": "q:x", "job_type": "y"}
+        queue = {"queue": "q:x"}
+        self.call("pause_job_type", id="a", **scope)
+        self.call("pause_queue", id="b", **queue)
+        self.call("pause_job_type", id="c", queue="q", job_type="x:y")
+        self.clock(11)
+        self.call("pause_job_type", id="unused", **scope)
+        self.reject("already_exists", "pause_queue", id="c", queue="z")
+        self.reject("invalid_argument", "pause_job_type", id="d", job_type="", **queue)
+        self.reject("invalid_argument", "resume_queue", **scope)
+        self.assertEqual([r["id"] for r in self.call("list_queue_pauses")], ["c", "b", "a"])
+        self.assertEqual(self.call("list_queue_pauses", **queue, before_ms=10, before_id="b"),
+                         [{**scope, "id": "a", "paused_at": 10}])
+        self.call("enqueue", id="first", priority=10, **scope)
+        self.call("enqueue", id="other", job_type="other", **queue)
+        self.call("submit_run", id="r", task_type="y", items=[{}, {}], run_concurrency=2, **queue)
+        self.assertEqual(self.call("claim", worker_id="w", **queue), [])
+        for _ in range(2):
+            self.assertEqual(self.call("resume_queue", **queue), {**queue, "paused": False})
+        self.assertEqual(self.call("claim", worker_id="w", **queue, accepted_job_types=["y"]), [])
+        other, = self.call("claim", worker_id="w", **queue, limit=4)
+        self.assertEqual(other["job"]["id"], "other")
+        self.call("pause_queue", id="d", **queue)
+        self.call("resume_job_type", **scope)
+        self.call("heartbeat", **owner(other))
+        self.call("complete", **owner(other))
+        self.assertEqual(self.call("claim", worker_id="w", **queue), [])
+        self.assertEqual(self.call("get_job", job_id="first")["attempts"], 0)
+        self.call("resume_queue", **queue)
+        self.assertEqual(len(self.call("claim", worker_id="w", **queue, limit=3)), 3)
+        self.assertEqual(self.call("get_run", run_id="r")["running_items"], 2)
+
+    def test_claim_windows_and_priority_recovery(self):
+        fixture = json.loads((Path(__file__).resolve().parents[1] /
+                              "spec/v1/conformance/claim-windows.json").read_text())
+        self.clock(1000, fixture["candidate_budget"])
+        for mode in ("capacity", "cooldown"):
+            for shape in fixture["shapes"]:
+                for window in [*fixture["windows"], {"blocked_count": 1023, "max_calls": 16}]:
+                    n = window["blocked_count"]
+                    name = f"{mode}-{shape}-{n}"
+                    with self.subTest(case=name):
+                        self.call("upsert_resource_limit", resource_key=name, max_concurrency=1)
+                        if mode == "capacity":
+                            self.call("enqueue", queue="holder", id=name+"-h", job_type="t", concurrency_key=name)
+                            held, = self.call("claim", queue="holder", worker_id="h")
+                        else:
+                            self.call("cooldown_resource", resource_key=name, delay_ms=100)
+                        items = [{**fixture["blocked"], "concurrency_key": name}] * n + [fixture["winner"]]
+                        if shape == "run":
+                            self.call("submit_run", queue=name, id=name, task_type="t", items=items)
+                        else:
+                            self.call("enqueue_batch", items=[dict(j, id=f"{name}-{i:04}", queue=name, job_type="t")
+                                                             for i, j in enumerate(items)])
+                        claim = {"queue": name, "worker_id": "w", "limit": fixture["limit"]}
+                        if n % 2:
+                            claim["accepted_job_types"] = ["absent", "t"]
+                        for _ in range(window["max_calls"]):
+                            jobs = self.call("claim", **claim)
+                            if jobs:
+                                break
+                        self.assertEqual([row["job"]["concurrency_key"] for row in jobs], ["B"])
+                        self.call("complete", **owner(jobs[0]))
+                        if mode == "capacity":
+                            self.call("complete", **owner(held))
+                        else:
+                            self.clock(1100, fixture["candidate_budget"])
+                        high, = self.call("claim", **claim)
+                        self.assertEqual((high["job"]["concurrency_key"], high["job"]["attempts"]), (name, 1))
+                        self.clock(1000, fixture["candidate_budget"])
+
+    def test_skip_proof_expires_on_gate_open_arrival_and_reorder(self):
+        self.clock(100, 256)
+        self.call("upsert_resource_limit", resource_key="A", min_interval_ms=0)
+        self.call("cooldown_resource", resource_key="A", delay_ms=100)
+        self.call("enqueue_batch", items=[{"id": f"a{i:03}", "job_type": "t", "priority": 10,
+                                               "concurrency_key": "A", "dedup_key": str(i)} for i in range(520)])
+        self.call("enqueue", id="tail", job_type="t")
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.call("enqueue", id="new", job_type="t", priority=11)
+        self.assertEqual(self.call("claim", worker_id="w")[0]["job"]["id"], "new")
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.call("enqueue", id="bump", dedup_key="500", job_type="t", priority=30)
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.clock(200, 256)
+        self.assertEqual(self.call("claim", worker_id="w")[0]["job"]["id"], "a500")
+
+    def test_independent_gates_and_lost_cooldown_reply(self):
+        self.clock(100)
+        key = {"resource_key": "A"}
+        self.reject("not_found", "cooldown_resource", **key, delay_ms=1)
+        self.call("upsert_resource_limit", **key, max_concurrency=3)
+        for delay in (0, 86400001, 1.5, True, "10"):
+            self.reject("invalid_argument", "cooldown_resource", **key, delay_ms=delay)
+        self.assertNotIn("cooldown_until", self.call("get_resource_limit", **key))
+        self.call("enqueue_batch", items=[{"id": j, "job_type": "t", "concurrency_key": "A"} for j in "abc"])
+        # Send exactly once, confirm commit on a second connection, drop the first reply unread.
+        with Connection() as client:
+            client.send("EVALSHA", self.sha, 1, self.prefix, "cooldown_resource",
+                        json.dumps({**key, "delay_ms": 5000}))
+            until = time.monotonic() + 5
+            while "cooldown_until" not in self.call("get_resource_limit", **key):
+                self.assertLess(time.monotonic(), until)
+        self.clock(101)
+        self.assertEqual(self.call("cooldown_resource", **key, delay_ms=20), 5100)
+        self.reject("invalid_state_transition", "delete_resource_limit", **key)
+        self.call("upsert_resource_limit", **key, min_interval_ms=0)
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.clock(5100)
+        self.call("upsert_resource_limit", **key, min_interval_ms=1000)
+        first, = self.call("claim", worker_id="w", limit=3)
+        self.call("complete", **owner(first))
+        self.assertEqual(self.call("upsert_resource_limit", **key, min_interval_ms=10)["next_allowed_at"], 6100)
+        self.assertEqual(self.call("cooldown_resource", **key, delay_ms=20), 5120)
+        self.clock(5120)
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.assertNotIn("next_allowed_at", self.call("upsert_resource_limit", **key, max_concurrency=1))
+        second, = self.call("claim", worker_id="w")
+        self.call("fail_or_retry", **owner(second), retry_at=5300, error_message="429")
+        self.assertEqual(self.call("get_resource_limit", **key)["cooldown_until"], 5120)
+        self.assertTrue(self.call("delete_resource_limit", **key))
+        self.assertNotIn("cooldown_until", self.call("upsert_resource_limit", **key, min_interval_ms=0))
+        self.assertEqual(self.call("claim", worker_id="w")[0]["job"]["id"], "c")
+
+    def test_invalid_batch_or_last_deadline_cannot_reserve_a_prefix(self):
+        self.clock(100)
+        valid = {"id": "a", "job_type": "t"}
+        for bad in ({"execution_timeout_ms": 0}, {"execution_timeout_ms": 86400001},
+                    {"execution_timeout_ms": 1.2}, {"expires_at": 100}, {"run_at": 101, "expires_at": 101}):
+            self.reject("invalid_argument", "enqueue_batch", items=[valid, {**bad, "id": "b", "job_type": "t"}])
+        self.reject("invalid_argument", "submit_run", id="r", task_type="t", items=[{}, {"expires_at": 99}])
+        self.assertEqual(self.call("list_jobs"), [])
+        self.assertEqual(self.call("list_runs"), [])
+        self.clock(99999999999989)
+        self.call("enqueue", **valid)
+        self.call("enqueue", id="b", job_type="t", execution_timeout_ms=11)
+        self.call("upsert_resource_limit", resource_key="A", max_concurrency=1)
+        self.reject("invalid_argument", "cooldown_resource", resource_key="A", delay_ms=11)
+        self.reject("invalid_argument", "claim", worker_id="w", limit=2, lease_duration_ms=1)
+        self.assertEqual(self.call("list_attempts", job_id="a"), [])
+        self.assertEqual(self.call("get_job", job_id="a")["fencing_token"], "0")
+
+    def test_attempt_deadlines_and_late_rescue(self):
+        self.clock(100)
+        claims = []
+        for name, lease in (("renew", 25), ("tie", 50), ("short", 20)):
+            self.call("enqueue", id=name, job_type="t", execution_timeout_ms=50,
+                      max_attempts=2 if name == "renew" else 1)
+            claim, = self.call("claim", worker_id="w", lease_duration_ms=lease)
+            self.assertEqual(claim["attempt"]["execution_deadline"], 150)
+            self.assertEqual(claim["job"]["locked_until"], 100 + lease)
+            claims.append(claim)
+        proof = owner(claims[0])
+        self.clock(110)
+        self.call("heartbeat", **proof, lease_duration_ms=1000)
+        self.assertEqual(self.call("get_job", job_id="renew")["locked_until"], 150)
+        self.clock(150)
+        for op in ("heartbeat", "complete", "fail_or_retry"):
+            self.reject("fencing_mismatch", op, **proof, error_message="too late")
+        replies = self.race("rescue_expired_leases")
+        self.assertCountEqual([j for result in replies for j in result["data"]], ["renew", "tie", "short"])
+        for claim in claims:
+            name = claim["job"]["id"]
+            a, = self.call("list_attempts", job_id=name)
+            self.assertEqual((a["status"], a["error_code"]),
+                             ("lost", "lease_expired" if name == "short" else "execution_timeout"))
+        self.clock(151)
+        next_claim, = self.call("claim", worker_id="w")
+        self.assertEqual((next_claim["job"]["locked_until"], next_claim["job"]["fencing_token"]), (201, "2"))
+
+    def test_expiry_receipt_and_paused_run_settle_once(self):
+        self.clock(100)
+        item = {"job_type": "t", "dedup_key": "shared", "submission_id": "rec", "run_at": 150, "expires_at": 200}
+        self.call("pause_queue", queue="default", id="p")
+        self.call("enqueue", id="j", **item)
+        self.call("submit_run", id="r", task_type="t", items=[{"expires_at": 210}])
+        self.call("pause_run", run_id="r")
+        self.clock(199)
+        self.assertEqual(self.call("expire_jobs"), 0)
+        self.clock(210)
+        self.reject("invalid_argument", "expire_jobs", limit=65)
+        self.assertFalse(self.call("enqueue", id="bump", job_type="t", dedup_key="shared",
+                                   priority=99)["priority_bumped"])
+        self.assertEqual(self.call("expire_jobs", limit=1), 1)
+        self.assertEqual(self.call("get_job", job_id="j")["last_error_code"], "job_expired")
+        self.assertEqual(sum(r["data"] for r in self.race("expire_jobs", limit=1)), 1)
+        r = self.call("get_run", run_id="r")
+        self.assertEqual((r["status"], r["cancelled_items"], r["failed_items"]), ("failed", 1, 0))
+        self.assertEqual(self.call("enqueue", id="reconcile", **item)["job"]["id"], "j")
+        self.assertFalse(self.call("enqueue", id="new", job_type="t", dedup_key="shared")["deduplicated"])
+        self.reject("invalid_state_transition", "clone_run", id="other", source_run_id="r")
+        self.assertEqual(self.call("list_attempts", job_id="j"), [])
+        self.assertEqual(self.call("preview_dead_jobs"), [])
+
+    def test_expiry_is_not_running_timeout(self):
+        self.clock(100)
+        for name in ("finish", "retry", "lost", "last", "permanent", "waiting"):
+            self.call("enqueue", id=name, job_type=name, expires_at=150, max_attempts=1 if name == "last" else 2,
+                      execution_timeout_ms=50 if name == "lost" else None)
+        proofs = {name: owner(self.call("claim", worker_id="w", accepted_job_types=[name])[0])
+                  for name in ("finish", "retry", "lost", "last", "permanent")}
+        self.clock(150)
+        self.assertEqual(self.call("claim", worker_id="w"), [])
+        self.call("heartbeat", **proofs["finish"])
+        self.call("complete", **proofs["finish"])
+        for name in ("retry", "last", "permanent"):
+            j = self.call("fail_or_retry", **proofs[name], retry_at=None if name == "permanent" else 200,
+                          error_code="busy", error_message="denied")
+            self.assertEqual(j["status"], "cancelled" if name == "retry" else "dead")
+        self.reject("invalid_state_transition", "retry_dead_job", job_id="last")
+        self.assertEqual(self.call("rescue_expired_leases"), ["lost"])
+        self.assertEqual(self.call("expire_jobs"), 1)
+        for name, status, cause in [("lost", "lost", "execution_timeout"), ("retry", "failed", "busy")]:
+            self.assertEqual(self.call("get_job", job_id=name)["last_error_code"], "job_expired")
+            attempt, = self.call("list_attempts", job_id=name)
+            self.assertEqual((attempt["status"], attempt["error_code"]), (status, cause))
+
+    def test_cancel_checks_binding_and_token(self):
+        lookup = {"queue": "q", "dedup_key": "d"}
+        old = {**lookup, "expected_job_id": "old", "expected_fencing_token": "0"}
+        self.assertIsNone(self.call("get_job_by_dedup_key", **lookup))
+        self.reject("not_found", "cancel_by_dedup_key", **old)
+        self.call("enqueue", id="old", job_type="t", **lookup)
+        claim, = self.call("claim", worker_id="w", queue="q")
+        self.reject("invalid_state_transition", "cancel_by_dedup_key", **old)
+        current = {**old, "expected_fencing_token": "1"}
+        self.assertEqual(self.call("cancel_by_dedup_key", **current)["status"], "cancelled")
+        self.reject("fencing_mismatch", "complete", **owner(claim))
+        self.call("enqueue", id="new", job_type="t", **lookup)
+        self.reject("invalid_state_transition", "cancel_by_dedup_key", **old)
+        self.assertEqual(self.call("get_job_by_dedup_key", **lookup)["id"], "new")
+
+    def test_dead_preview_filters_before_limit_and_replay_is_conditional(self):
+        self.clock(100)
+        self.call("submit_run", id="r", task_type="fetch", items=[{}])
+        for name in ("a", "b", "wrong", "other", "private", "late"):
+            self.call("enqueue", id=name, job_type="index" if name == "wrong" else "fetch",
+                      queue="other" if name == "other" else "default")
+        for q in ("default", "other"):
+            claims = self.call("claim", worker_id="w", queue=q, limit=8)
+            for claim in claims:
+                name = claim["job"]["id"]
+                self.clock(120 if name == "late" else 110)
+                self.call("fail_or_retry", **owner(claim), error_message="failure",
+                          error_code="private" if name == "private" else "busy")
+        filters = {"queue": "default", "job_type": "fetch", "error_code": "busy", "finished_from": 110, "finished_before": 120}
+        self.assertEqual(len(self.call("preview_dead_jobs")), 6)
+        self.assertEqual(self.call("preview_dead_jobs", limit=1, **filters)[0]["id"], "b")
+        self.assertEqual(self.call("preview_dead_jobs", before_ms=110, before_id="b", **filters)[0]["id"], "a")
+        self.reject("invalid_argument", "preview_dead_jobs", finished_from=120, finished_before=120)
+        member, = self.call("list_jobs", run_id="r")
+        self.reject("invalid_state_transition", "retry_dead_job", job_id=member["id"], expected_fencing_token="1")
+        self.clock(130)
+        self.call("retry_dead_job", job_id="a", expected_fencing_token="1")
+        again, = self.call("claim", worker_id="w")
+        self.call("fail_or_retry", **owner(again), error_message="again")
+        self.reject("invalid_state_transition", "retry_dead_job", job_id="a", expected_fencing_token="1")
+        self.assertEqual([j["id"] for j in self.call("preview_dead_jobs", **filters)], ["b"])
+        self.clock(150)
+        self.call("cleanup", dead_ms=1, jobs_ms=1)
+        self.assertEqual(self.call("preview_dead_jobs"), [])
+        self.assertEqual(self.call("preview_dead_jobs", **filters), [])
 
 
 if __name__ == "__main__":

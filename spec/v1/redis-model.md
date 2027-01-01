@@ -5,8 +5,8 @@ the executable contract; **all SDKs ship the same bytes**. One invocation is
 one atomic operation, including multi-index updates. Never replace it with a
 sequence of client reads and writes. This implementation targets standalone
 Redis 7+; keys are derived inside the script and Redis Cluster is not supported.
-The active layout is `0001`. [Layout 0002](#governance-layout-0002-m8)
-is the M8 review target, **not** implemented by the current script.
+This script implements [layout 0002](#governance-layout-0002-m8).
+Do not deploy it over 0001 without the explicit offline barrier below.
 
 ## Wire protocol
 
@@ -51,7 +51,8 @@ for non-idempotent commands.
 
 `input` = job_type, queue? ("default"), priority? (signed int32, default 0),
 max_attempts? (1..2147483647, default 3), payload_json? (default "{}"),
-run_at?, dedup_key?, concurrency_key?, item_key?, cache_key?, trace_parent?, submission_id?.
+run_at?, dedup_key?, concurrency_key?, item_key?, cache_key?, trace_parent?, submission_id?,
+execution_timeout_ms?, expires_at?.
 `owner` = job_id, attempt_id, fencing_token. No appending to an existing
 Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 
@@ -69,7 +70,7 @@ Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 | list_jobs | page, queue?, status?, job_type?, run_id? | Job[] |
 | list_attempts | job_id, page | Attempt[] including the live one |
 | queue_stats | {} | [{queue,pending,running,retry_wait,completed,dead,cancelled}, ...] by queue ASC |
-| submit_run | id, task_type, queue?, max_attempts?, run_concurrency? (default 1), metadata_json?, items = nonempty array of {payload_json?, item_key?, dedup_key?, priority?, trace_parent?, cache_key?} | Run |
+| submit_run | id, task_type, queue?, max_attempts?, run_concurrency? (default 1), metadata_json?, items = nonempty array of {payload_json?, item_key?, dedup_key?, concurrency_key?, priority?, trace_parent?, cache_key?, execution_timeout_ms?, expires_at?} | Run |
 | pause_run / resume_run / cancel_run / get_run | run_id | Run |
 | clone_run / rerun_failed | id (new), source_run_id, reason? | Run |
 | list_runs | page, status? | Run[] |
@@ -79,7 +80,7 @@ Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 | heartbeat_worker | worker_id, status?, ttl_ms?, queues? or queues_json?, job_types? or job_types_json?, concurrency?, metadata_json? | Worker; not_found if missing |
 | deregister_worker | worker_id | boolean; marks existing worker offline with expires_at=now |
 | list_workers | status?, queue?, job_type? | Worker[] by worker_id ASC; expired online/draining project as offline |
-| upsert_resource_limit | resource_key, max_concurrency? (>=1), min_interval_ms? (>=0) (at least one set) | ResourceLimit; preserves next_allowed_at |
+| upsert_resource_limit | resource_key, max_concurrency? (>=1), min_interval_ms? (>=0) (at least one set) | ResourceLimit; preserves cooldown_until, keeps next_allowed_at only for positive intervals |
 | delete_resource_limit | resource_key | boolean |
 | get_resource_limit | resource_key | ResourceLimit or null |
 | list_resource_limits | {} | ResourceLimit[] by resource_key ASC |
@@ -140,15 +141,15 @@ Use a flat request:
 
 | Operation | Request | data |
 |---|---|---|
-| cleanup | jobs_ms?, dead_ms?, receipts_ms?, schedule_runs_ms?, limit? | {jobs, runs, schedule_runs} (integer removal counts, Jobs include Run members) |
+| cleanup | jobs_ms?, dead_ms?, receipts_ms?, schedule_runs_ms?, workers_ms?, limit?, automatic guard fields? | {jobs, runs, schedule_runs, workers} (integer removal counts, Jobs include Run members) |
 
 Each window is an integer number of milliseconds, 0..315360000000.
 Zero or omitted means **keep indefinitely** for that class. `limit` is
-1..64 (default 16), separately for standalone Jobs, whole Runs and finished
-ScheduleRuns. Validate every field before any writes. With all windows
+1..64 (default 16), separately for standalone Jobs, whole Runs, finished
+ScheduleRuns and offline Workers. Validate every field before any writes. With all windows
 disabled, or only a receipt window, do not create or change any key,
 including cursors. Example: `{"jobs_ms":86400000,"limit":2}` might return
-`{"data":{"jobs":5,"runs":1,"schedule_runs":0}}` for two standalone Jobs
+`{"data":{"jobs":5,"runs":1,"schedule_runs":0,"workers":0}}` for two standalone Jobs
 and a three-member Run. Do not retry an unconfirmed pass automatically.
 
 - Sample Redis TIME once. An enabled window expires at
@@ -168,7 +169,7 @@ and a three-member Run. Do not retry an unconfirmed pass automatically.
   executions, definitions, summaries, occurrence cursors, locks and leader
   generations. Existing count-based history trimming is independent.
 
-Layout 0001 needs no backfill. Walk the existing creation-order Job and
+Terminal retention reuses the existing creation-order Job and
 Run indexes (at most 64 candidates each), plus at most 64 schedule IDs and
 64 finished-history entries **across** those IDs. Private continuation
 positions in `prefix:v1/cleanup:cursors` use exclusive lexicographic keys
@@ -184,7 +185,7 @@ bounded passes at a host-controlled interval, not a busy loop until empty.
 ## Keys and costs
 
 All keys are private under `prefix:v1/`; the layout marker is `version`
-("0001"). Unknown revisions fail closed. Never initialize over an unversioned
+("0002"). Unknown revisions fail closed. Never initialize over an unversioned
 prototype: migrate offline or choose a new namespace. Dynamic composite key
 segments are length-delimited. Operate a dedicated namespace, with noeviction,
 adequate memory, consistent script permissions, and persistence appropriate
@@ -232,6 +233,18 @@ Old scripts reject `0002`; the new governed path rejects old, missing
 on populated storage, or unknown markers with `invalid_state_transition`.
 An empty namespace may be initialized by its first authorized write.
 
+With old writers fenced and a backup available, call `upgrade_storage`
+with `{"from_version":"0001","to_version":"0002","limit":16}`. Each call
+inspects at most `limit` entries (1–64, default 16) from **one** of three
+existing indexes: dead Jobs, Worker IDs, resource keys. It returns
+`{version,done,inspected}`. Keep the authority offline until `done` is true
+and the marker reads `0002`. Zero inspected does not mean done. The private
+`upgrade` cursor is persisted between pages; never reset it to work around a
+failure. If a response is lost, inspect the marker and cursor before
+resuming the same fenced upgrade. A confirmed 0002 invocation is a no-op.
+Do not run maintenance or the old script during a partial upgrade: the
+0001 marker alone cannot fence a legacy client.
+
 The same KEYS/ARGV envelope applies. These operations use [§1.8](README.md#18-claim-protection-and-recovery-m8);
 use flat UTC ms fields and string ordinals, including expected tokens.
 
@@ -248,7 +261,7 @@ use flat UTC ms fields and string ordinals, including expected tokens.
 | expire_jobs | limit? (1..64, default 16) | number of waiting Jobs cancelled as expired |
 
 - Extend enqueue and Run items with `execution_timeout_ms?` and `expires_at?`.
-  Keep the per-Attempt cutoff separate from the renewable lease. Index
+  Keep the Attempt's `execution_deadline` separate from the renewable lease. Index
   effective `locked_until` in the lease ZSET; compare against sampled TIME
   on every owner write and rescue. Maintain a separate due index for waiting
   Job expiry; pending jobs may expire before promotion, including paused
@@ -262,14 +275,17 @@ use flat UTC ms fields and string ordinals, including expected tokens.
   replacement that disables pacing clears only the ordinary gate. Apply
   the same progress budget to the queue/type merge and inner Run streams;
   do not return `again` repeatedly for an unchanged blocked head.
+  A cached prefix in `blocked` is valid only while its single gate remains
+  closed. Recheck it before seeking, invalidate it on any change to order
+  or membership, and never skip an unproven inner stream.
 - Maintain a standalone dead index over finish time and ID. Apply filters
   before limits. The SDK validates the entire [replay selection](ops.md#governance-operations-m8)
   and paces one guarded `retry_dead_job` invocation per ID. Never sleep
   inside Lua or use a read followed by an unguarded retry. Check the
   original dedup binding before cancelling a Job in the same script.
 - Extend `cleanup` with `workers_ms?` and a separate Worker removal count.
-  Use a bounded Worker expiry index. An automatic pass carries the
-  `maintenance` holder and generation; validate its live lease in the
+  Use a bounded Worker expiry index. An automatic pass carries flat
+  `lock_name: "maintenance"`, `holder_id`, `generation` fields; validate its live lease in the
   deletion script. Recheck Worker identity and last heartbeat under that
   guard. The scheduler guard is never a substitute. On heartbeat, encode
   explicit metadata clearing as the JSON **text** `"null"`; a missing
