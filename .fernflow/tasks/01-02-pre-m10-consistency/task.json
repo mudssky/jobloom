@@ -1,0 +1,46 @@
+{
+  "id": "pre-m10-consistency",
+  "name": "pre-m10-consistency",
+  "title": "M10 前：统一四端时区，修复领取、重放与派发边界",
+  "description": "完成 M8/M9 复审缺陷与局部等价简化，以共享向量、四 SDK 原生、跨语言持久存储与 WebUI 验收作为 M10 前置。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "integration",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/**",
+        "scripts/**",
+        "docs/**",
+        "go/**",
+        "rust/**",
+        "ts/**",
+        "python/**",
+        "webui/**",
+        ".github/workflows/ci.yml"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}

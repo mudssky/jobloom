@@ -3,7 +3,7 @@
   "name": "declarative-schedules-and-coordination",
   "title": "M9 集成验收：跨语言定时投递、批收尾与队列选择",
   "description": "验证无本地回调的定时投递、注销重建、批终态收尾和多队列消费在并发、故障与旧模式下的边界。",
-  "status": "review",
+  "status": "completed",
   "dev_type": null,
   "scope": "integration",
   "package": null,
@@ -11,7 +11,7 @@
   "creator": "fernflow",
   "assignee": "fernflow",
   "createdAt": "2027-01-01",
-  "completedAt": null,
+  "completedAt": "2027-01-02",
   "branch": null,
   "base_branch": null,
   "worktree_path": null,
@@ -61,8 +61,7 @@
         "01-01-m9-dispatch-webui"
       ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-9-declarative-schedules-and-coordination",
-      "hold_reason": "M9 四 SDK、WebUI、持久化跨语言互操作与切换回滚演练均已通过，等待用户里程碑验收。未授权进入 M10。"
+      "milestone": "v0-9-declarative-schedules-and-coordination"
     }
   }
 }
