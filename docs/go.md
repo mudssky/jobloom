@@ -78,7 +78,7 @@ PostgreSQL 对应 `store.Pool().Begin(ctx)`、`store.EnqueueInTx(ctx, tx, req)`�
 
 ## Redis 断连与恢复
 
-启用队列治理的前缀必须全程使用默认 `jl.FallbackFailClosed`。从 0001 升级时，先隔离旧写入端，再用 `redis.UpgradeStorage(ctx, cfg, 16)` 逐页处理到 0002，不能用 SQL 的 `db upgrade` 替代。见[切换与回滚](best-practices.md#6-启用队列治理与回滚)。下面的可丢弃任务回退仅适用于另设的非治理前缀。
+启用队列治理的前缀必须全程使用默认 `jl.FallbackFailClosed`。从 0001 或 0002 升级时，先隔离旧写入端，再用 `redis.UpgradeStorage(ctx, cfg, 16)` 逐页处理到 0003，不能用 SQL 的 `db upgrade` 替代。见[切换与回滚](best-practices.md#6-启用队列治理与回滚)。下面的可丢弃任务回退仅适用于另设的非治理前缀。
 
 默认 `jl.FallbackFailClosed`。使用 `redis.Config{URL: dsn, Fallback: jl.FallbackMemory}` 后，还须在入队时显式传入 `jl.WithDisposable()`。只有已确认断连、尚未发送且没有提交回执的新独立任务才能进入本进程 Memory。进程退出可能丢失这些任务；不同进程、Redis 和 Memory 不共享去重与 fencing。已发请求丢失响应时不要转投本地；不能接受丢失的业务应维持默认策略并使用持久化 outbox。
 
@@ -101,7 +101,7 @@ export JOBLOOM_DSN=sqlite:queue.db
 ```
 
 - 直连用 `--dsn` 或 `JOBLOOM_DSN`，支持 SQLite 的 `sqlite:`、`file:` 和 PostgreSQL、Redis URL。查询默认只读，不启动 Worker；SQL 仅 `db upgrade` 可初始化或验证，`db upgrade-sql` 不连接，只生成**空命名空间**的初始化 SQL。用 `--prefix`、`--schema` 对齐宿主；Redis 只用 `--prefix`。
-- 远端使用 `--endpoint`，仅支持 HTTPS 或字面回环 IP 的 HTTP 地址。写操作必须注入 `JOBLOOM_TOKEN`，由上游授权。`ops:read`、`ops:control`、`ops:replay` 和仅限量作废的 `ops:maintenance` 相互独立。以下命令会变更目标服务，请先确认资源 ID：
+- 远端使用 `--endpoint`，仅支持 HTTPS 或字面回环 IP 的 HTTP 地址。写操作必须注入 `JOBLOOM_TOKEN`，由上游授权。`ops:read`、`ops:control`、`ops:replay`、`ops:dispatch` 和仅限量作废的 `ops:maintenance` 相互独立。以下命令会变更目标服务，请先确认资源 ID：
 
 ```sh
 ./jobloom schedule run "$SCHEDULE_ID" --endpoint "$OPS_BASE" --json
@@ -109,7 +109,19 @@ export JOBLOOM_DSN=sqlite:queue.db
 ./jobloom job retry-batch "$JOB_A" "$JOB_B" --endpoint "$OPS_BASE" --json
 ```
 
-`schedule run` 仅表示已受理，用 `schedule runs ID` 查询完成状态。`job retry-batch` 按输入顺序逐条返回，需检查每项 `ok`，重排队不代表执行成功。`--json` 正常结果写 stdout，错误写 stderr；无效参数退出码 2，其他错误 1。
+`schedule run` 仅用于回调，成功只表示已受理，用 `schedule runs ID` 查询完成状态。`job retry-batch` 按输入顺序逐条返回，需检查每项 `ok`，重排队不代表执行成功。`--json` 正常结果写 stdout，错误写 stderr；无效参数退出码 2，其他错误 1。
+
+### 定时入队与收尾
+
+[Go 调度器示例](../go/README.md#declarative-delivery-and-run-finishes-checkout)不需要本地业务处理器。使用 `WithDispatchPolicy` 独立授权。联邦模式还需要调用者、网关和上游均允许派发。用以下只读命令核对**同一服务**：
+
+```sh
+./jobloom schedule definitions --id "$SCHEDULE_ID" --endpoint "$OPS_BASE" --json
+./jobloom schedule deliveries "$SCHEDULE_ID" --endpoint "$OPS_BASE" --json
+./jobloom run finishes "$RUN_ID" --endpoint "$OPS_BASE" --json
+```
+
+`schedule declare|set-paused|unregister|dispatch` 只对已授权端点开放，从标准输入读取[完整 JSON 请求](../spec/v1/ops.md#dispatch-operations-m9)。必须核对 `expected_revision`，不能将注销记录当新建。派发响应丢失时用原 `request_id` 核对 `srun_<request_id>`；历史已清理不能证明未派发。不要把输入放进命令行或日志。
 
 ### 暂停与确认重放
 

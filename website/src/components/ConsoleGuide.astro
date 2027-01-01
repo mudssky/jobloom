@@ -74,6 +74,8 @@ const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme
 <p>{zh?'死信箱只预览独立任务。核对服务、筛选和时间窗，再从当前页选取至多 100 条，默认每秒启动 10 条重放。确认绑定原 ID 和令牌；入队不代表执行成功，结果未知时先查原服务。旧服务缺少接口时不会降级成仅凭 ID 重试。':
   'Dead letters previews standalone jobs only. Verify the service, filters and time window before selecting up to 100 entries on one page. Replay uses the reviewed IDs and tokens, with 10 starts/s by default. Requeued does not mean completed. Resolve unknown outcomes on the original service; never substitute ID-only retries on a legacy host.'}</p>
 <h2>{zh?'核对派发和批次收尾':'Inspect dispatch and batch finishes'}</h2>
+<p>{zh?'在上面的 Go 示例中，打开定时调度里的 digest.hourly，可以看到已入队的任务进入了死信。再打开批次运行中的 digest.build，对照失败和重开后完成的两代收尾。':
+  'In the Go example above, open digest.hourly under Schedules to see a confirmed delivery whose job died. In Batch runs, open digest.build to compare the failed generation with the later completion after retry.'}</p>
 <p>{zh?'在定时调度中，先区分本地回调与直接入队。派发回执只说明已入队或命中去重，目标任务仍可能重试或进入死信。按原服务和任务 ID 查看尝试记录。批次重开后再次终结会产生新一代收尾记录。':
   'Schedules distinguishes callbacks from direct enqueue. A receipt confirms admission or a deduplication hit; the target can still retry or die. Check attempts by service and job ID. A reopened batch has a new generation when it reaches a terminal state again.'}</p>
 <p>{zh?'入队计划需要独立的 ops:dispatch 权限及宿主对目标的批准。替换时重新提供非敏感输入；注销不取消已派发的任务。重建前先查原 ID，确认注销版本。':

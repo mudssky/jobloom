@@ -8,10 +8,10 @@
 
 JobLoom is an MIT-licensed, embeddable job queue, batch `Run` engine, cron scheduler, and lightweight dynamic runtime config layer for **Rust, Go, Python, and TypeScript**. Point your existing **PostgreSQL**, **SQLite**, or standalone **Redis** at JobLoom (or use **Memory** in tests) to coordinate multi-process, cross-language workers — for example, a Go API control plane dispatching jobs to Python crawler/AI workers and TypeScript workers — without deploying RabbitMQ, Kafka, Temporal, or a separate config center.
 
-> **Source vs releases:** This checkout includes queue governance (M8).
-> Use matching SDKs and CLI builds with SQL `0004` or Redis `0002`.
+> **Source vs releases:** This checkout includes queue governance and scheduled Job delivery (M9).
+> Use matching SDKs and CLI builds with SQL `0005` or Redis `0003`.
 > [Drain and stop older writers before upgrading](./docs/polyglot-workers.md#5-upgrading-the-shared-store).
-> The installation examples below do not imply a published M8 release.
+> The installation examples below do not imply a published M9 release.
 
 ## Why JobLoom?
 
@@ -21,11 +21,13 @@ Capabilities that usually require paid Pro tiers or multiple standalone services
 - **Worker discovery**: Inspect registered handlers, queues, slot counts and presence in the Workers view without exposing raw worker metadata.
 - **Cluster-wide `global_limit` + per-worker `local_limit` hot controls**: Tune concurrency ceilings, `draining` mode, and poll/scheduler intervals through the SDK or an authorized Ops WebUI without restarting containers (strict ceiling semantics — JobLoom never starts or stops your containers).
 - **Queue and resource controls**: Pause a queue or one job type without interrupting active attempts. Use `concurrency_key` for shared concurrency, pacing and explicit 429 cooldowns. A stable backlog on one blocked key cannot [permanently hide other work](./docs/polyglot-workers.md#2-cross-process-shared-concurrency-and-pacing-concurrency_key).
+- **[Scheduled delivery and batch finishes](./docs/polyglot-workers.md#7-from-a-local-callback-to-enqueue)**: A scheduler can enqueue for a different language without a local callback. Inspect the receipt separately from Job execution. An optional finish Job follows each matching terminal generation of a Run.
+- **Local queue selection**: Choose strict priority, round-robin or weighted starts. Each claim still respects queue pauses, type eligibility and resource caps.
 - **Bounded recovery**: Set a per-attempt execution timeout or an absolute last-start time. Preview standalone dead jobs and replay an exact selection at a controlled rate. Handlers still need idempotent external effects.
 - **Zero-middleware dynamic config + JSON Schema guard**: Layered `global < service < queue < worker` (RFC 7396 merge) for non-sensitive runtime and business defaults, with write-time schema validation, automatic secret/password/cookie/token rejection, and schema-driven Ops UI forms.
 - **Backend-aware defaults out of the box**: PostgreSQL with `LISTEN/NOTIFY` uses a gentle `2s` fallback poll; SQLite uses in-process wakeups plus `750ms` fallback to avoid write-lock contention; explicit caller overrides always win.
 - **Batch `Run` engine & differentiated retention**: Group jobs into a `Run` with pause/resume/cancel, one-click `rerun_failed`, and `clone`. Opt-in bounded cleanup supports independent windows per class (e.g., keep completed jobs for 1 day, keep dead-letter failures for 7 days for debugging).
-- **Embedded & federated Ops WebUI**: Serve the prebuilt console from your host or run the Go CLI (`jobloom ui`). Read, control, replay and maintenance grants are independent.
+- **Embedded & federated Ops WebUI**: Serve the prebuilt console from your host or run the Go CLI (`jobloom ui`). Read, control, replay, maintenance and dispatch grants are independent.
 
 ## Honest Comparison
 
@@ -44,7 +46,7 @@ Capabilities that usually require paid Pro tiers or multiple standalone services
 
 Go caps the `default` queue before submitting a job. A Python worker listens in the same PostgreSQL namespace. Set `global_limit` at `global/default` to cap the whole namespace or `queue/<name>` for a single queue. Both ceilings apply together.
 
-Dynamic config was introduced in SQL `0003`. The current SDKs require `0004` even for this example. Use the same checkout on both sides. The install commands below are for the introductory SQLite example only.
+Dynamic config was introduced in SQL `0003`. The current SDKs require `0005` even for this example. Use the same checkout on both sides. The install commands below are for the introductory SQLite example only.
 
 ```text
 Go control plane ── config + job ──► PostgreSQL ◄── claim + heartbeat ── Python worker
@@ -167,7 +169,7 @@ go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 
-Or mount the [WebUI](webui/README.md) inside your application at `/_jobloom/?layout=embed&theme=auto&lang=en`. A direct viewer is read-only. Default mounts are also **read-only** (`ops:read`). Authorize queue or config changes (`ops:control`), replay (`ops:replay`) and a bounded expiry pass (`ops:maintenance`) separately. None allows physical deletion.
+Or mount the [WebUI](webui/README.md) inside your application at `/_jobloom/?layout=embed&theme=auto&lang=en`. A direct viewer is read-only. Default mounts are also **read-only** (`ops:read`). Authorize queue or config changes (`ops:control`), replay (`ops:replay`), bounded expiry (`ops:maintenance`) and schedule delivery (`ops:dispatch`) separately. Dispatch also requires host approval for the exact action and target. None allows physical deletion.
 
 ## Storage Backends & Default Cadence
 
@@ -180,7 +182,7 @@ Or mount the [WebUI](webui/README.md) inside your application at `/_jobloom/?lay
 
 ## Documentation
 
-- [Spec v1](./spec/v1/README.md) — Domain model, fencing tokens, migrations (`0001`–`0004`), dynamic configs, and verb parity
+- [Spec v1](./spec/v1/README.md) — Domain model, fencing tokens, migrations (`0001`–`0005`), dynamic configs, and verb parity
 - [Polyglot Workers & Shared Limits](./docs/polyglot-workers.md) — Worker discovery, `concurrency_key`, `set_phase`, custom permanent error codes
 - [Retention & Throughput](./spec/v1/retention.md) — Differentiated cleanup windows, fair queues, atomic chunking, cache coalescing
 - [Observability Extensions](./spec/v1/observability.md) — Metrics, SSE stream, outbound alert webhooks

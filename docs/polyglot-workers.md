@@ -1,4 +1,4 @@
-# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0004)
+# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0005)
 
 JobLoom revision `0002` adds three additive capabilities designed for services
 where a host scheduler/API process coordinates independent Workers written in
@@ -99,7 +99,7 @@ startup interval.
 
 ## 5. Upgrading the shared store
 
-This checkout implements M8. Check the actual SDK and CLI artifacts:
+This checkout implements M9. Check the actual SDK and CLI artifacts:
 the protocol label `v1` is not a storage version or a release guarantee.
 Use one **offline cutover per namespace**:
 
@@ -111,28 +111,30 @@ Use one **offline cutover per namespace**:
    Snapshot the database and exercise restore before changing the ledger.
 2. For SQLite/PostgreSQL, run the matching CLI's `jobloom db upgrade` with
    the correct prefix/schema or one authorized auto-migrating writer. Check
-   the full ledger through `0004`; older checksums stay unchanged. The
-   migration adds indexes and repairs stale pacing. Allow time, locks and
-   space for index builds. A read-only handle cannot initialize or migrate.
-3. For an existing Redis `0001` prefix, choose **one** operator below.
+   the full ledger through `0005`; older checksums stay unchanged. Allow
+   time, locks and space for index builds, including the due-time/ID seek
+   index. A read-only handle cannot initialize or migrate.
+3. For an existing Redis `0001` or `0002` prefix, choose **one** operator below.
    Each call advances a single page of at most 16 entries in these examples.
-   Keep all clients stopped until completion and verify marker `0002`.
+   Keep all clients stopped until completion and verify marker `0003`.
+   From `0001`, reaching `0002` is only an intermediate step.
    A zero count is not completion. If a reply is lost, reconcile the original
-   marker and cursor before continuing the [offline upgrade](../spec/v1/redis-model.md#governance-layout-0002-m8).
+   marker and cursor before continuing the [offline upgrade](../spec/v1/redis-model.md#dispatch-layout-0003-m9).
    Do not reset the cursor or edit the version. For a fresh prefix initialize
    with a controlled write. Use FailClosed for every governed client; isolate
    disposable fallback traffic on a different prefix.
-4. Check retained IDs, receipts and Attempt history. In a disposable rehearsal
+4. Check retained IDs, receipts, Attempt history, callback cursors, revisions
+   and pause state. Earlier Runs have no synthetic finish history. In a disposable rehearsal
    confirm a fresh legacy writer rejects the upgrade. Bring back only matched
    clients, verify a paused queue does not consume a retry and that an
    independent queue progresses, then resume admission and dispatch.
 
 | Operator | One Redis page | Completion |
 | --- | --- | --- |
-| Go | `redis.UpgradeStorage(ctx, cfg, 16)` | `Done`, `Version == "0002"` |
-| Rust | `RedisBackend::upgrade_storage(&cfg, 16).await?` | `done`, `version == "0002"` |
+| Go | `redis.UpgradeStorage(ctx, cfg, 16)` | `Done`, `Version == "0003"` |
+| Rust | `RedisBackend::upgrade_storage(&cfg, 16).await?` | `done`, `version == "0003"` |
 | Python | `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)` | `True` |
-| TypeScript | `await RedisBackend.upgradeStorage(options, 16)` | `done`, `version === '0002'` |
+| TypeScript | `await RedisBackend.upgradeStorage(options, 16)` | `done`, `version === '0003'` |
 
 **Rollback:** stop writes again. Prefer fixing forward on the same revision.
 For a downgrade restore the matched pre-cutover backup and clients together,
@@ -165,3 +167,68 @@ consumer at new work. A separate prefix allows coexistence but moves no data.
   transactions, especially on Jobs, Attempts and Workers. Tune per-table
   thresholds against observed update volume and available I/O, not queue
   depth alone. See the [operator checklist](best-practices.md#6-启用队列治理与回滚).
+
+## 7. From a local callback to Enqueue
+
+Suppose the existing callback `articles.scan.local` enqueues a `scan` Job in
+`bulk` every minute. The new [Go scheduler](../go/README.md#declarative-delivery-and-run-finishes-checkout)
+can admit the Job directly as `articles.scan`, with no local Worker or HTTP
+call. Use the same **upgraded** namespace on the Python Worker:
+
+```python
+from jobloom import JobLoom, QueuePolicy
+
+
+async def consume_one(store, scan_page):
+    app = JobLoom(store, queue_policy=QueuePolicy("weighted", ["bulk", "reports"], [3, 1]))
+
+    @app.task("scan")
+    async def scan(job):
+        return await scan_page(job.payload_json["page"])
+
+    @app.task("summarize")
+    async def summarize(job):
+        summary = job.payload_json["run"]
+        return {"batch": summary["run_id"], "generation": summary["terminal_generation"]}
+
+    return await app.run_once()
+```
+
+This is a one-shot example. A zero count means no eligible work in this
+pass. Run a managed Worker for continuous consumption. The optional
+`summarize` Job is produced only by a batch configured with a matching
+`on_finish`, not by the schedule itself. See the [runnable example](../python/examples/dispatch.py).
+
+1. **Keep the old ID.** Existing schedules remain callbacks. Never reuse
+   that ID for Enqueue, even after retirement. Pause automatic execution,
+   disable manual triggers and let the old callback finish. Account for
+   any Jobs it already admitted. Do not run both schedules for one source.
+2. **Create once.** Check the exact new ID. For an absent ID use
+   `expected_revision=0`; for a retired Enqueue use its actual tombstone
+   revision and a fresh full input. An existing live definition is not a
+   startup upsert. Authorize the exact action, namespace, calendar and
+   target. Neither a Worker registration nor `ops:control` grants dispatch.
+3. **Verify before expanding.** Check the original service's delivery ID,
+   occurrence, revision, dedup result and Job attempts. A committed
+   delivery can point to a dead Job. A manual intent has one request ID
+   and does not advance the automatic cursor. If the reply is lost,
+   reconcile `srun_<request_id>` there; an absent or pruned page is not
+   evidence that the write failed.
+4. **Switch back without downgrading.** Pause or retire the new revision,
+   stop manual intents, reconcile outstanding work, and only then resume
+   the old callback on the compatible SDK. Retirement does not cancel
+   existing Jobs. To change the storage version itself, follow the
+   [backup and restore procedure](#5-upgrading-the-shared-store).
+
+An in-place dead retry can reopen a failed Run. Key any downstream finish
+effect by the source Run ID **and** the decimal terminal generation. A
+condition miss records `skipped`; cloning or rerunning failed items creates
+a different Run without inheriting the finish policy. These are independent
+Jobs, not graph dependencies.
+
+With eligible backlogs, `weighted` above starts three `bulk` turns then one
+`reports` turn. `round_robin` starts one turn per queue. `strict` always
+tries the first queue first and can starve later queues. The ratios are
+local to one runtime, not global throughput guarantees. A blocked queue
+is skipped; an infrastructure error stops the sweep. Every probe still
+uses ordinary claim and slot checks.

@@ -23,10 +23,11 @@ tx.commit().await?;
 
 ## 运行与运维
 
-- 当前源码要求 SQL 0004 / Redis 0002。[先排空旧版本再升级](best-practices.md#6-启用队列治理与回滚)。旧 Redis 前缀使用 `RedisBackend::upgrade_storage(&config, 16).await?` 逐页升级，直至 `done` 且版本为 0002。
+- 当前源码要求 SQL 0005 / Redis 0003。[先排空旧版本再升级](best-practices.md#6-启用队列治理与回滚)。旧 Redis 前缀使用 `RedisBackend::upgrade_storage(&config, 16).await?` 逐页升级，直至 `done` 且版本为 0003。
 - 队列与类型暂停只影响新领取，执行超时从预占开始，过期时间只禁止新开始。独立死信用 `ReplayTarget` 保留原 ID 与令牌。自动清理通过 `RuntimeOptions::maintenance` 单独配置，依赖独立维护租约。示例与 API 见 [Rust SDK](../rust/README.md)。
 - `register_job_with_options` 的资源门限由同一个 JobLoom 的处理器共享，不是集群总额度。启用结果缓存时传正 TTL 和入队 `cache_key`；只有完成写入已确认才填充缓存。
 - `register_schedule` 支持五字段和六字段 Cron，默认 UTC。手动执行用 `trigger_schedule_now` 等结果，或 `accept_schedule_now` 只等待受理；后者依赖宿主 Tokio 运行时继续存活。
+- [直接入队](../rust/README.md#dispatch-without-a-local-callback)使用不同的计划 ID，配置 `with_dispatch_policy`，通过 `declare_schedule` 明确创建。仅调度进程用 `concurrency: 0`；`dispatch_schedule_now` 回执不表示任务成功。提交带 `on_finish` 的批次后，用 `list_run_finishes` 核对各代收尾。
 - `observe()` 提供有界、无原始载荷的状态事件，消费落后需要重新查询快照。失去租约时终止等待并通知 `JobContext.cancellation`；宿主创建的派生任务应主动响应该信号。
 - `OpsService::read_only` 只接受查询能力和健康快照。启用控制操作需同时配置 `with_writes()`、`with_authorizer(...)`，并检查具体权限。只在确认安全时用 `with_public_labels` 开放阶段和错误标签。HTTP 路径及权限见 [Ops 契约](../spec/v1/ops.md)。
 

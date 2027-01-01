@@ -37,6 +37,11 @@ const choices = zh ? [
   'An expired worker cannot overwrite a new attempt, but a sent email or a saved file cannot be undone. Design for at-least-once delivery within the retry budget. Protect external effects with a business idempotency key.'}</p>
 <p>{zh?'收到 outcome_unknown 时先核对原后端的提交回执，不要切换后端补投。删除回执后，相同的 submission_id 不再保证复用原任务。':
   'If you receive outcome_unknown, reconcile the submission on its original store before retrying. Never switch stores to resubmit it. A deleted receipt can no longer prevent a duplicate admission.'}</p>
+<h2>{zh?'让另一个服务执行定时任务':'Run scheduled work in another service'}</h2>
+<p>{zh?'如果定时回调只负责入队，可以改用不同 ID 的入队计划。先暂停原计划、停掉手动入口并等在途回调结束，再授权新的队列和任务类型。入队计划不依赖本地业务处理器。切回前先核对已入队任务；注销不会自动取消它们。':
+  'If a callback only submits a job, use an Enqueue schedule with a different ID. Pause the old schedule, stop manual triggers and drain callbacks before authorizing the new target. No local business handler is required. Reconcile admitted jobs before switching back; retirement does not cancel them.'}</p>
+<p>{zh?'多队列 Worker 可选严格优先、轮转或加权。两条队列都持续可领时，3:1 控制的是本进程的领取次数，不是整个集群的耗时比。严格优先可能让低优队列一直等待。':
+  'A worker can use strict priority, round-robin or weighted selection. With both queues eligible, 3:1 controls local starts, not cluster-wide time shares. Strict priority can starve lower queues.'}</p>
 <h2>{zh?'迁移前的检查':'Before migrating'}</h2>
 <p>{zh?'本页描述当前源码，不能从已安装包的 v1 标识推断已支持治理或派发。SQL 0005 和 Redis 0003 要求整个命名空间一起切换。停写、排空、隔离旧进程并做好备份后再升级。旧 Redis 前缀必须显式逐页升级。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
   'This guide describes the source tree. A v1 label alone does not imply governance or dispatch support. SQL 0005 and Redis 0003 require a namespace-wide cutover: stop writes, drain, fence legacy processes and back up. Upgrade an old Redis prefix explicitly in bounded pages. Keep all governed clients on FailClosed; use another prefix for disposable fallback traffic.'}</p>
