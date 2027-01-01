@@ -37,6 +37,9 @@ coverage:
   worker_limits:
     backends: *all
     cases: [C31, C32, C33, C34]
+  dynamic_config:
+    backends: *all
+    cases: [C35, C36, C37, C38]
 
 scenarios:
   - id: C01_basic_enqueue_claim_complete
@@ -760,4 +763,74 @@ scenarios:
         j: {status: dead, attempts: 1, phase: "page_3_of_10", last_error_code: auth_required}
       attempts:
         att: {status: failed, phase: "page_3_of_10", error_code: auth_required}
+
+  - id: C35_dynamic_config_layered_merge
+    category: config
+    suite: dynamic_config
+    applies_to: *all
+    summary: Layered configs merge in global < service < queue < worker order (RFC 7396) with optimistic revision CAS.
+    clock: *t0
+    actors: [ops, w1]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 5, timeout_ms: 3000, nested: {a: 1, b: 2}}, expect: {revision: 1}}
+      - {at_ms: 10, actor: ops, op: upsert_config, scope_type: service, scope_id: ingest, namespace: crawler, config_json: {max_pages: 10, nested: {b: 3}}, expect: {revision: 1}}
+      - {at_ms: 20, actor: ops, op: upsert_config, scope_type: worker, scope_id: w1, namespace: crawler, config_json: {timeout_ms: null}, expect: {revision: 1}}
+      - {at_ms: 30, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 6}, expected_revision: 99, expect: {error: invalid_state_transition}}
+      - {at_ms: 40, actor: w1, op: get_effective_config, namespace: crawler, service_name: ingest, queue: default, worker_id: w1, expect: {config: {max_pages: 10, nested: {a: 1, b: 3}}}}
+    expected:
+      effective: {max_pages: 10, nested: {a: 1, b: 3}}
+
+  - id: C36_dynamic_config_schema_and_secret_guard
+    category: config
+    suite: dynamic_config
+    applies_to: *all
+    summary: Built-in runtime schema, registered custom schemas, and mandatory secret-key rejection block invalid or sensitive writes.
+    clock: *t0
+    actors: [ops]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: ops, op: register_config_schema, namespace: crawler, schema_json: {type: object, additionalProperties: false, properties: {max_pages: {type: integer, minimum: 1, maximum: 100}}}}
+      - {at_ms: 10, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 200}, expect: {error: invalid_argument}}
+      - {at_ms: 20, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {api_key: "plain"}, expect: {error: invalid_argument}}
+      - {at_ms: 30, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: runtime, config_json: {local_limit: 0}, expect: {error: invalid_argument}}
+      - {at_ms: 40, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 20}, expect: {revision: 1}}
+    expected:
+      configs:
+        crawler: {max_pages: 20}
+
+  - id: C37_runtime_global_and_local_limit_hot_reload
+    category: config
+    suite: dynamic_config
+    applies_to: *all
+    summary: Dynamic runtime global_limit caps concurrent claims across workers, and draining pauses new claims while letting in-flight work finish.
+    clock: *t0
+    actors: [client, ops, w1, w2]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: ops, op: upsert_config, scope_type: queue, scope_id: default, namespace: runtime, config_json: {global_limit: 1}, expect: {revision: 1}}
+      - {at_ms: 0, actor: client, op: enqueue, as: j1}
+      - {at_ms: 0, actor: client, op: enqueue, as: j2}
+      - {at_ms: 0, actor: w1, op: claim, as: a1, expect: {jobs: [j1]}}
+      - {at_ms: 0, actor: w2, op: claim, expect: {jobs: []}}
+      - {at_ms: 100, actor: w1, op: complete, attempt: a1}
+      - {at_ms: 100, actor: w2, op: claim, as: a2, expect: {jobs: [j2]}}
+    expected:
+      jobs:
+        j1: {status: completed}
+        j2: {status: running}
+
+  - id: C38_backend_aware_runtime_defaults
+    category: runtime
+    suite: dynamic_config
+    applies_to: *all
+    summary: Omitted poll_interval and scheduler_interval resolve to backend-aware defaults while explicit caller values always win.
+    clock: *t0
+    actors: [w1]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: w1, op: inspect, expect: {defaults_backend_aware: true}}
+    expected:
+      defaults_backend_aware: true
+
 

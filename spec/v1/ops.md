@@ -18,8 +18,8 @@ never decode user input twice.
 
 | Host permission | Scope |
 | --- | --- |
-| `ops:read` | All GETs, including health, stats and history. No business handlers needed. |
-| `ops:control` | Run Now, pause/resume and cancellation. |
+| `ops:read` | All GETs, including health, stats, workers, configs, config schemas and history. No business handlers needed. |
+| `ops:control` | Run Now, pause/resume, cancellation and dynamic config writes/deletes. |
 | `ops:replay` | Retry a job or a selection, rerun failed items, clone a Run. |
 
 Permissions are independent. A default embedded mount is **read-only**;
@@ -68,13 +68,16 @@ elapsed time; show unknown until there is usable progress.
 
 ## Lists and cursors
 
-Schedules, queue stats and workers are complete inventories, ordered by ID,
-queue name and `worker_id` respectively (ascending byte order). None returns a
-cursor. GET `/schedules`, `/queues/stats` and `/health` accept **no query
-parameters**. GET `/workers` accepts optional exact conjunctive filters
+Schedules, queue stats, workers, dynamic configs and config schemas are complete
+inventories, ordered by ID, queue name, `worker_id`, `(namespace, scope_type,
+scope_id)` and `namespace` respectively (ascending byte order). None returns a
+cursor. GET `/schedules`, `/queues/stats`, `/config-schemas` and `/health` accept
+**no query parameters**. GET `/workers` accepts optional exact conjunctive filters
 `status`, `queue` and `job_type`, projecting expired `online` or `draining`
 records as `offline` and omitting raw worker `metadata_json` from public wire
-views. After authorization, reject any unexpected or duplicate query parameter
+views. GET `/configs` accepts optional exact conjunctive filters `namespace`,
+`scope_type` and `scope_id`. POST `/configs` and POST `/configs/delete` require
+`ops:control` and enforce secret-key rejection and schema validation before write. After authorization, reject any unexpected or duplicate query parameter
 (including `limit=5`, empty values or just separators on parameterless routes)
 with 400 `invalid_argument` before reading or forwarding. A trailing `?` alone
 is equivalent to no query. Clients that used to rely on ignored parameters must

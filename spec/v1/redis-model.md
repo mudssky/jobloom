@@ -81,6 +81,13 @@ Run through enqueue. `outcome` = {job, deduplicated, priority_bumped}.
 | delete_resource_limit | resource_key | boolean |
 | get_resource_limit | resource_key | ResourceLimit or null |
 | list_resource_limits | {} | ResourceLimit[] by resource_key ASC |
+| upsert_config | scope_type (`global`/`service`/`queue`/`worker`), scope_id, namespace? (`"runtime"`), config_json? (`"{}"`), expected_revision?, updated_by? | ConfigEntry; increments revision, `invalid_state_transition` on CAS mismatch |
+| delete_config | scope_type, scope_id, namespace? (`"runtime"`) | boolean |
+| get_config | scope_type, scope_id, namespace? (`"runtime"`) | ConfigEntry or null |
+| list_configs | namespace?, scope_type?, scope_id? | ConfigEntry[] by (namespace, scope_type, scope_id) ASC |
+| upsert_config_schema | namespace, schema_json, description? | ConfigSchema |
+| get_config_schema | namespace | ConfigSchema or null |
+| list_config_schemas | {} | ConfigSchema[] by namespace ASC |
 
 Per-item enqueue or DLQ replay is a sequence of independent operations with
 individual results, not an atomic bulk operation. On a duplicate active key

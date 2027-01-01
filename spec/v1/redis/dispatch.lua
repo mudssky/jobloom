@@ -487,6 +487,37 @@ local function attempts(jid)
     return p .. 'attempts:' .. jid
 end
 
+local function runtime_global_limit(scope_type, scope_id)
+    local row = fetch('configs', 'runtime\0' .. scope_type .. '\0' .. scope_id)
+    if not row or type(row.config_json) ~= 'string' then return nil end
+    local ok, parsed = pcall(decode, row.config_json)
+    if not ok or type(parsed) ~= 'table' then return nil end
+    local lim = parsed.global_limit
+    if type(lim) == 'number' and lim >= 1 and lim == math.floor(lim) then return lim end
+    return nil
+end
+
+local function clamp_global_limit(queue, limit)
+    local q_lim = runtime_global_limit('queue', queue)
+    if q_lim then
+        local running = tonumber(call('HGET', qkey(queue) .. ':counts', 'running') or 0)
+        local rem = q_lim - running
+        if rem <= 0 then return 0 end
+        if rem < limit then limit = rem end
+    end
+    local g_lim = runtime_global_limit('global', 'default')
+    if g_lim then
+        local total = 0
+        for _, qname in ipairs(call('ZRANGE', p .. 'queues', 0, -1)) do
+            total = total + tonumber(call('HGET', qkey(qname) .. ':counts', 'running') or 0)
+        end
+        local rem = g_lim - total
+        if rem <= 0 then return 0 end
+        if rem < limit then limit = rem end
+    end
+    return limit
+end
+
 function handlers.claim()
     local queue, worker, due = text(req.queue, 'default'), text(req.worker_id), deadline()
     local limit = number(req.limit, 1, 256, 1)
@@ -498,6 +529,8 @@ function handlers.claim()
         if not next(accepted) then return {}, true end
     end
     if promote(queue) then return {}, true, true end
+    limit = clamp_global_limit(queue, limit)
+    if limit <= 0 then return {}, true end
     local chosen, key_next = select_jobs(queue, accepted, limit)
     if not chosen then return {}, true, true end
     local out = {}
@@ -1401,6 +1434,102 @@ function handlers.list_resource_limits()
     for _, rk in ipairs(call('ZRANGE', p .. 'resource_limits:keys', 0, -1)) do
         local rl = fetch('resource_limits', rk)
         if rl then out[#out + 1] = rl end
+    end
+    return out, true
+end
+
+local function config_scope_type(s)
+    local v = text(s)
+    check(v == 'global' or v == 'service' or v == 'queue' or v == 'worker')
+    return v
+end
+
+local function config_key(ns, st, sid)
+    return ns .. '\0' .. st .. '\0' .. sid
+end
+
+function handlers.upsert_config()
+    local st = config_scope_type(req.scope_type)
+    local sid = text(req.scope_id)
+    local ns = text(req.namespace, 'runtime')
+    local cfg_json = text(req.config_json, '{}')
+    local updated_by = optional(req.updated_by)
+    local key = config_key(ns, st, sid)
+    local prev = fetch('configs', key)
+    if req.expected_revision ~= nil then
+        local exp = number(req.expected_revision, 0, max_time)
+        local cur = prev and prev.revision or 0
+        check(cur == exp, 'invalid_state_transition')
+    end
+    local rev = prev and (prev.revision + 1) or 1
+    local entry = {
+        scope_type=st, scope_id=sid, namespace=ns, config_json=cfg_json,
+        revision=rev, updated_by=updated_by, updated_at=now,
+    }
+    begin_write()
+    call('HSET', p .. 'configs', key, encode(entry))
+    call('ZADD', p .. 'configs:keys', 0, key)
+    return entry
+end
+
+function handlers.delete_config()
+    local st = config_scope_type(req.scope_type)
+    local sid = text(req.scope_id)
+    local ns = text(req.namespace, 'runtime')
+    local key = config_key(ns, st, sid)
+    if call('HEXISTS', p .. 'configs', key) == 0 then return false end
+    begin_write()
+    call('HDEL', p .. 'configs', key)
+    call('ZREM', p .. 'configs:keys', key)
+    return true
+end
+
+function handlers.get_config()
+    local st = config_scope_type(req.scope_type)
+    local sid = text(req.scope_id)
+    local ns = text(req.namespace, 'runtime')
+    return fetch('configs', config_key(ns, st, sid)) or cjson.null
+end
+
+function handlers.list_configs()
+    local nsf = optional(req.namespace)
+    local stf = optional(req.scope_type)
+    if stf then config_scope_type(stf) end
+    local sidf = optional(req.scope_id)
+    local out = {}
+    for _, key in ipairs(call('ZRANGE', p .. 'configs:keys', 0, -1)) do
+        local row = fetch('configs', key)
+        if row and (not nsf or row.namespace == nsf)
+           and (not stf or row.scope_type == stf)
+           and (not sidf or row.scope_id == sidf) then
+            out[#out + 1] = row
+        end
+    end
+    return out, true
+end
+
+function handlers.upsert_config_schema()
+    local ns = text(req.namespace)
+    local schema_json = text(req.schema_json)
+    local desc = optional(req.description)
+    local entry = {
+        namespace=ns, schema_json=schema_json, description=desc, updated_at=now,
+    }
+    begin_write()
+    call('HSET', p .. 'config_schemas', ns, encode(entry))
+    call('ZADD', p .. 'config_schemas:keys', 0, ns)
+    return entry
+end
+
+function handlers.get_config_schema()
+    return fetch('config_schemas', text(req.namespace)) or cjson.null
+end
+
+function handlers.list_config_schemas()
+    local out = {}
+    for _, ns in ipairs(call('ZRANGE', p .. 'config_schemas:keys', 0, -1)) do
+        local row = fetch('config_schemas', ns)
+        if row then out[#out + 1] = row end
     end
     return out, true
 end

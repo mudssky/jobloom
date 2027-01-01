@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "spec/v1/schema"
 DDL = (ROOT / "sqlite.sql").read_text()
 DDL_0002 = (ROOT / "sqlite_0002.sql").read_text()
+DDL_0003 = (ROOT / "sqlite_0003.sql").read_text()
 
 
 class StorageContract(unittest.TestCase):
@@ -127,6 +128,51 @@ class StorageContract(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.a.execute("""INSERT INTO jobloom_resource_limits
                     (resource_key,max_concurrency,min_interval_ms,updated_at)
+                    VALUES (?,?,?,10)""", bad)
+
+    def test_revision_0003_additive_parity_and_invariants(self):
+        self.a.executescript(DDL_0002)
+        self.a.executescript(DDL_0003)
+        postgres = "\n".join(
+            (ROOT / name).read_text()
+            for name in ("postgres.sql", "postgres_0002.sql", "postgres_0003.sql")
+        )
+        tables = re.findall(r"CREATE TABLE IF NOT EXISTS (\w+) \(", postgres)
+        self.assertEqual(set(tables), {r[0] for r in self.a.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")})
+        for table in tables:
+            cols_block = postgres.split(f"EXISTS {table} (", 1)[1].split("\n);", 1)[0]
+            expected = re.findall(r"^    ([a-z_]+) ", cols_block, re.MULTILINE)
+            expected += re.findall(rf"ALTER TABLE {table} ADD COLUMN(?: IF NOT EXISTS)? ([a-z_]+) ", postgres)
+            self.assertEqual(expected, [r[1] for r in self.a.execute(f"PRAGMA table_info({table})")])
+
+        # jobloom_configs constraints.
+        self.a.execute("""INSERT INTO jobloom_configs
+            (scope_type,scope_id,namespace,config_json,revision,updated_by,updated_at)
+            VALUES ('global','default','runtime','{"global_limit":4}',1,'ops',10)""")
+        for bad in [
+            ("bogus", "default", "runtime", 1, "ops"),
+            ("global", "", "runtime", 1, "ops"),
+            ("global", "default", "", 1, "ops"),
+            ("global", "default", "crawler", 0, "ops"),
+            ("global", "default", "crawler", 1, ""),
+        ]:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.a.execute("""INSERT INTO jobloom_configs
+                    (scope_type,scope_id,namespace,revision,updated_by,updated_at)
+                    VALUES (?,?,?,?,?,10)""", bad)
+
+        # jobloom_config_schemas constraints.
+        self.a.execute("""INSERT INTO jobloom_config_schemas
+            (namespace,schema_json,description,updated_at)
+            VALUES ('crawler','{"type":"object"}','Crawler settings',10)""")
+        for bad in [
+            ("", '{"type":"object"}', "desc"),
+            ("empty_desc", '{"type":"object"}', ""),
+        ]:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.a.execute("""INSERT INTO jobloom_config_schemas
+                    (namespace,schema_json,description,updated_at)
                     VALUES (?,?,?,10)""", bad)
 
 

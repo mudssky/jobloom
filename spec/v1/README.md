@@ -111,6 +111,19 @@ cancellation on loss; stop acquiring work on shutdown, drain with a bounded
 deadline and let unacknowledged leases expire. A run_once result must not
 silently count failed ownership/finalization as success.
 
+When a caller omits poll or scheduler intervals, SDKs select backend-aware
+defaults (explicit caller overrides always take precedence):
+- `memory`: `poll_interval = 250ms`, `scheduler_interval = 1s`.
+- `sqlite`: `poll_interval = 750ms` (with in-process wakeup on local enqueue),
+  `scheduler_interval = 2s`.
+- `postgres` with `LISTEN/NOTIFY` enabled (default): `poll_interval = 2s`
+  (fallback alongside real-time `NOTIFY`), `scheduler_interval = 2s`.
+- `postgres` without `LISTEN/NOTIFY`: `poll_interval = 1s`,
+  `scheduler_interval = 2s`.
+- `redis`: `poll_interval = 500ms`, `scheduler_interval = 2s`.
+If a caller sets a smaller `leader_ttl` without setting `scheduler_interval`,
+clamp the default `scheduler_interval` to `min(default, leader_ttl/3)`.
+
 ### 1.4 Schedule and ScheduleRun
 
 Use exactly one positive integral interval_seconds or a numeric 5-field cron
@@ -195,6 +208,48 @@ code matching `^[a-z][a-z0-9_.-]{0,63}$` (persisted to `last_error_code` and
 `attempt.error_code` without consuming retry budget), alongside explicit
 `RetryAfter` delays.
 
+### 1.7 Dynamic configuration and hot runtime controls (revision 0003)
+
+Revision 0003 adds two strictly additive tables, `configs`
+(`scope_type`, `scope_id`, `namespace`, `config_json`, `revision`,
+`updated_by`, `updated_at`) and `config_schemas` (`namespace`, `schema_json`,
+`description`, `updated_at`), enabling zero-middleware runtime tuning and
+non-sensitive business default configuration across polyglot workers:
+
+- **Layered inheritance**: scopes merge in strict ascending precedence
+  `global(scope_id="default") < service(<service_name>) < queue(<queue>) < worker(<worker_id>)`
+  using RFC 7396 JSON Merge Patch (nested objects merge recursively, arrays and
+  scalars replace, `null` removes an inherited key). Each write increments
+  `revision`; an optional `expected_revision` enforces optimistic CAS
+  (`invalid_state_transition` on mismatch).
+- **Built-in `runtime` namespace (ceiling semantics)**: controls live worker
+  behavior without restarting containers:
+  - `global_limit` (int `1..100000`): cluster-wide concurrent running job cap
+    enforced atomically at `claim` time across processes and languages (queue
+    and global caps both apply; if fewer workers are online than the cap, they
+    claim normally — JobLoom never starts or stops containers).
+  - `local_limit` (int `1..4096`): per-worker process concurrency ceiling hot-applied
+    to new claims while in-flight jobs finish naturally.
+  - `draining` (bool): stops new claims on matching workers and reports worker
+    status `draining` until cleared; in-flight attempts finish normally.
+  - `poll_interval_ms` / `scheduler_interval_ms` (int `1..86400000`): hot-applied
+    polling/scheduler intervals (scheduler interval respects `leader_ttl/3`).
+- **Schema registration and secret guard (mandatory)**:
+  - Dynamic configs MUST NEVER store plaintext secrets, passwords, cookies,
+    API keys, bearer tokens, private keys or embedded-credential DSNs. Every
+    write recursively inspects object keys and values and rejects suspected
+    credentials with `invalid_argument`.
+  - The built-in `runtime` schema is enforced automatically and cannot be
+    overwritten. Custom business namespaces (`^[a-z][a-z0-9_.-]{0,63}$`) may
+    register a JSON Schema subset (`type`, `properties`, `required`, `minimum`,
+    `maximum`, `minLength`, `maxLength`, `enum`, `default`, `title`,
+    `description`, `additionalProperties`) for write-time validation (sparse
+    non-global layers validate supplied fields while global validates required
+    fields) and automatic Ops UI form rendering.
+- **Hot reload**: PostgreSQL emits `NOTIFY` on the namespace channel on config
+  writes for sub-second propagation; SQLite, Redis and non-NOTIFY deployments
+  piggyback revision checks on the worker heartbeat/reconcile cadence.
+
 Cache is opt-in with an explicit, versioned cache_key (or registered key
 extractor) and TTL, keyed separately from dedup. Cache hits within TTL skip
 the handler but finish the claimed Attempt; never persist a stale worker's
@@ -208,6 +263,8 @@ are the revision 0001 baseline. Revision 0002 in
 schema/{sqlite,postgres}_0002.sql is strictly additive: it adds
 `jobloom_jobs.concurrency_key` (with partial running index `idx_jobloom_jobs_conc`),
 `jobloom_workers` (`idx_jobloom_workers_exp`) and `jobloom_resource_limits`.
+Revision 0003 in schema/{sqlite,postgres}_0003.sql is strictly additive: it adds
+`jobloom_configs` (`idx_jobloom_configs_rev`) and `jobloom_config_schemas`.
 Physical names default to jobloom_ + fixed logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
 matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
 default. SQLite ignores schema. Validate final table/index names at most 63
@@ -304,6 +361,13 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | Delete shared resource limit | `delete_resource_limit` | `DeleteResourceLimit` | `delete_resource_limit` | `deleteResourceLimit` |
 | List shared resource limits | `list_resource_limits` | `ListResourceLimits` | `list_resource_limits` | `listResourceLimits` |
 | Update active phase (handler) | `set_phase` | `SetPhase` | `set_phase` | `setPhase` |
+| Upsert dynamic config | `upsert_config` | `UpsertConfig` | `upsert_config` | `upsertConfig` |
+| Delete dynamic config | `delete_config` | `DeleteConfig` | `delete_config` | `deleteConfig` |
+| List dynamic configs | `list_configs` | `ListConfigs` | `list_configs` | `listConfigs` |
+| Resolve effective config | `get_effective_config` | `GetEffectiveConfig` | `get_effective_config` | `getEffectiveConfig` |
+| Register config schema | `register_config_schema` | `RegisterConfigSchema` | `register_config_schema` | `registerConfigSchema` |
+| List config schemas | `list_config_schemas` | `ListConfigSchemas` | `list_config_schemas` | `listConfigSchemas` |
+| Subscribe config changes | `on_config_change` | `OnConfigChange` | `on_config_change` | `onConfigChange` |
 
 The names apply to the corresponding capability, not to every custom
 adapter. In particular [retention and chunking](retention.md) do not add

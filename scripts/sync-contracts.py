@@ -10,6 +10,8 @@ SOURCES = (
     "schema/postgres.sql",
     "schema/sqlite_0002.sql",
     "schema/postgres_0002.sql",
+    "schema/sqlite_0003.sql",
+    "schema/postgres_0003.sql",
     "redis/dispatch.lua",
 )
 PACKAGES = ("rust/contracts", "go/internal/contracts", "python/src/jobloom/assets", "ts/contracts")

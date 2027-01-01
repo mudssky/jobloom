@@ -439,6 +439,95 @@ paths:
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
+  /api/v1/configs:
+    get:
+      operationId: listConfigs
+      summary: List dynamic config entries ordered by (namespace, scope_type, scope_id) ascending
+      description: Complete inventory, not paged. Secret keys are rejected at write time.
+      x-permission: ops:read
+      parameters:
+        - $ref: "#/components/parameters/ConfigNamespace"
+        - $ref: "#/components/parameters/ConfigScopeType"
+        - $ref: "#/components/parameters/ConfigScopeId"
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigList" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      operationId: upsertConfig
+      summary: Create or update a dynamic config entry with schema validation and secret-key guard
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpsertConfigRequest" }
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigView" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/configs/delete:
+    post:
+      operationId: deleteConfig
+      summary: Delete a dynamic config entry
+      x-permission: ops:control
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeleteConfigRequest" }
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteConfigResponse" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/config-schemas:
+    get:
+      operationId: listConfigSchemas
+      summary: List registered dynamic config schemas (including built-in runtime schema) by namespace ascending
+      description: Complete inventory, not paged. A nonempty query string is invalid.
+      x-permission: ops:read
+      responses:
+        "200":
+          description: Successful operation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConfigSchemaList" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
 components:
   securitySchemes:
     Bearer:
@@ -487,6 +576,18 @@ components:
       schema: { type: string, minLength: 1 }
     RunId:
       name: run_id
+      in: query
+      schema: { type: string, minLength: 1 }
+    ConfigNamespace:
+      name: namespace
+      in: query
+      schema: { type: string, minLength: 1 }
+    ConfigScopeType:
+      name: scope_type
+      in: query
+      schema: { $ref: "#/components/schemas/ConfigScopeType" }
+    ConfigScopeId:
+      name: scope_id
       in: query
       schema: { type: string, minLength: 1 }
 
@@ -571,6 +672,9 @@ components:
     WorkerStatus:
       type: string
       enum: [online, draining, offline]
+    ConfigScopeType:
+      type: string
+      enum: [global, service, queue, worker]
 
     HealthResponse:
       type: object
@@ -836,6 +940,69 @@ components:
         workers:
           type: array
           items: { $ref: "#/components/schemas/WorkerView" }
+
+    ConfigView:
+      type: object
+      additionalProperties: false
+      required: [scope_type, scope_id, namespace, config, revision, updated_at]
+      properties:
+        scope_type: { $ref: "#/components/schemas/ConfigScopeType" }
+        scope_id: { type: string }
+        namespace: { type: string }
+        config: { type: object }
+        revision: { type: integer, minimum: 1 }
+        updated_by: { type: [string, "null"] }
+        updated_at: { $ref: "#/components/schemas/Instant" }
+    ConfigList:
+      type: object
+      additionalProperties: false
+      required: [configs]
+      properties:
+        configs:
+          type: array
+          items: { $ref: "#/components/schemas/ConfigView" }
+    UpsertConfigRequest:
+      type: object
+      additionalProperties: false
+      required: [scope_type, scope_id, config]
+      properties:
+        scope_type: { $ref: "#/components/schemas/ConfigScopeType" }
+        scope_id: { type: string, minLength: 1, maxLength: 255 }
+        namespace: { type: string, minLength: 1, maxLength: 64 }
+        config: { type: object }
+        expected_revision: { type: integer, minimum: 0 }
+        updated_by: { type: string, minLength: 1, maxLength: 255 }
+    DeleteConfigRequest:
+      type: object
+      additionalProperties: false
+      required: [scope_type, scope_id]
+      properties:
+        scope_type: { $ref: "#/components/schemas/ConfigScopeType" }
+        scope_id: { type: string, minLength: 1, maxLength: 255 }
+        namespace: { type: string, minLength: 1, maxLength: 64 }
+    DeleteConfigResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted: { type: boolean }
+    ConfigSchemaView:
+      type: object
+      additionalProperties: false
+      required: [namespace, schema, updated_at]
+      properties:
+        namespace: { type: string }
+        schema: { type: object }
+        description: { type: [string, "null"] }
+        updated_at: { $ref: "#/components/schemas/Instant" }
+    ConfigSchemaList:
+      type: object
+      additionalProperties: false
+      required: [schemas]
+      properties:
+        schemas:
+          type: array
+          items: { $ref: "#/components/schemas/ConfigSchemaView" }
 
     ErrorResponse:
       type: object
