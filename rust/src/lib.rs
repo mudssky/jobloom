@@ -14,6 +14,8 @@
 
 pub mod backend;
 pub mod config;
+pub mod dispatch;
+pub use dispatch::*;
 pub mod error;
 pub mod monitor;
 pub use monitor::Monitor;
@@ -21,7 +23,10 @@ pub use monitor::Monitor;
 pub use monitor::{DeliveryStatus, Webhook, WebhookOptions};
 mod runtime;
 pub mod types;
-pub use runtime::{EnqueueChunks, JobOptions, MaintenanceOptions, Observation, RuntimeOptions};
+pub use runtime::{
+    EnqueueChunks, JobOptions, MaintenanceOptions, Observation, QueuePolicy, QueueSelector,
+    QueueStrategy, RuntimeOptions, ScheduleSweep, ScheduleTick,
+};
 pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "http-service")]
 pub mod ops;
@@ -141,6 +146,13 @@ impl JobContext {
 
 type JobHandlerFn =
     Arc<dyn Fn(JobContext, Job) -> BoxFuture<'static, ExecutionResult> + Send + Sync>;
+#[derive(Clone)]
+struct RegisteredSchedule {
+    revision: i64,
+    mode: ScheduleMode,
+    handler: ScheduleHandlerFn,
+}
+
 type ScheduleHandlerFn =
     Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<Option<String>, String>> + Send + Sync>;
 
@@ -259,7 +271,8 @@ pub struct JobLoom {
     instance_id: String,
     backend: Arc<dyn Backend>,
     job_handlers: Arc<RwLock<HashMap<String, RegisteredJob>>>,
-    schedule_handlers: Arc<RwLock<HashMap<String, ScheduleHandlerFn>>>,
+    schedule_handlers: Arc<RwLock<HashMap<String, RegisteredSchedule>>>,
+    dispatch_policy: Option<Arc<dispatch::HostPolicy>>,
     config_subscribers: Arc<RwLock<HashMap<String, Vec<ConfigSubscriberFn>>>>,
     runtime: Arc<runtime::State>,
     lease_duration_ms: i64,
@@ -279,6 +292,7 @@ impl JobLoom {
             backend,
             job_handlers: Arc::new(RwLock::new(HashMap::new())),
             schedule_handlers: Arc::new(RwLock::new(HashMap::new())),
+            dispatch_policy: None,
             config_subscribers: Arc::new(RwLock::new(HashMap::new())),
             runtime: Arc::default(),
             lease_duration_ms: 30_000,
@@ -422,6 +436,7 @@ impl JobLoom {
 
     /// Atomically create a Run and all members with one effective retry budget.
     pub async fn submit_run(&self, mut req: SubmitRunRequest) -> Result<Run> {
+        self.authorize_finish(&req)?;
         req.max_attempts
             .get_or_insert_with(|| self.budget(&req.task_type));
         self.backend.submit_run(req).await
@@ -508,14 +523,62 @@ impl JobLoom {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
     {
+        self.bind_schedule(def, None, Arc::new(move || Box::pin(handler())))
+            .await
+    }
+
+    /// Recreate or rebind a callback using the exact observed revision.
+    pub async fn register_schedule_with_revision<F, Fut>(
+        &self,
+        def: ScheduleDef,
+        expected_revision: i64,
+        handler: F,
+    ) -> Result<ScheduleState>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
+    {
+        self.bind_schedule(
+            def,
+            Some(expected_revision),
+            Arc::new(move || Box::pin(handler())),
+        )
+        .await
+    }
+
+    async fn bind_schedule(
+        &self,
+        def: ScheduleDef,
+        expected: Option<i64>,
+        handler: ScheduleHandlerFn,
+    ) -> Result<ScheduleState> {
         def.validate()?;
         let now = self.backend.now().await?;
         let next = def.next_after(now, now)?;
-        let state = self.backend.upsert_schedule(def, Some(next)).await?;
-        self.schedule_handlers
+        let state = if let Some(expected) = expected {
+            self.dispatcher()?
+                .register_callback(def, expected, next)
+                .await?
+        } else {
+            self.backend.upsert_schedule(def, Some(next)).await?
+        };
+        let mut bindings = self
+            .schedule_handlers
             .write()
-            .expect("schedule registry poisoned")
-            .insert(state.def.id.clone(), Arc::new(move || Box::pin(handler())));
+            .expect("schedule registry poisoned");
+        if bindings
+            .get(&state.def.id)
+            .is_none_or(|current| current.revision <= state.revision)
+        {
+            bindings.insert(
+                state.def.id.clone(),
+                RegisteredSchedule {
+                    revision: state.revision,
+                    mode: state.def.mode,
+                    handler,
+                },
+            );
+        }
         Ok(state)
     }
 

@@ -3,6 +3,12 @@
 //! isolated database/namespace per test. For live stores pass None as clock:
 //! the harness waits on the store's real UTC deadlines, never overrides them.
 
+mod dispatch;
+pub use dispatch::*;
+mod finishes;
+pub use finishes::*;
+mod queue_policies;
+pub use queue_policies::*;
 mod governance;
 pub use governance::*;
 
@@ -1518,6 +1524,22 @@ macro_rules! conformance {
         check!(c47_running_expiry);
         check!(c48_conditional_key_cancel);
         check!(c52_offline_worker_retention);
+        check!(c70_queue_priority_and_distribution);
+        check!(c71_queue_holes_and_faults);
+        check!(c72_shared_queue_tickets);
+        check!(c65_two_last_members_one_finish);
+        check!(c66_reopened_run_new_generation);
+        check!(c67_cancel_versus_last_completion);
+        check!(c68_expiry_rescue_and_member_cancel);
+        check!(c69_finish_retention_and_large_generation);
+        check!(c63_due_cursor_ties_and_ineligible_page);
+        check!(c64_heterogeneous_callbacks_and_target_policy);
+        check!(c57_enqueue_schedule_competition);
+        check!(c58_idle_leader_and_expired_dispatch);
+        check!(c59_manual_delivery_identity);
+        check!(c60_delivery_dedup_binding);
+        check!(c61_retire_recreate_and_stale_tick);
+        check!(c62_callback_retirement_fence);
     };
 }
 pub(crate) use conformance;

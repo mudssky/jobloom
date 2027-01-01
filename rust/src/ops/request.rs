@@ -17,6 +17,13 @@ pub(super) enum Route<'a> {
     Health,
     Stats,
     Schedules,
+    Definitions,
+    Deliveries(&'a str),
+    Finishes(&'a str),
+    Declare,
+    SetPaused,
+    Unregister,
+    Dispatch,
     Workers,
     Configs,
     ConfigSchemas,
@@ -65,6 +72,13 @@ impl<'a> Route<'a> {
             (&Method::POST, "jobs", Some("replay"), None) => Self::Replay,
             (&Method::POST, "maintenance", Some("expire"), None) => Self::Expire,
             (&Method::GET, "schedules", None, None) => Self::Schedules,
+            (&Method::GET, "schedules", Some("definitions"), None) => Self::Definitions,
+            (&Method::GET, "schedules", Some(id), Some("deliveries")) => Self::Deliveries(id),
+            (&Method::GET, "runs", Some(id), Some("finishes")) => Self::Finishes(id),
+            (&Method::POST, "schedules", Some("declare"), None) => Self::Declare,
+            (&Method::POST, "schedules", Some("set-paused"), None) => Self::SetPaused,
+            (&Method::POST, "schedules", Some("unregister"), None) => Self::Unregister,
+            (&Method::POST, "schedules", Some("dispatch"), None) => Self::Dispatch,
             (&Method::GET, "workers", None, None) => Self::Workers,
             (&Method::GET, "configs", None, None) => Self::Configs,
             (&Method::GET, "config-schemas", None, None) => Self::ConfigSchemas,
@@ -96,6 +110,9 @@ impl<'a> Route<'a> {
             | Self::Dead
             | Self::Pauses
             | Self::Schedules
+            | Self::Definitions
+            | Self::Deliveries(_)
+            | Self::Finishes(_)
             | Self::Workers
             | Self::Configs
             | Self::ConfigSchemas
@@ -104,6 +121,9 @@ impl<'a> Route<'a> {
             | Self::Attempts(_)
             | Self::Runs => Permission::Read,
             Self::Expire => Permission::Maintenance,
+            Self::Declare | Self::SetPaused | Self::Unregister | Self::Dispatch => {
+                Permission::Dispatch
+            }
             Self::Replay
             | Self::RerunFailed(_)
             | Self::CloneRun(_)
@@ -282,7 +302,7 @@ pub(super) fn configs(uri: &Uri) -> Result<ConfigFilter> {
 
 // Absent members default to None, but an explicit null must not
 // silently remove a comparison or choose the runtime namespace.
-fn present<'de, D, T>(decoder: D) -> std::result::Result<Option<T>, D::Error>
+pub(super) fn present<'de, D, T>(decoder: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -428,7 +448,15 @@ pub(super) fn dead(uri: &Uri, labels: &HashSet<String>) -> Result<crate::DeadJob
     Ok(filters)
 }
 
-fn object<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+pub(super) fn definition_id(uri: &Uri) -> Result<Option<String>> {
+    let id = fields(uri, &["id"], false)?.remove("id");
+    if let Some(id) = &id {
+        crate::dispatch::validate_id(id)?;
+    }
+    Ok(id)
+}
+
+pub(super) fn object<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     if body.trim_ascii_start().first() != Some(&b'{') {
         return Err(invalid("expected a JSON object"));
     }

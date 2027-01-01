@@ -1,0 +1,167 @@
+//! Dispatch bodies are closed and write-only. Measure the original UTF-8
+//! input, not a shorter reserialization, and reject ambiguous nested objects.
+use std::collections::HashSet;
+
+use serde::{
+    Deserialize,
+    de::{self, Visitor},
+};
+use serde_json::{Value, value::RawValue};
+
+use super::request::{object, present};
+use crate::dispatch::{revision, valid_intent, validate_id};
+use crate::{EnqueueTarget, Result, ScheduleDef, ScheduleMode, invalid};
+
+// Ignore case and common separators only for the reservation check.
+// Duplicate detection and the private input retain the original spelling.
+fn reserved_key(key: &str) -> bool {
+    let mut compact = key.replace(['-', '_'], "");
+    compact.make_ascii_lowercase();
+    matches!(
+        compact.as_str(),
+        "command"
+            | "exec"
+            | "executable"
+            | "script"
+            | "shell"
+            | "url"
+            | "endpoint"
+            | "destination"
+            | "jobid"
+            | "lease"
+            | "leaseid"
+            | "leasems"
+            | "dedupkey"
+            | "concurrencykey"
+            | "resourcekey"
+            | "businesskey"
+            | "submissionid"
+            | "credentials"
+    )
+}
+
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        decoder.deserialize_any(Checked)
+    }
+}
+
+impl<'de> Visitor<'de> for Checked {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unambiguous non-sensitive JSON")
+    }
+    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut names = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if crate::config::is_sensitive_key(&key) || reserved_key(&key) || !names.insert(key) {
+                return Err(de::Error::custom("private or duplicate dispatch field"));
+            }
+            map.next_value::<Checked>()?;
+        }
+        Ok(Checked)
+    }
+    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Self, S::Error> {
+        while seq.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self, E> {
+        if v.contains("://")
+            || crate::config::reject_sensitive_config(&Value::String(v.into())).is_err()
+        {
+            return Err(de::Error::custom("private dispatch value"));
+        }
+        Ok(Checked)
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self, E> {
+        Ok(Checked)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self, E> {
+        Ok(Checked)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self, E> {
+        Ok(Checked)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self, E> {
+        Ok(Checked)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self, E> {
+        Ok(Checked)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    id: String,
+    expected_revision: i64,
+    queue: String,
+    job_type: String,
+    input: Box<RawValue>,
+    #[serde(default, deserialize_with = "present")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    interval_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    cron_expr: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    mode: Option<ScheduleMode>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<String>,
+}
+
+pub(super) fn declaration(body: &[u8]) -> Result<(ScheduleDef, EnqueueTarget, i64)> {
+    let req: Declaration = object(body)?;
+    revision(req.expected_revision, true)?;
+    let raw = req.input.get();
+    if !raw.starts_with('{') || raw.len() > 16_384 {
+        return Err(invalid("expected dispatch input object up to 16 KiB"));
+    }
+    serde_json::from_str::<Checked>(raw)?;
+    let def = ScheduleDef {
+        name: req.name.unwrap_or_else(|| req.id.clone()),
+        id: req.id,
+        description: None,
+        interval_seconds: req.interval_seconds,
+        cron_expr: req.cron_expr,
+        mode: req.mode.unwrap_or(ScheduleMode::Cas),
+        timezone: req.timezone.unwrap_or_else(|| "UTC".into()),
+        allow_concurrent: false,
+    };
+    def.validate()?;
+    let target = EnqueueTarget {
+        payload_json: raw.into(),
+        ..EnqueueTarget::new(req.queue, req.job_type)
+    };
+    target.validate()?;
+    Ok((def, target, req.expected_revision))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Command {
+    pub id: String,
+    pub expected_revision: i64,
+    #[serde(default, deserialize_with = "present")]
+    pub paused: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    pub request_id: Option<String>,
+}
+
+pub(super) fn command(body: &[u8], pause: bool, manual: bool) -> Result<Command> {
+    let req: Command = object(body)?;
+    validate_id(&req.id)?;
+    revision(req.expected_revision, false)?;
+    if req.paused.is_some() != pause
+        || req.request_id.is_some() != manual
+        || req
+            .request_id
+            .as_deref()
+            .is_some_and(|intent| !valid_intent(intent))
+    {
+        return Err(invalid("invalid dispatch preconditions"));
+    }
+    Ok(req)
+}

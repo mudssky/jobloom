@@ -1,5 +1,6 @@
 //! Reference implementation: one short critical section per domain command.
 //! Never call handlers, wait for futures, or hold a lock across a callback.
+mod dispatch;
 mod governance;
 mod queue;
 mod reader;
@@ -23,8 +24,7 @@ use super::{
 };
 use crate::{
     Attempt, BackendMode, ConfigEntry, ConfigSchema, ConfigScopeType, Job, JobLoomError, Priority,
-    ResourceLimit, Result, Run, ScheduleRun, ScheduleState, UpsertConfigRequest, Worker,
-    WorkerStatus,
+    ResourceLimit, Result, Run, ScheduleRun, UpsertConfigRequest, Worker, WorkerStatus,
 };
 
 type Instant = DateTime<Utc>;
@@ -44,7 +44,11 @@ struct MemoryState {
     leases: BTreeSet<(Instant, String)>,
     active_keys: HashMap<(String, String), String>,
     receipts: HashMap<(String, String), String>,
-    schedules: HashMap<String, ScheduleState>,
+    schedules: HashMap<String, crate::ScheduleRecord>,
+    due: BTreeSet<(Instant, String)>,
+    deliveries: HashMap<String, crate::ScheduleDelivery>,
+    finish_policies: HashMap<String, (crate::RunFinishPolicy, Value)>,
+    finishes: HashMap<String, std::collections::VecDeque<crate::RunFinish>>,
     schedule_runs: HashMap<String, HashMap<String, ScheduleRun>>,
     last_tick: HashMap<String, Instant>,
     schedule_leases: BTreeSet<(Instant, String, String)>,
@@ -104,6 +108,14 @@ impl MemoryBackend {
     }
 
     #[cfg(test)]
+    pub(super) fn seed_finishes(&self, id: &str, history: Vec<crate::RunFinish>) {
+        let mut state = self.lock().unwrap();
+        state.schedules.get_mut("ceiling").unwrap().revision = i32::MAX as i64;
+        state.runs.get_mut(id).unwrap().terminal_generation = history[0].terminal_generation;
+        state.finishes.insert(id.into(), history.into());
+    }
+
+    #[cfg(test)]
     pub(super) fn set_test_token(&self, id: &str, token: i64) {
         self.lock().unwrap().jobs.get_mut(id).unwrap().fencing_token = token;
     }
@@ -151,6 +163,9 @@ impl Backend for MemoryBackend {
         Some(self)
     }
 
+    fn dispatch_store(&self) -> Option<&dyn crate::DispatchStore> {
+        Some(self)
+    }
     fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {
         Some(self)
     }

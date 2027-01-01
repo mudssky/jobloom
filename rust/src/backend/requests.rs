@@ -185,6 +185,8 @@ pub struct SubmitRunRequest {
     /// None: use the registered budget via JobLoom, or three via a raw store.
     pub max_attempts: Option<u32>,
     pub items: Vec<SubmitRunItem>,
+    /// Optional, immutable target for each selected terminal generation.
+    pub on_finish: Option<crate::RunFinishPolicy>,
     pub metadata_json: Option<Value>,
 }
 
@@ -194,6 +196,7 @@ impl SubmitRunRequest {
         Self {
             task_type: task_type.into(),
             items,
+            on_finish: None,
             queue: "default".into(),
             run_concurrency: 1,
             max_attempts: None,
@@ -210,6 +213,9 @@ impl SubmitRunRequest {
             || !(1..=i32::MAX as usize).contains(&self.run_concurrency)
         {
             return Err(invalid("invalid Run type, queue, size or concurrency"));
+        }
+        if let Some(finish) = &self.on_finish {
+            finish.validate()?;
         }
         for item in &self.items {
             validate_time_bounds(item.execution_timeout_ms, item.expires_at)?;
@@ -428,7 +434,7 @@ pub struct LeaderGuard {
     pub expires_at: DateTime<Utc>,
 }
 
-pub(super) fn validate_nonempty(s: &str, name: &str) -> Result<()> {
+pub(crate) fn validate_nonempty(s: &str, name: &str) -> Result<()> {
     if s.trim().is_empty() || s.chars().any(char::is_control) {
         return Err(invalid(name));
     }

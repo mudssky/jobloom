@@ -11,13 +11,6 @@ use crate::{
 };
 
 impl MemoryState {
-    fn set_paused(&mut self, id: &str, paused: bool, now: Instant) -> Result<ScheduleState> {
-        let schedule = self.schedules.get_mut(id).ok_or_else(|| missing(id))?;
-        schedule.paused = paused;
-        schedule.updated_at = now;
-        Ok(schedule.clone())
-    }
-
     fn is_leader(&self, name: &str, holder: &str, generation: i64, now: Instant) -> bool {
         self.leaders.get(name).is_some_and(|proof| {
             proof.holder_id == holder && proof.generation == generation && proof.expires_at > now
@@ -27,6 +20,7 @@ impl MemoryState {
     fn check_schedule(&self, req: &ScheduleClaim, now: Instant) -> Result<()> {
         let id = &req.schedule_id;
         let schedule = self.schedules.get(id).ok_or_else(|| missing(id))?;
+        schedule.check_callback(req.expected_revision)?;
         if !schedule.enabled {
             return Err(transition("schedule is disabled"));
         }
@@ -81,7 +75,7 @@ impl MemoryState {
         Ok(run)
     }
 
-    fn store_execution(&mut self, run: ScheduleRun) {
+    pub(super) fn store_execution(&mut self, run: ScheduleRun) {
         let list = self
             .schedule_runs
             .entry(run.schedule_id.clone())
@@ -129,10 +123,7 @@ impl MemoryState {
             schedule.consecutive_failures = 0;
         }
         schedule.updated_at = now;
-        self.terminal
-            .history
-            .insert((now, run.schedule_id.clone(), run.id.clone()));
-        self.store_execution(run.clone());
+        self.store_finished(run.clone());
         run
     }
 }
@@ -141,55 +132,18 @@ impl MemoryState {
 impl ScheduleStore for MemoryBackend {
     async fn upsert_schedule(
         &self,
-        mut def: ScheduleDef,
+        def: ScheduleDef,
         initial_next_run_at: Option<Instant>,
     ) -> Result<ScheduleState> {
-        def.validate()?;
-        def.description = optional(def.description);
-        let next = initial_next_run_at.map(instant).transpose()?;
-        let mut state = self.lock()?;
-        let now = self.current_time();
-        if let Some(current) = state.schedules.get_mut(&def.id) {
-            if current.def != def {
-                current.revision = current
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| transition("revision overflow"))?;
-                current.def = def;
-                current.next_run_at = next;
-                current.updated_at = now;
-            }
-            return Ok(current.clone());
-        }
-        let schedule = ScheduleState {
-            def,
-            enabled: true,
-            paused: false,
-            revision: 1,
-            running_run_id: None,
-            next_run_at: next,
-            last_run_at: None,
-            last_status: None,
-            last_duration_ms: None,
-            last_summary: None,
-            last_error: None,
-            consecutive_failures: 0,
-            updated_at: now,
-        };
-        state
-            .schedules
-            .insert(schedule.def.id.clone(), schedule.clone());
-        Ok(schedule)
+        Ok(self.register(def, None, None, initial_next_run_at)?.state)
     }
 
     async fn pause_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
-        self.lock()?
-            .set_paused(schedule_id, true, self.current_time())
+        Ok(self.pause(schedule_id, None, true)?.state)
     }
 
     async fn resume_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
-        self.lock()?
-            .set_paused(schedule_id, false, self.current_time())
+        Ok(self.pause(schedule_id, None, false)?.state)
     }
 
     async fn claim_schedule_run(&self, mut req: ScheduleClaim) -> Result<ScheduleRun> {
@@ -215,10 +169,7 @@ impl ScheduleStore for MemoryBackend {
         if let Some(due) = run.scheduled_for {
             state.last_tick.insert(run.schedule_id.clone(), due);
         }
-        let schedule = state
-            .schedules
-            .get_mut(&run.schedule_id)
-            .expect("validated schedule");
+        let mut schedule = state.schedule(&run.schedule_id)?.clone();
         if !schedule.def.allow_concurrent {
             schedule.running_run_id = Some(run.id.clone());
         }
@@ -226,6 +177,7 @@ impl ScheduleStore for MemoryBackend {
             schedule.next_run_at = req.next_run_at;
         }
         schedule.updated_at = now;
+        state.save_schedule(schedule);
         state.store_execution(run.clone());
         Ok(run)
     }

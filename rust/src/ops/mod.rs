@@ -5,6 +5,7 @@
 //! a validated identity in request extensions or via [OpsService::with_authorizer].
 //! Control and replay are denied unless the host also opts into writes.
 
+mod dispatch;
 mod monitor;
 pub use monitor::MonitorService;
 mod request;
@@ -36,6 +37,8 @@ pub enum Permission {
     Replay,
     /// Settle expired waiting work without deleting any history.
     Maintenance,
+    /// Mutate or manually deliver approved Enqueue targets only.
+    Dispatch,
 }
 
 impl Permission {
@@ -46,6 +49,7 @@ impl Permission {
             Self::Control => "ops:control",
             Self::Replay => "ops:replay",
             Self::Maintenance => "ops:maintenance",
+            Self::Dispatch => "ops:dispatch",
         }
     }
 }
@@ -179,6 +183,11 @@ impl OpsService {
             Route::Health
                 | Route::Stats
                 | Route::Schedules
+                | Route::Finishes(_)
+                | Route::Declare
+                | Route::SetPaused
+                | Route::Unregister
+                | Route::Dispatch
                 | Route::ConfigSchemas
                 | Route::UpsertConfig
                 | Route::DeleteConfig
@@ -199,6 +208,43 @@ impl OpsService {
             Route::Schedules => {
                 let rows = self.reader.list_schedules().await?;
                 json!({"schedules":rows.iter().map(view::schedule).collect::<Vec<_>>()})
+            }
+            Route::Definitions => {
+                let id = request::definition_id(uri)?;
+                let reader = self
+                    .reader
+                    .dispatch_reader()
+                    .ok_or_else(crate::dispatch::unsupported)?;
+                let rows = reader.list_schedule_definitions(id.as_deref()).await?;
+                crate::dispatch::check_definitions(&rows, id.as_deref())?;
+                json!({"definitions":rows})
+            }
+            Route::Deliveries(parent) => {
+                let page = request::history(uri)?;
+                let id = decode_id(parent)?;
+                let reader = self
+                    .reader
+                    .dispatch_reader()
+                    .ok_or_else(crate::dispatch::unsupported)?;
+                let rows = reader.list_schedule_deliveries(&id, page.clone()).await?;
+                crate::dispatch::check_deliveries(&rows, &id, &page)?;
+                view::page(
+                    "deliveries",
+                    page.limit,
+                    &rows,
+                    |r| (r.started_at, &r.id),
+                    |row| json!(row),
+                )
+            }
+            Route::Finishes(parent) => {
+                let id = decode_id(parent)?;
+                let reader = self
+                    .reader
+                    .run_finish_store()
+                    .ok_or_else(crate::dispatch::unsupported)?;
+                let history = reader.list_run_finishes(&id).await?;
+                history.check(&id)?;
+                json!(history)
             }
             Route::Workers => {
                 let filters = request::workers(uri)?;
@@ -312,6 +358,10 @@ impl OpsService {
                         | Route::ResumeClaims
                         | Route::Replay
                         | Route::Expire
+                        | Route::Declare
+                        | Route::SetPaused
+                        | Route::Unregister
+                        | Route::Dispatch
                 );
                 if has_json_body && let Some(ty) = parts.headers.get(header::CONTENT_TYPE) {
                     let ty = ty.to_str().map_err(|_| invalid("invalid content type"))?;
@@ -345,6 +395,42 @@ impl OpsService {
     ) -> Result<(StatusCode, Value)> {
         let store = controller.backend();
         let data = match route {
+            Route::Declare => {
+                let (def, target, revision) = dispatch::declaration(body)?;
+                json!(controller.declare(def, target, revision, true).await?)
+            }
+            Route::SetPaused => {
+                let cmd = dispatch::command(body, true, false)?;
+                json!(
+                    controller
+                        .set_schedule_paused(
+                            &cmd.id,
+                            cmd.expected_revision,
+                            cmd.paused.expect("validated")
+                        )
+                        .await?
+                )
+            }
+            Route::Unregister => {
+                let cmd = dispatch::command(body, false, false)?;
+                json!(
+                    controller
+                        .retire(&cmd.id, cmd.expected_revision, true)
+                        .await?
+                )
+            }
+            Route::Dispatch => {
+                let cmd = dispatch::command(body, false, true)?;
+                json!(
+                    controller
+                        .dispatch_schedule_now(
+                            &cmd.id,
+                            cmd.expected_revision,
+                            cmd.request_id.as_deref().expect("validated")
+                        )
+                        .await?
+                )
+            }
             Route::RunNow(id) => {
                 let running = controller.accept_schedule_now(&decode_id(id)?).await?;
                 return Ok((StatusCode::ACCEPTED, view::execution(&running)));

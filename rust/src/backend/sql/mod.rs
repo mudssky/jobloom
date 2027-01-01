@@ -67,7 +67,9 @@ mod claim;
 #[cfg(test)]
 mod claim_tests;
 mod configs;
+mod dispatch;
 mod driver;
+mod finishes;
 mod governance;
 #[cfg(feature = "postgres")]
 mod listener;
@@ -296,6 +298,9 @@ impl<D: Database> Backend for SqlBackend<D> {
         read!(self, s, s.now().await)
     }
     fn cache_store(&self) -> Option<&dyn CacheStore> {
+        Some(self)
+    }
+    fn dispatch_store(&self) -> Option<&dyn crate::DispatchStore> {
         Some(self)
     }
     fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {

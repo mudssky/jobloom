@@ -12,7 +12,7 @@ pub(crate) fn timestamp<S: serde::Serializer>(
     serializer.serialize_str(&at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
-fn optional_time<S: serde::Serializer>(
+pub(crate) fn optional_time<S: serde::Serializer>(
     at: &Option<DateTime<Utc>>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -341,6 +341,9 @@ impl ExecutionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    /// Last sealed terminal generation, zero on Runs without a policy.
+    #[serde(default, with = "ordinal")]
+    pub terminal_generation: i64,
     pub id: String,
     pub task_type: String,
     pub queue: String,
@@ -685,21 +688,24 @@ impl Run {
         }
         self.updated_at = now;
         let terminal = self.completed_items + self.failed_items + self.cancelled_items;
-        self.status = if self.control_status == RunControlStatus::Cancelled {
-            RunStatus::Cancelled
-        } else if terminal < self.total_items {
-            if self.started_at.is_some() {
-                RunStatus::Running
+        // Whole-Run cancellation applies member changes under a single
+        // lock. Publish its terminal edge only after the very last member.
+        self.status =
+            if self.control_status == RunControlStatus::Cancelled && terminal == self.total_items {
+                RunStatus::Cancelled
+            } else if terminal < self.total_items {
+                if self.started_at.is_some() {
+                    RunStatus::Running
+                } else {
+                    RunStatus::Pending
+                }
+            } else if self.completed_items == self.total_items {
+                RunStatus::Completed
+            } else if self.completed_items == 0 {
+                RunStatus::Failed
             } else {
-                RunStatus::Pending
-            }
-        } else if self.completed_items == self.total_items {
-            RunStatus::Completed
-        } else if self.completed_items == 0 {
-            RunStatus::Failed
-        } else {
-            RunStatus::PartialFailed
-        };
+                RunStatus::PartialFailed
+            };
         if self.status.terminal() {
             self.finished_at.get_or_insert(now);
         } else {

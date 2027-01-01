@@ -2,6 +2,7 @@
 //! Opt-in fallback admits *new disposable* work only and confers no durability,
 //! cross-process deduplication, scheduling authority or remote cache access.
 
+mod dispatch;
 mod governance;
 pub use governance::RedisUpgrade;
 mod operations;
@@ -157,6 +158,9 @@ impl Backend for RedisBackend {
         Some(self)
     }
 
+    fn dispatch_store(&self) -> Option<&dyn crate::DispatchStore> {
+        Some(self)
+    }
     fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {
         self.local.is_none().then_some(self)
     }

@@ -159,6 +159,8 @@ impl MemoryState {
             }
             self.terminal.runs.set(&id, false);
             self.runs.remove(&id);
+            self.finish_policies.remove(&id);
+            self.finishes.remove(&id);
             report.runs += 1;
             if report.runs == limit {
                 break;
@@ -215,6 +217,7 @@ impl MemoryState {
                 break;
             }
             rows.remove(id);
+            self.deliveries.remove(id);
             self.terminal.history.pop_first();
             count += 1;
         }

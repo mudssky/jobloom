@@ -809,3 +809,142 @@ async fn disposable_fallback_cannot_admit_governed_work_even_before_send() {
     );
     assert_eq!(local.local_backlog(), 0);
 }
+
+#[path = "support/lost_reply.rs"]
+mod lost_reply;
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c75_dispatch_and_finish_lost_reply() {
+    let cfg = config();
+    let link = Proxy::new(&cfg.url, true).await;
+    let writer = RedisBackend::connect(RedisConfig {
+        url: link.url(),
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    let peer = RedisBackend::connect(cfg.clone()).await.unwrap();
+    lost_reply::check(
+        &writer,
+        &peer,
+        || link.drop_dispatch_reply(),
+        || link.dispatch_counts(),
+        async || connected(&writer, true).await,
+    )
+    .await;
+    assert_eq!(writer.local_backlog(), 0);
+    link.online(false);
+    connected(&writer, false).await;
+    let fallback = Arc::new(
+        RedisBackend::connect(RedisConfig {
+            url: link.url(),
+            fallback: FallbackPolicy::FallbackMemory,
+            ..cfg.clone()
+        })
+        .await
+        .unwrap(),
+    );
+    let app = JobLoom::with_backend("fallback", fallback.clone())
+        .with_dispatch_policy("ns", |_| true)
+        .unwrap();
+    unavailable(
+        app.declare_schedule(
+            ScheduleDef::every("fallback", 2),
+            EnqueueTarget::new("bulk", "fetch"),
+            0,
+        )
+        .await,
+    );
+    unavailable(
+        app.dispatch_schedule_now("s", 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .await,
+    );
+    unavailable(app.submit_run(lost_reply::configured()).await);
+    assert_eq!(fallback.local_backlog(), 0);
+    assert_eq!(peer.list_jobs(Default::default()).await.unwrap().len(), 3);
+    redis_preflight(&cfg, &peer).await;
+}
+
+async fn redis_preflight(cfg: &RedisConfig, db: &RedisBackend) {
+    use redis::AsyncCommands;
+    let due = db.now().await.unwrap() + Delta::milliseconds(500);
+    let keyed = EnqueueTarget {
+        dedup_key: Some("binding".into()),
+        ..EnqueueTarget::new("bulk", "fetch")
+    };
+    let definition = db
+        .declare_schedule(ScheduleDef::every("conflict", 10), keyed, 0, due)
+        .await
+        .unwrap();
+    db.enqueue(EnqueueRequest {
+        queue: "bulk".into(),
+        dedup_key: Some("binding".into()),
+        ..EnqueueRequest::new("other", json!({}))
+    })
+    .await
+    .unwrap();
+    let mut parents = Vec::new();
+    for offset in [0, 1] {
+        let mut req = lost_reply::configured();
+        req.items[0].expires_at = Some(due + Delta::milliseconds(offset));
+        parents.push(db.submit_run(req).await.unwrap().id);
+    }
+    let before = db.list_jobs(Default::default()).await.unwrap().len();
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .expect("valid disposable Redis")
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "Redis test link unavailable")
+        .unwrap();
+    let jobs = format!("{}:v1/jobs", cfg.key_prefix);
+    let conflict = format!("fin_{}_1", parents[1]);
+    let _: () = conn.hset(&jobs, &conflict, "reserved").await.unwrap();
+    while db.now().await.unwrap() <= due + Delta::milliseconds(1) {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let dispatch =
+        DispatchRequest::automatic(&definition, "writer", due + Delta::seconds(10), None).unwrap();
+    assert_eq!(
+        db.dispatch_schedule(dispatch).await.unwrap_err().code(),
+        "already_exists"
+    );
+    assert_eq!(
+        db.get_schedule("conflict").await.unwrap().next_run_at,
+        Some(due)
+    );
+    assert!(
+        db.list_schedule_runs("conflict", Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.expire_jobs(2).await.unwrap_err().code(),
+        "already_exists"
+    );
+    for id in &parents {
+        let row = db.get_run(id).await.unwrap();
+        assert_eq!(
+            (row.status, row.terminal_generation, row.cancelled_items),
+            (RunStatus::Pending, 0, 0)
+        );
+        assert!(db.list_run_finishes(id).await.unwrap().finishes.is_empty());
+    }
+    assert!(
+        !conn
+            .hexists::<_, _, bool>(&jobs, format!("fin_{}_1", parents[0]))
+            .await
+            .unwrap()
+    );
+    let _: () = conn.hdel(&jobs, &conflict).await.unwrap();
+    assert_eq!(
+        db.list_jobs(Default::default()).await.unwrap().len(),
+        before
+    );
+    assert_eq!(db.expire_jobs(2).await.unwrap(), 2);
+    assert_eq!(
+        db.list_jobs(Default::default()).await.unwrap().len(),
+        before + 2
+    );
+}

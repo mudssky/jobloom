@@ -8,11 +8,10 @@ impl MemoryState {
     pub(super) fn replay(&mut self, id: &str, token: Option<i64>, now: Instant) -> Result<Job> {
         let mut job = self.job(id)?.clone();
         job.reopen(token, now)?;
-        if job
-            .run_id
-            .as_ref()
-            .is_some_and(|id| self.runs[id].control_status == RunControlStatus::Cancelled)
-        {
+        if job.run_id.as_ref().is_some_and(|id| {
+            self.runs[id].control_status == RunControlStatus::Cancelled
+                || self.runs[id].terminal_generation == i64::MAX
+        }) {
             return Err(transition("cancelled Run"));
         }
         if job

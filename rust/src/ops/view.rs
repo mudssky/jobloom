@@ -122,15 +122,7 @@ pub(super) fn run(r: &Run) -> Value {
 }
 
 pub(super) fn schedule(s: &ScheduleState) -> Value {
-    let def = &s.def;
-    json!({
-        "id":def.id,"name":def.name,"cron_expr":def.cron_expr,"interval_seconds":def.interval_seconds,
-        "timezone":def.timezone,"mode":def.mode,"allow_concurrent":def.allow_concurrent,
-        "enabled":s.enabled,"paused":s.paused,"running_run_id":s.running_run_id,
-        "next_run_at":s.next_run_at.map(stamp),"last_run_at":s.last_run_at.map(stamp),
-        "last_status":s.last_status,"last_duration_ms":s.last_duration_ms,
-        "consecutive_failures":s.consecutive_failures
-    })
+    json!(crate::ScheduleView::from(s))
 }
 
 pub(super) fn execution(r: &ScheduleRun) -> Value {

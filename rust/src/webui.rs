@@ -48,16 +48,17 @@ impl WebUiService {
     /// Advertise extra interface controls, in addition to read. No hint
     /// changes the attached Ops controller or grants any permission.
     pub fn with_permissions(mut self, grants: impl IntoIterator<Item = Permission>) -> Self {
-        let (mut control, mut replay, mut maintenance) = (false, false, false);
+        let (mut control, mut replay, mut maintenance, mut dispatch) = (false, false, false, false);
         for permission in grants {
             match permission {
                 Permission::Read => {}
                 Permission::Control => control = true,
                 Permission::Replay => replay = true,
                 Permission::Maintenance => maintenance = true,
+                Permission::Dispatch => dispatch = true,
             }
         }
-        self.config = (control || replay || maintenance).then(|| {
+        self.config = (control || replay || maintenance || dispatch).then(|| {
             let mut permissions = vec![Permission::Read.as_str()];
             if control {
                 permissions.push(Permission::Control.as_str());
@@ -67,6 +68,9 @@ impl WebUiService {
             }
             if maintenance {
                 permissions.push(Permission::Maintenance.as_str());
+            }
+            if dispatch {
+                permissions.push(Permission::Dispatch.as_str());
             }
             let config = serde_json::json!({
                 "source":"single", "layout":"embed", "permissions":permissions

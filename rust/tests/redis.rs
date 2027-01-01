@@ -117,7 +117,7 @@ async fn c56_governance_cutover() {
         );
     }
     assert_eq!(inspected, 3);
-    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0002");
+    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0003");
     let done = RedisBackend::upgrade_storage(&cfg, 1).await.unwrap();
     assert!(done.done && done.inspected == 0);
     let store = RedisBackend::connect(cfg).await.unwrap();
@@ -135,4 +135,119 @@ async fn c56_governance_cutover() {
         "previous"
     );
     cutover::check(&store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c76_dispatch_layout_barrier() {
+    use jobloom::{Backend, DispatchStore, DueSchedules};
+    use redis::AsyncCommands;
+    use serde_json::json;
+    let cfg = RedisConfig {
+        url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("disposable Redis"),
+        key_prefix: format!("dispatch-upgrade-{}", Uuid::new_v4().simple()),
+        ..Default::default()
+    };
+    let prefix = format!("{}:v1/", cfg.key_prefix);
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .expect("disposable Redis")
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "test Redis unavailable")
+        .unwrap();
+    let mut seed = redis::pipe();
+    seed.atomic()
+        .set(format!("{prefix}version"), "0002")
+        .ignore()
+        .set(format!("{prefix}initialized"), "1")
+        .ignore();
+    for i in 0..35 {
+        let id = if i == 0 {
+            "cb".into()
+        } else {
+            format!("other{i:02}")
+        };
+        let doc = json!({"id":id,"name":id,"interval_seconds":60,"timezone":"UTC","mode":"cas","enabled":true,"allow_concurrent":false,
+            "paused":i==0,"revision":7,"next_run_at":60000,"updated_at":1000,"consecutive_failures":0});
+        seed.hset(format!("{prefix}schedules"), &id, doc.to_string())
+            .ignore()
+            .zadd(format!("{prefix}schedule_ids"), &id, 0)
+            .ignore();
+    }
+    for id in ["old1", "old2"] {
+        let doc = json!({"id":id,"schedule_id":"cb","trigger_source":"manual","instance_id":"old","status":"completed",
+            "started_at":1000,"finished_at":1000,"duration_ms":0});
+        seed.hset(format!("{prefix}schedule_runs"), id, doc.to_string())
+            .ignore();
+        for key in ["history", "finished"] {
+            seed.zadd(
+                format!("{prefix}schedule:{key}:cb"),
+                format!("{:014}{id}", 1000),
+                0,
+            )
+            .ignore();
+        }
+    }
+    let run = json!({"id":"r","task_type":"fetch","queue":"default","status":"completed","control_status":"active",
+        "total_items":1,"completed_items":1,"failed_items":0,"cancelled_items":0,"running_items":0,"run_concurrency":1,
+        "created_at":1000,"started_at":1000,"finished_at":1000,"updated_at":1000});
+    let job = json!({"id":"x","run_id":"r","item_key":"x","job_type":"fetch","queue":"default","payload_json":"{}","priority":0,
+        "status":"completed","attempts":1,"max_attempts":3,"fencing_token":"1","created_at":1000,"started_at":1000,
+        "finished_at":1000,"updated_at":1000,"run_at":1000});
+    seed.hset(format!("{prefix}runs"), "r", run.to_string())
+        .ignore()
+        .hset(format!("{prefix}jobs"), "x", job.to_string())
+        .ignore()
+        .zadd(
+            format!("{prefix}run:members:r"),
+            format!("{:014}x", 1000),
+            0,
+        )
+        .ignore()
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    for n in [16, 16, 3] {
+        assert_eq!(
+            RedisBackend::connect(cfg.clone())
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_state_transition"
+        );
+        assert_eq!(
+            conn.get::<_, String>(format!("{prefix}version"))
+                .await
+                .unwrap(),
+            "0002"
+        );
+        // Every page opens a new connection, with no in-process cursor.
+        let page = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
+        assert_eq!((page.inspected, page.done), (n, n == 3));
+        assert_eq!(page.version, if n == 3 { "0003" } else { "0002" });
+    }
+    let again = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
+    assert!(again.done && again.inspected == 0);
+    assert_eq!(
+        conn.get::<_, String>(format!("{prefix}version"))
+            .await
+            .unwrap(),
+        "0003"
+    );
+    assert!(
+        !conn
+            .exists::<_, bool>(format!("{prefix}upgrade"))
+            .await
+            .unwrap()
+    );
+    let db = RedisBackend::connect(cfg.clone()).await.unwrap();
+    let rows = db
+        .list_due_schedules(DueSchedules::new(db.now().await.unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 34);
+    assert!(rows.iter().all(|s| s.def.id != "cb"));
+    cutover::declare(&db).await;
+    cutover::verify_dispatch(&RedisBackend::connect(cfg).await.unwrap()).await;
 }

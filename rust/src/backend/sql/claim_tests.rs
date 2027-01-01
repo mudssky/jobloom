@@ -10,6 +10,7 @@ tokio::task_local! {
 }
 
 pub(super) fn statement() {
+    super::super::finish_tests::statement();
     let _ = STATEMENTS.try_with(|n| n.set(n.get() + 1));
 }
 

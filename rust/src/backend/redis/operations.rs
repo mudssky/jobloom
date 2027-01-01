@@ -17,6 +17,12 @@ use crate::{
 
 #[async_trait]
 impl OpsReader for RedisBackend {
+    fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
+        Some(self)
+    }
+    fn run_finish_store(&self) -> Option<&dyn crate::RunFinishStore> {
+        self.local.is_none().then_some(self)
+    }
     async fn get_job(&self, job_id: &str) -> Result<Job> {
         if let Some(local) = self.owner(job_id) {
             return local.store.lock().await.get_job(job_id).await;
@@ -126,9 +132,14 @@ impl OpsReader for RedisBackend {
     }
 
     async fn get_schedule(&self, schedule_id: &str) -> Result<ScheduleState> {
-        self.remote
-            .read("get_schedule", json!({"schedule_id": schedule_id}))
-            .await
+        let row: crate::ScheduleRecord = self
+            .remote
+            .read("get_schedule", json!({"schedule_id":schedule_id}))
+            .await?;
+        if row.deleted {
+            return Err(crate::JobLoomError::NotFound(schedule_id.into()));
+        }
+        Ok(row.state)
     }
 
     async fn list_schedules(&self) -> Result<Vec<ScheduleState>> {
@@ -278,6 +289,9 @@ impl ResourceLimitStore for RedisBackend {
 #[async_trait]
 impl RunStore for RedisBackend {
     async fn submit_run(&self, req: SubmitRunRequest) -> Result<Run> {
+        if req.on_finish.is_some() {
+            self.require_governance()?;
+        }
         req.validate()?;
         if req
             .items
@@ -305,7 +319,7 @@ impl RunStore for RedisBackend {
                 "submit_run",
                 json!({
                     "id": wire::id(), "task_type": req.task_type, "queue": req.queue, "items": items,
-                    "max_attempts": req.max_attempts, "run_concurrency": req.run_concurrency,
+                    "max_attempts": req.max_attempts, "run_concurrency": req.run_concurrency, "on_finish":req.on_finish,
                     "metadata_json": req.metadata_json.as_ref().map(Value::to_string),
                 }),
             )

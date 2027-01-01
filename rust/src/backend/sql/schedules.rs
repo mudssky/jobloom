@@ -9,54 +9,13 @@ struct Found {
 }
 
 impl Session<'_> {
-    async fn register(&mut self, def: ScheduleDef, initial: Option<Time>) -> Result<ScheduleState> {
-        def.validate()?;
-        let initial = initial.map(instant).transpose()?;
-        let new = ScheduleState {
-            def,
-            revision: 1,
-            enabled: true,
-            paused: false,
-            running_run_id: None,
-            next_run_at: initial,
-            last_run_at: None,
-            last_status: None,
-            last_duration_ms: None,
-            last_summary: None,
-            last_error: None,
-            consecutive_failures: 0,
-            updated_at: self.now().await?,
-        };
-        if self.insert(std::slice::from_ref(&new), true).await? == 1 {
-            return Ok(new);
-        }
-        let mut stored: ScheduleState = self.one(&new.def.id, true).await?;
-        if stored.def != new.def {
-            stored.revision = stored
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| state("schedule revision limit"))?;
-            stored.def = new.def;
-            stored.next_run_at = initial;
-            stored.updated_at = self.now().await?;
-            self.update(&stored).await?;
-        }
-        Ok(stored)
-    }
-
-    async fn pause(&mut self, id: &str, paused: bool) -> Result<ScheduleState> {
-        let mut row: ScheduleState = self.one(id, true).await?;
-        row.paused = paused;
-        row.updated_at = self.now().await?;
-        self.update(&row).await?;
-        Ok(row)
-    }
-
     async fn fire(&mut self, req: ScheduleClaim) -> Result<ScheduleRun> {
         if req.instance_id.is_empty() {
             return Err(invalid("missing instance ID"));
         }
-        let mut s: ScheduleState = self.one(&req.schedule_id, true).await?;
+        let row: crate::ScheduleRecord = self.one(&req.schedule_id, true).await?;
+        row.check_callback(req.expected_revision)?;
+        let mut s = row.state;
         if !s.enabled {
             return Err(state("schedule disabled"));
         }
@@ -199,6 +158,7 @@ impl Session<'_> {
         }
         self.update(&run).await?;
         self.update(&s).await?;
+        self.trim_schedule_history(&run.schedule_id).await?;
         Ok(run)
     }
 
@@ -356,13 +316,19 @@ impl<D: Database> ScheduleStore for SqlBackend<D> {
         def: ScheduleDef,
         initial: Option<Time>,
     ) -> Result<ScheduleState> {
-        atomic!(self, s, s.register(def, initial).await)
+        atomic!(
+            self,
+            s,
+            s.register(def, None, None, initial)
+                .await
+                .map(|row| row.state)
+        )
     }
     async fn pause_schedule(&self, id: &str) -> Result<ScheduleState> {
-        atomic!(self, s, s.pause(id, true).await)
+        atomic!(self, s, s.pause(id, None, true).await.map(|row| row.state))
     }
     async fn resume_schedule(&self, id: &str) -> Result<ScheduleState> {
-        atomic!(self, s, s.pause(id, false).await)
+        atomic!(self, s, s.pause(id, None, false).await.map(|row| row.state))
     }
     async fn claim_schedule_run(&self, req: ScheduleClaim) -> Result<ScheduleRun> {
         atomic!(self, s, s.fire(req).await)

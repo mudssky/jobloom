@@ -124,6 +124,12 @@ impl Session<'_> {
 
 #[async_trait]
 impl<D: Database> OpsReader for SqlBackend<D> {
+    fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
+        Some(self)
+    }
+    fn run_finish_store(&self) -> Option<&dyn crate::RunFinishStore> {
+        Some(self)
+    }
     async fn get_job(&self, id: &str) -> Result<Job> {
         read!(self, s, s.one(id, false).await)
     }
@@ -131,7 +137,13 @@ impl<D: Database> OpsReader for SqlBackend<D> {
         read!(self, s, s.one(id, false).await)
     }
     async fn get_schedule(&self, id: &str) -> Result<ScheduleState> {
-        read!(self, s, s.one(id, false).await)
+        read!(self, s, {
+            let row = s.one::<crate::ScheduleRecord>(id, false).await?;
+            if row.deleted {
+                return Err(missing(id));
+            }
+            Ok(row.state)
+        })
     }
     async fn list_jobs(&self, f: JobFilter) -> Result<Vec<Job>> {
         read!(
@@ -191,7 +203,7 @@ impl<D: Database> OpsReader for SqlBackend<D> {
             s,
             s.query(
                 format!(
-                    "SELECT * FROM {} ORDER BY id{}",
+                    "SELECT * FROM {} WHERE NOT deleted ORDER BY id{}",
                     s.table("schedules"),
                     s.by_id()
                 ),

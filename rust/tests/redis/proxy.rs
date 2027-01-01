@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -17,7 +17,15 @@ pub struct Proxy {
     drop_write: Arc<AtomicBool>,
     admissions: Arc<AtomicUsize>,
     cooldown: Arc<Cooldown>,
+    dispatch: Arc<DispatchFault>,
     listener: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct DispatchFault {
+    armed: AtomicBool,
+    submissions: AtomicUsize,
+    commits: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -54,6 +62,8 @@ impl Proxy {
         let admissions = Arc::new(AtomicUsize::new(0));
         let cooldown = Arc::new(Cooldown::default());
         let arm = cooldown.clone();
+        let dispatch = Arc::new(DispatchFault::default());
+        let relay = dispatch.clone();
         let (fault, count) = (drop_write.clone(), admissions.clone());
         let listener = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
@@ -64,6 +74,7 @@ impl Proxy {
                 let (host, port) = address.clone();
                 let (fault, count) = (fault.clone(), count.clone());
                 let arm = arm.clone();
+                let gate = relay.clone();
                 tokio::spawn(async move {
                     let Ok(remote) = TcpStream::connect((host.as_str(), port)).await else {
                         return;
@@ -74,8 +85,8 @@ impl Proxy {
                     let (upstream, mut commands) = remote.into_split();
                     tokio::select! {
                         _ = mode.changed() => {},
-                        _ = copy(&mut incoming,&mut commands) => {},
-                        _ = forward_replies(upstream,&mut outgoing,&fault,&count,&arm) => {},
+                        _ = forward_requests(&mut incoming,&mut commands,&gate) => {},
+                        _ = forward_replies(upstream,&mut outgoing,&fault,&count,&arm,&gate) => {},
                     }
                 });
             }
@@ -86,6 +97,7 @@ impl Proxy {
             drop_write,
             admissions,
             cooldown,
+            dispatch,
             listener,
         }
     }
@@ -100,6 +112,16 @@ impl Proxy {
 
     pub fn drop_next_write_reply(&self) {
         self.drop_write.store(true, Ordering::SeqCst);
+    }
+
+    pub fn drop_dispatch_reply(&self) {
+        self.dispatch.armed.store(true, Ordering::SeqCst);
+    }
+    pub fn dispatch_counts(&self) -> (usize, usize) {
+        (
+            self.dispatch.submissions.load(Ordering::SeqCst),
+            self.dispatch.commits.load(Ordering::SeqCst),
+        )
     }
 
     pub fn drop_cooldown_reply(&self, earliest_ms: i64) {
@@ -117,6 +139,39 @@ impl Proxy {
     }
 }
 
+// Count the actual operation arguments of RESP requests, not only
+// successful replies. NOSCRIPT is warmed by the initial time probe.
+async fn forward_requests(
+    client: &mut tokio::net::tcp::OwnedReadHalf,
+    db: &mut tokio::net::tcp::OwnedWriteHalf,
+    gate: &DispatchFault,
+) -> io::Result<()> {
+    let mut input = BufReader::new(client);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        if let Some(size) = line
+            .strip_prefix(b"$")
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if size > 16 * 1024 * 1024 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let pos = line.len();
+            line.resize(pos + size + 2, 0);
+            input.read_exact(&mut line[pos..]).await?;
+            if matches!(&line[pos..pos + size], b"dispatch_schedule" | b"complete") {
+                gate.submissions.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        db.write_all(&line).await?;
+    }
+}
+
 /// The redis protocol frames a bulk response as "$size CRLF data CRLF".
 /// Only disconnect after receiving the complete successful JobLoom result,
 /// not at some arbitrary point before the server has applied the write.
@@ -126,6 +181,7 @@ async fn forward_replies(
     fault: &AtomicBool,
     count: &AtomicUsize,
     cooldown: &Cooldown,
+    dispatch: &DispatchFault,
 ) -> io::Result<()> {
     let mut upstream = BufReader::new(upstream);
     let mut header = Vec::new();
@@ -146,6 +202,12 @@ async fn forward_replies(
             upstream.read_exact(&mut bytes).await?;
             if let Ok(reply) = serde_json::from_slice::<Value>(&bytes[..size]) {
                 let data = &reply["data"];
+                let delivered = data["outcome"] == "enqueued" && data["job_id"].is_string();
+                let settled = data["status"] == "completed" && data["run_id"].is_string();
+                if (delivered || settled) && dispatch.armed.swap(false, Ordering::SeqCst) {
+                    dispatch.commits.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
                 // Only the armed test issues a scalar mutation. Distinguish
                 // its future gate from concurrent Redis TIME probes.
                 let at = cooldown.earliest_ms.load(Ordering::SeqCst);

@@ -70,10 +70,14 @@ for storage, recovery, safety and compatibility.
 
 **Upgrade the whole namespace together.** Stop old producers, consumers,
 controllers and maintenance processes, drain or fence active work and take
-a recoverable backup. SQL revision `0004` uses the normal migration ledger.
-For a quiescent Redis `0001` prefix call
+a recoverable backup. SQL revision `0005` uses the normal migration ledger;
+apply it once before restarting any reader, scheduler or Worker. Older
+clients already connected are not forcibly evicted. To undo a storage
+upgrade, restore the backup offline; never edit ledger versions in place.
+For a quiescent Redis `0001` or `0002` prefix call
 `RedisBackend::upgrade_storage(&config, 16).await?` one page at a time until
-`done` and `version == "0002"`. Never infer completion from an empty page.
+`done` and `version == "0003"`. The `0002` boundary is intermediate.
+Never infer completion from an empty page.
 A reader does not upgrade. Keep every governed Redis client on `FailClosed`;
 reserve a separate prefix for disposable fallback traffic. Reconcile a lost
 response on its original authority rather than automatically retrying it.
@@ -131,6 +135,82 @@ connection security settings and physical namespace. Use polling with
 transaction-pooling proxies. Notifications are commit-time hints only;
 polling and lease heartbeats still protect recovery after a disconnect.
 
+## Dispatch without a local callback
+
+Keep `register_schedule` and `trigger_schedule_now` for local callbacks.
+For a durable Job target, declare a **different ID** once, not on every
+startup. A host policy authorizes each action against the exact stored
+target. A declaration is not a grant to execute Jobs.
+
+```rust
+use jobloom::{DispatchAction, DispatchAuthorization, EnqueueTarget, JobLoom, ScheduleDef};
+
+async fn install(loom: JobLoom) -> jobloom::Result<JobLoom> {
+    let cadence = ScheduleDef::every("catalog-refresh", 60);
+    let target = EnqueueTarget::new("bulk", "refresh");
+    let approved = (cadence.clone(), target.clone());
+    let dispatcher = loom.with_dispatch_policy("catalog", move |request| {
+        matches!(request, DispatchAuthorization::Schedule {
+            namespace: "catalog",
+            action: DispatchAction::Declare | DispatchAction::Automatic,
+            schedule, target,
+        } if schedule == &approved.0 && target == &approved.1)
+    })?;
+    dispatcher.declare_schedule(cadence, target, 0).await?;
+    Ok(dispatcher)
+}
+```
+
+- Start the authorized instance with `start_with` and `concurrency: 0`
+  for scheduler-only operation. A separate Worker can claim the standalone
+  Job. Both targets accept up to 16 KiB of original JSON text. Inspect
+  `list_schedule_deliveries` for admission (including a dedup hit) and the
+  current Job status; a successful delivery is not successful execution.
+- Each built-in scheduler tick seeks one page of 1–64 due definitions
+  (default 64). A full page advances the local cursor even when every row
+  is blocked. A short page resets the cutoff; no tick wraps. External
+  drivers can reuse a `ScheduleSweep` with `scheduler_tick`. Only the Ops
+  inventory reads all active definitions.
+- Use CAS for heterogeneous callbacks. For leader-mode Enqueue also set
+  `enqueue_leader: true`. Contenders need the same leader callback revisions
+  and authorized targets. Renewal is independent of page contents. The
+  authority rechecks the proof and cursor at admission.
+- Enable additional actions explicitly. `set_schedule_paused`, replacement
+  and `unregister_schedule` require the observed revision. A replacement
+  checks both targets. Retirement preserves history, the revision and the
+  automatic high-water mark, not the private target. Already delivered
+  Jobs are not cancelled. Look up an exact ID with
+  `list_schedule_definitions(Some(id))` before recreating the same kind;
+  a retired callback needs `register_schedule_with_revision` even to rebind.
+- `dispatch_schedule_now(id, revision, request_id)` uses 32 lowercase hex
+  digits, bypasses pause and never advances the automatic cursor. Reuse
+  returns the original receipt **only while retained** (default 100
+  finished executions per schedule, also subject to `schedule_runs_ms`).
+  On `outcome_unknown`, reconcile on the same authority; never blindly
+  retry or mint a new intent. To roll back behavior, pause or retire the
+  new definition and restore a callback under its own ID, not an old binary
+  on upgraded storage.
+
+For batch summaries, configure `SubmitRunRequest::on_finish` with
+`Some(RunFinishPolicy::new("reports", "summarize"))` and explicitly allow
+`DispatchAuthorization::Finish` at admission. This policy is immutable;
+maintenance and settlement need no host callback. Set `when` to select
+terminal statuses (default all). Each terminal generation records either
+a skip or an independent Job with `input` and the frozen `run` summary.
+Retrying a dead member can reopen that Run; the next terminal edge is a
+new generation. Clones and failed-item children never inherit this policy.
+`list_run_finishes` keeps the newest 16 summaries with the parent. Cleaning
+the parent does not delete the target; a removed target has a null status.
+Use a separate authority without disposable Redis fallback.
+
+Tower/Axum adds `Permission::Dispatch` (`ops:dispatch`), independent of
+read, control, replay and maintenance. It requires an enabled controller
+**and** the host policy above. The new POSTs under `/api/v1/schedules/`
+are `declare`, `set-paused`, `unregister` and `dispatch`. Read definitions,
+schedule deliveries and Run finishes with `ops:read`. Private input and
+business keys are never part of these views. Only the SDK can configure
+keys, replace a keyed definition or install a Run finish policy.
+
 ## Opt-in throughput and retention
 
 Workers consume one strict-priority queue by default. To isolate downloads
@@ -140,6 +220,33 @@ All free slots share a rotating starting position across 1–64 distinct
 queues. This overrides the worker's `queue`, not producer defaults or an
 explicit `run_once`. Claims still enforce priority and Run caps within each
 queue. This is not a cluster-wide quota.
+
+Alternatively use one explicit policy, without a legacy queue list or
+a custom single queue:
+
+```rust
+use jobloom::{QueuePolicy, QueueStrategy, RuntimeOptions};
+
+let options = RuntimeOptions {
+    queue_policy: Some(QueuePolicy {
+        strategy: QueueStrategy::Weighted,
+        queues: vec!["fast".into(), "bulk".into(), "archive".into()],
+        weights: Some(vec![3, 2, 1]),
+    }),
+    concurrency: 2,
+    ..Default::default()
+};
+```
+
+`Strict` always starts at the first queue (starvation is possible).
+`RoundRobin` rotates one ticket at a time. Both omit weights.
+`Weighted` requires one integer in 1–64 per queue; the example starts
+at fast, fast, fast, bulk, bulk, archive under continuous eligible
+backlog. Each slot tries distinct queues once at most, stopping at the
+first claim, shutdown, draining or any storage error. No lock spans a
+storage await. Ratios concern local claims, not completion time or global
+ordering. For explicit single passes share a `QueueSelector` across calls
+to `run_next`; a named `run_once` bypasses it without consuming a ticket.
 
 For an import, pull one confirmed chunk at a time. Each chunk is an atomic
 standalone batch, **not** an append to a Run or one transaction for the

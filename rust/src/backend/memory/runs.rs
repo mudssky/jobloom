@@ -46,6 +46,7 @@ impl MemoryState {
         self.preflight(&jobs)?;
         let (parent_run_id, rerun_kind) = parent.unzip();
         let run = Run {
+            terminal_generation: 0,
             id: id.clone(),
             task_type: req.task_type,
             queue: req.queue,
@@ -66,6 +67,10 @@ impl MemoryState {
             started_at: None,
             finished_at: None,
         };
+        if let Some(policy) = req.on_finish {
+            let input = policy.input()?;
+            self.finish_policies.insert(id.clone(), (policy, input));
+        }
         self.runs.insert(id, run.clone());
         for job in jobs {
             self.put_job(job);
@@ -99,6 +104,7 @@ impl MemoryState {
             })
             .collect();
         let request = SubmitRunRequest {
+            on_finish: None,
             task_type: original.task_type.clone(),
             queue: original.queue.clone(),
             run_concurrency: original.run_concurrency,

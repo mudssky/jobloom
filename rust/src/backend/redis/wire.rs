@@ -105,6 +105,7 @@ fn row<T: DeserializeOwned>(mut data: Value) -> Result<T> {
         "locked_until",
         "run_at",
         "scheduled_for",
+        "last_scheduled_for",
         "next_run_at",
         "last_run_at",
         "last_heartbeat_at",
@@ -198,6 +199,32 @@ impl Reply for EnqueueOutcome {
     }
 }
 
+impl Reply for crate::ScheduleRecord {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
+}
+impl Reply for crate::RunFinish {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
+}
+impl Reply for crate::ScheduleDelivery {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
+}
+impl Reply for crate::ScheduleDefinition {
+    fn decode(mut data: Value) -> Result<Self> {
+        if let Some(state) = data.get_mut("schedule") {
+            let view: crate::ScheduleView = row(state.take())?;
+            *state = serde_json::to_value(view).map_err(|_| malformed())?;
+        }
+        let def: Self = deserialize(data)?;
+        def.check()?;
+        Ok(def)
+    }
+}
 impl Reply for ScheduleRun {
     fn decode(data: Value) -> Result<Self> {
         row(data)
@@ -254,7 +281,12 @@ impl Reply for usize {
 impl Reply for super::RedisUpgrade {
     fn decode(data: Value) -> Result<Self> {
         let page: Self = deserialize(data)?;
-        if page.inspected > 64 || page.version != if page.done { "0002" } else { "0001" } {
+        if page.inspected > 64
+            || !matches!(
+                (page.done, page.version.as_str()),
+                (true, "0003") | (false, "0001" | "0002")
+            )
+        {
             return Err(malformed());
         }
         Ok(page)

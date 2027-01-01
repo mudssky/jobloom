@@ -7,7 +7,10 @@ mod fills;
 mod maintenance;
 pub use maintenance::MaintenanceOptions;
 mod policy;
+mod queues;
 mod scheduler;
+pub use queues::{QueuePolicy, QueueSelector, QueueStrategy};
+pub use scheduler::{ScheduleSweep, ScheduleTick};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -35,6 +38,12 @@ pub struct RuntimeOptions {
     pub queue: String,
     /// Rotate across 1–64 distinct queues. Priority is local to each queue.
     pub fair_queues: Option<Vec<String>>,
+    /// Explicit start-ticket policy, exclusive with legacy queue selection.
+    pub queue_policy: Option<QueuePolicy>,
+    /// Opt in as a contender for leader-mode Enqueue schedules.
+    pub enqueue_leader: bool,
+    /// Indexed rows per scheduler tick (1..=64, no lookahead).
+    pub due_page_size: usize,
     pub concurrency: usize,
     pub poll_interval: Duration,
     pub scheduler_interval: Duration,
@@ -52,6 +61,9 @@ impl Default for RuntimeOptions {
         Self {
             queue: "default".into(),
             fair_queues: None,
+            queue_policy: None,
+            enqueue_leader: false,
+            due_page_size: 64,
             concurrency: 1,
             poll_interval: Duration::from_millis(250),
             scheduler_interval: Duration::from_secs(1),
@@ -81,6 +93,15 @@ impl RuntimeOptions {
     }
 
     fn validate(&self) -> Result<()> {
+        if !(1..=64).contains(&self.due_page_size) {
+            return Err(invalid("invalid due page size"));
+        }
+        if let Some(policy) = &self.queue_policy {
+            if self.fair_queues.is_some() || self.queue != "default" {
+                return Err(invalid("conflicting queue policy"));
+            }
+            policy.validate()?;
+        }
         if let Some(queues) = &self.fair_queues {
             if !(1..=64).contains(&queues.len())
                 || queues.iter().any(|q| q.trim().is_empty())
@@ -262,6 +283,21 @@ impl JobLoom {
     /// unfinished jobs; the next reconciler can recover them by lease.
     pub async fn start_with(&self, options: RuntimeOptions, stop: CancellationToken) -> Result<()> {
         options.validate()?;
+        if self.dispatch_policy.is_some() || options.enqueue_leader {
+            self.dispatcher()?;
+            if options.enqueue_leader && self.dispatch_policy.is_none() {
+                return Err(JobLoomError::Forbidden);
+            }
+        }
+        let selector = Arc::new(match options.queue_policy.clone() {
+            Some(policy) => QueueSelector::new(policy)?,
+            None => QueueSelector::legacy(
+                options
+                    .fair_queues
+                    .clone()
+                    .unwrap_or_else(|| vec![options.queue.clone()]),
+            )?,
+        });
         if options.maintenance.is_some()
             && (self.backend.retention_store().is_none()
                 || self.backend.leader_lock().is_none()
@@ -276,10 +312,6 @@ impl JobLoom {
         let mut tasks = JoinSet::new();
         let child = stop.child_token();
         let _cancel = child.clone().drop_guard();
-        let registered_queues = options
-            .fair_queues
-            .clone()
-            .unwrap_or_else(|| vec![options.queue.clone()]);
         let mut registered_types: Vec<String> = self
             .job_handlers
             .read()
@@ -288,8 +320,7 @@ impl JobLoom {
             .cloned()
             .collect();
         registered_types.sort();
-        let queues = Arc::new(registered_queues);
-        let cursor = Arc::new(AtomicUsize::new(0));
+        let queues = selector.queues();
         let mut previous = HashMap::new();
         self.runtime.in_flight.store(0, Ordering::Release);
         self.runtime
@@ -303,7 +334,7 @@ impl JobLoom {
         let worker_registration = (options.concurrency > 0).then(|| WorkerUpsertRequest {
             worker_id: self.instance_id.clone(),
             service_name: self.service_name.clone(),
-            queues: queues.as_ref().clone(),
+            queues: queues.to_vec(),
             job_types: registered_types.clone(),
             concurrency: initial.limit as u32,
             metadata_json: options.worker_metadata.clone(),
@@ -351,9 +382,8 @@ impl JobLoom {
             if options.concurrency > 0 && !registered_types.is_empty() {
                 let limit = self.runtime.controls.borrow().limit;
                 for slot in spawned..limit {
-                    let (loom, names, cursor, halt) =
-                        (self.clone(), queues.clone(), cursor.clone(), child.clone());
-                    tasks.spawn(async move { loom.worker(names, cursor, slot, halt).await });
+                    let (loom, selector, halt) = (self.clone(), selector.clone(), child.clone());
+                    tasks.spawn(async move { loom.worker(selector, slot, halt).await });
                 }
                 spawned = spawned.max(limit);
             }
@@ -511,13 +541,7 @@ impl JobLoom {
         }
     }
 
-    async fn worker(
-        &self,
-        queues: Arc<Vec<String>>,
-        cursor: Arc<AtomicUsize>,
-        slot: usize,
-        stop: CancellationToken,
-    ) {
+    async fn worker(&self, selector: Arc<QueueSelector>, slot: usize, stop: CancellationToken) {
         let mut controls = self.runtime.controls.subscribe();
         while !stop.is_cancelled() {
             let live = *controls.borrow_and_update();
@@ -543,24 +567,31 @@ impl JobLoom {
                     () = self.runtime.slot_available.notified() => continue,
                 }
             }
-            // Reserve only a starting position, never a second lease. No
-            // process-wide lock is held over I/O or handler execution.
-            let start = cursor.fetch_add(1, Ordering::Relaxed) % queues.len();
-            let mut processed = false;
-            for offset in 0..queues.len() {
-                if stop.is_cancelled()
-                    || self.runtime.controls.borrow().status == WorkerStatus::Draining
-                {
-                    break;
+            let mut start = 0;
+            let attempt = async {
+                let req = self.claim_request(&selector.queues()[0], 1)?;
+                let admit = || {
+                    let now = *self.runtime.controls.borrow();
+                    !stop.is_cancelled()
+                        && now.status != WorkerStatus::Draining
+                        && slot < now.limit
+                        && self.runtime.in_flight.load(Ordering::Acquire) <= now.limit
+                };
+                let (first, owner) = selector
+                    .probe(req, admit, |req| self.backend.claim(req))
+                    .await?;
+                start = first;
+                if let Some(owner) = owner {
+                    self.execute(owner).await?;
+                    return Ok::<_, JobLoomError>(true);
                 }
-                let name = &queues[(start + offset) % queues.len()];
-                match self.run_once(name, 1).await {
-                    Ok(0) => continue,
-                    Ok(_) => processed = true,
-                    Err(_) => {} // Already observed. Don't reroute a failed claim.
-                }
-                break;
+                Ok(false)
             }
+            .await;
+            let processed = attempt.unwrap_or_else(|err| {
+                self.observe_error(&err);
+                false
+            });
             self.runtime.in_flight.fetch_sub(1, Ordering::AcqRel);
             self.runtime.slot_available.notify_one();
             if processed {
@@ -570,7 +601,7 @@ impl JobLoom {
             tokio::select! {
                 () = stop.cancelled() => return,
                 _ = controls.changed() => {},
-                () = self.backend.wait_for_work(&queues[start], live.poll) => {}
+                () = self.backend.wait_for_work(&selector.queues()[start], live.poll) => {}
             }
         }
     }

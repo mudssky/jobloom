@@ -333,12 +333,16 @@ async fn upgrades_existing_0001_database_and_validates_the_full_ledger() {
             (
                 "0004".into(),
                 hex(include_bytes!("../contracts/sqlite_0004.sql"))
+            ),
+            (
+                "0005".into(),
+                hex(include_bytes!("../contracts/sqlite_0005.sql"))
             )
         ]
     );
 
-    // Unknown revision 0005 is rejected.
-    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0005','future',2000)")
+    // Unknown revision 0006 is rejected.
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0006','future',2000)")
         .execute(&pool)
         .await
         .unwrap();
@@ -436,7 +440,7 @@ async fn c56_governance_cutover() {
         .await
         .unwrap();
     let upgraded = SqliteBackend::connect(upgrade).await.unwrap();
-    assert_eq!(ledger().await.unwrap(), "0004");
+    assert_eq!(ledger().await.unwrap(), "0005");
     assert!(
         upgraded
             .get_resource_limit("A")
@@ -448,4 +452,88 @@ async fn c56_governance_cutover() {
     );
     let fresh = SqliteBackend::connect(cfg).await.unwrap();
     cutover::check(&fresh).await;
+}
+
+#[path = "support/lost_reply.rs"]
+mod lost_reply;
+#[path = "sql/rollback.rs"]
+mod rollback;
+#[path = "sql/sqlite_commit.rs"]
+mod sqlite_commit;
+
+#[tokio::test]
+async fn c75_dispatch_and_finish_lost_reply() {
+    sqlite_commit::check().await;
+}
+
+#[path = "sql/exact_input.rs"]
+mod exact_input;
+
+#[tokio::test]
+async fn dispatched_job_keeps_exact_business_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(&dir, "raw_", true).await;
+    exact_input::write(&db).await;
+    let rows = sqlx::query_scalar("SELECT payload_json FROM raw_jobs WHERE job_type<>'member'")
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    exact_input::check(rows, true);
+}
+
+#[path = "sql/legacy.rs"]
+mod legacy;
+
+#[tokio::test]
+async fn c76_dispatch_layout_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("previous.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(legacy::previous(false)))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cfg = SqliteConfig {
+        dsn: path.to_str().unwrap().into(),
+        naming: DatabaseNamingConfig {
+            schema: None,
+            table_prefix: "q_".into(),
+        },
+        auto_migrate: false,
+    };
+    assert_eq!(
+        SqliteBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let ledger = || {
+        sqlx::query_scalar::<_, String>("SELECT version FROM q_schema_migrations ORDER BY version")
+            .fetch_all(&pool)
+    };
+    let previous = ledger().await.unwrap();
+    assert_eq!(previous, ["0001", "0002", "0003", "0004"]);
+    let upgraded = SqliteBackend::connect(SqliteConfig {
+        auto_migrate: true,
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    cutover::declare(&upgraded).await;
+    // The persisted ledger is longer than the exact prefix accepted by a
+    // freshly opened pre-dispatch scheduler or Worker.
+    let versions = ledger().await.unwrap();
+    assert_eq!(versions[..4], previous);
+    assert_eq!(versions[4..], ["0005"]);
+    let reader = SqliteBackend::connect(cfg).await.unwrap();
+    cutover::verify_dispatch(&reader).await;
 }

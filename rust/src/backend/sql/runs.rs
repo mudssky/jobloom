@@ -8,9 +8,13 @@ impl Session<'_> {
         reason: Option<String>,
     ) -> Result<Run> {
         req.validate()?;
+        if let Some(policy) = &req.on_finish {
+            self.check_dispatch_input(&policy.payload_json).await?;
+        }
         let now = self.now().await?;
         let (parent_run_id, rerun_kind) = parent.unzip();
         let run = Run {
+            terminal_generation: 0,
             id: new_id(),
             task_type: req.task_type,
             queue: req.queue,
@@ -57,6 +61,19 @@ impl Session<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         self.insert(std::slice::from_ref(&run), false).await?;
+        if let Some(policy) = req.on_finish {
+            self.execute(
+                format!(
+                    "UPDATE {} SET on_finish_json=$1 WHERE id=$2",
+                    self.table("runs")
+                ),
+                vec![
+                    serde_json::to_string(&policy)?.into(),
+                    run.id.as_str().into(),
+                ],
+            )
+            .await?;
+        }
         self.insert(&jobs, false).await?;
         self.wake().await?;
         Ok(run)
@@ -92,6 +109,7 @@ impl Session<'_> {
             .collect();
         self.submit(
             SubmitRunRequest {
+                on_finish: None,
                 task_type: source.task_type,
                 queue: source.queue,
                 run_concurrency: source.run_concurrency,
@@ -146,6 +164,7 @@ impl Session<'_> {
                 run.running_items = 0;
                 run.finished_at = Some(now);
                 run.status = RunStatus::Cancelled;
+                self.seal_terminal(&mut run).await?;
                 self.wake().await?;
             }
             RunControlStatus::Active => self.wake().await?,

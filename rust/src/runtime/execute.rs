@@ -196,7 +196,7 @@ impl JobLoom {
         Ok(settled)
     }
 
-    pub(super) fn schedule_handler(&self, id: &str) -> Option<ScheduleHandlerFn> {
+    pub(super) fn schedule_handler(&self, id: &str) -> Option<crate::RegisteredSchedule> {
         self.schedule_handlers
             .read()
             .expect("schedule registry poisoned")
@@ -205,9 +205,17 @@ impl JobLoom {
     }
 
     pub(crate) async fn admit_manual(&self, id: &str) -> Result<(ScheduleRun, ScheduleHandlerFn)> {
-        let handler = self
-            .schedule_handler(id)
-            .ok_or_else(|| JobLoomError::RegistryNotConfigured(id.to_owned()))?;
+        let binding = self.schedule_handler(id);
+        if binding.is_none() {
+            if let Some(store) = self.backend.dispatch_store()
+                && let Some(row) = store.schedule_record(id).await?
+                && (row.deleted || row.target_kind == crate::ScheduleKind::Enqueue)
+            {
+                return Err(crate::dispatch::stale());
+            }
+            return Err(JobLoomError::RegistryNotConfigured(id.to_owned()));
+        }
+        let binding = binding.expect("checked registration");
         if !self.backend.schedule_available() {
             return Err(JobLoomError::BackendUnavailable(
                 "schedule authority unavailable".into(),
@@ -215,7 +223,10 @@ impl JobLoom {
         }
         let mut req = ScheduleClaim::manual(id, &self.instance_id);
         req.lease_duration_ms = self.lease_duration_ms;
-        Ok((self.backend.claim_schedule_run(req).await?, handler))
+        if self.backend.dispatch_store().is_some() {
+            req.expected_revision = Some(binding.revision);
+        }
+        Ok((self.backend.claim_schedule_run(req).await?, binding.handler))
     }
 
     pub(crate) async fn execute_schedule(

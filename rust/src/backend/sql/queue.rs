@@ -174,7 +174,11 @@ impl Session<'_> {
     ) -> Result<()> {
         self.update_if(job, owner).await?;
         if let Some(mut r) = run {
+            let was_terminal = r.status.terminal();
             r.record_transition(old, job.status, job.updated_at);
+            if !was_terminal && r.status.terminal() {
+                self.seal_terminal(&mut r).await?;
+            }
             self.update(&r).await?;
         }
         Ok(())
@@ -410,10 +414,9 @@ impl Session<'_> {
 
     pub(super) async fn replay(&mut self, id: &str, expected: Option<i64>) -> Result<Job> {
         let (mut job, run) = self.pair(id).await?;
-        if run
-            .as_ref()
-            .is_some_and(|r| r.control_status == RunControlStatus::Cancelled)
-        {
+        if run.as_ref().is_some_and(|r| {
+            r.control_status == RunControlStatus::Cancelled || r.terminal_generation == i64::MAX
+        }) {
             return Err(state("cancelled Run"));
         }
         job.reopen(expected, self.now().await?)?;

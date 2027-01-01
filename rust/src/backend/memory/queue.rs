@@ -108,6 +108,7 @@ impl MemoryState {
     /// independent of active-key lifetime. No O(total jobs) Run recount.
     pub(super) fn put_job(&mut self, job: Job) {
         let id = job.id.clone();
+        let mut seal = None;
         let old = self.jobs.get(&id);
         if let Some(previous) = old {
             if previous.status.waiting() {
@@ -143,6 +144,9 @@ impl MemoryState {
                     run.record_transition(previous.status, job.status, job.updated_at);
                     if terminal != run.status.terminal() {
                         self.terminal.runs.set(rid, !terminal);
+                        if !terminal {
+                            seal = Some(rid.clone());
+                        }
                     }
                 } else if previous.status.active() != job.status.active() {
                     self.terminal.jobs.set(&id, !job.status.active());
@@ -179,6 +183,9 @@ impl MemoryState {
             }
         }
         self.jobs.insert(id, job);
+        if let Some(id) = seal {
+            self.seal_terminal(&id);
+        }
     }
 
     /// A single preflight protects both standalone and parent/child batches.

@@ -28,6 +28,9 @@ pub(super) fn failure(err: sqlx::Error) -> JobLoomError {
         {
             return JobLoomError::SqliteBusy { code };
         }
+        if matches!(db.code().as_deref(), Some("22P05" | "22P02" | "22003")) {
+            return invalid("value incompatible with SQL storage");
+        }
         if db.is_check_violation() || db.is_foreign_key_violation() {
             return invalid("constraint violation");
         }
@@ -37,11 +40,19 @@ pub(super) fn failure(err: sqlx::Error) -> JobLoomError {
 }
 
 pub(super) fn commit_failure(err: sqlx::Error) -> JobLoomError {
-    if matches!(err, sqlx::Error::Database(_)) {
-        failure(err)
-    } else {
-        JobLoomError::OutcomeUnknown
+    if let sqlx::Error::Database(db) = &err {
+        // A SQLite WAL callback can surface an IO error after COMMIT has
+        // already made the records durable. Never advertise a safe retry.
+        if db
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code & 255 == 10)
+        {
+            return JobLoomError::OutcomeUnknown;
+        }
+        return failure(err);
     }
+    JobLoomError::OutcomeUnknown
 }
 
 #[derive(Debug)]
@@ -108,14 +119,21 @@ fn corrupt() -> JobLoomError {
 }
 
 fn ordinal(name: &str) -> bool {
-    matches!(name, "generation" | "attempt_no" | "fencing_token")
+    matches!(
+        name,
+        "generation" | "attempt_no" | "fencing_token" | "terminal_generation"
+    )
 }
 
 fn timestamp(name: &str) -> bool {
     name.ends_with("_at")
         || matches!(
             name,
-            "locked_until" | "scheduled_for" | "execution_deadline" | "cooldown_until"
+            "locked_until"
+                | "scheduled_for"
+                | "last_scheduled_for"
+                | "execution_deadline"
+                | "cooldown_until"
         )
 }
 
@@ -132,7 +150,10 @@ fn sqlite_row(row: sqlx::sqlite::SqliteRow) -> Result<Value> {
             serde_json::to_value(Time::from_timestamp_millis(ms).ok_or_else(corrupt)?)?
         } else if ordinal(k) {
             Value::String(row.try_get::<i64, _>(i).map_err(failure)?.to_string())
-        } else if matches!(k, "enabled" | "paused" | "allow_concurrent") {
+        } else if matches!(
+            k,
+            "enabled" | "paused" | "allow_concurrent" | "deleted" | "retired_once"
+        ) {
             Value::Bool(row.try_get::<i64, _>(i).map_err(failure)? != 0)
         } else if k.ends_with("_json") {
             serde_json::from_str(row.try_get::<&str, _>(i).map_err(failure)?)
@@ -157,6 +178,9 @@ fn pg_row(row: sqlx::postgres::PgRow) -> Result<Value> {
             Value::Null
         } else if ordinal(k) {
             Value::String(row.try_get::<i64, _>(i).map_err(failure)?.to_string())
+        } else if matches!(k, "target_json" | "on_finish_json") {
+            serde_json::from_str(row.try_get::<&str, _>(i).map_err(failure)?)
+                .map_err(|_| corrupt())?
         } else {
             match raw.type_info().name() {
                 "TIMESTAMPTZ" => serde_json::to_value(row.try_get::<Time, _>(i).map_err(failure)?)?,
@@ -202,6 +226,11 @@ impl Record for ScheduleRun {
 }
 
 fn field(k: &str, v: Value) -> Result<Arg> {
+    // M9 private records are TEXT on both engines. The nested payload_json
+    // remains a string so a different dispatcher cannot reformat the input.
+    if matches!(k, "target_json" | "on_finish_json") {
+        return Ok(Arg::Text((!v.is_null()).then(|| v.to_string())));
+    }
     if k.ends_with("_json") {
         return Ok(Arg::Json(
             (k == "payload_json" || !v.is_null()).then_some(v),
@@ -353,6 +382,23 @@ impl Session<'_> {
 
     /// One SQL statement per bounded chunk of a strict atomic batch.
     pub async fn insert<T: Record>(&mut self, rows: &[T], ignore_conflict: bool) -> Result<u64> {
+        self.insert_rows(rows, ignore_conflict, None).await
+    }
+
+    /// Bind the private JSON verbatim, never through a floating-point
+    /// Value. A different SDK may have supplied exact decimal business data.
+    pub async fn insert_target(&mut self, job: &Job, raw: &str, ignore: bool) -> Result<u64> {
+        serde_json::from_str::<&serde_json::value::RawValue>(raw).map_err(|_| corrupt())?;
+        self.insert_rows(std::slice::from_ref(job), ignore, Some(raw))
+            .await
+    }
+
+    async fn insert_rows<T: Record>(
+        &mut self,
+        rows: &[T],
+        ignore_conflict: bool,
+        input: Option<&str>,
+    ) -> Result<u64> {
         let mut count = 0;
         for chunk in rows.chunks(32) {
             let mut args = Vec::new();
@@ -369,7 +415,19 @@ impl Session<'_> {
                 }
                 let vars = data
                     .into_iter()
-                    .map(|(k, v)| Ok(push(&mut args, field(&k, v)?)))
+                    .map(|(k, v)| {
+                        if k == "payload_json"
+                            && let Some(raw) = input
+                        {
+                            let slot = push(&mut args, raw);
+                            return Ok(if self.layout.pg {
+                                format!("{slot}::text::jsonb")
+                            } else {
+                                slot
+                            });
+                        }
+                        Ok(push(&mut args, field(&k, v)?))
+                    })
                     .collect::<Result<Vec<String>>>()?;
                 values.push(format!("({})", vars.join(",")));
             }

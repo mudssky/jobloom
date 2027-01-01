@@ -3,6 +3,8 @@
 pub mod config;
 #[cfg(test)]
 mod fencing_tests;
+#[cfg(test)]
+mod finish_tests;
 mod governance;
 pub use governance::*;
 pub mod memory;
@@ -33,6 +35,14 @@ pub use retention::{CleanupReport, RetentionPolicy, RetentionStore};
 /// Pages are newest first, with a bytewise descending ID tiebreaker.
 #[async_trait]
 pub trait OpsReader: Send + Sync {
+    /// Optional definition and delivery reads, never a control capability.
+    fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
+        None
+    }
+    /// Terminal summaries; implementing stores also seal on configured Run settlement.
+    fn run_finish_store(&self) -> Option<&dyn crate::RunFinishStore> {
+        None
+    }
     /// Fetch a complete domain record. Never expose it as an Ops DTO.
     async fn get_job(&self, job_id: &str) -> Result<Job>;
     /// Apply all Job filters before the cursor and limit.
@@ -293,6 +303,10 @@ pub trait Backend:
     }
     /// Optional result cache, not required by read-only consumers.
     fn cache_store(&self) -> Option<&dyn CacheStore> {
+        None
+    }
+    /// Optional private schedule reads and atomic delivery.
+    fn dispatch_store(&self) -> Option<&dyn crate::DispatchStore> {
         None
     }
     /// Optional atomic governance capability. Readers never require it.

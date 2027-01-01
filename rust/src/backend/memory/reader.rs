@@ -36,6 +36,12 @@ fn page<'a, T: Clone + 'a>(
 
 #[async_trait]
 impl OpsReader for MemoryBackend {
+    fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
+        Some(self)
+    }
+    fn run_finish_store(&self) -> Option<&dyn crate::RunFinishStore> {
+        Some(self)
+    }
     async fn get_job(&self, job_id: &str) -> Result<Job> {
         self.lock()?.job(job_id).cloned()
     }
@@ -135,12 +141,19 @@ impl OpsReader for MemoryBackend {
         self.lock()?
             .schedules
             .get(schedule_id)
-            .cloned()
+            .filter(|s| !s.deleted)
+            .map(|s| s.state.clone())
             .ok_or_else(|| missing(schedule_id))
     }
 
     async fn list_schedules(&self) -> Result<Vec<ScheduleState>> {
-        let mut rows: Vec<_> = self.lock()?.schedules.values().cloned().collect();
+        let mut rows: Vec<_> = self
+            .lock()?
+            .schedules
+            .values()
+            .filter(|s| !s.deleted)
+            .map(|s| s.state.clone())
+            .collect();
         rows.sort_by(|a, b| a.def.id.cmp(&b.def.id));
         Ok(rows)
     }

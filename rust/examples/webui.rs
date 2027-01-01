@@ -56,8 +56,8 @@ async fn console() -> jobloom::Result<WebUiService> {
     }
     let expected = format!("Bearer {token}");
     let ops = ops.with_writes().with_authorizer(move |parts, permission| {
-        // This sample advertises only control and replay, not expiry.
-        if permission == Permission::Maintenance {
+        // This sample advertises only control and replay, not expiry or dispatch.
+        if matches!(permission, Permission::Maintenance | Permission::Dispatch) {
             return Err(JobLoomError::Forbidden);
         }
         let mut credentials = parts.headers.get_all(header::AUTHORIZATION).iter();

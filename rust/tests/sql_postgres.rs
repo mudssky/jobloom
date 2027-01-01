@@ -581,7 +581,7 @@ async fn c56_governance_cutover() {
     })
     .await
     .unwrap();
-    assert_eq!(ledger().await.unwrap(), "0004");
+    assert_eq!(ledger().await.unwrap(), "0005");
     assert!(
         upgraded
             .get_resource_limit("A")
@@ -647,4 +647,138 @@ async fn pg_cancellation_hint_revokes_a_running_handler_before_heartbeat() {
             .status,
         AttemptStatus::Lost
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn dispatch_rejects_jsonb_incompatible_targets_before_publication() {
+    let store = Arc::new(PostgresBackend::connect(config()).await.unwrap());
+    let app = JobLoom::with_backend("host", store.clone())
+        .with_dispatch_policy("ns", |_| true)
+        .unwrap();
+    let input = r#"{"key":"PRIVATE\u0000"}"#;
+    let bad = EnqueueTarget {
+        payload_json: input.into(),
+        ..EnqueueTarget::new("bulk", "fetch")
+    };
+    let def = ScheduleDef::every("s", 60);
+    for revision in 0..=1 {
+        let err = app
+            .declare_schedule(def.clone(), bad.clone(), revision)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument");
+        assert!(!err.to_string().contains("PRIVATE"));
+        if revision == 0 {
+            assert!(store.list_schedules().await.unwrap().is_empty());
+            app.declare_schedule(def.clone(), EnqueueTarget::new("safe", "fetch"), 0)
+                .await
+                .unwrap();
+        }
+    }
+    let row = &app.list_schedule_definitions(None).await.unwrap()[0];
+    assert_eq!((row.revision, row.queue.as_deref()), (1, Some("safe")));
+    let mut req = SubmitRunRequest::new("work", vec![SubmitRunItem::new(serde_json::json!({}))]);
+    req.on_finish = Some(RunFinishPolicy {
+        payload_json: input.into(),
+        ..RunFinishPolicy::new("results", "done")
+    });
+    let err = app.submit_run(req).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(!err.to_string().contains("PRIVATE"));
+    assert!(
+        store
+            .list_runs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_jobs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[path = "support/lost_reply.rs"]
+mod lost_reply;
+#[path = "sql/pg_commit.rs"]
+mod pg_commit;
+#[path = "sql/rollback.rs"]
+mod rollback;
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn c75_dispatch_and_finish_lost_reply() {
+    pg_commit::check(config()).await;
+}
+
+#[path = "sql/exact_input.rs"]
+mod exact_input;
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn dispatched_job_keeps_exact_business_numbers() {
+    let cfg = config();
+    let table = cfg.naming.postgres().unwrap().table("jobs").unwrap();
+    let db = PostgresBackend::connect(cfg).await.unwrap();
+    exact_input::write(&db).await;
+    let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT payload_json::text FROM {table} WHERE job_type<>'member'"
+    )))
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    exact_input::check(rows, false);
+}
+
+#[path = "sql/legacy.rs"]
+mod legacy;
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn c76_dispatch_layout_barrier() {
+    let mut cfg = config();
+    let schema = cfg.naming.schema.as_ref().unwrap();
+    let pool = sqlx::PgPool::connect(&cfg.dsn).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};\n{}",
+        legacy::previous(true)
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    cfg.auto_migrate = false;
+    assert_eq!(
+        PostgresBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let ledger = || {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT version FROM {schema}.q_schema_migrations ORDER BY version"
+        )))
+        .fetch_all(&pool)
+    };
+    let previous = ledger().await.unwrap();
+    assert_eq!(previous, ["0001", "0002", "0003", "0004"]);
+    let upgraded = PostgresBackend::connect(PostgresConfig {
+        auto_migrate: true,
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    cutover::declare(&upgraded).await;
+    let versions = ledger().await.unwrap();
+    assert_eq!(versions[..4], previous);
+    assert_eq!(versions[4..], ["0005"]);
+    let reader = PostgresBackend::connect(cfg).await.unwrap();
+    cutover::verify_dispatch(&reader).await;
 }
