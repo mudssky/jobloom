@@ -58,6 +58,12 @@ coverage:
   dispatch_durable:
     backends: *shared
     cases: [C75, C76]
+  steps:
+    backends: *all
+    cases: [C77, C78, C79, C80, C81, C82, C83, C84, C85, C86]
+  steps_durable:
+    backends: *shared
+    cases: [C87, C88]
 
 scenarios:
   - id: C01_basic_enqueue_claim_complete
@@ -1876,7 +1882,7 @@ scenarios:
     steps:
       - {at_ms: 0, actor: legacy, op: shutdown}
       - {at_ms: 1, actor: reader, op: inspect, read_only: true, expect: {error: invalid_state_transition, layout_unchanged: true}}
-      - {at_ms: 2, actor: operator, op: upgrade_storage, expect: {layout_by_backend: {sqlite: "0005", postgres: "0005", redis: "0003"}}}
+      - {at_ms: 2, actor: operator, op: upgrade_storage, expect: {layout_by_backend: {sqlite: "0006", postgres: "0006", redis: "0004"}}}
       - {at_ms: 3, actor: operator, op: declare_schedule, schedule: s, expected_revision: 0, interval_seconds: 1, target: *fetchTarget}
       - {at_ms: 4, actor: legacy, op: tick, fresh_handle: true, expect: {error: invalid_state_transition}}
       - {at_ms: 4, actor: legacy, op: claim, fresh_handle: true, expect: {error: invalid_state_transition}}
@@ -1885,3 +1891,191 @@ scenarios:
       schedules: {cb: {kind: callback, revision: 7, paused: true, next_run_at_ms: 60000}}
       synthetic_deliveries: 0
       worker_claims: 0
+
+  - id: C77_step_lazy_retry_and_version
+    category: steps
+    suite: steps
+    applies_to: *all
+    summary: Reuse a committed null across retry, and execute a new version exactly once.
+    clock: *t0
+    actors: [a, b]
+    initial_state: &stepJob {jobs: {j: {max_attempts: 3}}, fixture: steps.json}
+    steps:
+      - {at_ms: 0, actor: a, op: claim, as: first}
+      - {at_ms: 1, actor: a, op: step, attempt: first, step_key: parse@v1, result_json: 'null', expect: {calls: 1}}
+      - {at_ms: 2, actor: a, op: retry, attempt: first, retry_at_ms: 3}
+      - {at_ms: 3, actor: b, op: claim, as: second}
+      - {at_ms: 4, actor: b, op: step, attempt: second, step_key: parse@v1, expect: {calls: 0, result_json: 'null'}}
+      - {at_ms: 5, actor: b, op: step, attempt: second, step_key: parse@v2, result_json: 'true', expect: {calls: 1}}
+      - {at_ms: 6, actor: b, op: complete, attempt: second}
+    expected: {steps: 2, attempts: 2, reused_attempt: "2", status: completed}
+
+  - id: C78_step_portable_codec
+    category: steps
+    suite: steps
+    applies_to: *all
+    summary: Run the shared key, JSON, depth and multibyte size probes; reject incompatible archives without running code.
+    clock: *t0
+    actors: [worker]
+    initial_state: *stepJob
+    steps:
+      - {at_ms: 0, actor: worker, op: claim, as: a}
+      - {at_ms: 1, actor: worker, op: step, attempt: a, step_key: bad, expect: {error: invalid_argument, calls: 0}}
+      - {at_ms: 2, actor: worker, op: commit_step, attempt: a, step_key: x@v1, result_json: '1.5', expect: {error: invalid_argument}}
+      - {at_ms: 3, actor: worker, op: inspect, fixture: steps.json, expect: {max_depth: 16, max_result_bytes: 4096}}
+    expected: {invalid_writes: 0, incompatible: invalid_state_transition, silent_recomputations: 0}
+
+  - id: C79_step_takeover_fences_old_owner
+    category: recovery
+    suite: steps
+    applies_to: *all
+    summary: An expired or superseded attempt can neither learn a hit nor save a late result.
+    clock: *t0
+    actors: [a, b]
+    initial_state: *stepJob
+    steps:
+      - {at_ms: 0, actor: a, op: claim, as: old, lease_ms: 100}
+      - {at_ms: 1, actor: a, op: commit_step, attempt: old, step_key: read@v1, result_json: '1'}
+      - {at_ms: 100, actor: a, op: load_step, attempt: old, step_key: read@v1, expect: {error: fencing_mismatch}}
+      - {at_ms: 100, actor: b, op: rescue_expired_leases}
+      - {at_ms: 101, actor: b, op: claim, as: fresh}
+      - {at_ms: 102, actor: a, op: commit_step, attempt: old, step_key: late@v1, result_json: '2', expect: {error: fencing_mismatch}}
+      - {at_ms: 103, actor: b, op: load_step, attempt: fresh, step_key: read@v1, expect: {result_json: '1'}}
+    expected: {steps: 1, stale_mutations: 0, reused_attempt: "2"}
+
+  - id: C80_step_capacity_race
+    category: limits
+    suite: steps
+    applies_to: *all
+    summary: Two contenders for the last count slot or the last byte cannot both win.
+    clock: *t0
+    actors: [left, right]
+    initial_state: {fixture: steps.json, seeds: [31_steps, 16383_bytes]}
+    steps:
+      - {at_ms: 0, actor: left, op: claim, as: a}
+      - {at_ms: 1, actor: left, op: commit_step, attempt: a, step_key: x@v1, result_json: '1', race: last}
+      - {at_ms: 1, actor: right, op: commit_step, attempt: a, step_key: y@v1, result_json: '2', race: last}
+    expected: {races: {last: {accepted: 1, rejected: invalid_state_transition}}, max_steps: 32, max_total_bytes: 16384, ownership_changed: false}
+
+  - id: C81_step_same_key_and_recursion
+    category: concurrency
+    suite: steps
+    applies_to: *all
+    summary: Local reentry fails immediately; the store serializes conflicting results and acknowledges an identical commit.
+    clock: *t0
+    actors: [first, second]
+    initial_state: *stepJob
+    steps:
+      - {at_ms: 0, actor: first, op: claim, as: a}
+      - {at_ms: 1, actor: first, op: commit_step, attempt: a, step_key: x@v1, result_json: '1', race: same}
+      - {at_ms: 1, actor: second, op: commit_step, attempt: a, step_key: x@v1, result_json: '2', race: same}
+      - {at_ms: 2, actor: first, op: inspect, expect: {identical_recommit: accepted, ordinal: 1}}
+      - {at_ms: 3, actor: first, op: step, attempt: a, step_key: nest@v1, recurse: true, expect: {inner_error: invalid_state_transition}}
+    expected: {races: {same: {accepted: 1, rejected: invalid_state_transition}}, same_key_rows: 1, reentry_deadlocks: 0}
+
+  - id: C82_step_replay_and_new_job_isolation
+    category: recovery
+    suite: steps
+    applies_to: *all
+    summary: A new Job never inherits results; dead member replay keeps the original checkpoint.
+    clock: *t0
+    actors: [worker, operator]
+    initial_state: {runs: {r: {items: [{id: j, max_attempts: 1}]}}}
+    steps:
+      - {at_ms: 0, actor: worker, op: claim, as: old}
+      - {at_ms: 1, actor: worker, op: commit_step, attempt: old, step_key: x@v1, result_json: 'true'}
+      - {at_ms: 2, actor: worker, op: fail, attempt: old}
+      - {at_ms: 3, actor: operator, op: clone_run, run: r}
+      - {at_ms: 4, actor: operator, op: rerun_failed, run: r}
+      - {at_ms: 5, actor: operator, op: retry_dead_job, job: j}
+    expected: {original_steps: 1, clone_steps: 0, rerun_steps: 0, recomputed_on_replay: false}
+
+  - id: C83_step_cleanup_and_replay
+    category: retention
+    suite: steps
+    applies_to: *all
+    summary: Replay racing terminal cleanup cannot leave an active Job without its archive or an orphan.
+    clock: *t0
+    actors: [collector, operator]
+    initial_state: {jobs: {j: {status: dead, finished_at_ms: 0, steps: 1}}, terminal_run_members: 2}
+    steps:
+      - {at_ms: 10, actor: collector, op: cleanup, jobs_ms: 1, dead_ms: 1, race: clean}
+      - {at_ms: 10, actor: operator, op: retry_dead_job, job: j, race: clean}
+    expected: {one_of: [{present: true, steps: 1}, {present: false, steps: 0}], orphan_rows: 0, orphan_run_steps: 0}
+
+  - id: C84_step_read_only_projection
+    category: http
+    suite: steps
+    applies_to: *all
+    summary: A bounded read under its own service authority exposes only reviewed metadata.
+    clock: *t0
+    actors: [reader, other]
+    initial_state:
+      ops: {writes: false, grants: {reader: "ops:read", other: "ops:control"}}
+      jobs: {j: {steps: 1, committed_attempt: "9007199254740993", reused_attempt: "9007199254740994"}}
+    steps:
+      - {at_ms: 0, actor: other, op: http, method: GET, path: "/api/v1/jobs/{j}/steps", expect: {status: 403}}
+      - {at_ms: 1, actor: reader, op: http, method: GET, path: "/api/v1/jobs/{j}/steps?limit=1", expect: {status: 400}}
+      - {at_ms: 2, actor: reader, op: http, method: GET, path: "/api/v1/jobs/{j}/steps", expect: {status: 200, present: true, count: 1}}
+      - {at_ms: 3, actor: reader, op: http, method: GET, path: "/api/v1/jobs/{gone}/steps", expect: {status: 200, present: false, count: 0}}
+    expected: {raw_fields: [], read_only: true, decimal_attempts: true}
+
+  - id: C85_step_capability_and_plain_fast_path
+    category: runtime
+    suite: steps
+    applies_to: *all
+    summary: An ordinary handler never touches the step store. Missing capabilities must not turn a step into an unprotected callback.
+    clock: *t0
+    actors: [worker]
+    initial_state: {jobs: {j: {}, k: {}}, capability: absent}
+    steps:
+      - {at_ms: 0, actor: worker, op: run_once, limit: 1, expect: {acknowledged: 1, step_io: 0}}
+      - {at_ms: 1, actor: worker, op: run_once, limit: 1, expect: {step_error: backend_unavailable, calls: 0}}
+    expected: {silent_fallbacks: 0, ordinary_step_io: 0}
+
+  - id: C86_step_execution_cutoff_and_cancel
+    category: ownership
+    suite: steps
+    applies_to: *all
+    summary: An active heartbeat cannot extend a hard cutoff; cancelled or detached work has no step admission rights.
+    clock: *t0
+    actors: [worker, operator]
+    initial_state: {jobs: {j: {execution_timeout_ms: 100}, k: {}}}
+    steps:
+      - {at_ms: 0, actor: worker, op: claim, as: a, lease_ms: 1000}
+      - {at_ms: 30, actor: worker, op: heartbeat, attempt: a, lease_ms: 10000}
+      - {at_ms: 100, actor: worker, op: commit_step, attempt: a, step_key: x@v1, result_json: '0', expect: {error: fencing_mismatch}}
+      - {at_ms: 101, actor: worker, op: claim, as: b}
+      - {at_ms: 102, actor: operator, op: cancel_job, job: k}
+      - {at_ms: 103, actor: worker, op: commit_step, attempt: b, step_key: y@v1, result_json: '0', expect: {error: fencing_mismatch}}
+    expected: {late_writes: 0, leaked_local_guards: 0}
+
+  - id: C87_step_lost_acknowledgement
+    category: recovery
+    suite: steps_durable
+    applies_to: *shared
+    summary: Suppress the acknowledgement after real commit, recover the same bytes from a second handle.
+    clock: *t0
+    actors: [writer, peer]
+    fault_injection: lose_actual_commit_acknowledgement
+    initial_state: *stepJob
+    steps:
+      - {at_ms: 0, actor: writer, op: claim, as: a}
+      - {at_ms: 1, actor: writer, op: commit_step, attempt: a, step_key: x@v1, result_json: 'null', lose_reply: true, expect: {error: outcome_unknown}}
+      - {at_ms: 2, actor: peer, op: load_step, attempt: a, step_key: x@v1, expect: {result_json: 'null'}}
+    expected: {steps: 1, automatic_resubmissions: 0, repeated_effects: 0}
+
+  - id: C88_step_layout_barrier
+    category: migration
+    suite: steps_durable
+    applies_to: *shared
+    summary: Isolate pre-step handles, preserve M9 history and start with no synthetic steps.
+    clock: *t0
+    actors: [reader, operator]
+    fault_injection: open_prior_layout_read_only_then_upgrade_offline
+    initial_state: {layout_by_backend: {sqlite: "0005", postgres: "0005", redis: "0003"}, retained_jobs: 1}
+    steps:
+      - {at_ms: 0, actor: reader, op: inspect, read_only: true, expect: {error: invalid_state_transition}}
+      - {at_ms: 1, actor: operator, op: upgrade_storage, expect: {layout_by_backend: {sqlite: "0006", postgres: "0006", redis: "0004"}}}
+      - {at_ms: 2, actor: reader, op: inspect, expect: {retained_jobs: 1, steps: 0}}
+    expected: {synthetic_checkpoints: 0, old_writer_rejected: true}

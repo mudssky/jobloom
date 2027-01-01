@@ -105,7 +105,7 @@ passing schema example certifies a case.
 | `dispatch` | All four | C57–C62 schedule identity and admission, C63–C64 bounded discovery, C65–C69 terminal generations, C70–C72 local selection, C73–C74 HTTP |
 | `dispatch_durable` | SQLite, PostgreSQL, Redis | C75 ambiguous acknowledgements, C76 upgrade barrier |
 
-All four native gates require **274 pairs / 40 reports**
+The M9 baseline is **274 pairs / 40 reports**
 (Memory 64, SQLite 68, PostgreSQL 70, Redis 72). Preserve M8 C56's
 historical boundary separately from the new C76 cutover.
 
@@ -224,6 +224,52 @@ the native C75 cases separately inject transport and storage faults.
 For queue selection, compare the actual probes, failures, slot use and
 claims against [queue-policies.json](queue-policies.json), not just totals.
 
+## M10 step inventory
+
+The [checkpoint profile](../README.md#110-job-step-checkpoints-m10)
+adds 46 checks to the M9 baseline: **320 pairs / 47 reports** in each
+SDK (Memory 74, SQLite 80, PostgreSQL 82, Redis 84). All backends run
+`steps` C77–C86. Three durable backends also run `steps_durable` C87–C88.
+No vector, skipped test, simulated storage, schema check or language-local
+happy path is evidence of a cross-language transfer.
+
+- **C77–C78.** Run actual handlers. Reuse null unambiguously with zero
+  calls on hits, including on the same attempt. Use [steps.json](steps.json)
+  for valid and invalid keys, results and limits. At depth 16 accept a leaf;
+  reject another layer. A JSON string of 1364 copies of 界 and two ASCII
+  bytes is 4096 bytes including quotes. One more byte must fail. Test
+  malformed stored input or a typed mismatch, not just invalid writes.
+- **C79–C81.** Expire without rescue first, then transfer ownership and
+  submit a late write. Exercise the last count slot and, separately, the
+  final aggregate byte with two simultaneous contenders. Try different
+  bytes on one identity, identical retries, same-key local recursion and
+  cancellation. Assert exact sizes and order in storage, not just errors.
+- **C82–C83.** Force a real dead Run member, clone and rerun failed
+  members before reopening it. Check the new IDs and original archive.
+  Race standalone replay with cleanup on two handles, then clean an
+  eligible whole Run. Inspect physical dependents for orphans.
+- **C84.** Test the actual read-only route, unauthorized and bad-query
+  calls, wide decimal attempts, allowed and unreviewed labels, empty
+  vs missing Jobs and absence of private input, output and key fields.
+  CLI, gateway, TS client and UI must reject inconsistent projections.
+- **C85–C86.** Count owner operations on ordinary execution, inject a
+  missing or unavailable capability before a lazy callback, and confirm
+  no eager work. Check timeout despite heartbeat, cancellation, context
+  lifetime and unchanged ownership on rejected submissions.
+- **C87–C88.** Drop a response after a real successful commit, read
+  back via a distinct handle without a second effect or automatic write.
+  Exercise offline upgrades from M9, replay the C56 and C76 paths through
+  the current barrier and confirm no historical step was invented. A
+  failed upgrade is not a reason to use an old namespace without fencing.
+
+**Integration acceptance.** For each of 12 ordered SDK pairs on each
+durable store, hand off the *same* Job after the first checkpoint. Use
+the shared `handoff` result. The successor's first closure must not run;
+commit its second step and verify both attempts and a safe timeline.
+Distinguish a crash before saving, lost reply after saving and a fenced
+late writer. Report these directions separately from C30, M8 and M9.
+Compare measured unstepped vs stepped storage access and elapsed time.
+
 ## Driver conventions
 
 - Start each case with an isolated namespace. Seed the named Job, Run and
@@ -279,7 +325,7 @@ The first two commands check the vectors and inventory only. `--evidence`
 is repeatable. Each JSON file covers one SDK/backend/suite and contains
 `spec_version` (`v1`), `sdk` (`rust`, `go`, `python`, `ts`), `backend`, `suite`,
 `peer_sdk` (interop only), and `results`: one object per required case
-with `id` (C01–C76), `test` (actual test name) and `status` (only `passed`
+with `id` (C01–C88), `test` (actual test name) and `status` (only `passed`
 counts). The native runner must aggregate all subtests and preserve failures
 and skips. The checker validates supplied reports only; it does not execute
 tests, infer results from source names, or certify unreported targets.
@@ -363,15 +409,15 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable C01–C29 or C31–C76 item is missing for its backend,
+It fails if any applicable C01–C29 or C31–C88 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 274 case/backend pairs across 40 suite/backend reports,
-including the [M9 cases](#m9-dispatch-inventory).
+pass all 320 case/backend pairs across 47 suite/backend reports,
+including the [M10 cases](#m10-step-inventory).
 Rust uses the backend test binaries or `ops::cNN_<backend>` for C29 and
-C49–C51 and C73–C74. The runner also requires its separate DST check. Go's race detector
+C49–C51, C73–C74 and C84. The runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
 these gates as regression checks, not a proof of exactly-once delivery.

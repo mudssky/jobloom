@@ -5,8 +5,8 @@ the executable contract; **all SDKs ship the same bytes**. One invocation is
 one atomic operation, including multi-index updates. Never replace it with a
 sequence of client reads and writes. This implementation targets standalone
 Redis 7+; keys are derived inside the script and Redis Cluster is not supported.
-This script implements [layout 0003](#dispatch-layout-0003-m9).
-Do not deploy it over 0001 or 0002 without the explicit offline barrier below.
+This script implements [layout 0004](#step-layout-0004-m10).
+Do not deploy it over earlier layouts without the explicit offline barrier below.
 
 ## Wire protocol
 
@@ -186,7 +186,7 @@ bounded passes at a host-controlled interval, not a busy loop until empty.
 ## Keys and costs
 
 All keys are private under `prefix:v1/`; the layout marker is `version`
-("0003"). Unknown revisions fail closed. Never initialize over an unversioned
+("0004"). Unknown revisions fail closed. Never initialize over an unversioned
 prototype: migrate offline or choose a new namespace. Dynamic composite key
 segments are length-delimited. Operate a dedicated namespace, with noeviction,
 adequate memory, consistent script permissions, and persistence appropriate
@@ -366,6 +366,37 @@ local Memory substitution even when the producer marks work disposable.
   business input. Use canonical decimal strings for terminal_generation,
   just as for fencing tokens. Order by exact generation (not a float).
   Never admit a finish by replaying a completed operation after reply loss.
+
+## Step layout 0004 (M10)
+
+The new writer uses `upgrade_storage` with `to_version:"0004"` and
+`from_version` 0001, 0002 or 0003. Retain the previous migration pages;
+an intermediate version is not completion. From 0003 only the barrier
+changes. Advance once, never backfill Jobs. Final 0004 retry is a no-op.
+Readers and ordinary writers reject older or unknown layouts, including
+an old script used against a new prefix. Drain existing clients first.
+
+Each Job can have a single hash `prefix:v1/steps:<job_id>`, fields keyed
+by the versioned ASCII name. Store each private value as a JSON string
+inside the record, not a decoded Lua number/object. Use the common
+[limits and error semantics](README.md#110-job-step-checkpoints-m10).
+Validate including ownership, execution deadline, identity, counters
+and capacity before mutation. Use the existing exact decimal ordinals.
+No independent TTL. Delete with Job cleanup (including Run members).
+
+| Operation | Request | Data |
+| --- | --- | --- |
+| `load_step` | job_id, attempt_id, fencing_token, step_key | missing: JSON null; hit: original JSON **string**, including `"null"` for a saved null; update latest reuse on a later attempt |
+| `commit_step` | same proof and key, result_json string, label? | true on success, including an identical commit |
+| `list_job_steps` | job_id | JSON null for absent Job, otherwise array in commit order (including empty array); no result_json or key |
+
+Use [wire view](ops.md#step-timeline-m10) field names for list entries,
+but use Unix ms for times, exact strings for attempt numbers, and omit
+or encode null for absent optionals. Public label filtering is still
+mandatory at the Ops projection. The SDK validates the entire portable
+JSON codec before the trusted script; the script also checks byte bounds
+and decodability and never re-encodes user results. At most 32 records
+are read to check cumulative capacity or list one Job.
 
 ## Fallback is a local availability trade-off
 

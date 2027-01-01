@@ -90,6 +90,21 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
 - Do not automatically subscribe to optional telemetry routes or expose a
   proxy to arbitrary paths. Use only the [core Ops operations](openapi.yaml).
 
+## Step timeline (M10)
+
+Only fetch the [bounded timeline](ops.md#step-timeline-m10) for the
+selected Job with read access. Scope it by identity, service and Job ID;
+discard stale replies on changes. Reuse existing bounded refresh while
+the drawer is visible. Do not add list-row requests or a new timer per
+step. Never infer steps from phases or attempt counts.
+
+Show the commit ordinal, reviewed label if any, commit time and attempt;
+distinguish a later reuse and its attempt/time from the original commit.
+Present no checkpoints, missing/cleaned Job, unavailable old capability,
+permission denial and read failure separately. Never render a key or raw
+output, offer a rerun button for a step, or include private material in
+diagnostics, DOM attributes or URLs. Existing Job controls are independent.
+
 ## Governance (M8)
 
 - Use the [governance operations](ops.md#governance-operations-m8) only

@@ -187,10 +187,46 @@ clock reads, actual driver statements and callback work separately. Include
 the approved private definition for policy evaluation in the internal
 page, not in Ops. Use **no** per-future-schedule or per-skipped-row fetch.
 
+## Step capabilities (M10)
+
+Follow [§1.10](README.md#110-job-step-checkpoints-m10) and the shared
+[step fixtures](conformance/steps.json). Preserve old handler signatures
+and third-party backend compatibility. Provide separate optional step
+read and owner capabilities (or equivalent default trait methods). The
+absence of either owner operation fails **before** user code. Ordinary
+Jobs must not require them. Do not add a registry lookup or extra I/O to
+claim, heartbeat or settlement. A read-only adapter can serve the public
+timeline without exposing the owner operations.
+
+| SDK | Lazy call in a Job handler |
+| --- | --- |
+| Go | `jobloom.Step(ctx, "fetch@v1", fn)` using the handler context |
+| Rust | `ctx.step("fetch@v1", || async { … }).await`, sharing the guard across context clones |
+| Python | `await current_context().step("fetch@v1", fn)`; sync work must not block the loop |
+| TypeScript | `await context.step("fetch@v1", () => work())`, never a prestarted Promise |
+
+Expose a way to supply a separate optional reviewed label. It must meet
+the existing phase-label grammar, and must not equal the private key.
+No automatic key-to-label mapping. Bind the captured lease, not mutable
+handler values or ambient last-Job state. The in-flight guard is per
+Attempt, not per SDK handle, machine or queue. Reject expired handler
+contexts. Cancellation/termination releases local bookkeeping and must
+not submit late results. A storage error is not a callback exception to
+silently retry. Preserve the existing shutdown, lease renewal and final
+settlement protocol.
+
+Owner-only `load_step(proof, step_key)` returns a miss or the exact
+private `result_json` text. `commit_step(proof, step_key, result_json,
+label?)` confirms the insert or identical replay. Never expose these on
+Ops. Only `list_job_steps(job_id)` is a reader capability: a coherent
+[timeline](ops.md#step-timeline-m10) without key or result, in ordinal
+order, with a distinct missing Job state. Reject unsupported or degraded
+step storage rather than consulting another backend.
+
 ## Packaged data and evidence
 
-Only the ordered SQLite/PostgreSQL pairs in `spec/v1/schema/` and
-`spec/v1/redis/dispatch.lua` are authoritative.
+The ordered SQLite/PostgreSQL pairs in `spec/v1/schema/`, the portable
+calendar in `spec/v1/timezone/` and `spec/v1/redis/dispatch.lua` are authoritative.
 `python3 scripts/sync-contracts.py --write` refreshes the
 four package-local copies. The default check compares bytes including final
 newlines. Build the wheel and npm tarball with these resources; drivers

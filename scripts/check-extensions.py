@@ -113,7 +113,7 @@ def check_dispatch(base):
     paths = base["paths"]
     schemas = base["components"]["schemas"]
     prefix = "#/components/schemas/"
-    require(sum(len(item) for item in paths.values()) == 36, "unexpected core operation count")
+    require(sum(len(item) for item in paths.values()) == 37, "unexpected core operation count")
     check_routes(paths, "Dispatch", prefix, {
         "listScheduleDefinitions": ("schedules/definitions", "read", None, "ScheduleDefinitions"),
         "declareSchedule": ("schedules/declare", "dispatch", "DeclareScheduleRequest", "ScheduleDefinition"),
@@ -199,6 +199,36 @@ def check_dispatch(base):
             require(not accepts(name, {k: v for k, v in row.items() if k != key}), f"{name}: optional {key}")
 
 
+def check_steps(base):
+    """Validate only the public projection. The private capability is never an HTTP operation."""
+    check_routes(base["paths"], "Steps", "#/components/schemas/", {
+        "listJobSteps": ("jobs/{id}/steps", "read", None, "JobSteps"),
+    })
+    op = base["paths"]["/api/v1/jobs/{id}/steps"]["get"]
+    require(op["parameters"] == [{"$ref": "#/components/parameters/Id"}], "steps: unexpected query")
+    check_fields(base["components"]["schemas"], {
+        "JobSteps": {"job_id", "present", "steps"},
+        "JobStepView": {"ordinal", "label", "size_bytes", "committed_attempt", "committed_at",
+                        "reused_attempt", "reused_at"},
+    })
+    accepts = schema_check(base)
+    at = "2026-01-01T00:00:00.000Z"
+    row = dict(ordinal=1, label=None, size_bytes=4096, committed_attempt="9007199254740993",
+               committed_at=at, reused_attempt=None, reused_at=None)
+    result = dict(job_id="j", present=True, steps=[row])
+    require(accepts("JobSteps", result) and accepts("JobSteps", dict(result, steps=[], present=False))
+            and accepts("JobStepView", dict(row, reused_at=at, reused_attempt="9007199254740994")),
+            "steps: missing commit or reuse projection")
+    for bad in (dict(result, present=False), dict(result, steps=[row] * 33), dict(result, result_json="null")):
+        require(not accepts("JobSteps", bad), "steps: invalid history accepted")
+    for extra in ({"step_key": "a@v1"}, {"result_json": "null"}, {"committed_attempt": 1},
+                  {"ordinal": 0}, {"size_bytes": 4097}, {"reused_at": at}, {"reused_attempt": "2"}):
+        require(not accepts("JobStepView", {**row, **extra}), "steps: unsafe entry")
+    for name, value in (("JobStepView", row), ("JobSteps", result)):
+        for key in value:
+            require(not accepts(name, {k: v for k, v in value.items() if k != key}), f"{name}: optional {key}")
+
+
 def check_spec(*, static=False):
     """No optional route can quietly become a public core operation."""
     base = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
@@ -211,7 +241,8 @@ def check_spec(*, static=False):
         validate(base)
         check_governance(base)
         check_dispatch(base)
-        print("Core governance and dispatch routes valid; no SDK handlers executed.")
+        check_steps(base)
+        print("Core governance, dispatch and step routes valid; no SDK handlers executed.")
     require(doc["security"] == [{"Bearer": []}], "extensions must require authentication")
     require(set(doc["paths"]) == {"/api/v1/metrics", "/api/v1/events"}, "unexpected paths")
     require(not doc["paths"].keys() & base["paths"].keys(), "extension overlaps core API")

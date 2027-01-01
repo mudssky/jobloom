@@ -132,3 +132,10 @@ including the initial comment and a data frame) and `alert.json` (one
 received webhook). Never store headers or connection details. Check them
 with `python3 scripts/check-extensions.py --samples DIR`. This is in addition
 to native failure, slow consumer and authorization tests.
+
+## Job checkpoints (M10)
+
+Steps do not add a new telemetry route or change the closed event
+vocabulary. No step identity, label, result, callback text or diagnostic
+payload in metrics, invalidations, Webhooks or logs. Use only the
+[reviewed read projection](ops.md#step-timeline-m10) for the timeline.

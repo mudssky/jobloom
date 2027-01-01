@@ -36,7 +36,7 @@ def rust_cases(log):
             continue
         test, code = result[1], "C" + result[2]
         backend = RUST_TARGETS.get(target)
-        if target == "ops" and code in {"C29", "C49", "C50", "C51", "C73", "C74"}:
+        if target == "ops" and code in {"C29", "C49", "C50", "C51", "C73", "C74", "C84"}:
             backend = test.removeprefix(code.lower() + "_")
         if target == "runtime" and test == "c28_cron_dst_and_fixed_rate_coalescing":
             calendar = True

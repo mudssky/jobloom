@@ -7,9 +7,9 @@ A process may die between a side effect and its acknowledgement. Handlers must
 use an idempotent business key, an outbox, or a downstream conditional write;
 per-job fencing is not a global lock on an external resource.
 
-**Compatibility boundary:** the [M9 dispatch profile](#19-declarative-dispatch-and-run-finishes-m9)
-in this source tree requires SQL revision `0005` or Redis layout `0003`.
-Apply the [offline cutover](#dispatch-cutover-m9) before sharing a store.
+**Compatibility boundary:** the [M10 profile](#110-job-step-checkpoints-m10)
+in this source tree requires SQL revision `0006` or Redis layout `0004`.
+Apply the [offline cutover](#step-cutover-m10) before sharing a store.
 Neither the `v1` protocol label nor an older published package implies
 support for these operations.
 
@@ -557,6 +557,84 @@ no parent slot, and cannot change the parent's counts or terminal state.
 This guarantees admission per selected generation, **not** exactly-once
 execution or external effects.
 
+### 1.10 Job step checkpoints (M10)
+
+A step saves **one successful JSON result in one Job**. It does not enqueue
+work, acquire a new lease, restore a stack, replay an event log, coordinate
+other Jobs or change the six Job states. No step storage access on ordinary
+claim, execution, heartbeat or settlement. A result is private business
+data, not a log. Never persist credentials. Memory has process lifetime only.
+
+#### Identity and capacity
+
+- The full identity is `(job_id, step_key)` in one storage namespace. Use
+  a stable ASCII key such as `extract@v1`. Require a full match of
+  `[A-Za-z][A-Za-z0-9_.-]{0,47}@v[1-9][0-9]{0,8}`, case sensitive. No
+  implicit version. Change the version when inputs, meaning or output type
+  change. Different versions coexist and count independently. An optional
+  display label is reviewed separately; it is not an identity or input.
+- Use the [portable fixtures](conformance/steps.json). One JSON value,
+  including `null`, encoded as UTF-8 without a BOM. Use strings, booleans,
+  null, arrays, string-keyed objects with unique names, and decimal integer
+  tokens in [−9007199254740991, 9007199254740991]. Store decimals and
+  larger integers as strings. Reject malformed Unicode, cycles, unsupported
+  values, non-finite numbers and excess depth (root 0, maximum 16,
+  counting each array element or object value). Never silently coerce a
+  missing result, executable object or unrepresentable number into null.
+- Bound by **32 steps**, **4096 bytes per value** and **16384 bytes per
+  Job**, inclusive. Count the actual stored JSON text including quotes,
+  not decoded characters, envelope escapes, labels or database overhead.
+  Validate a new value before committing (`invalid_argument` for invalid
+  key, label, codec or single-result size). Exceeding aggregate count or
+  bytes is `invalid_state_transition`. No eviction, truncation or partial
+  reservation. The callback may already have run before a capacity error.
+  This is not a bound on business calls, loop iterations or retry cost.
+
+#### Lookup and commit
+
+1. A handler supplies a lazy function. Bind the **original** Job, Attempt
+   and exact token; mutating the handler's Job cannot retarget a step.
+   Within one live execution context, overlapping or recursive calls for
+   the same full key fail fast with `invalid_state_transition`; release
+   that guard on every exit. Do not hold any lock across user work.
+2. Load on the original authority. Both load and commit require the exact
+   [active proof](#13-attempts-leases-and-fencing), a running Attempt with
+   matching Job and token, and store time strictly before the renewable
+   deadline **and** any execution deadline. A missing Job is `not_found`;
+   otherwise a lost/expired proof is `fencing_mismatch`, even on a hit or
+   duplicate commit. Recheck after lock waits and before mutation. Neither
+   operation renews a lease, changes a Job/Attempt or charges a retry.
+3. A hit returns a fresh decoding of the committed value without calling
+   the function. Missing and the text `null` are distinct. On the first
+   successful stored hit by a later Attempt, record its lifetime number
+   and the store instant on that same row. This means the store supplied
+   the result, not that a response arrived or that processing succeeded.
+   Further hits in that Attempt do not change the timestamp. Invalid
+   stored bytes or incompatible decoding fail with `invalid_state_transition`,
+   never a miss or permission to overwrite.
+4. Only a confirmed miss may invoke the function. Propagate its failure;
+   no checkpoint for a failed or cancelled call. Check cancellation before
+   work and submission. The handler's usual retry policy still applies.
+   Commit assigns immutable ordinal `count+1`, bytes, optional label,
+   committing lifetime Attempt number and time. Serialize count, byte
+   budget and insert with the ownership check. Concurrent commits of the
+   same key: first wins; identical bytes and label give idempotent success,
+   a different result or label gives `invalid_state_transition`. A hit
+   never changes the original label. No implicit compare by JSON equality.
+5. Do not retry an uncertain write or call the function again to produce
+   its result. Report `outcome_unknown` for a lost commit acknowledgement;
+   subsequent invocations first reconcile by loading the same key on the
+   original authority. An unavailable adapter is `backend_unavailable`,
+   not an empty cache. Do not switch to a Redis fallback generation.
+   An external effect **before** commit can happen again after a crash.
+   Use downstream idempotency or a business transaction for that window.
+
+Same-Job retries, rescue and in-place dead replay preserve all checkpoints.
+New Jobs from cloning, failed-item reruns, a scheduled delivery or a Run
+finish never inherit any. [Cleanup](retention.md#step-lifetime-m10)
+deletes checkpoints only with the Job. No graph, child job, independent
+TTL, public output endpoint or step mutation command.
+
 ## 2. Storage and migration boundary
 
 The seven domain tables and schema_migrations in schema/{sqlite,postgres}.sql
@@ -572,6 +650,8 @@ access paths. It clears stale ordinary pacing **only** when the interval is
 absent or zero. It does not create another lease table or rewrite tokens.
 Revision [0005](schema/README.md) adds Schedule tombstones, dispatch
 targets, a due index, delivery receipts and per-generation Run finishes.
+Revision 0006 adds `jobloom_job_steps` with a cascading Job foreign key,
+one primary key on the full identity and unique per-Job commit ordinals.
 Physical names default to jobloom_ + fixed logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
 matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
 default. SQLite ignores schema. Validate final table/index names at most 63
@@ -679,6 +759,19 @@ Retain M8 Run → Job → Attempt ordering for settlement. The finish insert
 has no active-key conflict or dependency on any other Run. Roll back the
 whole transition on failure; preflight all effects on non-rollback stores.
 
+### Step cutover (M10)
+
+Use SQL `0006` or [Redis `0004`](redis-model.md#step-layout-0004-m10).
+Drain or fence all consumers, schedulers, cleanup writers and long-lived
+connections first, back up, upgrade the namespace and verify compatible
+handlers before resuming. This is an offline barrier, not a negotiation
+by Job type. Keep existing attempts, deliveries, finishes and proofs;
+there are no synthetic step rows. Fresh incompatible clients must refuse
+the namespace. Read-only handles never upgrade. For rollback stop all
+writers and restore the consistent backup; coordinate external effects
+and post-backup admissions separately. Removing a callback or feature
+flag is not a storage rollback.
+
 ## 3. Backends and fallback
 
 memory is volatile; sqlite is single-host; postgres is multi-instance; redis
@@ -713,6 +806,9 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | Operation | Rust (`snake_case`) | Go (`PascalCase`) | Python (`snake_case`) | TypeScript (`camelCase`) |
 | --- | --- | --- | --- | --- |
 | Register job handler | `register_job` | `RegisterJob` | `register_job` (+ `@app.task`) | `registerJob` |
+| Handler checkpoint | `step` | `Step` | `step` | `step` |
+| Load / commit (owner only) | `load_step` / `commit_step` | `LoadStep` / `CommitStep` | `load_step` / `commit_step` | `loadStep` / `commitStep` |
+| Step timeline (store / Ops) | `list_job_steps` | `ListJobSteps` | `list_job_steps` | `listJobSteps` |
 | Register schedule | `register_schedule` | `RegisterSchedule` | `register_schedule` (+ `@app.schedule`) | `registerSchedule` |
 | Enqueue / dedup bump | `enqueue` | `Enqueue` | `enqueue` | `enqueue` |
 | Atomic standalone batch | `enqueue_batch` | `EnqueueBatch` | `enqueue_batch` | `enqueueBatch` |

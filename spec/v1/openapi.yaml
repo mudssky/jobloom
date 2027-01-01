@@ -326,6 +326,29 @@ paths:
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
+  /api/v1/jobs/{id}/steps:
+    get:
+      operationId: listJobSteps
+      tags: [Steps]
+      summary: Read the bounded checkpoint timeline for one Job
+      description: No query. A missing Job has present=false; 404 means unavailable capability.
+      x-permission: ops:read
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Ordered safe metadata only
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JobSteps" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
   /api/v1/jobs/{id}/retry:
     post:
       operationId: retryJob
@@ -1094,6 +1117,39 @@ components:
           items: { $ref: "#/components/schemas/RunView" }
         next_cursor: { $ref: "#/components/schemas/Cursor" }
 
+    JobStepView:
+      type: object
+      additionalProperties: false
+      required: [ordinal, label, size_bytes, committed_attempt, committed_at, reused_attempt, reused_at]
+      properties:
+        ordinal: { type: integer, minimum: 1, maximum: 32 }
+        label: { $ref: "#/components/schemas/PublicLabel" }
+        size_bytes: { type: integer, minimum: 1, maximum: 4096 }
+        committed_attempt: { type: string, pattern: "^[1-9][0-9]{0,18}$" }
+        committed_at: { $ref: "#/components/schemas/Instant" }
+        reused_attempt: { type: [string, "null"], pattern: "^[1-9][0-9]{0,18}$" }
+        reused_at: { $ref: "#/components/schemas/OptionalInstant" }
+      if:
+        properties: { reused_attempt: { type: "null" } }
+      then:
+        properties: { reused_at: { type: "null" } }
+      else:
+        properties: { reused_at: { type: string } }
+    JobSteps:
+      type: object
+      additionalProperties: false
+      required: [job_id, present, steps]
+      properties:
+        job_id: { type: string, minLength: 1 }
+        present: { type: boolean }
+        steps:
+          type: array
+          maxItems: 32
+          items: { $ref: "#/components/schemas/JobStepView" }
+      if:
+        properties: { present: { const: false } }
+      then:
+        properties: { steps: { type: array, maxItems: 0 } }
     JobView:
       type: object
       additionalProperties: false

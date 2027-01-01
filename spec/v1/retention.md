@@ -115,6 +115,22 @@ the parent never removes that Job, and deleting a terminal target never
 rewrites a receipt, frees another owner's key or triggers redelivery.
 Show a removed target as unavailable, not failed or never admitted.
 
+## Step lifetime (M10)
+
+Step identity ends only with the Job. Do not trim on failed attempts,
+Run reopen, in-place retry, cancellation, an expired lease or an execution
+timeout. Do not copy to a new Job. In the same write that removes a
+standalone Job or Run member, remove its private results and timeline.
+Keep the previous protection checks and deletion counts. Serialize
+cleanup against replay: either replay wins and the archive remains, or
+the Job and all its steps disappear and replay cannot recreate either.
+
+The previous budget of at most 64 independent Jobs plus 1024 Run members
+implies at most 34,816 dependent rows and 17 MiB of JSON (plus metadata)
+in one cleanup pass. SQL uses the indexed cascading reference, Redis
+unlinks one bounded hash per removed Job. No global scan, early TTL or
+independent cleanup pass.
+
 ## Fair queue rotation
 
 The default runtime consumes one configured queue in strict priority order.

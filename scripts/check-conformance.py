@@ -24,7 +24,12 @@ DISPATCH = {
     "dispatch_durable": ({"C75", "C76"}, BACKENDS - {"memory"}),
 }
 DISPATCH_CASES = set().union(*(cases for cases, _ in DISPATCH.values()))
-MATRIX = GOVERNANCE | DISPATCH
+STEPS = {
+    "steps": ({f"C{n}" for n in range(77, 87)}, BACKENDS),
+    "steps_durable": ({"C87", "C88"}, BACKENDS - {"memory"}),
+}
+MATRIX = GOVERNANCE | DISPATCH | STEPS
+STEP_LAYOUT = {"sqlite": "0006", "postgres": "0006", "redis": "0004"}
 # Without a barrier these would be sequential happy paths, not race tests.
 REQUIRED_RACES = {
     "C41": ["claim", "pause_queue"],
@@ -37,8 +42,11 @@ REQUIRED_RACES = {
     "C65": ["complete", "complete"],
     "C67": ["cancel_run", "complete"],
     "C72": ["run_once", "run_once"],
+    "C80": ["commit_step", "commit_step"],
+    "C81": ["commit_step", "commit_step"],
+    "C83": ["cleanup", "retry_dead_job"],
 }
-CASES = {f"C{n:02}" for n in range(1, 77)}
+CASES = {f"C{n:02}" for n in range(1, 89)}
 SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop",
           "worker_limits", "dynamic_config", *MATRIX}
 SDKS = {"rust", "go", "python", "ts"}
@@ -56,6 +64,7 @@ OPS = {
     "resume_queue", "resume_run", "retry", "retry_dead_job", "rollback", "run_once", "seed_token",
     "set_resource_limit", "set_schedule_paused", "shutdown", "start", "submit_run", "tick",
     "unregister_schedule", "upgrade_storage", "upsert_config", "upsert_worker",
+    "step", "load_step", "commit_step",
 }
 
 
@@ -92,6 +101,9 @@ REQUIRED = {
     "unregister_schedule": {"schedule", "expected_revision"},
     "upsert_config": {"scope_type", "scope_id", "config_json"},
     "upsert_worker": {"worker_id"},
+    "step": {"attempt", "step_key"},
+    "load_step": {"attempt", "step_key"},
+    "commit_step": {"attempt", "step_key", "result_json"},
     **{op: {"attempt"} for op in ("complete", "fail", "heartbeat")},
     **{op: {"guard"} for op in ("renew_leader", "release_leader")},
     **{op: {"queue"} for op in ("pause_queue", "resume_queue")},
@@ -322,8 +334,61 @@ def check_dispatch_vector(case, code, scenarios):
     elif code == "C76":
         layouts = [s["expect"]["layout_by_backend"] for s in steps if s["op"] == "upgrade_storage"]
         require(state["layout_by_backend"] == {"sqlite": "0004", "postgres": "0004", "redis": "0002"}
-                and layouts == [{"sqlite": "0005", "postgres": "0005", "redis": "0003"}],
+                and layouts == [STEP_LAYOUT],
                 "C76: missing dispatch version barrier")
+
+
+def check_step_cases(case, code, scenarios):
+    """Check the portable inputs and the negative edges a passing trace must exercise."""
+    state, steps, expected = case["initial_state"], case["steps"], case["expected"]
+    if code == "C77":
+        require(state["fixture"] == "steps.json", "C77: missing checkpoint corpus")
+        fixture = json.loads(scenarios.with_name(state["fixture"]).read_text(encoding="utf-8"))
+        require(fixture["limits"] == {"max_steps": 32, "max_result_bytes": 4096,
+                                      "max_total_bytes": 16384, "max_depth": 16}, "step budgets drift")
+        for kind in ("valid", "invalid"):
+            keys = fixture[kind + "_keys"]
+            require(isinstance(keys, list) and len(keys) >= 4 and len(keys) == len(set(keys))
+                    and all(bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,47}@v[1-9][0-9]{0,8}", k))
+                            == (kind == "valid") for k in keys), "step spelling drift")
+        require("null" in fixture["valid_json"] and "1.5" in fixture["invalid_json"]
+                and "9007199254740992" in fixture["invalid_json"], "step codec drift")
+        calls = [s for s in steps if s["op"] == "step"]
+        require([(s["step_key"], s["expect"]["calls"]) for s in calls] ==
+                [("parse@v1", 1), ("parse@v1", 0), ("parse@v2", 1)]
+                and calls[1]["expect"]["result_json"] == "null", "C77: null hit or version drift")
+    elif code == "C78":
+        require(state["fixture"] == "steps.json" and expected["incompatible"] == "invalid_state_transition"
+                and expected["silent_recomputations"] == expected["invalid_writes"] == 0,
+                "C78: missing incompatible-data guard")
+    elif code in ("C79", "C86"):
+        require(sum(s.get("expect", {}).get("error") == "fencing_mismatch" for s in steps) == 2,
+                f"{code}: both ownership windows required")
+    elif code in ("C80", "C81"):
+        commits = [s for s in steps if s["op"] == "commit_step"]
+        require(len({s["attempt"] for s in commits}) == 1 and
+                len({s["step_key"] for s in commits}) == (2 if code == "C80" else 1),
+                f"{code}: invalid competing identities")
+    elif code == "C82":
+        require({"clone_run", "rerun_failed", "retry_dead_job"} <= {s["op"] for s in steps},
+                "C82: new and original Jobs must be compared")
+    elif code == "C83":
+        require(expected["one_of"] == [{"present": True, "steps": 1}, {"present": False, "steps": 0}]
+                and expected["orphan_rows"] == expected["orphan_run_steps"] == 0,
+                "C83: inconsistent cleanup outcome")
+    elif code == "C84":
+        require(expected["raw_fields"] == [] and expected["decimal_attempts"] is True
+                and state["ops"]["writes"] is False, "C84: unsafe read scope")
+    elif code == "C85":
+        require(expected["ordinary_step_io"] == expected["silent_fallbacks"] == 0,
+                "C85: missing unconfigured fast path")
+    elif code == "C87":
+        require([s["op"] for s in steps if s.get("lose_reply") and s["expect"]["error"] == "outcome_unknown"]
+                == ["commit_step"] and steps[-1]["op"] == "load_step", "C87: no lost acknowledgement")
+    elif code == "C88":
+        require(state["layout_by_backend"] == {"sqlite": "0005", "postgres": "0005", "redis": "0003"}
+                and [s["expect"]["layout_by_backend"] for s in steps if s["op"] == "upgrade_storage"] ==
+                [STEP_LAYOUT], "C88: missing step version barrier")
 
 
 def check_http(cases, paths, suite, tag, count):
@@ -357,8 +422,8 @@ def check_http(cases, paths, suite, tag, count):
             if status == 200 and (path, method) in required:
                 covered.add((path, method))
     require(covered == required, f"{suite}: missing successful HTTP vector")
-    if suite == "dispatch":
-        require(required <= denied, "dispatch: missing rejected grant")
+    if suite in ("dispatch", "steps"):
+        require(required <= denied, f"{suite}: missing rejected grant")
 
 
 def check_vectors(doc, scenarios=SCENARIOS):
@@ -394,7 +459,7 @@ def check_vectors(doc, scenarios=SCENARIOS):
         require((case["suite"], targets) == required[code], f"{code}: scope differs from coverage")
         require(isinstance(case["initial_state"], dict), f"{code}: invalid initial_state")
         require(isinstance(case["expected"], dict) and case["expected"], f"{code}: empty expected")
-        if case["suite"] in ("fallback", "leader", "sqlite", "dispatch_durable") or case["suite"].startswith("governance_"):
+        if case["suite"] in ("fallback", "leader", "sqlite", "dispatch_durable", "steps_durable") or case["suite"].startswith("governance_"):
             require(case.get("fault_injection"), f"{code}: missing fault injection")
         check_steps(case, code, strings(case["actors"], f"{code}.actors"))
         if code == "C28":
@@ -402,6 +467,8 @@ def check_vectors(doc, scenarios=SCENARIOS):
             check_timezones(scenarios.with_name("timezones.json"))
         if code in DISPATCH_CASES:
             check_dispatch_vector(case, code, scenarios)
+        if case["suite"] in STEPS:
+            check_step_cases(case, code, scenarios)
         if code in {"C30", "C39"}:
             require(any(step.get("fixture") == "phase-labels.json" for step in case["steps"]),
                     f"{code}: missing shared phase fixture")
@@ -413,6 +480,7 @@ def check_vectors(doc, scenarios=SCENARIOS):
     check_phase_fixture(scenarios.with_name("phase-labels.json"), api)
     check_http(doc["scenarios"], api["paths"], "governance", "Governance", 6)
     check_http(doc["scenarios"], api["paths"], "dispatch", "Dispatch", 7)
+    check_http(doc["scenarios"], api["paths"], "steps", "Steps", 1)
     return ids
 
 

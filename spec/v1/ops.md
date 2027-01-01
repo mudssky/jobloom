@@ -306,6 +306,41 @@ Job execution. The new operations expose the distinction explicitly.
   direct database viewing read-only, credentials service-local and
   declarative input out of arguments, URLs and logs.
 
+## Step timeline (M10)
+
+`GET /api/v1/jobs/{id}/steps` (`listJobSteps`, `ops:read`) is the sole
+steps endpoint. It is unpaged and accepts no query. Check read access
+before lookup or validation, including at every federation hop. Available
+on read-only mounts without handlers. A 404 means route/capability absent;
+an existing Job with no checkpoints is not an old host. Return 200 with
+one closed `JobSteps` object from a single consistent read:
+
+```json
+{"job_id":"j","present":true,"steps":[
+  {"ordinal":1,"label":"download","size_bytes":4,"committed_attempt":"9007199254740993",
+   "committed_at":"2026-01-01T00:00:00.003Z","reused_attempt":"9007199254740994",
+   "reused_at":"2026-01-01T00:00:02.000Z"}
+]}
+```
+
+- Echo the exact requested ID. If absent or cleaned: `present:false`
+  and `steps:[]`. Otherwise `present:true` and 0–32 rows ordered by
+  contiguous 1-based integer `ordinal`. Bound `size_bytes` to 1–4096 and
+  its sum to 16384. No cursor. Each row contains **only** the seven
+  fields above; return explicit JSON null for an unapproved/missing
+  label and for **both** reuse fields when not reused.
+- `committed_attempt` and `reused_attempt` are positive signed int64
+  lifetime Attempt numbers encoded as canonical decimal strings; a
+  non-null reuse is strictly later by ordinal. Do not compare wall clocks
+  to infer order. Use existing UTC millisecond timestamps. Expose only
+  explicitly allowlisted safe phase labels, never fallback to the key.
+  A receipt records a store hit, not external success.
+- Reject malformed, cross-Job, oversized or overexposed upstream responses
+  before display or forwarding. No step key, result, lease, token, attempt
+  ID, stack or sensitive diagnostics, even for a writer. Use `job steps ID`
+  in the CLI for local and upstream reads. There is no mutation, download
+  or per-key lookup in the CLI, gateway or browser.
+
 ## Companion CLI and local federation mount
 
 These are CLI transport conventions, not additional business operations in
