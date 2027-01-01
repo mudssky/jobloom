@@ -168,6 +168,9 @@ cached boolean. Session advisory locks require a dedicated session, loss
 notification and dispatch through that session or an independently verified
 lease generation. A lost guard stops new dispatch immediately. Leader mode
 still uses occurrence CAS; no leader/scheduler takeover via local fallback.
+The `scheduler` guard covers the entire storage namespace, not one callback.
+All contenders must register the same leader-mode callbacks. Use CAS for
+disjoint callback sets: a leader cannot run another host's local handler.
 
 ### 1.5 Policies
 

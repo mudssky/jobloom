@@ -33,8 +33,9 @@ While `RateLimitPolicy` remains process-local, revision `0002` adds an optional
   milliseconds) per `resource_key`.
 - Claims enforce `max_concurrency` against live `running` rows and
   `min_interval_ms` against the store clock (`next_allowed_at`), skipping
-  saturated keys within a bounded scan window so unrelated keys are never
-  starved.
+  saturated keys within a bounded scan window. A large blocked backlog can
+  hide later work outside the window. Use separate queues when isolation
+  is required; an empty claim is not proof that a queue is empty.
 - PostgreSQL claims lock applicable global and queue caps first, then
   `ResourceLimit → Run → Job → Attempt`; completion, cancellation and expired lease rescue release slots
   automatically.
@@ -46,7 +47,9 @@ All four SDKs expose consistent handler ergonomics:
 - **Fenced phase updates**: call `SetPhase(ctx, label)` (Go),
   `await set_phase(label)` / `set_phase(label)` (Python), `setPhase(label)`
   (TypeScript), or `ctx.set_phase(label)` (Rust) to update the active attempt
-  `phase` (`<= 64` safe characters) under the current fencing token.
+  `phase` under the current fencing token. Use 1–64 Unicode scalar values,
+  not bytes. Controls and surrounding whitespace are rejected, not trimmed.
+  A label is private unless explicitly reviewed and allowed in Ops.
 - **Custom permanent error codes**: return `PermanentWithCode(code, err)` (Go),
   raise `PermanentError(msg, code=...)` (Python), throw
   `new PermanentError(msg, { code })` (TypeScript), or return
@@ -69,6 +72,10 @@ opt into LISTEN, Python enables it on writable connections by default,
 and TypeScript polls. Use the same schema and table prefix for all peers.
 Notifications are hints, not an acknowledgment that every worker has applied
 a change.
+
+For different sets of local schedule callbacks in one namespace, use the
+default CAS mode. The single `scheduler` lease does not route work: only
+use leader mode when every contender can run every leader-mode callback.
 
 The scheduler also renews leadership. At startup, `leader_ttl` must cover
 at least three scheduler intervals. The default TTL (15 s) supports both

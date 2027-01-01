@@ -15,7 +15,7 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 - **跨语言多进程协同**：四种 SDK 遵循同一份 `spec/v1`。在 PostgreSQL 上，Go 和 Rust 可显式开启 `LISTEN`，Python 可写连接默认开启，TypeScript 轮询。四端写入配置都会在提交时通知监听者。
 - **Worker 自动发现**：在 Workers 视图查看在线状态、队列、任务类型和并发槽位，不暴露 Worker 原始元数据。
 - **全局 `global_limit` + 单节点 `local_limit` 并发双上限热控**：无需重启容器，通过 SDK 或已授权的 Ops WebUI 在线热调集群总并发上限、单进程并发槽位上限、`draining` 优雅停接新活与轮询间隔（严格上限语义：在线容器不足上限时正常接活，不越权启停容器）。
-- **跨进程资源级限流**：给任务附加 `concurrency_key`，在 SQL/Redis 原子层跨语言强制执行 `max_concurrency` 与 `min_interval_ms`（如同一目标站点全局限速），不阻塞其他可用资源键。
+- **跨进程资源级限流**：给任务附加 `concurrency_key`，由 SQL/Redis 跨语言执行 `max_concurrency` 与 `min_interval_ms`。领取时可在[有限扫描窗口](./docs/polyglot-workers.md#2-cross-process-shared-concurrency-and-pacing-concurrency_key)内跳过饱和的资源键。
 - **轻量 DB 驱动动态配置 + Schema 注册校验**：内置 `global < service < queue < worker` 四层继承（RFC 7396 合并），支持非敏感业务默认配置热重载；写入时框架强制拦截疑似 `password` / `secret` / `cookie` / `token` / `api_key` 等凭据键，并按已注册 JSON Schema 自动校验 + 驱动 WebUI 自动渲染表单。
 - **按存储后端区分的合理默认频率**：PostgreSQL 开启 `LISTEN/NOTIFY` 时兜底轮询自动放宽至 `2s`；SQLite 采用同进程提交即唤醒 + `750ms` 温和兜底轮询避免写锁竞争；用户显式传参始终优先。
 - **批任务 `Run` 控制面与差异化留存清理**：支持暂停/恢复/取消批次、一键 `rerun_failed` 只重跑失败项、`clone` 复制；按需开启的分级留存清理允许给成功任务与死信报错设置不同保留窗口（如成功保留 1 天、报错死信保留 7 天便于排查），防止大业务表无限膨胀。

@@ -1,4 +1,9 @@
-# JobLoom Codex Implementation Handoff (`docs/codex-handoff.md`)
+# Historical handoff: JobLoom's initial implementation
+
+> **Archived design notes, not current instructions.** The milestones and
+> coverage below describe the initial scaffolding. For current behavior use
+> [Spec v1](../spec/v1/README.md), the [roadmap](../.fernflow/roadmaps/v0-polyglot-release/roadmap.md)
+> and the [verification guide](verification.md).
 
 This document is the structured blueprint for implementing the concrete backends, HTTP adapters, CLI, WebUI, and Python/TS SDKs on top of the verified `spec/v1/` contract and compiling `MemoryBackend` scaffolds in `rust/` and `go/`.
 
