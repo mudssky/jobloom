@@ -38,19 +38,24 @@ betterleaks git --redact --no-banner --no-color .
 python3 scripts/sync-webui.py --check
 (cd webui && pnpm exec playwright install chromium && pnpm run test:browser)
 python3 scripts/check-webui.py
+# 联合验收：安装上面的 WebUI 依赖与 Chromium 后，可用这一条替代上面的跨语言命令。
+evidence=$(mktemp -d)
+scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evidence-dir "$evidence"
 ```
 
 ## 跨语言改动如何防止行为分叉
 
 1. 先在 [一致性场景](../spec/v1/conformance/scenarios.yaml) 明确输入、预期和适用后端。边界值交给同一份数据驱动，例如 C39 的[阶段标签样例](../spec/v1/conformance/phase-labels.json)，不要给四种语言分别维护四份期望。
 2. 每种语言用原生 API 执行场景并检查持久化结果。新增编号也要登记到向量检查器；缺少某个适用后端的成功记录、跳过或失败都不能通过 `check-native.py`。跨进程可见的变更还要让不同 SDK 互相写入、读取，不能只查方法名和类型声明。
-3. SQL 只追加成对的连续修订。CI 对照当前历史中的各 SDK 发布标签拒绝改写或删除旧 SQL，即使一起重生成副本也不例外。同步脚本、结构检查和互操作门禁从权威文件发现版本。后者先让每个 SDK 逐个升级所有历史前缀，核对原始字节校验和及旧 Job，再独立执行 C30 和治理互操作。不要把升级用例计入互操作方向数。
+3. SQL 只追加成对的连续修订。CI 对照当前历史中的各 SDK 发布标签拒绝改写或删除旧 SQL，即使一起重生成副本也不例外。同步脚本、结构检查和互操作门禁从权威文件发现版本。后者先让每个 SDK 逐个升级所有历史前缀，核对原始字节校验和及旧 Job，再独立执行 C30、治理和派发互操作。不要把升级用例计入互操作方向数。
 4. 变更治理或派发接口时，核对正式 OpenAPI 中的 `Governance`、`Dispatch` 操作、向量成功与拒绝路径、独立权限及请求和回执绑定。SDK、CLI 联邦代理与 WebUI 要一起验证，不能从读取成功推断写权限，也不能把带令牌的确认重放替换成 ID 批量重试。
 
 ## 如何读测试结果
 
 - **静态与原生**：向量检查只验证 C01–C76 的契约。每种 SDK 必须实跑 C01–C29、C31–C76 共 274 个适用组合、40 份套件报告（Memory 64、SQLite 68、PostgreSQL 70、Redis 72），含 [78 项派发检查](../spec/v1/conformance/README.md#m9-dispatch-inventory)。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。原生证据、定时派发与批收尾的跨语言验收分开记录，不计入 C30。
-- **跨进程**：`check-interop.py` 先执行 32 组历史 SQL 升级（4 个旧修订 × 2 种 SQL × 4 个 SDK），再执行 36 个 C30 生产/消费方向和独立的 36 个[治理方向](../spec/v1/conformance/README.md#governance-exchanges)。后者在同一命名空间互换配置方与领取方，检查 257 条 A 之后的 B、共享冷却、配额替换、暂停交集、超时与作废、三项混合重放和维护切主。PG 还要通过 6 对语言的反向资源锁屏障。使用空目录 `--evidence-dir DIR` 留存证据；只有 `c30-*.json` 交给 `check-conformance.py --evidence`，`m8.json` 单独核对。仅验证单机 SQLite 可执行 `python3 scripts/check-interop.py --backend sqlite`，两类各 12 个方向，仍需四语言工具链。
+- **升级与互操作**：`check-interop.py` 先执行 32 组历史 SQL 升级（4 个旧修订 × 2 种 SQL × 4 个 SDK）。随后分别执行 C30、[队列治理](../spec/v1/conformance/README.md#governance-exchanges)、[定时入队与收尾](../spec/v1/conformance/README.md#dispatch-integration-acceptance) 各 36 个有向组合。治理另有 6 对语言的 PostgreSQL 反向资源锁检验。只跑 `--backend sqlite` 时三类各 12 个方向，仍需四语言工具链。
+- **派发与收尾**：调度端自动派发，异语言 Worker 重试至死信；同一批次失败后原地重开，第二次终结产生另一个独立收尾任务。每个存储另测两个进程跨同一时间戳分页竞争、旧 Leader 回归、回调、注销重建、提交后丢回复、最后两个成员并发结算、取消、过期与租约回收。三种队列策略分别核对探测顺序、领取分布、故障停止和单槽并发。选用 `--webui` 时 Chromium 直接检查该次 Go → Python 的真实服务视图，不用模拟数据。
+- **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发方向和跨进程竞争分别看 `m8.json`、`m9.json` 和 `m9-barriers.json`；浏览器模式每个存储另存派发、尝试和收尾截图。未选 `--webui` 不算验证过真实跨语言界面。
 - **升级保护**：C56 和 C76 分别验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。可将本地已核对的 0001、0002 Lua 路径分别通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT`、`JOBLOOM_TEST_REDIS_0002_SCRIPT` 传给 TS 门禁以额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](polyglot-workers.md#5-upgrading-the-shared-store)，不能由新连接测试推断老进程已被驱逐。
 - **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。
 - **并发抢占**：Go 的 `worker-contention` 在每个后端同时运行 8 个执行槽，持久化后端使用两个独立句柄。检查任务 ID、尝试序号、令牌、链路字段、最终计数和批次并发上限。`JOBLOOM_STRESS_JOBS` 设置独立任务数（16–8192，默认 64），另有 12 个并发上限为 2 的批次成员。无故障时的唯一确认不代表外部副作用恰好一次。

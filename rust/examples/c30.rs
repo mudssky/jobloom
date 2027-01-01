@@ -1,4 +1,4 @@
-//! Rust driver for C30 and M8. Run via scripts/check-interop.py.
+//! Rust driver for C30, M8 and M9. Run via scripts/check-interop.py.
 //! Each phase gets a new process so success cannot depend on SDK memory.
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -265,12 +265,119 @@ async fn governance(db: &dyn Backend, phase: &str) -> TestResult<Value> {
     Ok(json!({"calls":calls,"dead":dead}))
 }
 
+// Only this process's disposable, fixed fixtures are candidates for
+// admission. Other phases intentionally have no dispatch policy.
+async fn dispatch(db: Arc<dyn Backend>, stage: &str) -> TestResult<Value> {
+    use jobloom::{
+        CancellationToken, EnqueueTarget, ExecutionResult, RunFinishPolicy, RunStatus, ScheduleDef,
+        ScheduleSweep, SubmitRunItem, SubmitRunRequest,
+    };
+    let app = JobLoom::with_backend("interop", db.clone());
+    if stage == "m9-produce" {
+        let app = app.with_dispatch_policy("interop", |_| true)?;
+        let target = EnqueueTarget {
+            payload_json: r#"{"page":1}"#.into(),
+            ..EnqueueTarget::new("bulk", "fetch")
+        };
+        let def = app
+            .declare_schedule(ScheduleDef::every("digest", 1), target, 0)
+            .await?;
+        let due = def.schedule.unwrap().next_run_at.unwrap();
+        let run = app
+            .submit_run(SubmitRunRequest {
+                on_finish: Some(RunFinishPolicy {
+                    payload_json: r#"{"format":"brief"}"#.into(),
+                    ..RunFinishPolicy::new("reports", "summarize")
+                }),
+                ..SubmitRunRequest::new("fetch", vec![SubmitRunItem::new(json!({}))])
+            })
+            .await?;
+        while db.now().await? < due {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let tick = app
+            .scheduler_tick(
+                &mut ScheduleSweep::default(),
+                64,
+                None,
+                &CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(
+            (tick.due_page_requests, tick.due_rows, tick.dispatched),
+            (1, 1, 1)
+        );
+        return Ok(json!({"run":run.id, "due":due.timestamp_millis()}));
+    }
+    let id = env::var("JOBLOOM_M9_RUN")?;
+    let receipts = app
+        .list_schedule_deliveries("digest", Page::default())
+        .await?;
+    assert_eq!(receipts.len(), 1);
+    let receipt = &receipts[0];
+    if stage == "m9-consume" {
+        assert_eq!(receipt.job_status, Some(JobStatus::Pending));
+        let mut job = db.get_job(&receipt.job_id).await?;
+        assert_eq!(job.payload_json, json!({"page":1}));
+        assert!(job.run_id.is_none() && job.max_attempts == 3);
+        app.register_job("fetch", |_, _| async {
+            ExecutionResult::retry("busy", Some(1))
+        })?;
+        for status in [JobStatus::RetryWait, JobStatus::RetryWait, JobStatus::Dead] {
+            while db.now().await? < job.run_at {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(app.run_once("bulk", 1).await?, 1);
+            job = db.get_job(&job.id).await?;
+            assert_eq!(job.status, status);
+        }
+        let member = db.claim(fetch("default")).await?.pop().ok_or("no member")?;
+        assert_eq!(member.job.run_id.as_ref(), Some(&id));
+        db.fail_or_retry(&member.lease(), None, "busy".into(), None)
+            .await?;
+        assert_eq!(db.get_run(&id).await?.status, RunStatus::Failed);
+        return Ok(json!({"member":member.job.id}));
+    }
+    if stage == "m9-reopen" {
+        let member = env::var("JOBLOOM_M9_MEMBER")?;
+        db.retry_dead_job(&member).await?;
+        assert_eq!(db.get_run(&id).await?.status, RunStatus::Running);
+        let retry = db.claim(fetch("default")).await?.pop().ok_or("no retry")?;
+        assert_eq!(retry.job.id, member);
+        assert_eq!(retry.job.fencing_token, 2);
+        db.complete(&retry.lease(), None).await?;
+    } else {
+        assert_eq!(stage, "m9-observe");
+    }
+    assert_eq!(receipt.job_status, Some(JobStatus::Dead));
+    let rows = app.list_run_finishes(&id).await?.finishes;
+    assert_eq!(rows.len(), 2);
+    let mut ids = vec![];
+    for (i, row) in rows.iter().enumerate() {
+        let job = db
+            .get_job(row.job_id.as_deref().ok_or("missing finish")?)
+            .await?;
+        assert!(job.run_id.is_none());
+        assert_eq!(job.payload_json["input"], json!({"format":"brief"}));
+        assert_eq!(row.terminal_generation, 2 - i as i64);
+        assert_eq!(
+            job.payload_json["run"]["terminal_generation"],
+            row.terminal_generation.to_string()
+        );
+        ids.push(job.id);
+    }
+    Ok(json!({"delivery":receipt.id, "job":receipt.job_id, "finishes":ids}))
+}
+
 async fn execute() -> TestResult<Value> {
     if env::var("JOBLOOM_TEST_EPHEMERAL")? != "1" {
         return Err("requires an isolated store".into());
     }
     let stage = env::args().nth(1).ok_or("missing phase")?;
-    let db = open(stage == "produce").await?;
+    let db = open(matches!(stage.as_str(), "produce" | "m9-produce")).await?;
+    if stage.starts_with("m9-") {
+        return dispatch(db, &stage).await;
+    }
     if stage.starts_with("m8-") {
         return governance(db.as_ref(), &stage).await;
     }

@@ -1,4 +1,4 @@
-"""C30 Python driver and M8 setup/audit. Only the external C30 seed may edit a token."""
+"""C30, M8 and M9 Python driver. Only the external C30 seed may edit a token."""
 
 import asyncio
 import json
@@ -395,14 +395,81 @@ async def governance(store, q, phase):
     return {"calls": calls, "dead": {j.job_type: {"id": j.id, "fencing_token": str(j.fencing_token)} for j in dead}}
 
 
+async def dispatch(store, phase):
+    """Exercise automatic admission and two independent generations across processes."""
+    from jobloom import (
+        EnqueueTarget,
+        ExecutionResult,
+        FinishPolicy,
+        JobLoom,
+        ScheduleDef,
+    )
+
+    async def until(when):
+        while (now := await store.now()) < when:
+            await asyncio.sleep(min(when - now, 25) / 1000)
+
+    if phase == "m9-produce":
+        fetch = EnqueueTarget("bulk", "fetch", {"page": 1})
+        finish = FinishPolicy("reports", "summarize", {"format": "brief"})
+        app = JobLoom(store, dispatch_namespace="interop", dispatch_policy=lambda r: r.target in (fetch, finish))
+        definition = await app.declare_schedule(ScheduleDef.every("digest", 1), fetch, expected_revision=0)
+        run = await app.submit_run("fetch", [{"item_key": "x"}], on_finish=finish)
+        due = definition.schedule.next_run_at
+        await until(due)
+        check(await app.tick() == 1)
+        return {"run": run.id, "due": due}
+
+    app = JobLoom(store)
+    run_id = os.environ["JOBLOOM_M9_RUN"]
+    (receipt,) = await app.list_schedule_deliveries("digest")
+    if phase == "m9-consume":
+        check(receipt.job_status == "pending")
+        job = await store.get_job(receipt.job_id)
+        check(not job.run_id and job.max_attempts == 3 and job.payload_json == {"page": 1})
+        app.register_job("fetch", lambda _: ExecutionResult.retry("busy", retry_after_ms=1))
+        for status in ("retry_wait", "retry_wait", "dead"):
+            await until(job.run_at)
+            check(await app.run_once("bulk") == 1)
+            job = await store.get_job(job.id)
+            check(job.status == status)
+        (member,) = await store.claim("python", accepted_job_types=["fetch"])
+        check(member.job.run_id == run_id)
+        await store.fail_or_retry(*member.owner, error_message="busy")
+        check((await store.get_run(run_id)).status == "failed")
+        return {"member": member.job.id}
+    if phase == "m9-reopen":
+        member_id = os.environ["JOBLOOM_M9_MEMBER"]
+        await store.retry_dead_job(member_id)
+        check((await store.get_run(run_id)).status == "running")
+        (retry,) = await store.claim("python", accepted_job_types=["fetch"])
+        check(retry.job.id == member_id and retry.job.fencing_token == 2)
+        await store.complete(*retry.owner)
+    else:
+        check(phase == "m9-observe")
+    rows = (await app.list_run_finishes(run_id)).finishes
+    check(receipt.job_status == "dead" and len(rows) == 2)
+    for row, generation in zip(rows, (2, 1), strict=True):
+        job = await store.get_job(row.job_id)
+        check(not job.run_id and job.payload_json["input"] == {"format": "brief"})
+        check(row.terminal_generation == generation and job.payload_json["run"]["terminal_generation"] == str(generation))
+    return {"delivery": receipt.id, "job": receipt.job_id, "finishes": [row.job_id for row in rows]}
+
+
 async def run():
     check(os.environ.get("JOBLOOM_TEST_EPHEMERAL") == "1" and len(sys.argv) == 2)
     phase = sys.argv[1]
-    check(phase in ("produce", "consume", "inspect") or phase.startswith("m8-"))
+    check(phase in ("produce", "consume", "inspect") or phase.startswith(("m8-", "m9-")))
     ns = os.environ["JOBLOOM_C30_NS"]
     check(re.fullmatch(r"c30_[a-f0-9]{16}", ns))
-    store = await open_store(ns, phase in ("produce", "m8-prepare"))
+    store = await open_store(ns, phase in ("produce", "m8-prepare", "m9-produce"))
     try:
+        if phase == "m9-probe":
+            from interop_dispatch import exercise
+
+            return await asyncio.wait_for(exercise(store), 80)
+        if phase.startswith("m9-"):
+            return await dispatch(store, phase)
         if phase.startswith("m8-"):
             return await governance(store, os.environ["JOBLOOM_M8_LANE"], phase)
         if phase == "produce":

@@ -1,4 +1,4 @@
-"""C30 and M8: exchange SDK roles and verify durable state on real stores."""
+"""C30, M8 and M9: exchange SDK roles and verify durable state on real stores."""
 
 import argparse
 import hashlib
@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import sqlite3
@@ -16,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 from contract_catalog import revisions
@@ -88,6 +90,7 @@ def build_ts(tmp, env):
     (package / "node_modules").symlink_to(source / "node_modules", target_is_directory=True)
     script = package / "interop-ts.mjs"
     shutil.copyfile(ROOT / "scripts/interop-ts.mjs", script)
+    shutil.copyfile(ROOT / "scripts/interop-dispatch.mjs", package / "interop-dispatch.mjs")
     return [node, str(script)]
 
 
@@ -107,13 +110,14 @@ def build(tmp, env):
 
 
 def invoke(commands, env, sdk, *args):
-    suite = "M8" if "JOBLOOM_M8_LANE" in env else "C30"
+    suite = "M9" if "JOBLOOM_M9" in env else "M8" if "JOBLOOM_M8_LANE" in env else "C30"
     phase = f"{suite} {env['JOBLOOM_C30_BACKEND']}/{sdk}/{args[0]}"
     if sdk == "python":
         env = dict(env, PYTHONPATH=str(ROOT / "python/src"))
+    timeout = 90 if args[0] in {"m9-seed", "m9-probe"} else 20
     try:
         proc = subprocess.run(
-            [*commands[sdk], *args], env=env, check=False, capture_output=True, timeout=20
+            [*commands[sdk], *args], env=env, check=False, capture_output=True, timeout=timeout
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"{phase}: timed out") from None
@@ -128,17 +132,27 @@ def invoke(commands, env, sdk, *args):
     return data
 
 
-def cli_reader(commands, env, backend):
+def cli_source(env, backend):
     target = "sqlite:" + env["JOBLOOM_C30_FILE"] if backend == "sqlite" else env[SERVICES[backend]]
     cli_env = dict(env, JOBLOOM_DSN=target)
     flags = ["--json", "--prefix", env["JOBLOOM_C30_NS"] if backend == "redis" else "wire_"]
     if backend == "postgres":
         flags.extend(("--schema", env["JOBLOOM_C30_NS"]))
+    return cli_env, flags
+
+
+def cli_reader(commands, env, backend):
+    cli_env, flags = cli_source(env, backend)
 
     def read(*args):
         return invoke(commands, cli_env, "cli", *args, *flags)
 
     return read
+
+
+def instant(milliseconds):
+    seconds, millis = divmod(milliseconds, 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{millis:03d}Z"
 
 
 def verify_cli(commands, env, backend, fixture, name):
@@ -148,8 +162,7 @@ def verify_cli(commands, env, backend, fixture, name):
     jobs, attempts = page["jobs"], attempt_page["attempts"]
     require(len(jobs) == len(attempts) == 1, f"{name}: duplicate or missing row")
     job, attempt = jobs[0], attempts[0]
-    seconds, millis = divmod(fixture["at"], 1000)
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{millis:03d}Z"
+    stamp = instant(fixture["at"])
     require(job["id"] == attempt["job_id"] == fixture["id"] and job["run_at"] == stamp
             and job["status"] == attempt["status"] == "completed"
             and job["job_type"] == "collect" and job["queue"] == "default" and job["attempts"] == 1
@@ -372,15 +385,102 @@ def run_pair(tmp, commands, base, backend, left, right):
     return [first, second]
 
 
+def verify_dispatch_cli(read, name, fixture, member, result):
+    """Compare both SDK views to an independent read-only Ops projection."""
+    (definition,) = read("schedule", "definitions")["definitions"]
+    (receipt,) = read("schedule", "deliveries", "digest")["deliveries"]
+    history = read("run", "finishes", fixture["run"])
+    attempts = read("job", "attempts", result["job"])["attempts"]
+    jobs = read("job", "list")["jobs"]
+    require(not any(PRIVATE.intersection(row) or {"input", "target", "on_finish"}.intersection(row)
+                    for row in [definition, definition["schedule"], receipt, *history["finishes"], *attempts, *jobs]),
+            f"{name}: private dispatch data escaped")
+    stamp = instant(fixture["due"])
+    schedule = definition["schedule"]
+    require(definition["kind"] == "enqueue" and definition["id"] == schedule["id"] == "digest" and
+            definition["queue"] == "bulk" and definition["job_type"] == "fetch" and
+            schedule["last_status"] == "completed" and schedule["next_run_at"] > stamp and
+            schedule["consecutive_failures"] == 0 and receipt["scheduled_for"] == stamp and
+            receipt["id"] == result["delivery"] and receipt["job_id"] == result["job"] and
+            receipt["trigger_source"] == "schedule" and receipt["outcome"] == "enqueued" and
+            receipt["job_status"] == "dead" and receipt["revision"] == 1,
+            f"{name}: delivery and Job state diverged")
+    states = [(row["attempt_no"], row["status"]) for row in attempts]
+    require(sorted(states) == [("1", "retry"), ("2", "retry"), ("3", "failed")],
+            f"{name}: worker did not exhaust the retry budget")
+    snapshots = history["finishes"]
+    require(not history["truncated"] and [row["job_id"] for row in snapshots] == result["finishes"] and
+            [(row["terminal_generation"], row["status"], row["completed_items"], row["failed_items"])
+             for row in snapshots] == [("2", "completed", 1, 0), ("1", "failed", 0, 1)] and
+            all(row["run_id"] == fixture["run"] and row["outcome"] == "enqueued" and
+                row["job_status"] == "pending" for row in snapshots), f"{name}: changed finish snapshots")
+    by_id = {row["id"]: row for row in jobs}
+    require(len(jobs) == len(by_id) == 4 and set(by_id) == {member, result["job"], *result["finishes"]} and
+            by_id[member]["run_id"] == fixture["run"] and by_id[member]["status"] == "completed" and
+            all(by_id[i]["job_type"] == "summarize" and by_id[i]["queue"] == "reports" and
+                not by_id[i].get("run_id") for i in result["finishes"]), f"{name}: orphan or duplicate Job")
+
+
+def dispatch_browser(serve, tmp, commands, env, backend, fixture, result):
+    """Exercise the same Go-produced, Python-consumed IDs through a real viewer."""
+    cli_env, flags = cli_source(env, backend)
+    command = [*commands["cli"], "ui", "--addr", "127.0.0.1:0", *flags]
+    allowed = {"PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "JOBLOOM_CHROME"}
+    browser = {key: value for key, value in os.environ.items() if key in allowed}
+    with serve(command, tmp, cli_env, gateway=True) as url:
+        request = {"url": url, "out": str(tmp), "backend": backend, **fixture, **result}
+        response = subprocess.run(
+            ["node", ROOT / "scripts/interop-webui.mjs"], input=json.dumps(request), text=True,
+            env=browser, capture_output=True, timeout=60,
+        )
+        require(response.returncode == 0, f"M9 {backend}: WebUI verification failed; check Chromium and webui dependencies")
+
+
+def dispatch_exchange(tmp, commands, base, backend, scheduler, worker, *, serve=None):
+    """No process survives a phase boundary. Admission and settlement alternate SDKs."""
+    name = f"M9 {backend} {scheduler} -> {worker}"
+    env = dict(fixture_env(tmp, base, backend), JOBLOOM_M9="1")
+    fixture = invoke(commands, env, scheduler, "m9-produce")
+    require(set(fixture) == {"run", "due"}, f"{name}: unexpected producer fields")
+    env["JOBLOOM_M9_RUN"] = fixture["run"]
+    failed = invoke(commands, env, worker, "m9-consume")
+    require(set(failed) == {"member"}, f"{name}: unexpected Worker fields")
+    env["JOBLOOM_M9_MEMBER"] = failed["member"]
+    result = invoke(commands, env, scheduler, "m9-reopen")
+    require(set(result) == {"job", "delivery", "finishes"}, f"{name}: unexpected readback fields")
+    require(result == invoke(commands, env, worker, "m9-observe"), f"{name}: peer readback mismatch")
+    verify_dispatch_cli(cli_reader(commands, env, backend), name, fixture, failed["member"], result)
+    if serve and (scheduler, worker) == ("go", "python"):
+        dispatch_browser(serve, tmp, commands, env, backend, fixture, result)
+        result["webui"] = "passed"
+    with PRINT_LOCK:
+        print(f"{name}: delivery -> retry, retry, dead; failed -> running -> completed; two finishes", flush=True)
+    return {"backend": backend, "scheduler": scheduler, "worker": worker, **fixture, **result,
+            "member": failed["member"], "status": "passed"}
+
+
+def dispatch_barriers(tmp, commands, base, backend):
+    env = dict(fixture_env(tmp, base, backend), JOBLOOM_M9="1", JOBLOOM_M9_TS=commands["ts"][1])
+    seed = invoke(commands, env, "go", "m9-seed")
+    env["JOBLOOM_M9_DUE"] = str(seed["due"])
+    proof = invoke(commands, env, "python", "m9-probe")
+    require(set(proof) == {"ticks", "lifecycle", "callbacks", "leader", "finishes", "queues"},
+            f"M9 {backend}: missing cross-process evidence")
+    print(f"M9 {backend}: due pages, callback, leader, acknowledgement loss, settlement and policy probes passed.",
+          flush=True)
+    return {"backend": backend, **proof}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS, help="one store only; sqlite needs no external services")
     parser.add_argument("--evidence-dir", type=Path, help="new or empty directory for this run only")
+    parser.add_argument("--webui", action="store_true", help="also verify Go -> Python with Chromium on each store")
     parser.add_argument(
         "--jobs",
         type=int,
         default=min(8, max(2, os.cpu_count() or 4)),
-        help="concurrent isolated cases (one C30 direction or both M8 directions per SDK pair)",
+        help="concurrent isolated cases (one C30/M9 direction or both M8 directions per SDK pair)",
     )
     options = parser.parse_args()
     require(options.jobs >= 1, "Interop: --jobs must be >= 1")
@@ -407,8 +507,11 @@ def main():
             if backend != "redis":
                 verify_upgrades(tmp, commands, {**base, **endpoints[backend]}, backend)
 
-        # C30 uses a fresh namespace per direction. M8 uses one per pair,
-        # exercising both directions before the authority is discarded.
+        # C30 and M9 use fresh namespaces per direction. M8 swaps roles
+        # on the same authority. Load the viewer once, outside worker threads.
+        serve = runpy.run_path(str(ROOT / "scripts/check-webui.py"))["serve"] if options.webui else None
+        run_dispatch = partial(dispatch_exchange, serve=serve)
+
         def execute(fn, case):
             backend, a, b = case
             return fn(tmp, commands, {**base, **endpoints[backend]}, backend, a, b)
@@ -417,15 +520,30 @@ def main():
         with ThreadPoolExecutor(max_workers=min(options.jobs, len(cases))) as pool:
             reports = list(pool.map(lambda case: execute(run_case, case), cases))
             exchanges = list(pool.map(lambda pair: execute(run_pair, pair), pairs))
+            dispatch = list(pool.map(lambda case: execute(run_dispatch, case), cases))
+            barriers = list(pool.map(lambda b: dispatch_barriers(tmp, commands, {**base, **endpoints[b]}, b), backends))
+        coverage = {(r["backend"], r["scheduler"], r["worker"]) for r in dispatch}
+        require(len(dispatch) == len(cases) and coverage == set(cases), "M9: missing SDK direction")
         governance = list(itertools.chain.from_iterable(exchanges))
         coverage = {(r["backend"], r["controller"], r["worker"]) for r in governance}
         require(len(governance) == len(cases) and coverage == set(cases), "M8: missing SDK direction")
+        images = {}
+        if options.webui:
+            require({row["backend"] for row in dispatch if row.get("webui") == "passed"} == set(backends),
+                    "M9: missing browser interchange")
+            images = {f.name: f.read_bytes() for f in tmp.glob("m9-*.png")}
+            require(len(images) == 3 * len(backends), "M9: incomplete browser captures")
     if options.evidence_dir:
         options.evidence_dir.mkdir(parents=True, exist_ok=True)
         for r in reports:
             filename = f"c30-{r['backend']}-{r['sdk']}-{r['peer_sdk']}.json"
             (options.evidence_dir / filename).write_text(json.dumps(r, indent=2) + "\n", encoding="utf-8")
         (options.evidence_dir / "m8.json").write_text(json.dumps(governance, indent=2) + "\n", encoding="utf-8")
+        (options.evidence_dir / "m9.json").write_text(json.dumps(dispatch, indent=2) + "\n", encoding="utf-8")
+        (options.evidence_dir / "m9-barriers.json").write_text(json.dumps(barriers, indent=2) + "\n", encoding="utf-8")
+        for name, content in images.items():
+            (options.evidence_dir / name).write_bytes(content)
+    print(f"M9: passed {len(dispatch)} directed dispatch exchanges.")
     print(f"M8: passed {len(governance)} directed governance exchanges.")
     print(f"C30: passed {len(reports)} directed SDK/store combinations.")
 
@@ -433,5 +551,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, KeyError, TypeError, ValueError, IndexError):
+    except (OSError, KeyError, TypeError, ValueError, IndexError, subprocess.TimeoutExpired):
         raise SystemExit("Interop: build, process I/O or evidence validation failed") from None

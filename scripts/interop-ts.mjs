@@ -1,4 +1,4 @@
-// C30 and M8 run this file inside an isolated build of the TS package, so every
+// C30, M8 and M9 run this file inside an isolated build of the TS package, so every
 // import goes through its published subpath instead of repository internals.
 import assert from 'node:assert/strict'
 import { basename, isAbsolute } from 'node:path'
@@ -210,15 +210,96 @@ async function governance(store, phase) {
   return { calls, dead: Object.fromEntries(rows.map(j => [j.jobType, { id: j.id, fencing_token: j.fencingToken }])) }
 }
 
+async function dispatch(store, phase) {
+  const { JobLoom, RetryAfter } = await import('jobloom/worker')
+  const until = async ms => {
+    while (await store.now() < ms) await sleep(5)
+  }
+  if (phase === 'm9-produce') {
+    const app = new JobLoom({
+      backend: store, schedulerOnly: true, dispatchNamespace: 'interop',
+      authorizeDispatch: r => r.id === 'digest' && r.target.queue === 'bulk' && r.target.jobType === 'fetch',
+      authorizeFinish: r => r.target.queue === 'reports' && r.target.jobType === 'summarize',
+    })
+    const def = await app.declareSchedule({
+      id: 'digest', intervalSeconds: 1, expectedRevision: 0,
+      target: { queue: 'bulk', jobType: 'fetch', payload: { page: 1 } },
+    })
+    const run = await app.submitRun({
+      taskType: 'fetch', items: [{ itemKey: 'x' }],
+      onFinish: { queue: 'reports', jobType: 'summarize', payload: { format: 'brief' } },
+    })
+    const due = def.schedule.nextRunAt
+    await until(due)
+    assert.equal(await app.tick(), 1)
+    return { run: run.id, due }
+  }
+  const run = process.env.JOBLOOM_M9_RUN
+  const deliveries = await store.listScheduleDeliveries('digest')
+  assert.equal(deliveries.length, 1)
+  const [receipt] = deliveries
+  const claim = async () => {
+    const [row] = await store.claim({ workerId: 'ts', acceptedJobTypes: ['fetch'] })
+    assert.equal(row.job.runId, run)
+    return row
+  }
+  if (phase === 'm9-consume') {
+    assert.equal(receipt.jobStatus, 'pending')
+    let job = await store.getJob(receipt.jobId)
+    assert.deepEqual(job.payload, { page: 1 })
+    assert.equal(job.maxAttempts, 3)
+    assert.equal(job.runId, undefined)
+    const app = new JobLoom({ backend: store })
+    app.registerJob('fetch', async () => { throw new RetryAfter(1) })
+    for (const status of ['retry_wait', 'retry_wait', 'dead']) {
+      await until(job.runAt)
+      assert.equal(await app.runOnce({ queue: 'bulk' }), 1)
+      job = await store.getJob(job.id)
+      assert.equal(job.status, status)
+    }
+    const member = await claim()
+    await store.failOrRetry(member.owner, { message: 'busy' })
+    assert.equal((await store.getRun(run)).status, 'failed')
+    return { member: member.job.id }
+  }
+  if (phase === 'm9-reopen') {
+    const id = process.env.JOBLOOM_M9_MEMBER
+    await store.retryDeadJob(id)
+    assert.equal((await store.getRun(run)).status, 'running')
+    const retry = await claim()
+    assert.equal(retry.job.id, id)
+    assert.equal(retry.job.fencingToken, '2')
+    await store.complete(retry.owner)
+  } else assert.equal(phase, 'm9-observe')
+  assert.equal(receipt.jobStatus, 'dead')
+  const { finishes } = await store.listRunFinishes(run)
+  assert.equal(finishes.length, 2)
+  for (const [i, row] of finishes.entries()) {
+    const job = await store.getJob(row.jobId)
+    assert.equal(job.runId, undefined)
+    assert.deepEqual(job.payload.input, { format: 'brief' })
+    assert.equal(row.terminalGeneration, String(2 - i))
+    assert.equal(job.payload.run.terminal_generation, row.terminalGeneration)
+  }
+  return { delivery: receipt.id, job: receipt.jobId, finishes: finishes.map(r => r.jobId) }
+}
+
 async function main() {
   assert.equal(process.env.JOBLOOM_TEST_EPHEMERAL, '1')
   assert.equal(process.argv.length, 3)
   const phase = process.argv[2]
-  assert.ok(['produce', 'consume', 'inspect'].includes(phase) || phase.startsWith('m8-'))
+  assert.ok(['produce', 'consume', 'inspect'].includes(phase) || /^m[89]-/.test(phase))
   const namespace = process.env.JOBLOOM_C30_NS
   assert.match(namespace, /^c30_[a-f0-9]{16}$/)
-  const store = await open(namespace, phase === 'produce')
+  const store = await open(namespace, phase === 'produce' || phase === 'm9-produce')
   try {
+    if (phase.startsWith('m9-')) {
+      if (process.env.JOBLOOM_M9_CASE) {
+        const { probe } = await import('./interop-dispatch.mjs')
+        return await probe(store, phase)
+      }
+      return await dispatch(store, phase)
+    }
     if (phase.startsWith('m8-')) return await governance(store, phase)
     if (phase === 'produce') {
       const at = await store.now() + 2000
@@ -239,7 +320,8 @@ async function main() {
 }
 
 try {
-  process.stdout.write(JSON.stringify(await main()) + '\n')
+  const result = await main()
+  if (result !== undefined) process.stdout.write(JSON.stringify(result) + '\n')
 } catch {
   // Never serialize a credential-bearing driver error, path or assertion dump.
   process.stderr.write('TypeScript interop phase failed\n')

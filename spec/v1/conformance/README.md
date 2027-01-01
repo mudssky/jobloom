@@ -190,6 +190,25 @@ expiry and rescue. Measure due-page work on both sides of the boundary,
 and record queue first probes, claims and errors with continuously
 backlogged and ineligible inputs. These exchanges are not C30.
 
+`scripts/check-interop.py` runs every ordered scheduler/Worker pair on
+SQLite, PostgreSQL and Redis (36 directions). The scheduler declares and
+fires an automatic Enqueue with no local callback. A fresh process of
+another SDK executes to the retry limit and seals the first failed batch
+generation. The original SDK reopens and completes the member. Both
+inspect the two independent finish Jobs and compare their IDs with the
+read-only CLI. `--webui` additionally checks the same Go → Python records
+in Chromium on each selected store.
+
+Keep `m9.json` (directions) and `m9-barriers.json` (cross-process probes)
+separate. The latter records Go-seeded, tied due pages observed by Python
+and TypeScript before either CAS, leadership transfer, callback ownership,
+retirement and recreation, and concurrent last-member settlement. The
+child deliberately closes the reply channel after manual admission and
+after final completion. Another process reconciles the stored results;
+the native C75 cases separately inject transport and storage faults.
+For queue selection, compare the actual probes, failures, slot use and
+claims against [queue-policies.json](queue-policies.json), not just totals.
+
 ## Driver conventions
 
 - Start each case with an isolated namespace. Seed the named Job, Run and

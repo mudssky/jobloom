@@ -1,4 +1,4 @@
-// Go driver for C30 and M8, built only by scripts/check-interop.py.
+// Go driver for C30, M8 and M9, built only by scripts/check-interop.py.
 // The test-only ordinal injection is not a JobLoom CLI or SDK capability.
 package main
 
@@ -292,15 +292,157 @@ func governance(ctx context.Context, db store, phase string) any {
 	return out
 }
 
+// Give two foreign schedulers a tied, entirely ineligible first page.
+// Go uses the explicit store API to fix identical instants across all rows.
+func seedDispatch(ctx context.Context, db store) any {
+	future := value(db.Now(ctx)).Add(time.Hour)
+	for i := 0; i < 4096; i++ {
+		value(db.UpsertSchedule(ctx, jl.Every(fmt.Sprintf("future%04d", i), time.Hour), &future))
+	}
+	due := value(db.Now(ctx)).Add(1200 * time.Millisecond)
+	for _, id := range []string{"s0064", "s0065"} {
+		value(db.(jl.DispatchStore).DeclareSchedule(ctx, jl.ScheduleDeclaration{
+			Definition: jl.Every(id, time.Hour),
+			Target:     jl.DispatchTarget{Queue: "bulk", JobType: "fetch", Payload: json.RawMessage(`{"page":1}`)},
+		}, due))
+	}
+	for i := 0; i < 64; i++ {
+		value(db.UpsertSchedule(ctx, jl.Every(fmt.Sprintf("s%04d", i), time.Hour), &due))
+	}
+	return map[string]int64{"due": due.UnixMilli()}
+}
+
+// No business handler. The observation only stops this isolated scheduler;
+// the peer must discover and validate the actual receipt independently.
+func produceDispatch(ctx context.Context, db store) any {
+	policy := func(_ context.Context, a jl.DispatchAuthorization) error {
+		switch a.Action {
+		case jl.DispatchRunFinish:
+			if a.Target.JobType == "summarize" && a.Target.Queue == "reports" {
+				return nil
+			}
+		case jl.DispatchDeclare, jl.DispatchAutomatic:
+			if a.ScheduleID == "digest" && a.Target.JobType == "fetch" && a.Target.Queue == "bulk" {
+				return nil
+			}
+		}
+		return jl.ErrForbidden
+	}
+	app := jl.New(jl.WithBackend(db), jl.WithDispatchPolicy("interop", policy),
+		jl.WithRuntime(jl.RuntimeOptions{SchedulerOnly: true, SchedulerInterval: 50 * time.Millisecond}))
+	def := value(app.DeclareSchedule(ctx, jl.ScheduleDeclaration{
+		Definition: jl.Every("digest", time.Second),
+		Target:     jl.DispatchTarget{Queue: "bulk", JobType: "fetch", Payload: json.RawMessage(`{"page":1}`)},
+	}))
+	run := value(app.SubmitRun(ctx, jl.SubmitRunRequest{
+		TaskType: "fetch", Items: []jl.SubmitRunItem{{ItemKey: "x"}},
+		OnFinish: &jl.RunFinishPolicy{Target: jl.DispatchTarget{
+			Queue: "reports", JobType: "summarize", Payload: json.RawMessage(`{"format":"brief"}`),
+		}},
+	}))
+	active, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- app.Start(active) }()
+	for {
+		select {
+		case <-done:
+			panic("scheduler stopped before admission")
+		case event := <-app.Observe():
+			if event.Kind == jl.ObservedSchedule {
+				stop()
+				must(<-done)
+				check(event.ScheduleStatus == jl.ScheduleRunCompleted)
+				return map[string]any{"run": run.ID, "due": def.Schedule.NextRunAt.UnixMilli()}
+			}
+		}
+	}
+}
+
+func dispatch(ctx context.Context, db store, phase string) any {
+	if phase == "m9-produce" {
+		return produceDispatch(ctx, db)
+	}
+	app := jl.New(jl.WithBackend(db))
+	runID := os.Getenv("JOBLOOM_M9_RUN")
+	receipts := value(app.ListScheduleDeliveries(ctx, "digest", jl.Page{}))
+	check(len(receipts) == 1)
+	receipt := receipts[0]
+	member := func() jl.ClaimedJob {
+		rows := value(db.Claim(ctx, jl.ClaimRequest{WorkerID: "go", Queue: "default", Limit: 1, AcceptedJobTypes: []string{"fetch"}}))
+		check(len(rows) == 1 && rows[0].Job.RunID == runID)
+		return rows[0]
+	}
+	if phase == "m9-consume" {
+		check(receipt.JobStatus == jl.JobStatusPending)
+		job := value(db.GetJob(ctx, receipt.JobID))
+		var input map[string]int
+		must(json.Unmarshal(job.Payload, &input))
+		check(input["page"] == 1 && job.MaxAttempts == 3 && job.RunID == "")
+		must(app.RegisterJob("fetch", func(context.Context, *jl.Job) error { return jl.RetryAfter(time.Millisecond, fmt.Errorf("busy")) }))
+		for _, status := range []jl.JobStatus{jl.JobStatusRetryWait, jl.JobStatusRetryWait, jl.JobStatusDead} {
+			for value(db.Now(ctx)).Before(job.RunAt) {
+				time.Sleep(time.Millisecond)
+			}
+			check(value(app.RunOnce(ctx, "bulk", 1)) == 1)
+			job = value(db.GetJob(ctx, job.ID))
+			check(job.Status == status)
+		}
+		j := member()
+		value(db.FailOrRetry(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, "busy", "busy", nil))
+		check(value(db.GetRun(ctx, runID)).Status == jl.RunStatusFailed)
+		return map[string]string{"member": j.Job.ID}
+	}
+	if phase == "m9-reopen" {
+		id := os.Getenv("JOBLOOM_M9_MEMBER")
+		value(db.RetryDeadJob(ctx, id))
+		check(value(db.GetRun(ctx, runID)).Status == jl.RunStatusRunning)
+		j := member()
+		check(j.Job.ID == id && j.Job.FencingToken == 2)
+		value(db.Complete(ctx, j.Job.ID, j.Attempt.ID, j.Job.FencingToken, nil))
+	} else {
+		check(phase == "m9-observe")
+	}
+	rows := value(app.ListRunFinishes(ctx, runID)).Finishes
+	check(len(rows) == 2 && receipt.JobStatus == jl.JobStatusDead)
+	ids := []string{}
+	for i, row := range rows {
+		j := value(db.GetJob(ctx, row.JobID))
+		var body struct {
+			Input struct{ Format string }
+			Run   struct {
+				Generation string `json:"terminal_generation"`
+			}
+		}
+		must(json.Unmarshal(j.Payload, &body))
+		check(j.RunID == "" && body.Input.Format == "brief" && row.TerminalGeneration == int64(2-i) &&
+			body.Run.Generation == strconv.Itoa(2-i))
+		ids = append(ids, j.ID)
+	}
+	return map[string]any{"delivery": receipt.ID, "job": receipt.JobID, "finishes": ids}
+}
+
 func main() {
 	check(os.Getenv("JOBLOOM_TEST_EPHEMERAL") == "1" && len(os.Args) == 2)
 	ns := os.Getenv("JOBLOOM_C30_NS")
 	check(regexp.MustCompile(`^c30_[a-f0-9]{16}$`).MatchString(ns))
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
 	phase := os.Args[1]
-	db := open(ctx, jl.BackendMode(os.Getenv("JOBLOOM_C30_BACKEND")), ns, phase == "produce")
+	budget := 12 * time.Second
+	if phase == "m9-seed" {
+		budget = 75 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	db := open(ctx, jl.BackendMode(os.Getenv("JOBLOOM_C30_BACKEND")), ns, phase == "produce" || phase == "m9-produce" || phase == "m9-seed")
 	defer db.Close()
+	if phase == "m9-seed" {
+		must(json.NewEncoder(os.Stdout).Encode(seedDispatch(ctx, db)))
+		return
+	}
+	if strings.HasPrefix(phase, "m9-") {
+		must(json.NewEncoder(os.Stdout).Encode(dispatch(ctx, db, phase)))
+		return
+	}
 	if strings.HasPrefix(phase, "m8-") {
 		must(json.NewEncoder(os.Stdout).Encode(governance(ctx, db, phase)))
 		return
