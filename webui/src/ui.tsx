@@ -1,6 +1,7 @@
 import type { RunView } from 'jobloom'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { Button as BaseButton } from '@/components/ui/button'
+import { DialogContent, DialogRoot, DialogTitle } from '@/components/ui/dialog'
 import { actions, authority, type Change, destructive } from './commands'
 import { useConsole } from './context'
 import { permitted, problem } from './data'
@@ -16,8 +17,9 @@ interface ButtonProps {
   disabled?: boolean
   title?: string
   submit?: boolean
+  form?: string
 }
-export function Button({ children, icon, onClick, kind = '', disabled, title, submit }: ButtonProps) {
+export function Button({ children, icon, onClick, kind = '', disabled, title, submit, form }: ButtonProps) {
   const variant = kind.includes('danger-outline')
     ? 'dangerOutline'
     : kind.includes('danger')
@@ -30,6 +32,7 @@ export function Button({ children, icon, onClick, kind = '', disabled, title, su
   return (
     <BaseButton
       type={submit ? 'submit' : 'button'}
+      form={form}
       className={kind}
       variant={variant}
       size={kind.includes('compact') ? 'sm' : 'default'}
@@ -269,8 +272,8 @@ export function Select({
   )
 }
 
-/** The browser handles focus containment and making the host document inert.
- * During a write the target cannot be replaced or dismissed. */
+/** Radix Dialog manages focus trapping, ARIA roles and portal layering so
+ * nested shadcn Select popovers and toasts always stack above modal shells. */
 export function Dialog({
   title,
   children,
@@ -278,6 +281,7 @@ export function Dialog({
   kind = '',
   close,
   locked = false,
+  dismissOnBackdrop = true,
 }: {
   title: string
   children: ReactNode
@@ -285,44 +289,36 @@ export function Dialog({
   kind?: string
   close: () => void
   locked?: boolean
+  dismissOnBackdrop?: boolean
 }) {
   const { t } = useLocale()
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const dialog = ref.current
-    if (!dialog) return
-    dialog.showModal()
-    const focus =
-      dialog.querySelector<HTMLElement>('input:not([type="checkbox"])') ??
-      dialog.querySelector<HTMLElement>('h2')
-    focus?.focus({ preventScroll: true })
-    return () => dialog.close()
-  }, [])
   return (
-    <dialog
-      ref={ref}
-      aria-labelledby="dialogTitle"
-      className={kind}
-      onCancel={(event) => {
-        event.preventDefault()
-        if (!locked) close()
-      }}
-      onPointerDown={(event) => {
-        if (locked || event.target !== event.currentTarget) return
-        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
-        if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom)
-          close()
+    <DialogRoot
+      open
+      onOpenChange={(open) => {
+        if (!open && !locked) close()
       }}
     >
-      <div className="dialog-head">
-        <h2 id="dialogTitle" tabIndex={-1}>
-          {title}
-        </h2>
-        {!locked && <Mini title={t('app.close')} icon="x" onClick={close} />}
-      </div>
-      <div className="dialog-body">{children}</div>
-      {footer && <div className="dialog-foot">{footer}</div>}
-    </dialog>
+      <DialogContent
+        className={kind}
+        onEscapeKeyDown={(event) => {
+          if (locked) event.preventDefault()
+        }}
+        onPointerDownOutside={(event) => {
+          if (locked || !dismissOnBackdrop) event.preventDefault()
+        }}
+        onInteractOutside={(event) => {
+          if (locked || !dismissOnBackdrop) event.preventDefault()
+        }}
+      >
+        <div className="dialog-head">
+          <DialogTitle>{title}</DialogTitle>
+          {!locked && <Mini title={t('app.close')} icon="x" onClick={close} />}
+        </div>
+        <div className="dialog-body">{children}</div>
+        {footer && <div className="dialog-foot">{footer}</div>}
+      </DialogContent>
+    </DialogRoot>
   )
 }
 

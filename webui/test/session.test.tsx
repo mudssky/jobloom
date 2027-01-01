@@ -129,9 +129,11 @@ it('keeps the selected authority on language changes and returns a mixed receipt
   const body = send.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body
   expect(JSON.parse(String(body))).toEqual({ job_ids: ['id-2', 'id-1'] })
   expect(window.location.search).toBe('?lang=en')
-  expect((await screen.findAllByRole('checkbox')).every((el) => !(el as HTMLInputElement).checked)).toBe(
-    true,
-  )
+  expect(
+    (await screen.findAllByRole('checkbox', { hidden: true })).every(
+      (el) => !(el as HTMLInputElement).checked,
+    ),
+  ).toBe(true)
 })
 
 it('explains a manual execution conflict without exposing upstream error text', async () => {

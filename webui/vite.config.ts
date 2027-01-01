@@ -105,6 +105,7 @@ export default defineConfig({
           groups: [
             { name: 'react', test: /node_modules\/(react|react-dom|scheduler)\// },
             { name: 'tanstack', test: /node_modules\/@tanstack\// },
+            { name: 'radix', test: /node_modules\/@radix-ui\// },
           ],
         },
       },

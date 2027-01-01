@@ -45,7 +45,8 @@ def validate(source):
         raise ValueError("Missing script or stylesheet")
     if any(not s.startswith("./") or s[2:] not in source for s in refs):
         raise ValueError("Every resource must be local to its mount")
-    if sum(map(len, source.values())) > 1_100_000:
+    # Budget covers core console + shadcn/Radix primitives + lazy CodeMirror 6 JSON editor chunk.
+    if sum(map(len, source.values())) > 1_600_000:
         raise ValueError("Review the WebUI bundle size before increasing the budget")
 
 

@@ -1,4 +1,5 @@
 import { useForm } from 'react-hook-form'
+import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { useConsole } from './context'
 import type { Layout, Service, Theme } from './data'
@@ -356,6 +357,12 @@ export function Credentials({
   )
 }
 
+const permLabels = {
+  'ops:read': 'perm.read',
+  'ops:control': 'perm.control',
+  'ops:replay': 'perm.replay',
+} as const
+
 export function Access() {
   const { t } = useLocale()
   const { snapshots, open, changeIdentity, hasToken } = useConsole()
@@ -368,7 +375,18 @@ export function Access() {
             <dt>
               {service.id} · {title}
             </dt>
-            <dd>{t(role(service))}</dd>
+            <dd>
+              <div>{t(role(service))}</div>
+              {service.permissions.length > 0 && (
+                <div className="perm-tags">
+                  {service.permissions.map((perm) => (
+                    <Badge key={perm} variant="secondary">
+                      {t(permLabels[perm])}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </dd>
           </div>
         ))}
       </dl>
