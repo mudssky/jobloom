@@ -3,6 +3,8 @@
 pub mod config;
 #[cfg(test)]
 mod fencing_tests;
+mod governance;
+pub use governance::*;
 pub mod memory;
 mod names;
 #[cfg(feature = "redis")]
@@ -11,6 +13,8 @@ mod requests;
 mod retention;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod sql;
+mod transition;
+mod workers;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -49,6 +53,14 @@ pub trait OpsReader: Send + Sync {
     async fn list_schedule_runs(&self, schedule_id: &str, page: Page) -> Result<Vec<ScheduleRun>>;
     /// List registered workers in ascending worker_id order, projecting expired rows as offline.
     async fn list_workers(&self, filter: WorkerFilter) -> Result<Vec<Worker>>;
+    /// Active pause scopes, newest first. Custom readers need not support governance.
+    async fn list_queue_pauses(&self, _filter: QueuePauseFilter) -> Result<Vec<QueuePause>> {
+        Err(governance::unsupported())
+    }
+    /// Standalone dead Jobs by finish time and ID; never expose raw Jobs over HTTP.
+    async fn preview_dead_jobs(&self, _filter: DeadJobFilter) -> Result<Vec<Job>> {
+        Err(governance::unsupported())
+    }
     /// List dynamic config entries ordered by (namespace, scope_type, scope_id) ascending.
     async fn list_configs(&self, _filter: crate::ConfigFilter) -> Result<Vec<crate::ConfigEntry>> {
         Err(crate::JobLoomError::BackendUnavailable(
@@ -77,7 +89,7 @@ pub trait WorkerStore: Send + Sync {
 /// Durable shared resource limits enforced atomically during `claim` (revision 0002).
 #[async_trait]
 pub trait ResourceLimitStore: Send + Sync {
-    /// Insert or update a resource limit, preserving `next_allowed_at`.
+    /// Insert or update a resource limit, preserving cooldown and positive pacing.
     async fn set_resource_limit(&self, req: ResourceLimitRequest) -> Result<ResourceLimit>;
     /// Delete a resource limit by key. Returns `false` if absent.
     async fn delete_resource_limit(&self, resource_key: &str) -> Result<bool>;
@@ -269,12 +281,22 @@ pub trait Backend:
         tokio::time::sleep(timeout).await;
     }
 
+    /// Optional cancellation hint. Resolve only after verifying revocation in
+    /// storage; a lost notification never replaces independent heartbeats.
+    async fn wait_for_revocation(&self, _lease: &JobLease) {
+        std::future::pending().await
+    }
+
     /// Public, sanitized diagnostic for a degraded backend.
     fn degraded_reason(&self) -> Option<String> {
         None
     }
     /// Optional result cache, not required by read-only consumers.
     fn cache_store(&self) -> Option<&dyn CacheStore> {
+        None
+    }
+    /// Optional atomic governance capability. Readers never require it.
+    fn governance_store(&self) -> Option<&dyn GovernanceStore> {
         None
     }
     /// Explicit bounded maintenance. A reader or custom store need not offer it.

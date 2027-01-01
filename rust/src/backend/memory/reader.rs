@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use super::{Instant, MemoryBackend, missing};
 use crate::backend::{JobFilter, OpsReader, Page, RunFilter, WorkerFilter};
 use crate::{
-    Attempt, Job, JobStatus, QueueStats, Result, Run, ScheduleRun, ScheduleState, Worker,
-    WorkerStatus,
+    Attempt, DeadJobFilter, Job, JobStatus, QueuePause, QueuePauseFilter, QueueStats, Result, Run,
+    ScheduleRun, ScheduleState, Worker,
 };
 
 /// Filter before slicing. Sort borrowed references rather than cloning
@@ -52,6 +52,38 @@ impl OpsReader for MemoryBackend {
                     .is_none_or(|r| Some(r) == job.run_id.as_ref())
         });
         page(matching, filter.page, |j| (j.created_at, &j.id))
+    }
+
+    async fn list_queue_pauses(&self, filter: QueuePauseFilter) -> Result<Vec<QueuePause>> {
+        filter.validate()?;
+        let state = self.lock()?;
+        let matching = state
+            .pauses
+            .values()
+            .filter(|row| filter.queue.as_ref().is_none_or(|q| q == &row.queue));
+        page(matching, filter.page, |p| (p.paused_at, &p.id))
+    }
+
+    async fn preview_dead_jobs(&self, filter: DeadJobFilter) -> Result<Vec<Job>> {
+        filter.validate()?;
+        let state = self.lock()?;
+        let matching = state.jobs.values().filter(|j| {
+            j.status == JobStatus::Dead
+                && j.run_id.is_none()
+                && filter.queue.as_ref().is_none_or(|q| q == &j.queue)
+                && filter.job_type.as_ref().is_none_or(|t| t == &j.job_type)
+                && filter
+                    .error_code
+                    .as_ref()
+                    .is_none_or(|c| Some(c) == j.last_error_code.as_ref())
+                && j.finished_at.is_some_and(|at| {
+                    filter.finished_from.is_none_or(|from| at >= from)
+                        && filter.finished_before.is_none_or(|before| at < before)
+                })
+        });
+        page(matching, filter.page, |j| {
+            (j.finished_at.expect("dead"), &j.id)
+        })
     }
 
     async fn list_attempts(&self, job_id: &str, cursor: Page) -> Result<Vec<Attempt>> {
@@ -138,20 +170,7 @@ impl OpsReader for MemoryBackend {
             .workers
             .values()
             .cloned()
-            .map(|mut w| {
-                if w.status != WorkerStatus::Offline && w.expires_at <= now {
-                    w.status = WorkerStatus::Offline;
-                }
-                w
-            })
-            .filter(|w| {
-                filter.status.is_none_or(|s| w.status == s)
-                    && filter.queue.as_ref().is_none_or(|q| w.queues.contains(q))
-                    && filter
-                        .job_type
-                        .as_ref()
-                        .is_none_or(|t| w.job_types.contains(t))
-            })
+            .filter_map(|w| w.project(now, &filter))
             .collect();
         rows.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
         Ok(rows)

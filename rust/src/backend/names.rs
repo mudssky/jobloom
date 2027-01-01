@@ -47,6 +47,15 @@ pub(super) const REVISIONS: &[Revision] = &[
             include_str!("../../contracts/postgres_0003.sql"),
         ),
     },
+    Revision {
+        tables: &["queue_pauses"],
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        sql: (
+            "0004",
+            include_str!("../../contracts/sqlite_0004.sql"),
+            include_str!("../../contracts/postgres_0004.sql"),
+        ),
+    },
 ];
 
 pub(super) fn tables() -> impl Iterator<Item = &'static str> {
@@ -74,6 +83,14 @@ const INDEXES: &[&str] = &[
     "idx_cache_expires",
     "idx_workers_exp",
     "idx_configs_rev",
+    "uq_pause_queue",
+    "uq_pause_type",
+    "idx_pauses_recent",
+    "idx_pauses_queue",
+    "idx_jobs_key_claim",
+    "idx_jobs_expiry",
+    "idx_jobs_dead",
+    "idx_workers_offline",
 ];
 
 /// Validated namespace for a single host database. Construct through

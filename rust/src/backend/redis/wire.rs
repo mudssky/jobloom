@@ -26,6 +26,7 @@ pub(super) fn input(req: EnqueueRequest) -> Result<Value> {
     Ok(json!({
         "id": id(), "queue": req.queue, "job_type": req.job_type,
         "payload_json": req.payload_json.to_string(),
+        "execution_timeout_ms": req.execution_timeout_ms, "expires_at": millis(req.expires_at)?,
         "priority": req.priority, "max_attempts": req.max_attempts,
         "dedup_key": req.dedup_key, "concurrency_key": req.concurrency_key,
         "item_key": req.item_key, "submission_id": req.submission_id,
@@ -108,6 +109,9 @@ fn row<T: DeserializeOwned>(mut data: Value) -> Result<T> {
         "last_run_at",
         "last_heartbeat_at",
         "next_allowed_at",
+        "cooldown_until",
+        "execution_deadline",
+        "paused_at",
         "expires_at",
     ] {
         if let Some(field) = object.get_mut(column)
@@ -224,8 +228,36 @@ impl Reply for Worker {
         obj.insert("job_types".into(), job_types);
         obj.insert("metadata_json".into(), Value::Null);
         let mut worker: Worker = row(data)?;
-        worker.metadata_json = metadata;
+        worker.metadata_json = metadata.filter(|v| !v.is_null());
         Ok(worker)
+    }
+}
+impl Reply for crate::QueuePause {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
+}
+impl Reply for crate::QueuePauseState {
+    fn decode(data: Value) -> Result<Self> {
+        deserialize(data)
+    }
+}
+impl Reply for usize {
+    fn decode(data: Value) -> Result<Self> {
+        let count: usize = deserialize(data)?;
+        if count > 64 {
+            return Err(malformed());
+        }
+        Ok(count)
+    }
+}
+impl Reply for super::RedisUpgrade {
+    fn decode(data: Value) -> Result<Self> {
+        let page: Self = deserialize(data)?;
+        if page.inspected > 64 || page.version != if page.done { "0002" } else { "0001" } {
+            return Err(malformed());
+        }
+        Ok(page)
     }
 }
 impl Reply for ResourceLimit {
@@ -239,6 +271,7 @@ impl Reply for crate::CleanupReport {
         if counts.jobs > 1024 + 64
             || counts.runs > 64
             || counts.schedule_runs > 64
+            || counts.workers > 64
             || counts.runs > counts.jobs
         {
             return Err(malformed());

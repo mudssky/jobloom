@@ -329,12 +329,16 @@ async fn upgrades_existing_0001_database_and_validates_the_full_ledger() {
         vec![
             ("0001".into(), sum1),
             ("0002".into(), sum2),
-            ("0003".into(), sum3)
+            ("0003".into(), sum3),
+            (
+                "0004".into(),
+                hex(include_bytes!("../contracts/sqlite_0004.sql"))
+            )
         ]
     );
 
-    // Unknown revision 0004 is rejected.
-    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0004','future',2000)")
+    // Unknown revision 0005 is rejected.
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0005','future',2000)")
         .execute(&pool)
         .await
         .unwrap();
@@ -346,4 +350,102 @@ async fn upgrades_existing_0001_database_and_validates_the_full_ledger() {
             .code(),
         "invalid_state_transition"
     );
+}
+
+#[path = "support/cutover.rs"]
+mod cutover;
+
+#[tokio::test]
+async fn c56_governance_cutover() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    for (version, source) in [
+        ("0001", include_str!("../contracts/sqlite.sql")),
+        ("0002", include_str!("../contracts/sqlite_0002.sql")),
+        ("0003", include_str!("../contracts/sqlite_0003.sql")),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(source.replace("jobloom_", "old_")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let checksum: String = Sha256::digest(source.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        sqlx::query("INSERT INTO old_schema_migrations VALUES ($1,$2,1)")
+            .bind(version)
+            .bind(checksum)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO old_jobs(id,queue,job_type,submission_id,payload_json,priority,status,attempts,max_attempts,fencing_token,run_at,created_at,updated_at)
+        VALUES('legacy','default','fetch','kept','{}',0,'pending',0,3,9007199254740993,1,1,1)").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO old_resource_limits(resource_key,max_concurrency,next_allowed_at,updated_at) VALUES('A',2,99999999999999,1)").execute(&pool).await.unwrap();
+    let cfg = SqliteConfig {
+        dsn: path.to_str().unwrap().into(),
+        naming: DatabaseNamingConfig {
+            schema: None,
+            table_prefix: "old_".into(),
+        },
+        auto_migrate: false,
+    };
+    assert_eq!(
+        SqliteBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let ledger = || {
+        sqlx::query_scalar::<_, String>("SELECT max(version) FROM old_schema_migrations")
+            .fetch_one(&pool)
+    };
+    assert_eq!(ledger().await.unwrap(), "0003");
+    // A conflicting host object must roll back even the new columns and the
+    // ordinary pacing repair, leaving the exact previous ledger usable.
+    sqlx::raw_sql("CREATE TABLE host(id TEXT); CREATE INDEX idx_old_jobs_expiry ON host(id)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let upgrade = SqliteConfig {
+        auto_migrate: true,
+        ..cfg.clone()
+    };
+    assert!(SqliteBackend::connect(upgrade.clone()).await.is_err());
+    assert_eq!(ledger().await.unwrap(), "0003");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT next_allowed_at FROM old_resource_limits")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        99_999_999_999_999
+    );
+    sqlx::query("DROP INDEX idx_old_jobs_expiry")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let upgraded = SqliteBackend::connect(upgrade).await.unwrap();
+    assert_eq!(ledger().await.unwrap(), "0004");
+    assert!(
+        upgraded
+            .get_resource_limit("A")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_allowed_at
+            .is_none()
+    );
+    let fresh = SqliteBackend::connect(cfg).await.unwrap();
+    cutover::check(&fresh).await;
 }

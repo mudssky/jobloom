@@ -4,6 +4,8 @@ mod calendar;
 mod chunks;
 mod execute;
 mod fills;
+mod maintenance;
+pub use maintenance::MaintenanceOptions;
 mod policy;
 mod scheduler;
 
@@ -37,6 +39,8 @@ pub struct RuntimeOptions {
     pub poll_interval: Duration,
     pub scheduler_interval: Duration,
     pub rescue_interval: Duration,
+    /// Independently fenced automatic retention; disabled by default.
+    pub maintenance: Option<MaintenanceOptions>,
     pub leader_ttl: Duration,
     pub shutdown_grace: Duration,
     /// Optional non-sensitive metadata stored in the durable worker registry.
@@ -52,6 +56,7 @@ impl Default for RuntimeOptions {
             poll_interval: Duration::from_millis(250),
             scheduler_interval: Duration::from_secs(1),
             rescue_interval: Duration::from_secs(5),
+            maintenance: None,
             leader_ttl: Duration::from_secs(15),
             shutdown_grace: Duration::from_secs(30),
             worker_metadata: None,
@@ -85,6 +90,9 @@ impl RuntimeOptions {
             }
         } else if self.queue.is_empty() {
             return Err(invalid("empty queue"));
+        }
+        if let Some(maintenance) = self.maintenance {
+            maintenance.validate()?;
         }
         if self.concurrency > 4096
             || [
@@ -225,7 +233,9 @@ impl JobLoom {
     /// Change the lease on this handle before starting it. Both job and
     /// schedule callbacks are renewed at one third of this duration.
     pub fn with_lease_duration(mut self, lease: Duration) -> Result<Self> {
-        if !(3..=86_400_000).contains(&lease.as_millis()) {
+        if !(3..=86_400_000).contains(&lease.as_millis())
+            || !lease.subsec_nanos().is_multiple_of(1_000_000)
+        {
             return Err(invalid("lease must be 3ms..24h"));
         }
         self.lease_duration_ms = lease.as_millis() as i64;
@@ -252,6 +262,13 @@ impl JobLoom {
     /// unfinished jobs; the next reconciler can recover them by lease.
     pub async fn start_with(&self, options: RuntimeOptions, stop: CancellationToken) -> Result<()> {
         options.validate()?;
+        if options.maintenance.is_some()
+            && (self.backend.retention_store().is_none()
+                || self.backend.leader_lock().is_none()
+                || self.backend.governance_store().is_none())
+        {
+            return Err(invalid("backend lacks guarded maintenance"));
+        }
         if self.runtime.running.swap(true, Ordering::AcqRel) {
             return Err(JobLoomError::AlreadyExists("runtime".into()));
         }
@@ -317,6 +334,10 @@ impl JobLoom {
         tasks.spawn(async move { loom.scheduler(config, halt).await });
         let (loom, halt) = (self.clone(), child.clone());
         tasks.spawn(async move { loom.reconciler(options.rescue_interval, halt).await });
+        if let Some(maintenance) = options.maintenance {
+            let (loom, halt) = (self.clone(), child.clone());
+            tasks.spawn(async move { loom.maintainer(maintenance, halt).await });
+        }
 
         let period = Duration::from_millis((self.lease_duration_ms as u64 / 3).clamp(50, 5000))
             .min(
@@ -564,6 +585,13 @@ impl JobLoom {
                     self.observe_error(&e);
                     Vec::new()
                 });
+            // Expiry settles waiting work even when no handlers are present,
+            // every queue is paused, or physical cleanup is disabled.
+            if let Some(store) = self.backend.governance_store()
+                && let Err(error) = store.expire_jobs(16).await
+            {
+                self.observe_error(&error);
+            }
             let schedules = if self.backend.schedule_available() {
                 self.backend
                     .rescue_schedule_leases()

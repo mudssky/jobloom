@@ -112,7 +112,11 @@ fn ordinal(name: &str) -> bool {
 }
 
 fn timestamp(name: &str) -> bool {
-    name.ends_with("_at") || matches!(name, "locked_until" | "scheduled_for")
+    name.ends_with("_at")
+        || matches!(
+            name,
+            "locked_until" | "scheduled_for" | "execution_deadline" | "cooldown_until"
+        )
 }
 
 #[cfg(feature = "sqlite")]
@@ -178,6 +182,9 @@ fn pg_row(row: sqlx::postgres::PgRow) -> Result<Value> {
 pub(super) trait Record: Serialize + DeserializeOwned {
     const TABLE: &'static str;
 }
+impl Record for crate::QueuePause {
+    const TABLE: &'static str = "queue_pauses";
+}
 impl Record for Job {
     const TABLE: &'static str = "jobs";
 }
@@ -222,6 +229,7 @@ fn field(k: &str, v: Value) -> Result<Arg> {
                     | "interval_seconds"
                     | "max_concurrency"
                     | "min_interval_ms"
+                    | "execution_timeout_ms"
             ) =>
         {
             Ok(Arg::Number(None))
@@ -243,6 +251,10 @@ pub(super) fn push(args: &mut Vec<Arg>, val: impl Into<Arg>) -> String {
     format!("${}", args.len())
 }
 
+pub(super) fn placeholders<'a>(args: &mut Vec<Arg>, ids: impl Iterator<Item = &'a str>) -> String {
+    ids.map(|id| push(args, id)).collect::<Vec<_>>().join(",")
+}
+
 impl Session<'_> {
     pub fn table(&self, suffix: &str) -> String {
         self.layout.names.table(suffix).expect("known v1 table")
@@ -261,6 +273,8 @@ impl Session<'_> {
     }
 
     pub async fn execute(&mut self, sql: String, args: Vec<Arg>) -> Result<u64> {
+        #[cfg(test)]
+        super::claim_tests::statement();
         let result = match &mut self.driver {
             #[cfg(feature = "sqlite")]
             Driver::Sqlite(conn) => sqlite_query!(sql, args)
@@ -283,6 +297,8 @@ impl Session<'_> {
         sql: String,
         args: Vec<Arg>,
     ) -> Result<Vec<T>> {
+        #[cfg(test)]
+        super::claim_tests::statement();
         let rows: Vec<Value> = match &mut self.driver {
             #[cfg(feature = "sqlite")]
             Driver::Sqlite(conn) => sqlite_query!(sql, args)
@@ -396,6 +412,9 @@ impl Session<'_> {
                     | "item_key"
                     | "dedup_key"
                     | "concurrency_key"
+                    | "expires_at"
+                    | "execution_timeout_ms"
+                    | "execution_deadline"
                     | "submission_id"
                     | "trace_parent"
                     | "cache_key"

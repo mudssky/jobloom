@@ -245,7 +245,7 @@ impl Session<'_> {
         Ok(expired)
     }
 
-    async fn guard(&mut self, name: &str) -> Result<Option<LeaderGuard>> {
+    pub(super) async fn guard(&mut self, name: &str) -> Result<Option<LeaderGuard>> {
         let sql = format!(
             "SELECT * FROM {} WHERE lock_name=$1{}",
             self.table("leader_leases"),
@@ -260,6 +260,9 @@ impl Session<'_> {
     async fn acquire(&mut self, name: &str, holder: &str, ttl: i64) -> Result<Option<LeaderGuard>> {
         if name.is_empty() || holder.is_empty() {
             return Err(invalid("missing lock name or owner"));
+        }
+        if name == "maintenance" {
+            self.advisory("leader_leases", name, false).await?;
         }
         let table = self.table("leader_leases");
         let now = self.now().await?;
@@ -322,6 +325,10 @@ impl Session<'_> {
         expected: &LeaderGuard,
         ttl: Option<i64>,
     ) -> Result<Option<LeaderGuard>> {
+        if expected.lock_name == "maintenance" {
+            self.advisory("leader_leases", &expected.lock_name, false)
+                .await?;
+        }
         let Some(mut g) = self.guard(&expected.lock_name).await? else {
             return Ok(None);
         };

@@ -20,3 +20,119 @@ async fn fixture(_case: &str) -> support::Fixture {
 }
 
 support::conformance!(fixture, "requires test Redis");
+
+#[path = "support/cutover.rs"]
+mod cutover;
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c56_governance_cutover() {
+    use jobloom::{OpsReader, ResourceLimitStore};
+    use redis::AsyncCommands;
+    use serde_json::json;
+    let cfg = RedisConfig {
+        url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("disposable Redis"),
+        key_prefix: format!("upgrade-{}", Uuid::new_v4().simple()),
+        ..Default::default()
+    };
+    let prefix = format!("{}:v1/", cfg.key_prefix);
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // Previous layout: no expiry, pause, standalone-death or Worker-expiry
+    // indexes. Keep the receipt and ready streams intact across the barrier.
+    let mut seed = redis::pipe();
+    seed.atomic()
+        .set(format!("{prefix}version"), "0001")
+        .ignore()
+        .set(format!("{prefix}initialized"), "1")
+        .ignore()
+        .zadd(format!("{prefix}queues"), "default", 0)
+        .ignore()
+        .hset(format!("{prefix}q:7:default:receipts"), "kept", "legacy")
+        .ignore();
+    for (id, status) in [("legacy", "pending"), ("previous", "dead")] {
+        let mut row = json!({
+            "id":id,"queue":"default","job_type":"fetch","payload_json":"{}","priority":0,"status":status,
+            "attempts":0,"max_attempts":3,"fencing_token":"9007199254740993","run_at":1,"created_at":1,"updated_at":1
+        });
+        let entry = format!("{:014}{id}", 1);
+        if status == "pending" {
+            row["submission_id"] = json!("kept");
+            for kind in ["-", "5:fetch"] {
+                seed.zadd(format!("{prefix}q:7:default:ready:{kind}"), &entry, 0)
+                    .ignore();
+            }
+        } else {
+            row["finished_at"] = json!(2);
+            row["last_error_code"] = json!("remote_busy");
+        }
+        seed.hset(format!("{prefix}jobs"), id, row.to_string())
+            .ignore()
+            .hset(format!("{prefix}q:7:default:counts"), status, 1)
+            .ignore();
+        for pair in ["--", "7:default-", "-5:fetch", "7:default5:fetch"] {
+            for field in ["-".into(), format!("{}:{status}", status.len())] {
+                seed.zadd(format!("{prefix}list:{pair}{field}"), &entry, 0)
+                    .ignore();
+            }
+        }
+    }
+    for key in ["A", "B"] {
+        let row = json!({"resource_key":key,"max_concurrency":1,"updated_at":1,"next_allowed_at":99999999999999_i64});
+        seed.hset(format!("{prefix}resource_limits"), key, row.to_string())
+            .ignore()
+            .zadd(format!("{prefix}resource_limits:keys"), key, 0)
+            .ignore();
+    }
+    seed.query_async::<()>(&mut conn).await.unwrap();
+    assert_eq!(
+        RedisBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let marker = format!("{prefix}version");
+    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0001");
+    let mut inspected = 0;
+    for _ in 0..12 {
+        let page = RedisBackend::upgrade_storage(&cfg, 1).await.unwrap();
+        assert!(page.inspected <= 1);
+        inspected += page.inspected;
+        assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), page.version);
+        if page.done {
+            break;
+        }
+        assert_eq!(
+            RedisBackend::connect(cfg.clone())
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "invalid_state_transition"
+        );
+    }
+    assert_eq!(inspected, 3);
+    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0002");
+    let done = RedisBackend::upgrade_storage(&cfg, 1).await.unwrap();
+    assert!(done.done && done.inspected == 0);
+    let store = RedisBackend::connect(cfg).await.unwrap();
+    assert!(
+        store
+            .get_resource_limit("A")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_allowed_at
+            .is_none()
+    );
+    assert_eq!(
+        store.preview_dead_jobs(Default::default()).await.unwrap()[0].id,
+        "previous"
+    );
+    cutover::check(&store).await;
+}

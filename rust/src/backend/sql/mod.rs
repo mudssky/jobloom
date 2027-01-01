@@ -19,7 +19,7 @@ use crate::{
     ScheduleDef, ScheduleLease, ScheduleMode, ScheduleRun, ScheduleRunStatus, ScheduleState,
     ScheduleStore, SubmitRunItem, SubmitRunRequest, TriggerSource, Worker, WorkerFilter,
 };
-use driver::{Arg, Driver, Record, Session, commit_failure, failure, push};
+use driver::{Arg, Driver, Record, Session, commit_failure, failure, placeholders, push};
 
 type Time = DateTime<Utc>;
 
@@ -63,8 +63,14 @@ macro_rules! read {
     }};
 }
 
+mod claim;
+#[cfg(test)]
+mod claim_tests;
 mod configs;
 mod driver;
+mod governance;
+#[cfg(feature = "postgres")]
+mod listener;
 mod migrations;
 mod queue;
 mod reader;
@@ -74,6 +80,7 @@ mod schedules;
 mod workers;
 
 struct Layout {
+    scans: claim::Scans,
     names: DatabaseNames,
     pg: bool,
     channel: Option<String>,
@@ -87,19 +94,7 @@ pub struct SqlBackend<D: Database> {
     wake: Arc<tokio::sync::Notify>,
     driver: for<'a> fn(&'a mut D::Connection) -> Driver<'a>,
     #[cfg(feature = "postgres")]
-    listener: Option<Listener>,
-}
-
-#[cfg(feature = "postgres")]
-struct Listener {
-    task: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(feature = "postgres")]
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    listener: Option<Arc<listener::Listener>>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -192,6 +187,7 @@ impl SqliteBackend {
         auto_migrate: bool,
     ) -> Result<Self> {
         let layout = Layout {
+            scans: claim::Scans::default(),
             names: naming.sqlite()?,
             pg: false,
             channel: None,
@@ -219,21 +215,28 @@ impl PostgresBackend {
         Self::from_pool(pool, cfg.naming, cfg.auto_migrate, cfg.enable_listen_notify).await
     }
 
-    /// Attach to an application pool. LISTEN reserves one pool connection;
-    /// supply at least two connections or use plain bounded polling.
+    /// Attach to an application pool. LISTEN uses a shared dedicated session
+    /// with the same connection options. Use polling with transaction proxies.
     pub async fn from_pool(
         pool: sqlx::PgPool,
         naming: crate::DatabaseNamingConfig,
         auto_migrate: bool,
         listen: bool,
     ) -> Result<Self> {
-        let names = naming.postgres()?;
-        if listen && pool.options().get_max_connections() < 2 {
-            return Err(invalid("LISTEN needs a second connection"));
+        let mut naming = naming;
+        if naming.schema.is_none() {
+            naming.schema = Some(
+                sqlx::query_scalar::<_, String>("SELECT current_schema()::text")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(failure)?,
+            );
         }
+        let names = naming.postgres()?;
         let raw = format!("{}:{}", names.schema().unwrap_or_default(), names.prefix());
         let channel = format!("jlq_{:.32}", migrations::checksum(raw.as_bytes()));
         let layout = Layout {
+            scans: claim::Scans::default(),
             names,
             pg: true,
             channel: Some(channel.clone()),
@@ -248,21 +251,9 @@ impl PostgresBackend {
         };
         store.prepare(auto_migrate).await?;
         if listen {
-            let mut pg = sqlx::postgres::PgListener::connect_with(&store.pool)
-                .await
-                .map_err(failure)?;
-            pg.listen(&channel).await.map_err(failure)?;
-            let signal = store.wake.clone();
-            let task = tokio::spawn(async move {
-                loop {
-                    match pg.recv().await {
-                        Ok(_) => signal.notify_waiters(),
-                        Err(sqlx::Error::PoolClosed) => break,
-                        Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
-                    }
-                }
-            });
-            store.listener = Some(Listener { task });
+            let listener = listener::Listener::shared(&store.pool, channel).await?;
+            store.wake = listener.wake.clone();
+            store.listener = Some(listener);
         }
         Ok(store)
     }
@@ -307,6 +298,9 @@ impl<D: Database> Backend for SqlBackend<D> {
     fn cache_store(&self) -> Option<&dyn CacheStore> {
         Some(self)
     }
+    fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {
+        Some(self)
+    }
     fn retention_store(&self) -> Option<&dyn super::RetentionStore> {
         Some(self)
     }
@@ -316,6 +310,40 @@ impl<D: Database> Backend for SqlBackend<D> {
     fn listen_notify_enabled(&self) -> bool {
         self.layout.listen
     }
+    async fn wait_for_revocation(&self, lease: &JobLease) {
+        if !self.layout.listen {
+            return std::future::pending().await;
+        }
+        // A hint can concern any queue or config. Inspect only the original
+        // proof, never read payloads or take a lock on another owner's Job.
+        let table = self.layout.names.table("jobs").expect("known v1 table");
+        let sql = format!(
+            "SELECT id FROM {table} WHERE id=$1 AND active_attempt_id=$2
+            AND fencing_token=$3 AND status='running' AND locked_until>clock_timestamp()"
+        );
+        loop {
+            self.wake.notified().await;
+            // Coalesce bursts per subscriber; regular heartbeats keep
+            // running even if the notification path or this probe stalls.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let Ok(mut connection) = self.pool.acquire().await else {
+                continue;
+            };
+            let mut session = self.session(&mut connection);
+            let args = vec![
+                lease.job_id.as_str().into(),
+                lease.attempt_id.as_str().into(),
+                lease.fencing_token.into(),
+            ];
+            if session
+                .query::<Value>(sql.clone(), args)
+                .await
+                .is_ok_and(|rows| rows.is_empty())
+            {
+                return;
+            }
+        }
+    }
     async fn wait_for_work(&self, _queue: &str, limit: Duration) {
         let _ = tokio::time::timeout(limit, self.wake.notified()).await;
     }
@@ -323,9 +351,6 @@ impl<D: Database> Backend for SqlBackend<D> {
 
 impl Session<'_> {
     async fn wake(&mut self) -> Result<()> {
-        if self.layout.pg && !self.layout.listen {
-            return Ok(());
-        }
         self.notify_commit().await
     }
 

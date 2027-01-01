@@ -50,31 +50,14 @@ impl Session<'_> {
         Ok(rows
             .into_iter()
             .map(Worker::from)
-            .map(|mut w| {
-                if w.status != WorkerStatus::Offline && w.expires_at <= now {
-                    w.status = WorkerStatus::Offline;
-                }
-                w
-            })
-            .filter(|w| {
-                filter.status.is_none_or(|s| w.status == s)
-                    && filter.queue.as_ref().is_none_or(|q| w.queues.contains(q))
-                    && filter
-                        .job_type
-                        .as_ref()
-                        .is_none_or(|t| w.job_types.contains(t))
-            })
+            .filter_map(|w| w.project(now, &filter))
             .collect())
     }
 
     async fn upsert_worker(&mut self, req: WorkerUpsertRequest) -> Result<Worker> {
         req.validate()?;
         let now = self.now().await?;
-        let expires_at = if req.status == WorkerStatus::Offline {
-            now
-        } else {
-            deadline(now, req.ttl_ms)?
-        };
+        let req = Worker::registered(req, now, now)?;
         let table = self.table("workers");
         let sql = format!(
             "INSERT INTO {table} (worker_id,service_name,queues_json,job_types_json,concurrency,metadata_json,status,started_at,last_heartbeat_at,expires_at,updated_at) \
@@ -96,7 +79,7 @@ impl Session<'_> {
                 reader::label(req.status).into(),
                 now.into(),
                 now.into(),
-                expires_at.into(),
+                req.expires_at.into(),
                 now.into(),
             ],
         )
@@ -128,28 +111,7 @@ impl Session<'_> {
             .ok_or_else(|| missing(&req.worker_id))?;
         let mut w: Worker = row.into();
         let now = self.now().await?;
-        let status = req.status.unwrap_or(w.status);
-        let expires_at = if status == WorkerStatus::Offline {
-            now
-        } else {
-            deadline(now, req.ttl_ms)?
-        };
-        w.status = status;
-        if let Some(queues) = req.queues {
-            w.queues = queues;
-        }
-        if let Some(job_types) = req.job_types {
-            w.job_types = job_types;
-        }
-        if let Some(concurrency) = req.concurrency {
-            w.concurrency = concurrency;
-        }
-        if let Some(metadata_json) = req.metadata_json {
-            w.metadata_json = metadata_json;
-        }
-        w.last_heartbeat_at = now;
-        w.expires_at = expires_at;
-        w.updated_at = now;
+        w.heartbeat(req, now)?;
         let sql = format!(
             "UPDATE {table} SET queues_json=$1,job_types_json=$2,concurrency=$3,metadata_json=$4,status=$5,last_heartbeat_at=$6,expires_at=$7,updated_at=$8 WHERE worker_id=$9"
         );
@@ -162,7 +124,7 @@ impl Session<'_> {
                 Arg::Json(w.metadata_json.clone()),
                 reader::label(w.status).into(),
                 now.into(),
-                expires_at.into(),
+                w.expires_at.into(),
                 now.into(),
                 w.worker_id.clone().into(),
             ],
@@ -188,12 +150,14 @@ impl Session<'_> {
 
     async fn set_resource_limit(&mut self, req: ResourceLimitRequest) -> Result<ResourceLimit> {
         req.validate()?;
+        self.lock_resource(&req.resource_key).await?;
         let now = self.now().await?;
         let table = self.table("resource_limits");
         let sql = format!(
-            "INSERT INTO {table} (resource_key,max_concurrency,min_interval_ms,updated_at) VALUES ($1,$2,$3,$4) \
+            "INSERT INTO {table} AS limits (resource_key,max_concurrency,min_interval_ms,updated_at) VALUES ($1,$2,$3,$4) \
              ON CONFLICT(resource_key) DO UPDATE SET \
-             max_concurrency=excluded.max_concurrency,min_interval_ms=excluded.min_interval_ms,updated_at=excluded.updated_at"
+             max_concurrency=excluded.max_concurrency,min_interval_ms=excluded.min_interval_ms,updated_at=excluded.updated_at,
+             next_allowed_at=CASE WHEN excluded.min_interval_ms>0 THEN limits.next_allowed_at ELSE NULL END"
         );
         self.execute(
             sql,
@@ -217,6 +181,13 @@ impl Session<'_> {
     async fn delete_resource_limit(&mut self, resource_key: &str) -> Result<bool> {
         if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
             return Err(invalid("invalid resource_key"));
+        }
+        let Some(limit) = self.lock_resource(resource_key).await? else {
+            return Ok(false);
+        };
+        let now = self.now().await?;
+        if limit.cooldown_until.is_some_and(|until| until > now) {
+            return Err(state("resource is cooling down"));
         }
         let sql = format!(
             "DELETE FROM {} WHERE resource_key=$1",

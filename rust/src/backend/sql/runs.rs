@@ -43,13 +43,17 @@ impl Session<'_> {
                     concurrency_key: i.concurrency_key,
                     cache_key: i.cache_key,
                     trace_parent: i.trace_parent,
+                    execution_timeout_ms: i.execution_timeout_ms,
+                    expires_at: i.expires_at,
                     payload_json: i.payload_json,
                     priority: i.priority.unwrap_or_default(),
                     max_attempts: req.max_attempts.unwrap_or(3),
                     ..Default::default()
                 }
                 .normalized()?;
-                Ok(Job::pending(request, Some(run.id.clone()), now))
+                let job = Job::pending(request, Some(run.id.clone()), now);
+                job.validate_start(now, run.parent_run_id.is_some())?;
+                Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
         self.insert(std::slice::from_ref(&run), false).await?;
@@ -75,6 +79,8 @@ impl Session<'_> {
         let items = jobs
             .into_iter()
             .map(|j| SubmitRunItem {
+                execution_timeout_ms: j.execution_timeout_ms,
+                expires_at: j.expires_at,
                 item_key: j.item_key,
                 dedup_key: j.dedup_key,
                 concurrency_key: j.concurrency_key,
@@ -140,6 +146,7 @@ impl Session<'_> {
                 run.running_items = 0;
                 run.finished_at = Some(now);
                 run.status = RunStatus::Cancelled;
+                self.wake().await?;
             }
             RunControlStatus::Active => self.wake().await?,
             RunControlStatus::Paused => {}

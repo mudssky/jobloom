@@ -1,5 +1,7 @@
 use super::*;
+use crate::{DeadJobFilter, QueuePause, QueuePauseFilter};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 
 pub(super) fn label(status: impl Serialize) -> String {
@@ -26,6 +28,16 @@ impl Session<'_> {
                 sql.push_str(&format!(" AND {column}={var}"));
             }
         }
+        self.ordered_page(sql, args, page, time).await
+    }
+
+    async fn ordered_page<T: DeserializeOwned>(
+        &mut self,
+        mut sql: String,
+        mut args: Vec<Arg>,
+        page: Page,
+        time: &'static str,
+    ) -> Result<Vec<T>> {
         let collate = self.by_id();
         if let Some(cursor) = page.before {
             let when = Time::from_timestamp_millis(cursor.before_ms)
@@ -41,6 +53,31 @@ impl Session<'_> {
             " ORDER BY {time} DESC,id{collate} DESC LIMIT {limit}"
         ));
         self.query(sql, args).await
+    }
+
+    async fn dead_jobs(&mut self, f: DeadJobFilter) -> Result<Vec<Job>> {
+        f.validate()?;
+        let mut sql = format!(
+            "SELECT * FROM {} WHERE status='dead' AND run_id IS NULL",
+            self.table("jobs")
+        );
+        let mut args = vec![];
+        for (column, value) in [
+            ("queue", f.queue),
+            ("job_type", f.job_type),
+            ("last_error_code", f.error_code),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(&format!(" AND {column}={}", push(&mut args, value)));
+            }
+        }
+        if let Some(from) = f.finished_from {
+            sql.push_str(&format!(" AND finished_at>={}", push(&mut args, from)));
+        }
+        if let Some(before) = f.finished_before {
+            sql.push_str(&format!(" AND finished_at<{}", push(&mut args, before)));
+        }
+        self.ordered_page(sql, args, f.page, "finished_at").await
     }
 
     async fn stats(&mut self) -> Result<Vec<QueueStats>> {
@@ -113,6 +150,19 @@ impl<D: Database> OpsReader for SqlBackend<D> {
             .await
         )
     }
+    async fn list_queue_pauses(&self, f: QueuePauseFilter) -> Result<Vec<QueuePause>> {
+        f.validate()?;
+        read!(
+            self,
+            s,
+            s.page(&[("queue", f.queue)], f.page, "paused_at").await
+        )
+    }
+
+    async fn preview_dead_jobs(&self, filter: DeadJobFilter) -> Result<Vec<Job>> {
+        read!(self, s, s.dead_jobs(filter).await)
+    }
+
     async fn list_runs(&self, f: RunFilter) -> Result<Vec<Run>> {
         read!(
             self,

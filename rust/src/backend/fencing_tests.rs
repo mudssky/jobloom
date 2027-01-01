@@ -2,6 +2,7 @@
 //! without consuming billions of Attempts. All transitions use the real store.
 use crate::*;
 use serde_json::json;
+use std::sync::Arc;
 
 async fn revoked(store: &dyn Backend, claim: &ClaimedJob) {
     let lease = claim.lease();
@@ -39,7 +40,55 @@ async fn revoked(store: &dyn Backend, claim: &ClaimedJob) {
     assert!(rows[0].finished_at.is_some());
 }
 
-async fn exercise(store: &dyn Backend, mut seed: impl AsyncFnMut(&str, i64)) {
+async fn exercise(backend: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, i64)) {
+    let store = backend.as_ref();
+    // C49/C50 seed the exact same high ordinal against all four authorities;
+    // neither HTTP parsing nor replay may round it through a JSON number.
+    #[cfg(feature = "http-service")]
+    {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        let job = store
+            .enqueue(EnqueueRequest::new("exact", json!({})))
+            .await
+            .unwrap()
+            .job;
+        seed(&job.id, 9_007_199_254_740_992).await;
+        let owner = store
+            .claim(ClaimRequest::new("a"))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        store
+            .fail_or_retry(&owner.lease(), None, "failed".into(), None)
+            .await
+            .unwrap();
+        let ops = OpsService::new(JobLoom::with_backend("exact", backend.clone()))
+            .with_writes()
+            .with_authorizer(|_, _| Ok(()));
+        let request = http::Request::get("/api/v1/jobs/dead")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let page = ops.handle(request).await;
+        assert_eq!(page.status(), 200);
+        let bytes = page.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = &data["jobs"][0]["fencing_token"];
+        assert_eq!(token, "9007199254740993");
+        let selection = json!({"targets":[{"id":job.id,"fencing_token":token}]});
+        let request = http::Request::post("/api/v1/jobs/replay")
+            .body(Full::new(Bytes::from(selection.to_string())))
+            .unwrap();
+        let response = ops.handle(request).await;
+        assert_eq!(response.status(), 200);
+        let replayed = store.get_job(&job.id).await.unwrap();
+        assert_eq!(
+            (replayed.status, replayed.fencing_token, replayed.attempts),
+            (JobStatus::Pending, 9_007_199_254_740_993, 0)
+        );
+        store.cancel_job(&job.id).await.unwrap();
+    }
     let job = store
         .enqueue(EnqueueRequest::new("job", json!({})))
         .await
@@ -123,7 +172,8 @@ async fn exercise(store: &dyn Backend, mut seed: impl AsyncFnMut(&str, i64)) {
 #[tokio::test]
 async fn memory_fencing_boundaries() {
     let db = MemoryBackend::new();
-    exercise(&db, async |id, token| db.set_test_token(id, token)).await;
+    let db = Arc::new(db);
+    exercise(db.clone(), async |id, token| db.set_test_token(id, token)).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -136,7 +186,8 @@ async fn sqlite_fencing_boundaries() {
     })
     .await
     .unwrap();
-    exercise(&db, async |id, token| {
+    let db = Arc::new(db);
+    exercise(db.clone(), async |id, token| {
         let result = sqlx::query("UPDATE jobloom_jobs SET fencing_token=$1 WHERE id=$2")
             .bind(token)
             .bind(id)
@@ -165,7 +216,8 @@ async fn postgres_fencing_boundaries() {
     })
     .await
     .unwrap();
-    exercise(&db, async |id, token| {
+    let db = Arc::new(db);
+    exercise(db.clone(), async |id, token| {
         let sql = sqlx::AssertSqlSafe(format!("UPDATE {table} SET fencing_token=$1 WHERE id=$2"));
         let result = sqlx::query(sql)
             .bind(token)
@@ -195,7 +247,8 @@ async fn redis_fencing_boundaries() {
         .map_err(|_| "test Redis unavailable")
         .unwrap();
     let db = RedisBackend::connect(cfg).await.unwrap();
-    exercise(&db, async |id, token| {
+    let db = Arc::new(db);
+    exercise(db.clone(), async |id, token| {
         let raw = redis::cmd("HGET")
             .arg(&key)
             .arg(id)

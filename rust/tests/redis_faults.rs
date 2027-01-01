@@ -696,3 +696,116 @@ async fn c26_remote_scheduling_resumes_before_a_delayed_local_job_drains() {
     a.cancel_job(&local.id).await.unwrap();
     assert!(!app.health().degraded);
 }
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c55_redis_governance_disconnect() {
+    let cfg = config();
+    let proxy = Proxy::new(&cfg.url, true).await;
+    let a = RedisBackend::connect(RedisConfig {
+        url: proxy.url(),
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    let b = RedisBackend::connect(cfg).await.unwrap();
+    let pending = a
+        .enqueue(EnqueueRequest {
+            concurrency_key: Some("A".into()),
+            ..job(Priority::HIGH)
+        })
+        .await
+        .unwrap()
+        .job;
+    a.set_resource_limit(ResourceLimitRequest::new("A").max_concurrency(1))
+        .await
+        .unwrap();
+    let earliest = b.now().await.unwrap() + Delta::seconds(5);
+    proxy.drop_cooldown_reply(earliest.timestamp_millis());
+    assert_eq!(
+        a.cooldown_resource("A", 5000).await.unwrap_err().code(),
+        "outcome_unknown"
+    );
+    proxy.online(false);
+    connected(&a, false).await;
+    let stored = b
+        .get_resource_limit("A")
+        .await
+        .unwrap()
+        .unwrap()
+        .cooldown_until
+        .unwrap();
+    assert!(stored >= earliest);
+    unavailable(a.pause_queue("default").await);
+    unavailable(a.enqueue(job(Priority::LOW)).await);
+    assert_eq!(a.local_backlog(), 0);
+    assert!(b.claim(ClaimRequest::new("b")).await.unwrap().is_empty());
+    proxy.online(true);
+    connected(&a, true).await;
+    assert_eq!(
+        a.get_resource_limit("A")
+            .await
+            .unwrap()
+            .unwrap()
+            .cooldown_until,
+        Some(stored)
+    );
+    assert_eq!(proxy.cooldown_replies(), 1);
+    assert!(
+        a.list_queue_pauses(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(a.list_jobs(Default::default()).await.unwrap().len(), 1);
+    drop(a);
+    drop(proxy);
+    if let Ok(delay) = (stored - b.now().await.unwrap()).to_std() {
+        sleep(delay).await;
+    }
+    let owner = claimed(&b).await;
+    assert_eq!((owner.job.id, owner.job.attempts), (pending.id, 1));
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn disposable_fallback_cannot_admit_governed_work_even_before_send() {
+    let cfg = config();
+    let proxy = Proxy::new(&cfg.url, false).await;
+    let local = RedisBackend::connect(RedisConfig {
+        url: proxy.url(),
+        fallback: FallbackPolicy::FallbackMemory,
+        ..cfg
+    })
+    .await
+    .unwrap();
+    assert!(local.governance_store().is_none());
+    for request in [
+        EnqueueRequest {
+            execution_timeout_ms: Some(10),
+            ..job(Priority::NORMAL)
+        },
+        EnqueueRequest {
+            expires_at: Some(
+                chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
+                    .unwrap()
+                    + Delta::minutes(1),
+            ),
+            ..job(Priority::NORMAL)
+        },
+    ] {
+        assert_eq!(
+            local.enqueue(request).await.unwrap_err().code(),
+            "invalid_state_transition"
+        );
+    }
+    assert_eq!(
+        local.pause_queue("default").await.unwrap_err().code(),
+        "invalid_state_transition"
+    );
+    assert_eq!(
+        local.cooldown_resource("A", 100).await.unwrap_err().code(),
+        "invalid_state_transition"
+    );
+    assert_eq!(local.local_backlog(), 0);
+}

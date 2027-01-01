@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use super::{Instant, MemoryBackend, MemoryState};
 use crate::backend::retention::Cutoffs;
 use crate::{
-    CleanupReport, Job, JobStatus, Result, RetentionPolicy, RetentionStore, ScheduleRunStatus,
+    CleanupReport, Job, JobStatus, LeaderGuard, Result, RetentionPolicy, RetentionStore,
+    ScheduleRunStatus,
 };
 
 #[derive(Default)]
@@ -77,7 +78,11 @@ impl MemoryState {
         {
             self.active_keys.remove(&key);
         }
-        if self.waiting.get(&job.queue).is_some_and(BTreeSet::is_empty) {
+        if self
+            .waiting
+            .get(&job.queue)
+            .is_some_and(super::waiting::Waiting::empty)
+        {
             self.waiting.remove(&job.queue);
         }
     }
@@ -161,6 +166,33 @@ impl MemoryState {
         }
     }
 
+    fn prune_workers(&mut self, cutoffs: &Cutoffs, now: Instant, limit: usize) -> usize {
+        let Some(before) = cutoffs.workers else {
+            return 0;
+        };
+        let mut count = 0;
+        // Discovery and removal share the same mutex; no re-registration or
+        // heartbeat can intervene. Never walk the full Worker inventory.
+        for _ in 0..limit {
+            let Some((expiry, id)) = self.worker_expiries.first() else {
+                break;
+            };
+            if *expiry > before {
+                break;
+            }
+            if self
+                .workers
+                .get(id)
+                .is_some_and(|row| row.expires_at == *expiry && row.offline(now))
+            {
+                self.workers.remove(id);
+                count += 1;
+            }
+            self.worker_expiries.pop_first();
+        }
+        count
+    }
+
     fn prune_history(&mut self, cutoffs: &Cutoffs, limit: usize) -> usize {
         let Some(expired) = cutoffs.history else {
             return 0;
@@ -193,17 +225,38 @@ impl MemoryState {
 #[async_trait]
 impl RetentionStore for MemoryBackend {
     async fn cleanup(&self, policy: RetentionPolicy) -> Result<CleanupReport> {
+        self.prune(policy, None)
+    }
+
+    async fn cleanup_guarded(
+        &self,
+        policy: RetentionPolicy,
+        guard: &LeaderGuard,
+    ) -> Result<CleanupReport> {
+        self.prune(policy, Some(guard))
+    }
+}
+
+impl MemoryBackend {
+    fn prune(&self, policy: RetentionPolicy, proof: Option<&LeaderGuard>) -> Result<CleanupReport> {
         policy.validate()?;
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        crate::backend::retention::verify_maintenance(
+            state.leaders.get("maintenance"),
+            proof,
+            now,
+        )?;
         let mut report = CleanupReport::default();
         if policy.disabled() {
             return Ok(report);
         }
-        let mut state = self.lock()?;
-        let cutoffs = policy.cutoffs(self.current_time());
+        let cutoffs = policy.cutoffs(now);
         if cutoffs.jobs.is_some() || cutoffs.dead.is_some() {
             report.jobs = state.prune_standalone(&cutoffs, policy.limit);
             state.prune_groups(&cutoffs, policy.limit, &mut report);
         }
+        report.workers = state.prune_workers(&cutoffs, now, policy.limit);
         report.schedule_runs = state.prune_history(&cutoffs, policy.limit);
         Ok(report)
     }

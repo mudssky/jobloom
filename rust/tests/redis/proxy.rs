@@ -3,7 +3,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy};
@@ -16,7 +16,14 @@ pub struct Proxy {
     enabled: watch::Sender<bool>,
     drop_write: Arc<AtomicBool>,
     admissions: Arc<AtomicUsize>,
+    cooldown: Arc<Cooldown>,
     listener: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Cooldown {
+    replies: AtomicUsize,
+    earliest_ms: AtomicI64,
 }
 
 impl Drop for Proxy {
@@ -45,6 +52,8 @@ impl Proxy {
         let (enabled, readiness) = watch::channel(online);
         let drop_write = Arc::new(AtomicBool::new(false));
         let admissions = Arc::new(AtomicUsize::new(0));
+        let cooldown = Arc::new(Cooldown::default());
+        let arm = cooldown.clone();
         let (fault, count) = (drop_write.clone(), admissions.clone());
         let listener = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
@@ -54,6 +63,7 @@ impl Proxy {
                 }
                 let (host, port) = address.clone();
                 let (fault, count) = (fault.clone(), count.clone());
+                let arm = arm.clone();
                 tokio::spawn(async move {
                     let Ok(remote) = TcpStream::connect((host.as_str(), port)).await else {
                         return;
@@ -65,7 +75,7 @@ impl Proxy {
                     tokio::select! {
                         _ = mode.changed() => {},
                         _ = copy(&mut incoming,&mut commands) => {},
-                        _ = forward_replies(upstream,&mut outgoing,&fault,&count) => {},
+                        _ = forward_replies(upstream,&mut outgoing,&fault,&count,&arm) => {},
                     }
                 });
             }
@@ -75,6 +85,7 @@ impl Proxy {
             enabled,
             drop_write,
             admissions,
+            cooldown,
             listener,
         }
     }
@@ -91,6 +102,16 @@ impl Proxy {
         self.drop_write.store(true, Ordering::SeqCst);
     }
 
+    pub fn drop_cooldown_reply(&self, earliest_ms: i64) {
+        self.cooldown
+            .earliest_ms
+            .store(earliest_ms, Ordering::SeqCst);
+    }
+
+    pub fn cooldown_replies(&self) -> usize {
+        self.cooldown.replies.load(Ordering::SeqCst)
+    }
+
     pub fn admission_count(&self) -> usize {
         self.admissions.load(Ordering::SeqCst)
     }
@@ -104,6 +125,7 @@ async fn forward_replies(
     outgoing: &mut tokio::net::tcp::OwnedWriteHalf,
     fault: &AtomicBool,
     count: &AtomicUsize,
+    cooldown: &Cooldown,
 ) -> io::Result<()> {
     let mut upstream = BufReader::new(upstream);
     let mut header = Vec::new();
@@ -124,6 +146,13 @@ async fn forward_replies(
             upstream.read_exact(&mut bytes).await?;
             if let Ok(reply) = serde_json::from_slice::<Value>(&bytes[..size]) {
                 let data = &reply["data"];
+                // Only the armed test issues a scalar mutation. Distinguish
+                // its future gate from concurrent Redis TIME probes.
+                let at = cooldown.earliest_ms.load(Ordering::SeqCst);
+                if at > 0 && data.as_i64().is_some_and(|t| t >= at) {
+                    cooldown.replies.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
                 let admission = data.get("deduplicated").is_some();
                 if admission {
                     count.fetch_add(1, Ordering::SeqCst);

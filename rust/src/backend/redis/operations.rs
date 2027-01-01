@@ -24,6 +24,33 @@ impl OpsReader for RedisBackend {
         self.remote.read("get_job", json!({"job_id": job_id})).await
     }
 
+    async fn list_queue_pauses(
+        &self,
+        filter: crate::QueuePauseFilter,
+    ) -> Result<Vec<crate::QueuePause>> {
+        self.require_governance()?;
+        filter.validate()?;
+        self.remote
+            .read(
+                "list_queue_pauses",
+                wire::paged(&filter.page, json!({"queue":filter.queue}))?,
+            )
+            .await
+    }
+
+    async fn preview_dead_jobs(&self, filter: crate::DeadJobFilter) -> Result<Vec<Job>> {
+        self.require_governance()?;
+        filter.validate()?;
+        let args = wire::paged(
+            &filter.page,
+            json!({
+                "queue":filter.queue, "job_type":filter.job_type, "error_code":filter.error_code,
+                "finished_from":wire::millis(filter.finished_from)?, "finished_before":wire::millis(filter.finished_before)?
+            }),
+        )?;
+        self.remote.read("preview_dead_jobs", args).await
+    }
+
     async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>> {
         let args = wire::paged(
             &filter.page,
@@ -191,7 +218,7 @@ impl WorkerStore for RedisBackend {
             args["job_types_json"] = json!(serde_json::to_string(&job_types)?);
         }
         if let Some(metadata) = req.metadata_json {
-            args["metadata_json"] = json!(metadata.as_ref().map(Value::to_string));
+            args["metadata_json"] = json!(metadata.unwrap_or(Value::Null).to_string());
         }
         self.remote.write("heartbeat_worker", args).await
     }
@@ -252,11 +279,20 @@ impl ResourceLimitStore for RedisBackend {
 impl RunStore for RedisBackend {
     async fn submit_run(&self, req: SubmitRunRequest) -> Result<Run> {
         req.validate()?;
+        if req
+            .items
+            .iter()
+            .any(|item| item.expires_at.is_some() || item.execution_timeout_ms.is_some())
+        {
+            self.require_governance()?;
+        }
         let items: Vec<Value> = req
             .items
             .into_iter()
             .map(|item| {
                 json!({
+                    "execution_timeout_ms": item.execution_timeout_ms,
+                    "expires_at": item.expires_at.map(|at| at.timestamp_millis()),
                     "item_key": item.item_key, "dedup_key": item.dedup_key,
                     "concurrency_key": item.concurrency_key, "priority": item.priority,
                     "trace_parent": item.trace_parent, "cache_key": item.cache_key,
@@ -423,6 +459,9 @@ impl LeaderLock for RedisBackend {
         holder_id: &str,
         ttl_ms: i64,
     ) -> Result<Option<LeaderGuard>> {
+        if lock_name == "maintenance" {
+            self.require_governance()?;
+        }
         self.remote
             .write(
                 "try_acquire",
@@ -432,6 +471,9 @@ impl LeaderLock for RedisBackend {
     }
 
     async fn renew(&self, guard: &LeaderGuard, ttl_ms: i64) -> Result<Option<LeaderGuard>> {
+        if guard.lock_name == "maintenance" {
+            self.require_governance()?;
+        }
         self.remote
             .write(
                 "renew",
@@ -444,6 +486,9 @@ impl LeaderLock for RedisBackend {
     }
 
     async fn release(&self, guard: &LeaderGuard) -> Result<bool> {
+        if guard.lock_name == "maintenance" {
+            self.require_governance()?;
+        }
         self.remote
             .write(
                 "release",

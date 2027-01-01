@@ -23,6 +23,8 @@ use tower::ServiceExt;
 
 #[path = "ops/c29.rs"]
 mod c29;
+#[path = "ops/governance.rs"]
+mod governance;
 use c29::{get, message, post, send};
 
 fn writable(loom: &JobLoom) -> OpsService {
@@ -31,14 +33,12 @@ fn writable(loom: &JobLoom) -> OpsService {
         .with_authorizer(|_, _| Ok(()))
 }
 
-#[tokio::test]
-async fn c29_memory() {
-    c29::check(JobLoom::memory()).await;
+async fn memory() -> JobLoom {
+    JobLoom::memory()
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test]
-async fn c29_sqlite() {
+async fn sqlite() -> JobLoom {
     let store = jobloom::backend::sql::SqliteBackend::connect(jobloom::SqliteConfig {
         dsn: "sqlite::memory:".into(),
         auto_migrate: true,
@@ -46,13 +46,11 @@ async fn c29_sqlite() {
     })
     .await
     .unwrap();
-    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+    JobLoom::with_backend("test", Arc::new(store))
 }
 
 #[cfg(feature = "postgres")]
-#[tokio::test]
-#[ignore = "needs disposable JOBLOOM_TEST_PG_DSN"]
-async fn c29_postgres() {
+async fn postgres() -> JobLoom {
     let store = jobloom::backend::sql::PostgresBackend::connect(jobloom::PostgresConfig {
         dsn: std::env::var("JOBLOOM_TEST_PG_DSN").expect("set a disposable test database"),
         naming: jobloom::DatabaseNamingConfig {
@@ -64,13 +62,11 @@ async fn c29_postgres() {
     })
     .await
     .unwrap();
-    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+    JobLoom::with_backend("test", Arc::new(store))
 }
 
 #[cfg(feature = "redis")]
-#[tokio::test]
-#[ignore = "needs disposable JOBLOOM_TEST_REDIS_URL"]
-async fn c29_redis() {
+async fn redis() -> JobLoom {
     let store = jobloom::backend::redis::RedisBackend::connect(jobloom::RedisConfig {
         url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("set a disposable test Redis"),
         key_prefix: format!("ops-test-{}", uuid::Uuid::new_v4().simple()),
@@ -78,8 +74,46 @@ async fn c29_redis() {
     })
     .await
     .unwrap();
-    c29::check(JobLoom::with_backend("test", Arc::new(store))).await;
+    JobLoom::with_backend("test", Arc::new(store))
 }
+
+macro_rules! ops_cases {
+    ($store:ident, $base:ident, $preview:ident, $replay:ident, $grants:ident $(,$reason:literal)?) => {
+        $(#[ignore = $reason])?
+        #[tokio::test]
+        async fn $base() { c29::check($store().await).await; }
+        $(#[ignore = $reason])?
+        #[tokio::test]
+        async fn $preview() { governance::preview($store().await).await; }
+        $(#[ignore = $reason])?
+        #[tokio::test]
+        async fn $replay() { governance::replay($store().await).await; }
+        $(#[ignore = $reason])?
+        #[tokio::test]
+        async fn $grants() { governance::permissions($store().await).await; }
+    }
+}
+ops_cases!(memory, c29_memory, c49_memory, c50_memory, c51_memory);
+#[cfg(feature = "sqlite")]
+ops_cases!(sqlite, c29_sqlite, c49_sqlite, c50_sqlite, c51_sqlite);
+#[cfg(feature = "postgres")]
+ops_cases!(
+    postgres,
+    c29_postgres,
+    c49_postgres,
+    c50_postgres,
+    c51_postgres,
+    "needs disposable JOBLOOM_TEST_PG_DSN"
+);
+#[cfg(feature = "redis")]
+ops_cases!(
+    redis,
+    c29_redis,
+    c49_redis,
+    c50_redis,
+    c51_redis,
+    "needs disposable JOBLOOM_TEST_REDIS_URL"
+);
 
 #[tokio::test]
 async fn permission_requires_an_enabled_controller_and_verified_principal() {

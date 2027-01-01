@@ -36,6 +36,12 @@ pub(super) enum Route<'a> {
     CloneRun(&'a str),
     RetryJob(&'a str),
     RetryBatch,
+    Pauses,
+    PauseClaims,
+    ResumeClaims,
+    Dead,
+    Replay,
+    Expire,
     CancelJob(&'a str),
 }
 
@@ -52,6 +58,12 @@ impl<'a> Route<'a> {
         Ok(match (method, resource, id, action) {
             (&Method::GET, "health", None, None) => Self::Health,
             (&Method::GET, "queues", Some("stats"), None) => Self::Stats,
+            (&Method::GET, "queues", Some("pauses"), None) => Self::Pauses,
+            (&Method::POST, "queues", Some("pause"), None) => Self::PauseClaims,
+            (&Method::POST, "queues", Some("resume"), None) => Self::ResumeClaims,
+            (&Method::GET, "jobs", Some("dead"), None) => Self::Dead,
+            (&Method::POST, "jobs", Some("replay"), None) => Self::Replay,
+            (&Method::POST, "maintenance", Some("expire"), None) => Self::Expire,
             (&Method::GET, "schedules", None, None) => Self::Schedules,
             (&Method::GET, "workers", None, None) => Self::Workers,
             (&Method::GET, "configs", None, None) => Self::Configs,
@@ -81,6 +93,8 @@ impl<'a> Route<'a> {
         match self {
             Self::Health
             | Self::Stats
+            | Self::Dead
+            | Self::Pauses
             | Self::Schedules
             | Self::Workers
             | Self::Configs
@@ -89,10 +103,15 @@ impl<'a> Route<'a> {
             | Self::Jobs
             | Self::Attempts(_)
             | Self::Runs => Permission::Read,
-            Self::RerunFailed(_) | Self::CloneRun(_) | Self::RetryJob(_) | Self::RetryBatch => {
-                Permission::Replay
-            }
+            Self::Expire => Permission::Maintenance,
+            Self::Replay
+            | Self::RerunFailed(_)
+            | Self::CloneRun(_)
+            | Self::RetryJob(_)
+            | Self::RetryBatch => Permission::Replay,
             Self::RunNow(_)
+            | Self::PauseClaims
+            | Self::ResumeClaims
             | Self::PauseSchedule(_)
             | Self::ResumeSchedule(_)
             | Self::PauseRun(_)
@@ -360,4 +379,110 @@ pub(super) fn batch_ids(body: &[u8]) -> Result<Vec<String>> {
         }
     }
     Ok(job_ids)
+}
+
+pub(super) fn pauses(uri: &Uri) -> Result<crate::QueuePauseFilter> {
+    let (page, mut fields) = query(uri, &["queue"])?;
+    Ok(crate::QueuePauseFilter {
+        page,
+        queue: fields.remove("queue"),
+    })
+}
+
+pub(super) fn dead(uri: &Uri, labels: &HashSet<String>) -> Result<crate::DeadJobFilter> {
+    let (page, mut fields) = query(
+        uri,
+        &[
+            "queue",
+            "job_type",
+            "error_code",
+            "finished_from",
+            "finished_before",
+        ],
+    )?;
+    let error_code = fields.remove("error_code");
+    if error_code
+        .as_ref()
+        .is_some_and(|code| !labels.contains(code))
+    {
+        return Err(invalid("unreviewed error code"));
+    }
+    let instant = |value: String| {
+        let at = value
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .map_err(|_| invalid("invalid UTC time"))?;
+        if at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) != value {
+            return Err(invalid("expected UTC milliseconds"));
+        }
+        Ok(at)
+    };
+    let filters = crate::DeadJobFilter {
+        page,
+        queue: fields.remove("queue"),
+        job_type: fields.remove("job_type"),
+        error_code,
+        finished_from: fields.remove("finished_from").map(instant).transpose()?,
+        finished_before: fields.remove("finished_before").map(instant).transpose()?,
+    };
+    filters.validate()?;
+    Ok(filters)
+}
+
+fn object<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(invalid("expected a JSON object"));
+    }
+    Ok(serde_json::from_slice(body)?)
+}
+
+pub(super) fn pause_target(body: &[u8]) -> Result<(String, Option<String>)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        queue: String,
+        #[serde(default, deserialize_with = "present")]
+        job_type: Option<String>,
+    }
+    let target: Target = object(body)?;
+    if !valid_value(&target.queue)
+        || target
+            .job_type
+            .as_ref()
+            .is_some_and(|kind| !valid_value(kind))
+    {
+        return Err(invalid("invalid pause scope"));
+    }
+    Ok((target.queue, target.job_type))
+}
+
+pub(super) fn replay(body: &[u8]) -> Result<(Vec<crate::ReplayTarget>, u32)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        targets: Vec<crate::ReplayTarget>,
+        #[serde(default, deserialize_with = "present")]
+        max_per_second: Option<u32>,
+    }
+    let request: Request = object(body)?;
+    if request.targets.iter().any(|t| !valid_id(&t.id)) {
+        return Err(invalid("invalid replay ID"));
+    }
+    let rate = request.max_per_second.unwrap_or(10);
+    crate::backend::validate_selection(&request.targets, rate)?;
+    Ok((request.targets, rate))
+}
+
+pub(super) fn expiry_limit(body: &[u8]) -> Result<usize> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        #[serde(default, deserialize_with = "present")]
+        limit: Option<usize>,
+    }
+    let request: Request = object(body)?;
+    let limit = request.limit.unwrap_or(16);
+    if !(1..=64).contains(&limit) {
+        return Err(invalid("invalid expiry limit"));
+    }
+    Ok(limit)
 }

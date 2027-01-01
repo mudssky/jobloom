@@ -21,7 +21,7 @@ pub use monitor::Monitor;
 pub use monitor::{DeliveryStatus, Webhook, WebhookOptions};
 mod runtime;
 pub mod types;
-pub use runtime::{EnqueueChunks, JobOptions, Observation, RuntimeOptions};
+pub use runtime::{EnqueueChunks, JobOptions, MaintenanceOptions, Observation, RuntimeOptions};
 pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "http-service")]
 pub mod ops;
@@ -42,18 +42,19 @@ use uuid::Uuid;
 pub use crate::backend::config::{PostgresConfig, RedisConfig, SqliteConfig};
 pub use crate::backend::memory::MemoryBackend;
 #[cfg(feature = "redis")]
-pub use crate::backend::redis::RedisBackend;
+pub use crate::backend::redis::{RedisBackend, RedisUpgrade};
 #[cfg(feature = "sqlite")]
 pub use crate::backend::sql::SqliteBackend;
 #[cfg(feature = "postgres")]
 pub use crate::backend::sql::{PostgresBackend, PostgresLeaderLock};
 pub use crate::backend::{
     Backend, CacheStore, ClaimRequest, ClaimedJob, CleanupReport, ConfigStore, Cursor,
-    DatabaseNames, EnqueueOutcome, EnqueueRequest, JobFilter, JobLease, LeaderGuard, LeaderLock,
-    OpsReader, Page, QueueStore, ResourceLimitRequest, ResourceLimitStore, RetentionPolicy,
-    RetentionStore, RunFilter, RunStore, ScheduleClaim, ScheduleLease, ScheduleStore,
-    SubmitRunItem, SubmitRunRequest, WorkerFilter, WorkerHeartbeatRequest, WorkerStore,
-    WorkerUpsertRequest,
+    DatabaseNames, DeadJobFilter, EnqueueOutcome, EnqueueRequest, GovernanceStore, JobFilter,
+    JobLease, LeaderGuard, LeaderLock, OpsReader, Page, QueuePause, QueuePauseFilter,
+    QueuePauseState, QueueStore, ReplayOutcome, ReplayTarget, ResourceLimitRequest,
+    ResourceLimitStore, RetentionPolicy, RetentionStore, RunFilter, RunStore, ScheduleClaim,
+    ScheduleLease, ScheduleStore, SubmitRunItem, SubmitRunRequest, WorkerFilter,
+    WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest,
 };
 use crate::backend::{invalid, millis};
 pub use crate::config::{
@@ -81,6 +82,8 @@ pub struct JobContext {
     pub job_id: String,
     pub attempt_id: String,
     pub fencing_token: i64,
+    /// Immutable storage cutoff for this Attempt, absent when unbounded.
+    pub execution_deadline: Option<DateTime<Utc>>,
     /// Cancelled on lease loss, forced shutdown or the end of this execution.
     pub cancellation: CancellationToken,
     lease_duration_ms: i64,
@@ -114,8 +117,13 @@ impl JobContext {
     pub async fn set_phase(&self, phase: impl Into<String>) -> Result<()> {
         let phase = phase.into();
         crate::types::validate_phase(&phase)?;
+        if self.cancellation.is_cancelled() {
+            return Err(JobLoomError::FencingMismatch {
+                job_id: self.job_id.clone(),
+            });
+        }
         {
-            let mut guard = self.last_phase.lock().expect("phase throttle poisoned");
+            let guard = self.last_phase.lock().expect("phase throttle poisoned");
             let now = std::time::Instant::now();
             if let Some((prev, at)) = guard.as_ref()
                 && prev == &phase
@@ -123,9 +131,11 @@ impl JobContext {
             {
                 return Ok(());
             }
-            *guard = Some((phase.clone(), now));
         }
-        self.write_phase(phase).await
+        self.write_phase(phase.clone()).await?;
+        *self.last_phase.lock().expect("phase throttle poisoned") =
+            Some((phase, std::time::Instant::now()));
+        Ok(())
     }
 }
 
@@ -213,6 +223,18 @@ impl EnqueueBuilder<'_> {
     /// Defer eligibility until this instant.
     pub fn run_at(mut self, at: DateTime<Utc>) -> Self {
         self.req.run_at = Some(at);
+        self
+    }
+
+    /// Bound each Attempt independently, starting at reservation.
+    pub fn execution_timeout_ms(mut self, ms: i64) -> Self {
+        self.req.execution_timeout_ms = Some(ms);
+        self
+    }
+
+    /// Forbid starts at or after this instant; do not revoke a running owner.
+    pub fn expires_at(mut self, at: DateTime<Utc>) -> Self {
+        self.req.expires_at = Some(at);
         self
     }
 

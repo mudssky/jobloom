@@ -55,6 +55,17 @@ impl OpsService {
         value.as_deref().filter(|v| self.labels.contains(*v))
     }
 
+    pub(super) fn dead(&self, j: &Job) -> Value {
+        let mut row = json!({
+            "id":j.id,"queue":j.queue,"job_type":j.job_type,
+            "finished_at":j.finished_at.map(stamp),"fencing_token":j.fencing_token.to_string()
+        });
+        if let Some(code) = self.public_label(&j.last_error_code) {
+            row["last_error_code"] = json!(code);
+        }
+        row
+    }
+
     pub(super) fn job(&self, j: &Job) -> Value {
         json!({
             "id":j.id,"run_id":j.run_id,"queue":j.queue,"job_type":j.job_type,
@@ -73,6 +84,29 @@ impl OpsService {
             "phase":self.public_label(&a.phase),"error_code":self.public_label(&a.error_code),
             "started_at":stamp(a.started_at),"finished_at":a.finished_at.map(stamp)
         })
+    }
+}
+
+pub(super) fn pause(row: &crate::QueuePause) -> Value {
+    let mut out = json!({"id":row.id, "queue":row.queue, "paused_at":stamp(row.paused_at)});
+    if let Some(kind) = &row.job_type {
+        out["job_type"] = json!(kind);
+    }
+    out
+}
+
+pub(super) fn pause_state(row: &crate::QueuePauseState) -> Value {
+    let mut out = json!({"queue":row.queue, "paused":row.paused});
+    if let Some(kind) = &row.job_type {
+        out["job_type"] = json!(kind);
+    }
+    out
+}
+
+pub(super) fn retry_result(id: String, result: crate::Result<()>) -> Value {
+    match result {
+        Ok(()) => json!({"id":id,"ok":true}),
+        Err(error) => json!({"id":id,"ok":false,"error":problem(&error).1}),
     }
 }
 

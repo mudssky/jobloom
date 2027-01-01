@@ -34,6 +34,8 @@ pub enum Permission {
     Control,
     /// Requeue dead work, clone a Run or create a failed-item child.
     Replay,
+    /// Settle expired waiting work without deleting any history.
+    Maintenance,
 }
 
 impl Permission {
@@ -43,6 +45,7 @@ impl Permission {
             Self::Read => "ops:read",
             Self::Control => "ops:control",
             Self::Replay => "ops:replay",
+            Self::Maintenance => "ops:maintenance",
         }
     }
 }
@@ -179,6 +182,10 @@ impl OpsService {
                 | Route::ConfigSchemas
                 | Route::UpsertConfig
                 | Route::DeleteConfig
+                | Route::PauseClaims
+                | Route::ResumeClaims
+                | Route::Replay
+                | Route::Expire
         ) && uri.query().is_some_and(|query| !query.is_empty())
         {
             return Err(invalid("unexpected query"));
@@ -217,6 +224,37 @@ impl OpsService {
                 );
                 let schemas: Vec<_> = by_ns.values().map(view::config_schema).collect();
                 json!({"schemas": schemas})
+            }
+            Route::Pauses => {
+                let filters = request::pauses(uri)?;
+                let fetch = filters.page.limit;
+                let rows = self.reader.list_queue_pauses(filters).await?;
+                view::page(
+                    "pauses",
+                    fetch,
+                    &rows,
+                    |p| (p.paused_at, &p.id),
+                    view::pause,
+                )
+            }
+            Route::Dead => {
+                let filters = request::dead(uri, &self.labels)?;
+                let fetch = filters.page.limit;
+                let rows = self.reader.preview_dead_jobs(filters).await?;
+                if rows.iter().any(|j| {
+                    j.finished_at.is_none()
+                        || j.run_id.is_some()
+                        || j.status != crate::JobStatus::Dead
+                }) {
+                    return Err(JobLoomError::Internal("invalid dead-letter page".into()));
+                }
+                view::page(
+                    "jobs",
+                    fetch,
+                    &rows,
+                    |j| (j.finished_at.expect("checked death"), &j.id),
+                    |j| self.dead(j),
+                )
             }
             Route::Jobs => {
                 let filters = request::jobs(uri)?;
@@ -267,7 +305,13 @@ impl OpsService {
                 let controller = self.controller.as_ref().ok_or(JobLoomError::Forbidden)?;
                 let has_json_body = matches!(
                     route,
-                    Route::RetryBatch | Route::UpsertConfig | Route::DeleteConfig
+                    Route::RetryBatch
+                        | Route::UpsertConfig
+                        | Route::DeleteConfig
+                        | Route::PauseClaims
+                        | Route::ResumeClaims
+                        | Route::Replay
+                        | Route::Expire
                 );
                 if has_json_body && let Some(ty) = parts.headers.get(header::CONTENT_TYPE) {
                     let ty = ty.to_str().map_err(|_| invalid("invalid content type"))?;
@@ -344,16 +388,39 @@ impl OpsService {
                     .await?;
                 json!({"deleted": deleted})
             }
+            Route::PauseClaims | Route::ResumeClaims => {
+                let (queue, kind) = request::pause_target(body)?;
+                let result = match (route, kind) {
+                    (Route::PauseClaims, Some(kind)) => {
+                        controller.pause_job_type(&queue, &kind).await?
+                    }
+                    (Route::PauseClaims, None) => controller.pause_queue(&queue).await?,
+                    (_, Some(kind)) => controller.resume_job_type(&queue, &kind).await?,
+                    (_, None) => controller.resume_queue(&queue).await?,
+                };
+                view::pause_state(&result)
+            }
+            Route::Replay => {
+                let (targets, rate) = request::replay(body)?;
+                let outcomes = controller.replay_dead_jobs(targets, rate).await?;
+                let results = outcomes
+                    .into_iter()
+                    .map(|entry| view::retry_result(entry.id, entry.result))
+                    .collect::<Vec<_>>();
+                json!({"results":results})
+            }
+            Route::Expire => {
+                let expired = controller.expire_jobs(request::expiry_limit(body)?).await?;
+                json!({"expired":expired})
+            }
             Route::RetryBatch => {
                 // Preflight the entire selection, then commit independently
                 // and return exactly one result per original ID in input order.
                 let ids = request::batch_ids(body)?;
                 let mut results = Vec::with_capacity(ids.len());
                 for id in ids {
-                    results.push(match store.retry_dead_job(&id).await {
-                        Ok(_) => json!({"id":id,"ok":true}),
-                        Err(e) => json!({"id":id,"ok":false,"error":view::problem(&e).1}),
-                    });
+                    let outcome = store.retry_dead_job(&id).await.map(|_| ());
+                    results.push(view::retry_result(id, outcome));
                 }
                 json!({"results":results})
             }

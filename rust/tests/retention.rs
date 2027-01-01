@@ -167,6 +167,14 @@ async fn common(store: &dyn Backend) {
             ..all()
         },
         RetentionPolicy {
+            workers_ms: 315_360_000_001,
+            ..all()
+        },
+        RetentionPolicy {
+            workers_ms: -1,
+            ..all()
+        },
+        RetentionPolicy {
             schedule_runs_ms: -1,
             ..all()
         },
@@ -294,7 +302,8 @@ async fn common(store: &dyn Backend) {
         CleanupReport {
             jobs: 3,
             runs: 1,
-            schedule_runs: 0
+            schedule_runs: 0,
+            workers: 0
         }
     );
     for id in [&failed.job.id, &done.job.id, &receipts[1]] {
@@ -362,7 +371,8 @@ async fn paged(store: &dyn Backend) {
         CleanupReport {
             jobs: 9,
             runs: 3,
-            schedule_runs: 3
+            schedule_runs: 3,
+            workers: 0
         }
     );
     assert!(store.queue_stats().await.unwrap().is_empty());
@@ -424,7 +434,8 @@ async fn exact_deadline_uses_later_finish_and_replay_reopens_group() {
         CleanupReport {
             jobs: 2,
             runs: 1,
-            schedule_runs: 0
+            schedule_runs: 0,
+            workers: 0
         }
     );
     assert!(db.get_run(&parent.id).await.is_err());

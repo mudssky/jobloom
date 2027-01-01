@@ -182,14 +182,16 @@ async fn controls_are_display_hints_not_an_authority() {
     let path = format!("/api/v1/jobs/{}/cancel", job.id);
     let hinted = WebUiService::new(OpsService::new(loom.clone())).with_permissions([
         Permission::Replay,
+        Permission::Maintenance,
         Permission::Control,
         Permission::Replay,
     ]);
     let config = read_json(&hinted, request("GET", CONFIG), 200).await;
     assert_eq!(
         config["permissions"],
-        json!(["ops:read", "ops:control", "ops:replay"])
+        json!(["ops:read", "ops:control", "ops:replay", "ops:maintenance"])
     );
+    read_json(&hinted, request("POST", "/api/v1/maintenance/expire"), 403).await;
     let denied = read_json(&hinted, request("POST", &path), 403).await;
     assert_eq!(denied["code"], "forbidden");
     assert_eq!(

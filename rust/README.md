@@ -66,6 +66,71 @@ Do not enable local Redis fallback for durable work; only newly submitted
 disposable jobs are eligible. Consult the [contract](https://github.com/mudssky/jobloom/tree/main/spec/v1)
 for storage, recovery, safety and compatibility.
 
+## Claim protection and recovery
+
+**Upgrade the whole namespace together.** Stop old producers, consumers,
+controllers and maintenance processes, drain or fence active work and take
+a recoverable backup. SQL revision `0004` uses the normal migration ledger.
+For a quiescent Redis `0001` prefix call
+`RedisBackend::upgrade_storage(&config, 16).await?` one page at a time until
+`done` and `version == "0002"`. Never infer completion from an empty page.
+A reader does not upgrade. Keep every governed Redis client on `FailClosed`;
+reserve a separate prefix for disposable fallback traffic. Reconcile a lost
+response on its original authority rather than automatically retrying it.
+
+```rust
+use jobloom::{JobLoom, ResourceLimitRequest};
+
+async fn submit(loom: &JobLoom) -> jobloom::Result<()> {
+    loom.set_resource_limit(ResourceLimitRequest::new("catalog").max_concurrency(2)).await?;
+    loom.pause_job_type("bulk", "fetch").await?;
+    let now = loom.backend().now().await?;
+    loom.enqueue("fetch", 42)?
+        .queue("bulk").concurrency_key("catalog").dedup_key("article:42")
+        .execution_timeout_ms(30_000)
+        .expires_at(now + std::time::Duration::from_secs(3600))
+        .send().await?;
+    loom.resume_job_type("bulk", "fetch").await?;
+    Ok(())
+}
+```
+
+- `pause_queue` and `pause_job_type` are independent and idempotent. Admission
+  continues; already reserved Attempts may finish. `list_queue_pauses` shows
+  active scopes, not a claimability prediction. A bounded claim can return
+  empty while advancing past a saturated prefix; keep polling.
+- On shared backpressure, call `cooldown_resource("catalog", 5000)` explicitly.
+  It only extends the store-clock gate. Replacing a limit with a zero or
+  omitted interval removes ordinary pacing, not the cooldown. A Job retry
+  delay never imposes a shared gate.
+- Time bounds are optional on standalone admissions, chunks and Run items.
+  Use integral milliseconds (timeout and cooldown: 1–86400000). Expiry
+  prevents new starts, not completion. A timeout begins at reservation,
+  including waits on a gate or cache fill. Watch `ctx.execution_deadline`
+  and `ctx.cancellation`. A dropped future cannot undo external side effects.
+  The reconciler rescues expired leases and runs `expire_jobs(16)` even
+  without handlers; a host may also run a single expiry pass explicitly.
+- Use `get_job_by_dedup_key(queue, key)` then
+  `cancel_by_dedup_key(queue, key, &job.id, job.fencing_token)` to guard
+  against a later claim or a replacement. Neither key is exposed via Ops.
+- Review standalone deaths with `preview_dead_jobs(DeadJobFilter::default())`.
+  Submit only confirmed `ReplayTarget { id, fencing_token }` pairs to
+  `replay_dead_jobs(targets, max_per_second)`. The rate and number of
+  distinct targets are each 1–100. Inspect each outcome in order. Success
+  means requeued, not executed. Do not replay the query or refresh tokens.
+
+Tower and Axum require a controller, `with_writes()` and explicit grants.
+`Permission::Read` covers pause and dead-letter pages; `Control` covers
+pause/resume; `Replay` covers confirmed requeue; `Maintenance` permits only
+a bounded expiry pass. None grants physical deletion. Allowlist reviewed
+error codes with `with_public_labels` before filtering dead letters.
+
+PostgreSQL listening is opt-in via `enable_listen_notify`. Compatible handles
+on the same Tokio runtime share a dedicated listener per database, identity,
+connection security settings and physical namespace. Use polling with
+transaction-pooling proxies. Notifications are commit-time hints only;
+polling and lease heartbeats still protect recovery after a disconnect.
+
 ## Opt-in throughput and retention
 
 Workers consume one strict-priority queue by default. To isolate downloads
@@ -113,8 +178,14 @@ populate the cache. No key, disabled cache or Redis-local fallback bypasses
 coalescing. Use `..Default::default()` in public options literals to pick up
 new optional fields without changing existing defaults.
 
-Cleanup is **off by default**. Schedule explicit bounded passes in the host;
-the reader, worker and UI never start maintenance on their own.
+Cleanup is **off by default**. For automatic deletion opt in on a writable
+runtime with `RuntimeOptions::maintenance`, for example
+`Some(MaintenanceOptions { interval: Duration::from_secs(60), policy })`.
+A separate `maintenance` lease fences every pass, independent of the
+scheduler. An explicit pass cannot bypass a live automatic maintainer.
+Use `workers_ms` to remove offline registrations from their recorded expiry;
+this never revokes a Job lease. Readers and the UI start no maintenance.
+For manual operation run one bounded pass at a time:
 
 ```rust
 use jobloom::{JobLoom, RetentionPolicy};

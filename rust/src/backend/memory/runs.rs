@@ -32,11 +32,15 @@ impl MemoryState {
                     priority: item.priority.unwrap_or_default(),
                     cache_key: item.cache_key,
                     trace_parent: item.trace_parent,
+                    execution_timeout_ms: item.execution_timeout_ms,
+                    expires_at: item.expires_at,
                     max_attempts: req.max_attempts.unwrap_or(3),
                     ..Default::default()
                 }
                 .normalized()?;
-                Ok(Job::pending(request, Some(id.clone()), now))
+                let job = Job::pending(request, Some(id.clone()), now);
+                job.validate_start(now, parent.is_some())?;
+                Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
         self.preflight(&jobs)?;
@@ -83,6 +87,8 @@ impl MemoryState {
             .map(|id| &self.jobs[id])
             .filter(|j| kind == RerunKind::Clone || j.status == JobStatus::Dead)
             .map(|j| SubmitRunItem {
+                execution_timeout_ms: j.execution_timeout_ms,
+                expires_at: j.expires_at,
                 item_key: j.item_key.clone(),
                 dedup_key: j.dedup_key.clone(),
                 concurrency_key: j.concurrency_key.clone(),

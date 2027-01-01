@@ -393,6 +393,11 @@ pub struct Job {
     pub locked_until: Option<DateTime<Utc>>,
     #[serde(serialize_with = "timestamp")]
     pub run_at: DateTime<Utc>,
+    /// Hard per-Attempt limit, never reset by a heartbeat.
+    pub execution_timeout_ms: Option<i64>,
+    /// Absolute bound on eligibility to start an Attempt.
+    #[serde(serialize_with = "optional_time")]
+    pub expires_at: Option<DateTime<Utc>>,
     pub last_error_code: Option<String>,
     pub last_error_message: Option<String>,
     #[serde(serialize_with = "timestamp")]
@@ -414,6 +419,9 @@ impl Job {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attempt {
+    /// Immutable cutoff, even when an owner keeps renewing the lease.
+    #[serde(serialize_with = "optional_time")]
+    pub execution_deadline: Option<DateTime<Utc>>,
     pub id: String,
     pub job_id: String,
     #[serde(with = "ordinal")]
@@ -629,6 +637,9 @@ pub struct ResourceLimit {
     pub min_interval_ms: Option<u64>,
     #[serde(serialize_with = "optional_time")]
     pub next_allowed_at: Option<DateTime<Utc>>,
+    /// Explicit backpressure, independent of ordinary pacing.
+    #[serde(serialize_with = "optional_time")]
+    pub cooldown_until: Option<DateTime<Utc>>,
     #[serde(serialize_with = "timestamp")]
     pub updated_at: DateTime<Utc>,
 }

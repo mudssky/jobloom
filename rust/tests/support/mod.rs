@@ -3,6 +3,9 @@
 //! isolated database/namespace per test. For live stores pass None as clock:
 //! the harness waits on the store's real UTC deadlines, never overrides them.
 
+mod governance;
+pub use governance::*;
+
 use chrono::{DateTime, Duration, Utc};
 use jobloom::*;
 use serde_json::json;
@@ -1505,6 +1508,16 @@ macro_rules! conformance {
         check!(c37_runtime_limits);
         check!(c38_backend_aware_runtime_defaults);
         check!(c39_handler_phase_boundaries);
+        check!(c40_queue_and_type_intersection);
+        check!(c41_pause_claim_serialization);
+        check!(c42_bounded_key_progress);
+        check!(c43_resource_limit_replacement);
+        check!(c44_explicit_cooldown);
+        check!(c45_attempt_deadline);
+        check!(c46_expiry_without_consumers);
+        check!(c47_running_expiry);
+        check!(c48_conditional_key_cancel);
+        check!(c52_offline_worker_retention);
     };
 }
 pub(crate) use conformance;

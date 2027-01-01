@@ -270,3 +270,381 @@ async fn many_sessions_deduplicate_and_never_oversubscribe_a_run() {
     }
     assert_eq!(a.get_run(&r.id).await.unwrap().cancelled_items, 48);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn c53_postgres_reverse_key_order() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let cfg = config();
+    let a = Arc::new(PostgresBackend::connect(cfg.clone()).await.unwrap());
+    let b = Arc::new(PostgresBackend::connect(cfg.clone()).await.unwrap());
+    let table = cfg
+        .naming
+        .postgres()
+        .unwrap()
+        .table("resource_limits")
+        .unwrap();
+    for key in ["A", "B"] {
+        a.set_resource_limit(ResourceLimitRequest::new(key).max_concurrency(1))
+            .await
+            .unwrap();
+    }
+    let mut jobs = Vec::new();
+    for (queue, keys) in [("left", ["A", "B"]), ("right", ["B", "A"])] {
+        for (key, priority) in keys.into_iter().zip([10, 0]) {
+            jobs.push(EnqueueRequest {
+                queue: queue.into(),
+                concurrency_key: Some(key.into()),
+                priority: Priority(priority),
+                ..EnqueueRequest::new("fetch", serde_json::json!({}))
+            });
+        }
+    }
+    a.enqueue_batch(jobs).await.unwrap();
+    assert!(a.list_configs(Default::default()).await.unwrap().is_empty());
+    // Hold both gate rows until BOTH independent transactions have finished
+    // discovery and are waiting on their first resource. No global cap.
+    let mut barrier = a.pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM {table} FOR UPDATE"
+    )))
+    .fetch_all(&mut *barrier)
+    .await
+    .unwrap();
+    let request = |queue: &str| ClaimRequest {
+        queue: queue.into(),
+        limit: 2,
+        lease_duration_ms: 60_000,
+        ..ClaimRequest::new(queue)
+    };
+    let (left, right) = (a.clone(), b.clone());
+    let l = tokio::spawn(async move { left.claim(request("left")).await });
+    let r = tokio::spawn(async move { right.claim(request("right")).await });
+    timeout(Duration::from_secs(5),async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND position($1 in query)>0")
+                .bind(&table).fetch_one(a.pool()).await.unwrap();
+            if waiting == 2 { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("both transactions must reach the resource barrier");
+    barrier.commit().await.unwrap();
+    let (l, r) = timeout(Duration::from_secs(5), async { tokio::join!(l, r) })
+        .await
+        .expect("opposite queue priorities must not deadlock");
+    let mut claims = l.unwrap().unwrap();
+    claims.extend(r.unwrap().unwrap());
+    claims.extend(a.claim(request("left")).await.unwrap());
+    claims.extend(b.claim(request("right")).await.unwrap());
+    let mut keys = claims
+        .iter()
+        .map(|c| c.job.concurrency_key.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["A", "B"]);
+    let all = a.list_jobs(Default::default()).await.unwrap();
+    assert_eq!(all.iter().map(|j| j.attempts).sum::<u32>(), 2);
+    assert_eq!(
+        all.iter()
+            .filter(|j| j.status == JobStatus::Running)
+            .count(),
+        2
+    );
+}
+
+fn channel(cfg: &PostgresConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let scope = format!(
+        "{}:{}",
+        cfg.naming.schema.as_deref().unwrap(),
+        cfg.naming.table_prefix
+    );
+    let digest: String = Sha256::digest(scope.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("jlq_{}", &digest[..32])
+}
+
+async fn listener_sessions(pool: &sqlx::PgPool, cfg: &PostgresConfig, count: usize) -> Vec<i32> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop {
+            let rows: Vec<i32> = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE application_name='jobloom-listener' AND position($1 in query)>0")
+                .bind(channel(cfg)).fetch_all(pool).await.unwrap();
+            if rows.len()==count { return rows; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("unexpected dedicated LISTEN session count")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn c54_postgres_listener_reuse() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let mut cfg = config();
+    let writer = PostgresBackend::connect(cfg.clone()).await.unwrap();
+    cfg.auto_migrate = false;
+    cfg.enable_listen_notify = true;
+    let (a, b) = tokio::join!(
+        PostgresBackend::connect(cfg.clone()),
+        PostgresBackend::connect(cfg.clone())
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let pool = writer.pool();
+    let pid = listener_sessions(pool, &cfg, 1).await[0];
+
+    // Startup role is part of the connection identity, not a pooled SET
+    // that could leak into another session. Use a separate fresh schema too.
+    let role = format!("reader_{}", uuid::Uuid::new_v4().simple());
+    let schema = cfg.naming.schema.as_deref().unwrap();
+    for sql in [
+        format!("CREATE ROLE {role}"),
+        format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+        format!("GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let opts = cfg
+        .dsn
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .options([("role", role.as_str())]);
+    let restricted = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let other_user = PostgresBackend::from_pool(restricted, cfg.naming.clone(), false, true)
+        .await
+        .unwrap();
+    listener_sessions(pool, &cfg, 2).await;
+    let mut other_cfg = config();
+    other_cfg.enable_listen_notify = true;
+    let other_schema = PostgresBackend::connect(other_cfg.clone()).await.unwrap();
+    listener_sessions(pool, &other_cfg, 1).await;
+    drop((other_user, other_schema));
+    listener_sessions(pool, &other_cfg, 0).await;
+    assert_eq!(listener_sessions(pool, &cfg, 1).await, [pid]);
+
+    let wait = |db: Arc<PostgresBackend>| async move {
+        db.wait_for_work("default", Duration::from_secs(60)).await;
+    };
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    let mut tx = pool.begin().await.unwrap();
+    writer
+        .enqueue_in_tx(
+            &mut tx,
+            EnqueueRequest::new("rollback", serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+    let (rollback, ()) = tokio::join!(biased;
+        timeout(Duration::from_millis(120),wait(a.clone())),
+        async {tx.rollback().await.unwrap();}
+    );
+    assert!(rollback.is_err());
+    assert!(
+        writer
+            .list_jobs(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Terminate only this test's dedicated connection. Polling remains
+    // authoritative while the shared listener resubscribes.
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
+    let job = writer
+        .enqueue(EnqueueRequest::new("fetch", serde_json::json!({})))
+        .await
+        .unwrap()
+        .job;
+    writer
+        .upsert_config(UpsertConfigRequest::new(
+            ConfigScopeType::Global,
+            "default",
+            serde_json::json!({"local_limit":2}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(b.get_job(&job.id).await.unwrap().status, JobStatus::Pending);
+    let value = b
+        .get_config(ConfigScopeType::Global, "default", "runtime")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.config_json["local_limit"], 2);
+    let next = timeout(Duration::from_secs(5), async {
+        loop {
+            let next = listener_sessions(pool, &cfg, 1).await[0];
+            if next != pid {
+                break next;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(next, pid);
+    timeout(Duration::from_secs(3), async {
+        let ((), (), cancelled) =
+            tokio::join!(biased; wait(a.clone()),wait(b.clone()),writer.cancel_job(&job.id));
+        assert_eq!(cancelled.unwrap().status, JobStatus::Cancelled);
+    })
+    .await
+    .expect("cancellation must wake both subscribers");
+    for reader in [&a, &b] {
+        assert_eq!(
+            reader.get_job(&job.id).await.unwrap().status,
+            JobStatus::Cancelled
+        );
+    }
+    drop(a);
+    assert_eq!(listener_sessions(pool, &cfg, 1).await, [next]);
+    drop(b);
+    listener_sessions(pool, &cfg, 0).await;
+}
+
+#[path = "support/cutover.rs"]
+mod cutover;
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn c56_governance_cutover() {
+    use sha2::{Digest, Sha256};
+    let mut cfg = config();
+    let schema = cfg.naming.schema.as_ref().unwrap();
+    let pool = sqlx::PgPool::connect(&cfg.dsn).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (version, source) in [
+        ("0001", include_str!("../contracts/postgres.sql")),
+        ("0002", include_str!("../contracts/postgres_0002.sql")),
+        ("0003", include_str!("../contracts/postgres_0003.sql")),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(source.replace("jobloom_", "q_")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let checksum: String = Sha256::digest(source.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        sqlx::query("INSERT INTO q_schema_migrations (version,checksum) VALUES ($1,$2)")
+            .bind(version)
+            .bind(checksum)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO q_jobs(id,job_type,submission_id,fencing_token) VALUES('legacy','fetch','kept',9007199254740993)").execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO q_resource_limits(resource_key,max_concurrency,next_allowed_at,updated_at) VALUES('A',2,clock_timestamp()+interval '1 hour',clock_timestamp())").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    cfg.auto_migrate = false;
+    assert_eq!(
+        PostgresBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let ledger = || {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT max(version) FROM {schema}.q_schema_migrations"
+        )))
+        .fetch_one(&pool)
+    };
+    assert_eq!(ledger().await.unwrap(), "0003");
+    let upgraded = PostgresBackend::connect(PostgresConfig {
+        auto_migrate: true,
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    assert_eq!(ledger().await.unwrap(), "0004");
+    assert!(
+        upgraded
+            .get_resource_limit("A")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_allowed_at
+            .is_none()
+    );
+    let fresh = PostgresBackend::connect(cfg).await.unwrap();
+    cutover::check(&fresh).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn pg_cancellation_hint_revokes_a_running_handler_before_heartbeat() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let cfg = config();
+    let writer = PostgresBackend::connect(cfg.clone()).await.unwrap();
+    let app = JobLoom::postgres(PostgresConfig {
+        enable_listen_notify: true,
+        ..cfg
+    })
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.register_job("watch", move |ctx, _| {
+        let tx = tx.clone();
+        async move {
+            tx.send(ctx.cancellation).await.unwrap();
+            std::future::pending::<ExecutionResult>().await
+        }
+    })
+    .unwrap();
+    let job = writer
+        .enqueue(EnqueueRequest::new("watch", serde_json::json!({})))
+        .await
+        .unwrap()
+        .job;
+    let task = tokio::spawn(async move { app.run_once("default", 1).await });
+    let cancellation = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let hint = writer
+        .enqueue(EnqueueRequest::new("other", serde_json::json!({})))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(!cancellation.is_cancelled());
+    assert_ne!(hint.job.id, job.id);
+    writer.cancel_job(&job.id).await.unwrap();
+    timeout(Duration::from_secs(2), cancellation.cancelled())
+        .await
+        .expect("revocation hint before 10s heartbeat");
+    assert_eq!(task.await.unwrap().unwrap_err().code(), "fencing_mismatch");
+    assert_eq!(
+        writer
+            .list_attempts(&job.id, Page::default())
+            .await
+            .unwrap()[0]
+            .status,
+        AttemptStatus::Lost
+    );
+}

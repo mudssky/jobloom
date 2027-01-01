@@ -2,6 +2,8 @@
 //! Opt-in fallback admits *new disposable* work only and confers no durability,
 //! cross-process deduplication, scheduling authority or remote cache access.
 
+mod governance;
+pub use governance::RedisUpgrade;
 mod operations;
 mod queue;
 mod transport;
@@ -155,6 +157,10 @@ impl Backend for RedisBackend {
         Some(self)
     }
 
+    fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {
+        self.local.is_none().then_some(self)
+    }
+
     fn retention_store(&self) -> Option<&dyn RetentionStore> {
         Some(self)
     }
@@ -172,12 +178,26 @@ impl Backend for RedisBackend {
 impl RetentionStore for RedisBackend {
     async fn cleanup(&self, policy: RetentionPolicy) -> Result<CleanupReport> {
         policy.validate()?;
-        if policy.disabled() {
-            return Ok(CleanupReport::default());
+        if policy.workers_ms != 0 {
+            self.require_governance()?;
         }
         // Local fallback rows and their ownership ledger are never part of
         // this transaction, even when all worker claims are currently local.
         self.remote.write("cleanup", json!(policy)).await
+    }
+
+    async fn cleanup_guarded(
+        &self,
+        policy: RetentionPolicy,
+        guard: &crate::LeaderGuard,
+    ) -> Result<CleanupReport> {
+        self.require_governance()?;
+        policy.validate()?;
+        let mut args = json!(policy);
+        args["lock_name"] = json!(guard.lock_name);
+        args["holder_id"] = json!(guard.holder_id);
+        args["generation"] = json!(guard.generation.to_string());
+        self.remote.write("cleanup", args).await
     }
 }
 

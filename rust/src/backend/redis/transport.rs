@@ -66,7 +66,7 @@ impl State {
 }
 
 impl Remote {
-    pub(super) async fn connect(config: &RedisConfig, allow_fallback: bool) -> Result<Arc<Self>> {
+    fn new(config: &RedisConfig) -> Result<Self> {
         if !(1..=128).contains(&config.key_prefix.len())
             || !config
                 .key_prefix
@@ -77,11 +77,29 @@ impl Remote {
             return Err(invalid("invalid Redis namespace or history limit"));
         }
         let client = Client::open(config.url.as_str()).map_err(|_| invalid("invalid Redis URL"))?;
-        let remote = Arc::new(Self {
+        Ok(Self {
             client,
             prefix: config.key_prefix.clone(),
             state: RwLock::new(State::Refused),
-        });
+        })
+    }
+
+    // Legacy storage correctly rejects the normal startup probe. This
+    // explicit operator path has no probe loop and never publishes a handle.
+    pub(super) async fn upgrade(config: &RedisConfig, limit: usize) -> Result<super::RedisUpgrade> {
+        let remote = Self::new(config)?;
+        let conn = remote.socket().await.map_err(|_| unavailable())?;
+        let args = json!({"from_version":"0001", "to_version":"0002", "limit":limit});
+        let reply = remote
+            .invoke(&conn, "upgrade_storage", &serde_json::to_vec(&args)?)
+            .await
+            .map_err(|_| JobLoomError::OutcomeUnknown)?;
+        decode::<super::RedisUpgrade>(&reply, &args, Access::Write)?
+            .ok_or(JobLoomError::OutcomeUnknown)
+    }
+
+    pub(super) async fn connect(config: &RedisConfig, allow_fallback: bool) -> Result<Arc<Self>> {
+        let remote = Arc::new(Self::new(config)?);
         if let Err(error) = remote.reconnect().await
             && !(allow_fallback && remote.unreachable())
         {
@@ -132,16 +150,19 @@ impl Remote {
         }
     }
 
-    async fn reconnect(&self) -> Result<()> {
+    async fn socket(&self) -> redis::RedisResult<Connection> {
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(OPERATION_TIMEOUT))
             .set_response_timeout(Some(OPERATION_TIMEOUT));
-        let established = self
-            .client
+        self.client
             .get_multiplexed_async_connection_with_config(&config)
-            .await;
-        let conn = match established {
-            Ok(conn) => Arc::new(conn),
+            .await
+            .map(Arc::new)
+    }
+
+    async fn reconnect(&self) -> Result<()> {
+        let conn = match self.socket().await {
+            Ok(conn) => conn,
             Err(error) => {
                 *self.state.write().expect("Redis link poisoned") = State::disconnected(&error);
                 return Err(unavailable());

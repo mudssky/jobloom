@@ -77,6 +77,21 @@ impl Session<'_> {
             .map(ConfigEntry::from))
     }
 
+    async fn cap_write_lock(
+        &mut self,
+        scope: ConfigScopeType,
+        id: &str,
+        namespace: &str,
+    ) -> Result<()> {
+        if namespace == crate::RUNTIME_NAMESPACE
+            && matches!(scope, ConfigScopeType::Global | ConfigScopeType::Queue)
+        {
+            self.advisory("configs", &format!("{}:{id}", scope.as_str()), false)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn clamp_global_limit(
         &mut self,
         queue: &str,
@@ -87,6 +102,11 @@ impl Session<'_> {
             scope_type: ConfigScopeType,
             config_json: Value,
         }
+        // A first runtime cap may be created while a claim is discovering
+        // work. Shared locks leave unrelated queues concurrent in its absence.
+        self.advisory("configs", "global:default", true).await?;
+        self.advisory("configs", &format!("queue:{queue}"), true)
+            .await?;
         // Serialize on the actual config rows, not a string derived from
         // the caller's schema spelling. All SDKs lock global before queue.
         let mut sql = format!(
@@ -195,6 +215,8 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
             {
                 req.validate_against(&schema)?;
             }
+            s.cap_write_lock(req.scope_type, &req.scope_id, &req.namespace)
+                .await?;
             let now = s.now().await?;
             let table = s.table("configs");
             // SELECT FOR UPDATE does not lock an absent row. The unique key
@@ -255,6 +277,7 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
     ) -> Result<bool> {
         let (st, sid, ns) = crate::config::normalize_scope(scope_type, scope_id, namespace)?;
         atomic!(self, s, {
+            s.cap_write_lock(st, &sid, &ns).await?;
             let table = s.table("configs");
             let n = s
                 .execute(

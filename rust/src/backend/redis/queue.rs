@@ -12,6 +12,9 @@ use crate::{
 impl QueueStore for RedisBackend {
     async fn enqueue(&self, req: EnqueueRequest) -> Result<EnqueueOutcome> {
         let req = req.normalized()?;
+        if req.expires_at.is_some() || req.execution_timeout_ms.is_some() {
+            self.require_governance()?;
+        }
         // This is the only cross-authority decision. No operation that has
         // reached the Redis transport can return here, including a timeout.
         // A receipt might be reconciling a previously applied remote write.
@@ -31,6 +34,12 @@ impl QueueStore for RedisBackend {
     }
 
     async fn enqueue_batch(&self, items: Vec<EnqueueRequest>) -> Result<Vec<Job>> {
+        if items
+            .iter()
+            .any(|job| job.expires_at.is_some() || job.execution_timeout_ms.is_some())
+        {
+            self.require_governance()?;
+        }
         let jobs = items
             .into_iter()
             .map(|req| wire::input(req.normalized()?))

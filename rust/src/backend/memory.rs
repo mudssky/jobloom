@@ -1,10 +1,12 @@
 //! Reference implementation: one short critical section per domain command.
 //! Never call handlers, wait for futures, or hold a lock across a callback.
+mod governance;
 mod queue;
 mod reader;
 mod retention;
 mod runs;
 mod schedules;
+mod waiting;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
@@ -17,8 +19,7 @@ use uuid::Uuid;
 
 use super::{
     Backend, CacheStore, ConfigStore, LeaderGuard, LeaderLock, ResourceLimitRequest,
-    ResourceLimitStore, WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest, deadline,
-    invalid, millis,
+    ResourceLimitStore, WorkerHeartbeatRequest, WorkerStore, WorkerUpsertRequest, invalid, millis,
 };
 use crate::{
     Attempt, BackendMode, ConfigEntry, ConfigSchema, ConfigScopeType, Job, JobLoomError, Priority,
@@ -36,7 +37,10 @@ struct MemoryState {
     members: HashMap<String, Vec<String>>,
     jobs: HashMap<String, Job>,
     attempts: HashMap<String, Vec<Attempt>>,
-    waiting: HashMap<String, BTreeSet<OrderKey>>,
+    waiting: HashMap<String, waiting::Waiting>,
+    expiries: BTreeSet<(Instant, String)>,
+    pauses: HashMap<(String, Option<String>), crate::QueuePause>,
+    worker_expiries: BTreeSet<(Instant, String)>,
     leases: BTreeSet<(Instant, String)>,
     active_keys: HashMap<(String, String), String>,
     receipts: HashMap<(String, String), String>,
@@ -147,6 +151,10 @@ impl Backend for MemoryBackend {
         Some(self)
     }
 
+    fn governance_store(&self) -> Option<&dyn crate::GovernanceStore> {
+        Some(self)
+    }
+
     fn retention_store(&self) -> Option<&dyn super::RetentionStore> {
         Some(self)
     }
@@ -189,35 +197,29 @@ impl CacheStore for MemoryBackend {
     }
 }
 
+impl MemoryState {
+    fn put_worker(&mut self, worker: Worker) {
+        let id = worker.worker_id.clone();
+        let expiry = worker.expires_at;
+        if let Some(old) = self.workers.insert(id.clone(), worker) {
+            self.worker_expiries.remove(&(old.expires_at, id.clone()));
+        }
+        self.worker_expiries.insert((expiry, id));
+    }
+}
+
 #[async_trait]
 impl WorkerStore for MemoryBackend {
     async fn upsert_worker(&self, req: WorkerUpsertRequest) -> Result<Worker> {
         req.validate()?;
         let mut state = self.lock()?;
         let now = self.current_time();
-        let expires_at = if req.status == WorkerStatus::Offline {
-            now
-        } else {
-            deadline(now, req.ttl_ms)?
-        };
         let started_at = state
             .workers
             .get(&req.worker_id)
             .map_or(now, |prev| prev.started_at);
-        let worker = Worker {
-            worker_id: req.worker_id.clone(),
-            service_name: req.service_name,
-            queues: req.queues,
-            job_types: req.job_types,
-            concurrency: req.concurrency,
-            metadata_json: req.metadata_json,
-            status: req.status,
-            started_at,
-            last_heartbeat_at: now,
-            expires_at,
-            updated_at: now,
-        };
-        state.workers.insert(req.worker_id, worker.clone());
+        let worker = Worker::registered(req, now, started_at)?;
+        state.put_worker(worker.clone());
         Ok(worker)
     }
 
@@ -225,33 +227,14 @@ impl WorkerStore for MemoryBackend {
         req.validate()?;
         let mut state = self.lock()?;
         let now = self.current_time();
-        let worker = state
+        let mut worker = state
             .workers
-            .get_mut(&req.worker_id)
+            .get(&req.worker_id)
+            .cloned()
             .ok_or_else(|| missing(&req.worker_id))?;
-        let status = req.status.unwrap_or(worker.status);
-        let expires_at = if status == WorkerStatus::Offline {
-            now
-        } else {
-            deadline(now, req.ttl_ms)?
-        };
-        worker.status = status;
-        if let Some(queues) = req.queues {
-            worker.queues = queues;
-        }
-        if let Some(job_types) = req.job_types {
-            worker.job_types = job_types;
-        }
-        if let Some(concurrency) = req.concurrency {
-            worker.concurrency = concurrency;
-        }
-        if let Some(metadata_json) = req.metadata_json {
-            worker.metadata_json = metadata_json;
-        }
-        worker.last_heartbeat_at = now;
-        worker.expires_at = expires_at;
-        worker.updated_at = now;
-        Ok(worker.clone())
+        worker.heartbeat(req, now)?;
+        state.put_worker(worker.clone());
+        Ok(worker)
     }
 
     async fn deregister_worker(&self, worker_id: &str) -> Result<bool> {
@@ -260,12 +243,13 @@ impl WorkerStore for MemoryBackend {
         }
         let mut state = self.lock()?;
         let now = self.current_time();
-        let Some(worker) = state.workers.get_mut(worker_id) else {
+        let Some(mut worker) = state.workers.get(worker_id).cloned() else {
             return Ok(false);
         };
         worker.status = WorkerStatus::Offline;
         worker.expires_at = now;
         worker.updated_at = now;
+        state.put_worker(worker);
         Ok(true)
     }
 }
@@ -284,7 +268,11 @@ impl ResourceLimitStore for MemoryBackend {
             resource_key: req.resource_key.clone(),
             max_concurrency: req.max_concurrency,
             min_interval_ms: req.min_interval_ms,
-            next_allowed_at,
+            next_allowed_at: next_allowed_at.filter(|_| req.min_interval_ms.unwrap_or(0) > 0),
+            cooldown_until: state
+                .resource_limits
+                .get(&req.resource_key)
+                .and_then(|prev| prev.cooldown_until),
             updated_at: now,
         };
         state
@@ -297,7 +285,17 @@ impl ResourceLimitStore for MemoryBackend {
         if resource_key.trim().is_empty() || resource_key.chars().any(char::is_control) {
             return Err(invalid("invalid resource_key"));
         }
-        Ok(self.lock()?.resource_limits.remove(resource_key).is_some())
+        let mut state = self.lock()?;
+        let now = self.current_time();
+        if state
+            .resource_limits
+            .get(resource_key)
+            .and_then(|r| r.cooldown_until)
+            .is_some_and(|until| until > now)
+        {
+            return Err(transition("resource is cooling down"));
+        }
+        Ok(state.resource_limits.remove(resource_key).is_some())
     }
 
     async fn get_resource_limit(&self, resource_key: &str) -> Result<Option<ResourceLimit>> {

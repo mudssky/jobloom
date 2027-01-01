@@ -2,7 +2,7 @@
 //! Parent locks serialize clone, replay and member changes. A skipped member
 //! makes its entire group ineligible, even if every other row was locked.
 use super::*;
-use crate::backend::retention::Cutoffs;
+use crate::backend::retention::{Cutoffs, verify_maintenance};
 use crate::{CleanupReport, RetentionPolicy, RetentionStore};
 
 #[derive(Deserialize)]
@@ -22,6 +22,15 @@ struct Candidate {
     status: JobStatus,
     finished_at: Option<Time>,
     submission_id: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Registration {
+    worker_id: String,
+    started_at: Time,
+    last_heartbeat_at: Time,
+    expires_at: Time,
+    updated_at: Time,
 }
 
 #[derive(Deserialize)]
@@ -69,10 +78,6 @@ impl Group {
                     self.cancelled_items,
                 )
     }
-}
-
-fn placeholders<'a>(args: &mut Vec<Arg>, ids: impl Iterator<Item = &'a str>) -> String {
-    ids.map(|id| push(args, id)).collect::<Vec<_>>().join(",")
 }
 
 // A NULL cutoff never expires. The corresponding IS NOT TRUE in the Run
@@ -189,15 +194,64 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn prune(&mut self, policy: RetentionPolicy) -> Result<CleanupReport> {
-        let scan = policy.cutoffs(self.now().await?);
+    async fn lock_workers(&mut self, cutoffs: &Cutoffs, limit: usize) -> Result<Vec<Registration>> {
+        let Some(at) = cutoffs.workers else {
+            return Ok(Vec::new());
+        };
+        let table = self.table("workers");
+        let fields = "worker_id,started_at,last_heartbeat_at,expires_at,updated_at";
+        let sql = format!(
+            "SELECT {fields} FROM {table} WHERE expires_at<=$1
+            ORDER BY expires_at,worker_id{} LIMIT $2",
+            self.by_id()
+        );
+        let seen = self
+            .query::<Registration>(sql, vec![at.into(), (limit as i64).into()])
+            .await?;
+        if seen.is_empty() || !self.layout.pg {
+            // BEGIN IMMEDIATE already excludes all concurrent SQLite writers.
+            return Ok(seen);
+        }
+        let mut args = vec![];
+        let ids = placeholders(&mut args, seen.iter().map(|w| w.worker_id.as_str()));
+        let sql = format!(
+            "SELECT {fields} FROM {table} WHERE worker_id IN ({ids}){}",
+            self.lock(true)
+        );
+        let locked = self.query::<Registration>(sql, args).await?;
+        // Upserts can preserve worker_id AND started_at. Never transfer an
+        // earlier observation to a replacement or a refreshed registration.
+        Ok(locked.into_iter().filter(|w| seen.contains(w)).collect())
+    }
+
+    async fn prune(
+        &mut self,
+        policy: RetentionPolicy,
+        proof: Option<&LeaderGuard>,
+    ) -> Result<CleanupReport> {
+        self.advisory("leader_leases", "maintenance", true).await?;
+        let current = self.guard("maintenance").await?;
+        let now = self.now().await?;
+        verify_maintenance(current.as_ref(), proof, now)?;
+        if policy.disabled() {
+            return Ok(CleanupReport::default());
+        }
+        let scan = policy.cutoffs(now);
+        let workers = self.lock_workers(&scan, policy.limit).await?;
         let (groups, members) = self.lock_groups(&scan, policy.limit).await?;
         let jobs = self.lock_standalone(&scan, policy.limit).await?;
         let history = self.lock_history(&scan, policy.limit).await?;
 
         // Use a fresh clock while all selected rows are locked. The scan
         // timestamp was only an optimization; clocks can move backwards.
-        let cutoffs = policy.cutoffs(self.now().await?);
+        let now = self.now().await?;
+        verify_maintenance(current.as_ref(), proof, now)?;
+        let cutoffs = policy.cutoffs(now);
+        let workers: Vec<_> = workers
+            .into_iter()
+            .filter(|w| cutoffs.workers.is_some_and(|at| w.expires_at <= at))
+            .map(|w| w.worker_id)
+            .collect();
         let mut runs = vec![];
         let mut removed_members = 0;
         for group in groups {
@@ -225,7 +279,12 @@ impl Session<'_> {
             .await?;
         self.remove("schedule_runs", "id", &executions, executions.len())
             .await?;
+        self.remove("workers", "worker_id", &workers, workers.len())
+            .await?;
+        // Roll the entire transaction back if this batch outlived its term.
+        verify_maintenance(current.as_ref(), proof, self.now().await?)?;
         Ok(CleanupReport {
+            workers: workers.len(),
             jobs: standalone.len() + removed_members,
             runs: runs.len(),
             schedule_runs: executions.len(),
@@ -237,9 +296,14 @@ impl Session<'_> {
 impl<D: Database> RetentionStore for SqlBackend<D> {
     async fn cleanup(&self, policy: RetentionPolicy) -> Result<CleanupReport> {
         policy.validate()?;
-        if policy.disabled() {
-            return Ok(CleanupReport::default());
-        }
-        atomic!(self, session, session.prune(policy).await)
+        atomic!(self, session, session.prune(policy, None).await)
+    }
+    async fn cleanup_guarded(
+        &self,
+        policy: RetentionPolicy,
+        guard: &LeaderGuard,
+    ) -> Result<CleanupReport> {
+        policy.validate()?;
+        atomic!(self, session, session.prune(policy, Some(guard)).await)
     }
 }

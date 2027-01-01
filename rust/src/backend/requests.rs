@@ -62,6 +62,10 @@ pub struct EnqueueRequest {
     pub submission_id: Option<String>,
     pub cache_key: Option<String>,
     pub trace_parent: Option<String>,
+    /// Hard duration per Attempt in milliseconds, independent of lease renewal.
+    pub execution_timeout_ms: Option<i64>,
+    /// Absolute deadline for new starts only.
+    pub expires_at: Option<DateTime<Utc>>,
     /// Explicitly eligible for a configured lossy local fallback **before send**.
     pub disposable: bool,
     pub priority: Priority,
@@ -81,6 +85,8 @@ impl Default for EnqueueRequest {
             submission_id: None,
             cache_key: None,
             trace_parent: None,
+            execution_timeout_ms: None,
+            expires_at: None,
             disposable: false,
             priority: Priority::NORMAL,
             max_attempts: 3,
@@ -112,8 +118,21 @@ impl EnqueueRequest {
         self.cache_key = optional(self.cache_key);
         self.trace_parent = optional(self.trace_parent);
         self.run_at = self.run_at.map(instant).transpose()?;
+        validate_time_bounds(self.execution_timeout_ms, self.expires_at)?;
         Ok(self)
     }
+}
+
+fn validate_time_bounds(timeout: Option<i64>, expiry: Option<DateTime<Utc>>) -> Result<()> {
+    if let Some(ms) = timeout {
+        super::governance::check_duration(ms)?;
+    }
+    if let Some(at) = expiry
+        && instant(at)? != at
+    {
+        return Err(invalid("expected integral expiry milliseconds"));
+    }
+    Ok(())
 }
 
 /// Result of submitting one Job; a duplicate returns the original row.
@@ -134,6 +153,10 @@ pub struct SubmitRunItem {
     pub priority: Option<Priority>,
     pub cache_key: Option<String>,
     pub trace_parent: Option<String>,
+    /// Hard duration per Attempt in milliseconds, independent of lease renewal.
+    pub execution_timeout_ms: Option<i64>,
+    /// Absolute deadline for new starts only.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl SubmitRunItem {
@@ -147,6 +170,8 @@ impl SubmitRunItem {
             priority: None,
             cache_key: None,
             trace_parent: None,
+            execution_timeout_ms: None,
+            expires_at: None,
         }
     }
 }
@@ -186,6 +211,9 @@ impl SubmitRunRequest {
         {
             return Err(invalid("invalid Run type, queue, size or concurrency"));
         }
+        for item in &self.items {
+            validate_time_bounds(item.execution_timeout_ms, item.expires_at)?;
+        }
         validate_budget(self.max_attempts.unwrap_or(3))
     }
 }
@@ -220,6 +248,10 @@ impl ClaimRequest {
             worker_id: worker_id.into(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn candidate_budget(&self) -> usize {
+        self.limit.saturating_mul(16).clamp(256, 4096)
     }
 
     /// Reject invalid worker capability, capacity or deadline inputs.
@@ -396,7 +428,7 @@ pub struct LeaderGuard {
     pub expires_at: DateTime<Utc>,
 }
 
-fn validate_nonempty(s: &str, name: &str) -> Result<()> {
+pub(super) fn validate_nonempty(s: &str, name: &str) -> Result<()> {
     if s.trim().is_empty() || s.chars().any(char::is_control) {
         return Err(invalid(name));
     }
@@ -463,7 +495,8 @@ pub struct WorkerHeartbeatRequest {
     pub queues: Option<Vec<String>>,
     pub job_types: Option<Vec<String>>,
     pub concurrency: Option<u32>,
-    /// `None` preserves existing metadata; `Some(v)` replaces it.
+    /// `None` preserves metadata; `Some(None)` or `Some(Some(Value::Null))`
+    /// clears it. Other values replace the previous metadata.
     pub metadata_json: Option<Option<Value>>,
 }
 

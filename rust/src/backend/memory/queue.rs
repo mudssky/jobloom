@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use super::waiting::Visit;
 use super::{
     Instant, MemoryBackend, MemoryState, OrderKey, Reverse, conflict, missing, new_id, stale,
     transition,
 };
 use crate::backend::{
     ClaimRequest, ClaimedJob, EnqueueOutcome, EnqueueRequest, JobLease, QueueStore, add_ms,
-    deadline, instant, invalid, optional,
+    deadline, instant, invalid, optional, transition::Failure,
 };
 use crate::{Attempt, AttemptStatus, Job, JobStatus, Result, RunControlStatus};
 
@@ -38,6 +39,8 @@ impl Job {
             locked_by: None,
             locked_until: None,
             run_at: req.run_at.unwrap_or(now),
+            expires_at: req.expires_at,
+            execution_timeout_ms: req.execution_timeout_ms,
             last_error_code: None,
             last_error_message: None,
             created_at: now,
@@ -47,7 +50,7 @@ impl Job {
         }
     }
 
-    fn order(&self) -> OrderKey {
+    pub(super) fn order(&self) -> OrderKey {
         (Reverse(self.priority), self.run_at, self.id.clone())
     }
 
@@ -111,7 +114,10 @@ impl MemoryState {
                 self.waiting
                     .get_mut(&previous.queue)
                     .expect("waiting queue")
-                    .remove(&previous.order());
+                    .remove(previous);
+                if let Some(at) = previous.expires_at {
+                    self.expiries.remove(&(at, id.clone()));
+                }
             }
             if let Some(until) = previous.locked_until {
                 self.leases.remove(&(until, id.clone()));
@@ -157,7 +163,10 @@ impl MemoryState {
             self.waiting
                 .entry(job.queue.clone())
                 .or_default()
-                .insert(job.order());
+                .insert(&job);
+            if let Some(at) = job.expires_at {
+                self.expiries.insert((at, id.clone()));
+            }
         }
         if let Some(until) = job.locked_until {
             self.leases.insert((until, id.clone()));
@@ -195,10 +204,20 @@ impl MemoryState {
     }
 
     fn select(
-        &self,
+        &mut self,
         req: &ClaimRequest,
         now: Instant,
-    ) -> Result<(Vec<String>, HashMap<String, Instant>)> {
+    ) -> Result<(Vec<ClaimedJob>, HashMap<String, Instant>)> {
+        let Some(waiting) = self.waiting.get_mut(&req.queue) else {
+            return Ok((Vec::new(), HashMap::new()));
+        };
+        if self.pauses.contains_key(&(req.queue.clone(), None)) {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+        if !waiting.promote(&self.jobs, now, req.candidate_budget()) {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+        let waiting = &self.waiting[&req.queue];
         let mut effective_limit = req.limit;
         for (scope, id) in [
             (crate::ConfigScopeType::Global, crate::GLOBAL_SCOPE_ID),
@@ -229,103 +248,66 @@ impl MemoryState {
         }
         let mut selected = Vec::new();
         let mut remaining: HashMap<&str, u64> = HashMap::new();
-        let mut key_picked: HashMap<&str, u32> = HashMap::new();
-        let mut key_next: HashMap<String, Instant> = HashMap::new();
-        for (_, at, id) in self.waiting.get(&req.queue).into_iter().flatten() {
-            let job = &self.jobs[id];
-            if *at > now
+        let mut key_picked: HashMap<&str, u64> = HashMap::new();
+        waiting.candidates(self, req.candidate_budget(), |job| {
+            let resource = job.concurrency_key.as_deref();
+            if let Some(key) = resource
+                && let Some(limit) = self.resource_limits.get(key)
+            {
+                let running = self.conc_running.get(key).copied().unwrap_or(0);
+                let picked = key_picked.get(key).copied().unwrap_or(0);
+                if limit.blocked(now, u64::from(running), picked) {
+                    return Visit::Blocked;
+                }
+            }
+            if job.run_at > now || job.expired(now) {
+                return Visit::More;
+            }
+            if self
+                .pauses
+                .contains_key(&(job.queue.clone(), Some(job.job_type.clone())))
                 || req
                     .accepted_job_types
                     .as_ref()
                     .is_some_and(|types| !types.contains(&job.job_type))
             {
-                continue;
+                return Visit::SkipGroup;
             }
             if let Some(rid) = job.run_id.as_deref() {
                 let run = &self.runs[rid];
-                if run.control_status != RunControlStatus::Active {
-                    continue;
+                if run.control_status != RunControlStatus::Active || run.status.terminal() {
+                    return Visit::SkipGroup;
                 }
                 let free = remaining
                     .entry(rid)
                     .or_insert(run.run_concurrency as u64 - run.running_items);
                 if *free == 0 {
-                    continue;
+                    return Visit::SkipGroup;
                 }
+                *free -= 1;
             }
-            if let Some(ck) = job.concurrency_key.as_deref()
-                && let Some(rl) = self.resource_limits.get(ck)
-            {
-                if let Some(max) = rl.max_concurrency {
-                    let running = self.conc_running.get(ck).copied().unwrap_or(0);
-                    let picked = key_picked.get(ck).copied().unwrap_or(0);
-                    if running.saturating_add(picked) >= max {
-                        continue;
-                    }
-                }
-                if rl.min_interval_ms.is_some() {
-                    let gate = key_next.get(ck).copied().or(rl.next_allowed_at);
-                    if gate.is_some_and(|t| t > now) {
-                        continue;
-                    }
-                }
+            if let Some(key) = resource {
+                *key_picked.entry(key).or_default() += 1;
             }
-            if job.fencing_token == i64::MAX {
-                return Err(transition("fencing token exhausted"));
-            }
-            if let Some(rid) = job.run_id.as_deref() {
-                *remaining.get_mut(rid).expect("run capacity") -= 1;
-            }
-            if let Some(ck) = job.concurrency_key.as_deref()
-                && let Some(rl) = self.resource_limits.get(ck)
-            {
-                *key_picked.entry(ck).or_insert(0) += 1;
-                if let Some(ms) = rl.min_interval_ms {
-                    key_next.insert(ck.to_owned(), add_ms(now, ms as i64)?);
-                }
-            }
-            selected.push(id.clone());
+            selected.push(job.clone().reserve(req, now));
             if selected.len() == effective_limit {
-                break;
+                Visit::Done
+            } else {
+                Visit::More
+            }
+        });
+        let mut key_next = HashMap::new();
+        for key in key_picked.keys() {
+            if let Some(ms) = self
+                .resource_limits
+                .get(*key)
+                .and_then(|rl| rl.min_interval_ms)
+                .filter(|ms| *ms > 0)
+            {
+                key_next.insert((*key).to_owned(), add_ms(now, ms as i64)?);
             }
         }
-        Ok((selected, key_next))
-    }
-
-    fn finish_failed(
-        &mut self,
-        mut job: Job,
-        now: Instant,
-        code: Option<String>,
-        message: String,
-        retry_at: Option<Instant>,
-        lost: bool,
-    ) -> Job {
-        let retry = retry_at.filter(|_| job.attempts < job.max_attempts);
-        let attempt = self.attempt(&job.id);
-        attempt.status = if lost {
-            AttemptStatus::Lost
-        } else if retry.is_some() {
-            AttemptStatus::Retry
-        } else {
-            AttemptStatus::Failed
-        };
-        attempt.error_code = code.clone();
-        attempt.error_message = Some(message.clone());
-        attempt.finished_at = Some(now);
-        job.clear_owner();
-        job.last_error_code = code;
-        job.last_error_message = Some(message);
-        job.updated_at = now;
-        if let Some(next) = retry {
-            job.status = JobStatus::RetryWait;
-            job.run_at = next;
-        } else {
-            job.status = JobStatus::Dead;
-            job.finished_at = Some(now);
-        }
-        self.put_job(job.clone());
-        job
+        Ok((selected.into_iter().collect::<Result<_>>()?, key_next))
     }
 
     // Even at the last token, clearing the running proof revokes ownership.
@@ -361,6 +343,7 @@ impl QueueStore for MemoryBackend {
                 priority_bumped: false,
             });
         }
+        job.validate_start(now, false)?;
         if let Some(key) = job.key()
             && let Some(id) = state.active_keys.get(&key)
         {
@@ -368,7 +351,9 @@ impl QueueStore for MemoryBackend {
                 return Err(conflict("active dedup key"));
             }
             let mut existing = state.jobs[id].clone();
-            let bump = existing.status.waiting() && job.priority > existing.priority;
+            let bump = !existing.expired(now)
+                && existing.status.waiting()
+                && job.priority > existing.priority;
             if bump {
                 existing.priority = job.priority;
                 if existing.status == JobStatus::Pending {
@@ -396,7 +381,11 @@ impl QueueStore for MemoryBackend {
         let now = self.current_time();
         let jobs: Vec<Job> = items
             .into_iter()
-            .map(|item| item.normalized().map(|req| Job::pending(req, None, now)))
+            .map(|item| {
+                let job = Job::pending(item.normalized()?, None, now);
+                job.validate_start(now, false)?;
+                Ok(job)
+            })
             .collect::<Result<_>>()?;
         state.preflight(&jobs)?;
         for job in &jobs {
@@ -409,37 +398,15 @@ impl QueueStore for MemoryBackend {
         req.validate()?;
         let mut state = self.lock()?;
         let now = self.current_time();
-        let until = deadline(now, req.lease_duration_ms)?;
-        let (selected, key_next) = state.select(&req, now)?;
-        let mut claims = Vec::with_capacity(selected.len());
-        for id in selected {
-            let mut job = state.jobs[&id].clone();
-            job.status = JobStatus::Running;
-            job.attempts += 1;
-            job.fencing_token += 1;
-            job.phase = None;
-            job.active_attempt_id = Some(new_id());
-            job.locked_by = Some(req.worker_id.clone());
-            job.locked_until = Some(until);
-            job.started_at.get_or_insert(now);
-            job.updated_at = now;
-            let attempt = Attempt {
-                id: job.active_attempt_id.clone().expect("new attempt"),
-                job_id: id.clone(),
-                attempt_no: job.fencing_token,
-                fencing_token: job.fencing_token,
-                worker_id: req.worker_id.clone(),
-                status: AttemptStatus::Running,
-                phase: None,
-                error_code: None,
-                error_message: None,
-                result_json: None,
-                started_at: now,
-                finished_at: None,
-            };
-            state.attempts.entry(id).or_default().push(attempt.clone());
-            state.put_job(job.clone());
-            claims.push(ClaimedJob { job, attempt });
+        deadline(now, req.lease_duration_ms)?;
+        let (claims, key_next) = state.select(&req, now)?;
+        for claim in &claims {
+            state
+                .attempts
+                .entry(claim.job.id.clone())
+                .or_default()
+                .push(claim.attempt.clone());
+            state.put_job(claim.job.clone());
         }
         for (ck, next_at) in key_next {
             if let Some(rl) = state.resource_limits.get_mut(&ck) {
@@ -459,9 +426,7 @@ impl QueueStore for MemoryBackend {
         let mut state = self.lock()?;
         let now = self.current_time();
         let mut job = state.current(lease, now)?;
-        job.locked_until = job
-            .locked_until
-            .max(Some(deadline(now, lease_duration_ms)?));
+        job.renew(state.attempt(&job.id), now, lease_duration_ms)?;
         if let Some(phase) = optional(phase) {
             state.attempt(&job.id).phase = Some(phase.clone());
             job.phase = Some(phase);
@@ -501,14 +466,15 @@ impl QueueStore for MemoryBackend {
         if error_message.is_empty() {
             return Err(invalid("empty error message"));
         }
-        Ok(state.finish_failed(
-            job,
-            now,
+        let mut job = job;
+        let cause = Failure::Reported(
             optional(error_code),
             error_message,
             retry_at.map(instant).transpose()?,
-            false,
-        ))
+        );
+        job.fail(state.attempt(&job.id), now, cause);
+        state.put_job(job.clone());
+        Ok(job)
     }
 
     async fn rescue_expired_leases(&self) -> Result<Vec<String>> {
@@ -517,51 +483,20 @@ impl QueueStore for MemoryBackend {
         let expired: Vec<_> = state
             .leases
             .iter()
+            .take(256)
             .take_while(|(until, _)| *until <= now)
             .map(|(_, id)| id.clone())
             .collect();
         for id in &expired {
-            let job = state.jobs[id].clone();
-            state.finish_failed(
-                job,
-                now,
-                Some("lease_expired".into()),
-                "worker lease expired before completion".into(),
-                Some(now),
-                true,
-            );
+            let mut job = state.jobs[id].clone();
+            job.fail(state.attempt(id), now, Failure::Lost);
+            state.put_job(job);
         }
         Ok(expired)
     }
 
     async fn retry_dead_job(&self, job_id: &str) -> Result<Job> {
-        let mut state = self.lock()?;
-        let mut job = state.job(job_id)?.clone();
-        if job.status != JobStatus::Dead
-            || job
-                .run_id
-                .as_ref()
-                .is_some_and(|id| state.runs[id].control_status == RunControlStatus::Cancelled)
-        {
-            return Err(transition("job is not replayable"));
-        }
-        if job
-            .key()
-            .is_some_and(|k| state.active_keys.contains_key(&k))
-        {
-            return Err(conflict("active dedup key"));
-        }
-        let now = self.current_time();
-        job.status = JobStatus::Pending;
-        job.attempts = 0;
-        job.run_at = now;
-        job.finished_at = None;
-        job.phase = None;
-        job.last_error_code = None;
-        job.last_error_message = None;
-        job.updated_at = now;
-        state.put_job(job.clone());
-        Ok(job)
+        self.lock()?.replay(job_id, None, self.current_time())
     }
 
     async fn cancel_job(&self, job_id: &str) -> Result<Job> {

@@ -51,6 +51,16 @@ impl JobLoom {
             .cloned()
             .ok_or_else(|| JobLoomError::RegistryNotConfigured(item.job.job_type.clone()))?;
         let lease = item.lease();
+        // The timeout starts in storage, not when a handler finally gets a
+        // permit. Sample the same authority and use a monotonic local alarm;
+        // only storage is allowed to settle a timeout or a late result.
+        let cutoff = if let Some(end) = item.attempt.execution_deadline {
+            let now = self.backend.job_now(&lease).await?;
+            item.job.check_lease(&lease, now)?;
+            Some(tokio::time::Instant::now() + (end - now).to_std().unwrap_or_default())
+        } else {
+            None
+        };
         let attempts = item.job.attempts;
         let cancellation = CancellationToken::new();
         let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -62,6 +72,7 @@ impl JobLoom {
             fencing_token: lease.fencing_token,
             lease_duration_ms: self.lease_duration_ms,
             cancellation,
+            execution_deadline: item.attempt.execution_deadline,
             last_phase: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         let cache = if registered.cache.enabled {
@@ -111,10 +122,25 @@ impl JobLoom {
         };
         // Keep the lane through both fenced completion and cache publication.
         // Early errors or a dropped worker release only this Job's guards.
-        let (outcome, cache_hit, _permit, _lane) = leased(self.lease_duration_ms, work, || {
+        let active = leased(self.lease_duration_ms, work, || {
             self.backend.heartbeat(&lease, self.lease_duration_ms, None)
-        })
-        .await?;
+        });
+        let alarm = async {
+            if let Some(end) = cutoff {
+                tokio::time::sleep_until(end).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let lost = || JobLoomError::FencingMismatch {
+            job_id: lease.job_id.clone(),
+        };
+        let (outcome, cache_hit, _permit, _lane) = tokio::select! {
+            biased;
+            () = alarm => return Err(lost()),
+            () = self.backend.wait_for_revocation(&lease) => return Err(lost()),
+            result = active => result?,
+        };
         let settled = match outcome {
             ExecutionResult::Completed { result_json } => {
                 self.backend.complete(&lease, result_json).await?

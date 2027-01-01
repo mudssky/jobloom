@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::invalid;
-use crate::{JobStatus, Result};
+use crate::{JobLoomError, JobStatus, LeaderGuard, Result};
 
 /// Integral retention windows in milliseconds. Zero means keep indefinitely.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -18,6 +18,8 @@ pub struct RetentionPolicy {
     pub receipts_ms: i64,
     /// Finished schedule executions, not the definition or active leases.
     pub schedule_runs_ms: i64,
+    /// Offline registrations, counted from the worker's recorded expiry.
+    pub workers_ms: i64,
     /// Per-class deletion limit for standalone Jobs, Runs and ScheduleRuns.
     pub limit: usize,
 }
@@ -29,6 +31,7 @@ impl Default for RetentionPolicy {
             dead_ms: 0,
             receipts_ms: 0,
             schedule_runs_ms: 0,
+            workers_ms: 0,
             limit: 16,
         }
     }
@@ -43,6 +46,7 @@ impl RetentionPolicy {
                 self.dead_ms,
                 self.receipts_ms,
                 self.schedule_runs_ms,
+                self.workers_ms,
             ]
             .into_iter()
             .any(|ms| !(0..=315_360_000_000).contains(&ms))
@@ -53,7 +57,7 @@ impl RetentionPolicy {
     }
 
     pub(super) fn disabled(self) -> bool {
-        self.jobs_ms == 0 && self.dead_ms == 0 && self.schedule_runs_ms == 0
+        self.jobs_ms == 0 && self.dead_ms == 0 && self.schedule_runs_ms == 0 && self.workers_ms == 0
     }
 
     pub(super) fn cutoffs(self, now: DateTime<Utc>) -> Cutoffs {
@@ -69,6 +73,7 @@ impl RetentionPolicy {
             dead: before(self.dead_ms),
             receipts: before(self.receipts_ms),
             history: before(self.schedule_runs_ms),
+            workers: before(self.workers_ms),
         }
     }
 }
@@ -78,6 +83,7 @@ pub(super) struct Cutoffs {
     pub dead: Option<DateTime<Utc>>,
     pub receipts: Option<DateTime<Utc>>,
     pub history: Option<DateTime<Utc>>,
+    pub workers: Option<DateTime<Utc>>,
 }
 
 impl Cutoffs {
@@ -108,6 +114,9 @@ pub struct CleanupReport {
     pub runs: usize,
     /// Completed, failed or skipped schedule executions.
     pub schedule_runs: usize,
+    /// Offline Worker registrations only, never their active Jobs.
+    #[serde(default)]
+    pub workers: usize,
 }
 
 /// Optional bounded maintenance on one storage authority.
@@ -116,4 +125,33 @@ pub trait RetentionStore: Send + Sync {
     /// Perform one explicit pass. A short result does not imply an empty store.
     /// Never retry an unconfirmed mutation on a different authority.
     async fn cleanup(&self, policy: RetentionPolicy) -> Result<CleanupReport>;
+
+    /// One automatic pass, fenced by the independent maintenance term.
+    async fn cleanup_guarded(
+        &self,
+        _policy: RetentionPolicy,
+        _guard: &LeaderGuard,
+    ) -> Result<CleanupReport> {
+        Err(super::governance::unsupported())
+    }
+}
+
+pub(super) fn verify_maintenance(
+    current: Option<&LeaderGuard>,
+    expected: Option<&LeaderGuard>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    match (current.filter(|guard| guard.expires_at > now), expected) {
+        (None, None) => Ok(()),
+        (Some(guard), Some(proof))
+            if proof.lock_name == "maintenance"
+                && guard.holder_id == proof.holder_id
+                && guard.generation == proof.generation =>
+        {
+            Ok(())
+        }
+        _ => Err(JobLoomError::FencingMismatch {
+            job_id: "maintenance".into(),
+        }),
+    }
 }
