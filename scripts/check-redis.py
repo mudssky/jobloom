@@ -510,13 +510,13 @@ class Governance(RedisFixture):
         self.assertIsNone(self.db.cmd("GET", marker))
         self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
         self.call("upsert_worker", worker_id="w")
-        self.assertEqual(self.db.cmd("GET", marker), "0002")
+        self.assertEqual(self.db.cmd("GET", marker), "0003")
         self.db.cmd("DEL", marker, self.namespace + "initialized")
         self.reject("invalid_state_transition", "pause_queue", queue="q", id="p")
         self.assertIsNone(self.db.cmd("GET", marker))
-        self.db.cmd("SET", marker, "0003")
+        self.db.cmd("SET", marker, "0004")
         self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
-        self.assertEqual(self.db.cmd("GET", marker), "0003")
+        self.assertEqual(self.db.cmd("GET", marker), "0004")
 
     def test_offline_upgrade_is_paged_and_preserves_proofs(self):
         p = self.namespace
@@ -553,6 +553,8 @@ class Governance(RedisFixture):
         self.assertEqual(self.db.cmd("GET", p+"version"), "0002")
         self.assertIsNone(self.db.cmd("GET", p+"upgrade"))
         self.assertEqual(self.call("upgrade_storage", **upgrade), {"version": "0002", "done": True, "inspected": 0})
+        self.reject("invalid_state_transition", "time")
+        self.assertTrue(self.call("upgrade_storage", from_version="0002", to_version="0003")["done"])
         self.assertEqual([r.get("next_allowed_at") for r in self.call("list_resource_limits")], [None, None, 200])
         self.assertEqual(len(self.call("preview_dead_jobs", error_code="busy")), 3)
         self.assertEqual(self.call("cleanup", workers_ms=1)["workers"], 3)
@@ -855,6 +857,158 @@ class Governance(RedisFixture):
         self.assertEqual(self.call("preview_dead_jobs"), [])
         self.assertEqual(self.call("preview_dead_jobs", **filters), [])
 
+
+class Dispatch(RedisFixture):
+    target = {"queue": "bulk", "job_type": "fetch", "payload_json": '{"v":9007199254740993}'}
+    automatic = {"schedule_id": "s", "instance_id": "a", "trigger_source": "schedule",
+                 "scheduled_for": 10, "next_run_at": 1010, "expected_revision": 1}
+
+    def declare(self, name="s", revision=0, **options):
+        return self.call("declare_schedule", id=name, expected_revision=revision, interval_seconds=1,
+                         **{"initial_next_run_at": 10, "target": self.target, **options})
+
+    def test_delivery_cas_and_manual_intent(self):
+        self.clock(1)
+        self.declare()
+        self.reject("invalid_state_transition", "pause_schedule", schedule_id="s")
+        self.reject("invalid_state_transition", "claim_schedule_run", schedule_id="s",
+                    run_id="legacy", instance_id="a", trigger_source="manual")
+        self.clock(10)
+        race = self.race("dispatch_schedule", **self.automatic, run_id=lambda i: f"run{i}", job_id=lambda i: f"job{i}")
+        self.assertEqual(sum(r.get("error") == "invalid_state_transition" for r in race), 7)
+        receipt, = [r["data"] for r in race if "data" in r]
+        self.assertEqual((receipt["outcome"], receipt["job_status"]), ("enqueued", "pending"))
+        self.assertEqual(self.call("list_due_schedules", cutoff=10), [])
+        self.call("set_schedule_paused", schedule_id="s", expected_revision=1, paused=True)
+        manual = dict(schedule_id="s", expected_revision=2, trigger_source="manual", instance_id="a", request_id="a"*32)
+        self.reject("invalid_argument", "dispatch_schedule", **manual, job_id="j", queue="other")
+        results = self.race("dispatch_schedule", **manual, job_id=lambda i: f"m{i}")
+        self.assertEqual(len({r["data"]["job_id"] for r in results}), 1)
+        self.assertEqual(len(self.call("list_jobs")), 2)
+        self.assertEqual(self.call("get_schedule", schedule_id="s")["next_run_at"], 1010)
+        page = self.call("list_schedule_deliveries", schedule_id="s", limit=1)
+        after, = self.call("list_schedule_deliveries", schedule_id="s", before_ms=10, before_id=page[0]["id"])
+        self.assertNotEqual(page[0]["id"], after["id"])
+        self.assertNotIn("payload_json", json.dumps(self.call("list_schedule_definitions")))
+        self.assertEqual(self.call("get_job", job_id=receipt["job_id"])["payload_json"], self.target["payload_json"])
+        self.call("unregister_schedule", schedule_id="s", expected_revision=2)
+        self.assertEqual(self.call("list_schedules"), [])
+        self.assertEqual(self.call("list_schedule_definitions", schedule_id="s"),
+                         [{"id": "s", "revision": 3, "deleted": True, "kind": "enqueue"}])
+        self.assertEqual(len(self.call("list_schedule_deliveries", schedule_id="s")), 2)
+        self.clock(5)
+        self.reject("invalid_state_transition", "declare_schedule", id="s", expected_revision=3, target=self.target,
+                    interval_seconds=1, initial_next_run_at=10)
+        self.assertEqual(self.declare(revision=3, initial_next_run_at=11)["revision"], 4)
+        self.reject("invalid_state_transition", "dispatch_schedule", **manual, job_id="again")
+        self.assertEqual(len(self.call("list_jobs")), 2)
+
+    def test_dedup_conflict_no_cursor_advance_and_live_leader(self):
+        # The TIME shim does not affect Redis' real PXAT expiration clock.
+        base = self.call("time") + 1000
+        self.clock(base)
+        self.declare(mode="leader", initial_next_run_at=base+10, target=dict(self.target, dedup_key="same"))
+        self.call("enqueue", id="old", job_type="other", queue="bulk", dedup_key="same")
+        self.clock(base+10)
+        tick = dict(self.automatic, scheduled_for=base+10, next_run_at=base+1010, run_id="delivery", job_id="next")
+        self.reject("fencing_mismatch", "dispatch_schedule", **tick, generation="1")
+        g = self.call("try_acquire", holder_id="a", lock_name="scheduler", ttl_ms=5000)
+        tick["generation"] = g["generation"]
+        self.reject("already_exists", "dispatch_schedule", **tick)
+        self.assertEqual(self.call("get_schedule", schedule_id="s")["next_run_at"], base+10)
+        self.assertEqual(self.call("list_schedule_runs", schedule_id="s"), [])
+        self.call("cancel_job", job_id="old")
+        self.call("enqueue", id="active", job_type="fetch", queue="bulk", dedup_key="same", run_at=base+900, priority=-1)
+        receipt = self.call("dispatch_schedule", **tick)
+        self.assertEqual((receipt["outcome"], receipt["job_id"]), ("deduplicated", "active"))
+        self.assertEqual(self.call("get_job", job_id="active")["run_at"], base+900)
+        self.call("cancel_job", job_id="active")
+        self.clock(base+100)
+        self.call("cleanup", jobs_ms=1)
+        self.assertIsNone(self.call("list_schedule_deliveries", schedule_id="s")[0]["job_status"])
+
+    def test_due_page_seek_and_bounded_upgrade(self):
+        self.clock(1)
+        p = self.namespace
+        for i in range(70):
+            self.call("upsert_schedule", id=f"k{i:02}", name="cb", interval_seconds=1,
+                      initial_next_run_at=10 if i < 66 else 100)
+        self.db.cmd("DEL", p+"schedules:due", p+"schedule_ids:active")
+        self.db.cmd("SET", p+"version", "0002")
+        params = dict(from_version="0002", to_version="0003", limit=16)
+        for i in range(5):
+            self.reject("invalid_state_transition", "list_schedules")
+            result = self.call("upgrade_storage", **params)
+            self.assertEqual((result["inspected"], result["done"]), (16 if i < 4 else 6, i == 4))
+        self.assertEqual(self.call("upgrade_storage", **params)["inspected"], 0)
+        self.clock(10)
+        page = self.call("list_due_schedules", cutoff=10)
+        self.assertEqual((len(page), page[-1]["id"]), (64, "k63"))
+        args = dict(cutoff=10, after_ms=10, after_id="k63")
+        self.assertEqual([s["id"] for s in self.call("list_due_schedules", **args)], ["k64", "k65"])
+        self.call("pause_schedule", schedule_id="k64")
+        self.call("unregister_schedule", schedule_id="k65", expected_revision=1)
+        self.assertEqual(self.call("list_due_schedules", **args), [])
+        self.reject("invalid_state_transition", "upsert_schedule", id="k65", name="cb", interval_seconds=1)
+        self.call("upsert_schedule", id="k65", name="cb", interval_seconds=2,
+                  expected_revision=2, initial_next_run_at=100)
+        self.reject("invalid_state_transition", "upsert_schedule", id="k65", name="cb", interval_seconds=2)
+        self.call("resume_schedule", schedule_id="k64")
+        self.assertEqual([s["id"] for s in self.call("list_due_schedules", **args)], ["k64"])
+        self.assertEqual(len(self.call("list_schedules")), 70)
+        self.reject("invalid_argument", "list_due_schedules", limit=65, cutoff=10)
+
+    def test_finish_generation_and_reopen(self):
+        self.clock(100)
+        self.call("submit_run", id="r", task_type="read", items=[{}], on_finish=self.target)
+        for i in range(17):
+            c, = self.call("claim", worker_id="a")
+            self.call("fail_or_retry", **owner(c), error_message="failed")
+            if i == 0:
+                self.call("rerun_failed", source_run_id="r", id="child")
+                self.call("cancel_run", run_id="child")
+                self.assertEqual(self.call("list_run_finishes", run_id="child"), [])
+            self.call("retry_dead_job", job_id=c["job"]["id"])
+        c, = self.call("claim", worker_id="a")
+        self.call("complete", **owner(c))
+        self.reject("fencing_mismatch", "complete", **owner(c))
+        rows = self.call("list_run_finishes", run_id="r")
+        self.assertEqual([r["terminal_generation"] for r in rows], [str(n) for n in range(18, 2, -1)])
+        self.assertEqual([r["status"] for r in rows[:2]], ["completed", "failed"])
+        work = self.call("list_jobs", queue="bulk")
+        self.assertEqual(len(work), 18)
+        self.assertTrue(all(not j.get("run_id") for j in work))
+        job = self.call("get_job", job_id=rows[0]["job_id"])
+        payload = json.loads(job["payload_json"])
+        self.assertEqual(payload["input"], {"v": 9007199254740993})
+        self.assertEqual(payload["run"]["terminal_generation"], "18")
+        self.clock(105)
+        self.call("cleanup", jobs_ms=1)
+        self.assertEqual(self.db.cmd("EXISTS", self.namespace+"run:finishes:r"), 0)
+        self.assertEqual(len(self.call("list_jobs", queue="bulk")), 18)
+
+    def test_whole_cancel_and_last_group_conflict_preflight(self):
+        self.clock(10)
+        self.call("submit_run", id="all", task_type="read", items=[{}, {}, {}],
+                  on_finish=dict(self.target, when=["cancelled"]))
+        self.call("claim", worker_id="a")
+        self.call("cancel_run", run_id="all")
+        row, = self.call("list_run_finishes", run_id="all")
+        self.assertEqual((row["status"], row["cancelled_items"], row["outcome"]), ("cancelled", 3, "enqueued"))
+        self.reject("invalid_argument", "submit_run", id="bad", task_type="read", items=[{}],
+                    on_finish=dict(self.target, dedup_key="forbidden"))
+        self.reject("invalid_argument", "submit_run", id="bad", task_type="read", items=[{}],
+                    on_finish=dict(self.target, when=[]))
+        for i in range(2):
+            self.call("submit_run", id=f"r{i}", task_type="read", items=[{"expires_at": 20}],
+                      on_finish=self.target)
+        self.call("enqueue", id="fin_r1_1", job_type="collision", queue="other")
+        self.clock(20)
+        self.reject("already_exists", "expire_jobs")
+        for i in range(2):
+            self.assertEqual(self.call("get_run", run_id=f"r{i}")["status"], "pending")
+            self.assertEqual(self.call("list_run_finishes", run_id=f"r{i}"), [])
+        self.assertEqual(len(self.call("list_jobs", queue="bulk")), 1)
 
 if __name__ == "__main__":
     isolated_service("redis")

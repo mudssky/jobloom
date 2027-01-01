@@ -1,4 +1,4 @@
--- JobLoom Redis 0002: EVALSHA sha 1 prefix operation request_json.
+-- JobLoom Redis 0003: EVALSHA sha 1 prefix operation request_json.
 -- Standalone only. See ../redis-model.md for layout, wire types and limits.
 -- Validate application inputs before writes: Redis scripts do not roll back.
 local call, encode, decode = redis.call, cjson.encode, cjson.decode
@@ -82,7 +82,7 @@ local function begin_write()
     if not writing then
         writing = true
         -- Keep evidence of initialization even for a cache-only namespace.
-        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0002') end
+        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0003') end
     end
 end
 
@@ -239,14 +239,13 @@ end
 local counter = {running='running_items', completed='completed_items',
                  dead='failed_items', cancelled='cancelled_items'}
 
-local function update_run(run, old, new)
-    if not run then return end
-    local previous = run.status
+local function count_run(run, old, new)
     if counter[old] then run[counter[old]] = run[counter[old]] - 1 end
     if counter[new] then run[counter[new]] = run[counter[new]] + 1 end
     if new == 'running' and not run.started_at then run.started_at = now end
     if run.completed_items + run.failed_items + run.cancelled_items == run.total_items then
-        if run.completed_items == run.total_items then run.status = 'completed'
+        if op == 'cancel_run' then run.status, run.control_status = 'cancelled', 'cancelled'
+        elseif run.completed_items == run.total_items then run.status = 'completed'
         elseif run.completed_items == 0 then run.status = 'failed'
         else run.status = 'partial_failed' end
         run.finished_at = run.finished_at or now
@@ -254,8 +253,6 @@ local function update_run(run, old, new)
         run.status = run.started_at and 'running' or 'pending'
         run.finished_at = nil
     end
-    save_run(run, previous)
-    head(run, true)
 end
 
 local function waiting(state)
@@ -344,6 +341,130 @@ local function insert(j)
     put('jobs', j)
 end
 
+local function prepare_job(item, key, run, budget)
+    local queue, kind, at
+    if run then
+        queue, kind, at = run.queue, run.task_type, now
+    else
+        check(item.run_id == nil, 'invalid_state_transition')
+        queue, kind, at = text(item.queue, 'default'), text(item.job_type), instant(item.run_at) or now
+    end
+    return {id=id(key), queue=queue, job_type=kind, run_id=run and run.id,
+            item_key=optional(item.item_key), dedup_key=optional(item.dedup_key),
+            concurrency_key=optional(item.concurrency_key),
+            execution_timeout_ms=item.execution_timeout_ms ~= nil and number(item.execution_timeout_ms, 1, 86400000) or nil,
+            expires_at=instant(item.expires_at),
+            submission_id=optional(item.submission_id), cache_key=optional(item.cache_key),
+            trace_parent=optional(item.trace_parent), priority=number(item.priority, -2147483648, max_int, 0),
+            payload_json=text(item.payload_json, '{}'), max_attempts=number(budget, 1, max_int, 3),
+            attempts=0, fencing_token='0', status='pending', run_at=at, created_at=now, updated_at=now}
+end
+
+-- The last member can be one of many in a rescue, expiry or cancellation.
+-- Project every affected group on detached rows before the first write.
+-- A conflict in the last group must not leave the first group settled.
+local projections, finishes, admissions = {}, {}, {}
+local function reserve_job(j)
+    check(call('HEXISTS', p .. 'jobs', j.id) == 0, 'already_exists')
+    local n = admissions[j.queue] or tonumber(call('HGET', qkey(j.queue) .. ':counts', 'pending') or '0')
+    check(n and n >= 0 and n < max_time, 'invalid_state_transition')
+    admissions[j.queue] = n + 1
+end
+
+local function target_fields(input, finish)
+    local t = object(input)
+    for k in pairs(t) do
+        check(k == 'queue' or k == 'job_type' or k == 'payload_json' or k == 'concurrency_key'
+              or (finish and k == 'when') or (not finish and k == 'dedup_key'))
+    end
+    check(text(t.queue):find('%S') and text(t.job_type):find('%S'))
+    t.payload_json = text(t.payload_json, '{}')
+    check(#t.payload_json <= 16384)
+    for _, key in ipairs({'concurrency_key','dedup_key'}) do
+        if t[key] ~= nil then check(text(t[key]):find('%S')) end
+    end
+    if t.when ~= nil then
+        local seen = {}
+        for _, state in ipairs(array(t.when, 1, 4)) do
+            check(not seen[state] and (state == 'completed' or state == 'failed'
+                  or state == 'partial_failed' or state == 'cancelled'))
+            seen[state] = true
+        end
+    end
+    return t
+end
+
+local function plan_settlement(j, target)
+    if not j.run_id then return end
+    local r = projections[j.run_id] or get('runs', j.run_id)
+    projections[j.run_id] = r
+    if not r.on_finish then return end
+    check(not r.finished_at, 'invalid_state_transition')
+    count_run(r, j.status, target)
+    if not r.finished_at then return end
+    local generation = increment(r.terminal_generation)
+    local snapshot = {run_id=r.id, terminal_generation=generation, status=r.status,
+                      total_items=r.total_items, completed_items=r.completed_items,
+                      failed_items=r.failed_items, cancelled_items=r.cancelled_items, finished_at_ms=now}
+    local policy = target_fields(r.on_finish, true)
+    local selected = not policy.when
+    for _, state in ipairs(policy.when or {}) do
+        if state == r.status then selected = true end
+    end
+    local job
+    if selected then
+        job = prepare_job(policy, 'fin_' .. r.id .. '_' .. generation)
+        reserve_job(job)
+        -- payload_json is prevalidated JSON text, never a cjson number/table.
+        job.payload_json = '{"input":' .. policy.payload_json .. ',"run":' .. encode(snapshot) .. '}'
+        snapshot.job_id = job.id
+    end
+    snapshot.finished_at_ms, snapshot.finished_at = nil, now
+    snapshot.outcome = selected and 'enqueued' or 'skipped'
+    finishes[r.id] = {generation=generation, summary=encode(snapshot), job=job}
+end
+
+local function plan_failure(j, retry)
+    if not retry or j.attempts >= j.max_attempts then plan_settlement(j, 'dead')
+    elseif j.expires_at and j.expires_at <= now then plan_settlement(j, 'cancelled') end
+end
+
+local function run_history(rid)
+    return p .. 'run:finishes:' .. rid
+end
+
+local function update_run(run, old, new)
+    if not run then return end
+    local previous = run.status
+    count_run(run, old, new)
+    local plan = run.finished_at and finishes[run.id]
+    if plan then
+        run.terminal_generation = plan.generation
+        local index = run_history(run.id)
+        call('LPUSH', index, plan.summary)
+        call('LTRIM', index, 0, 15)
+        if plan.job then insert(plan.job) end
+    end
+    save_run(run, previous)
+    head(run, true)
+end
+
+local function job_status(jid)
+    local j = fetch('jobs', jid)
+    return j and j.status or cjson.null
+end
+
+function handlers.list_run_finishes()
+    local r = get('runs', req.run_id)
+    local out = {}
+    for i, value in ipairs(call('LRANGE', run_history(r.id), 0, 15)) do
+        local row = decode(value)
+        if row.job_id then row.job_status = job_status(row.job_id) end
+        out[i] = row
+    end
+    return out, true
+end
+
 -- Caller has already updated the execution-specific fields of the Job.
 -- Move all secondary indexes, revoke or reserve a slot and update the Run.
 local function transition(j, target)
@@ -378,25 +499,6 @@ local function transition(j, target)
     put('jobs', j)
     update_run(run, old, target)
     return j
-end
-
-local function prepare_job(item, key, run, budget)
-    local queue, kind, at
-    if run then
-        queue, kind, at = run.queue, run.task_type, now
-    else
-        check(item.run_id == nil, 'invalid_state_transition')
-        queue, kind, at = text(item.queue, 'default'), text(item.job_type), instant(item.run_at) or now
-    end
-    return {id=id(key), queue=queue, job_type=kind, run_id=run and run.id,
-            item_key=optional(item.item_key), dedup_key=optional(item.dedup_key),
-            concurrency_key=optional(item.concurrency_key),
-            execution_timeout_ms=item.execution_timeout_ms ~= nil and number(item.execution_timeout_ms, 1, 86400000) or nil,
-            expires_at=instant(item.expires_at),
-            submission_id=optional(item.submission_id), cache_key=optional(item.cache_key),
-            trace_parent=optional(item.trace_parent), priority=number(item.priority, -2147483648, max_int, 0),
-            payload_json=text(item.payload_json, '{}'), max_attempts=number(budget, 1, max_int, 3),
-            attempts=0, fencing_token='0', status='pending', run_at=at, created_at=now, updated_at=now}
 end
 
 local function valid_start(j, clone)
@@ -755,6 +857,7 @@ end
 function handlers.complete()
     local j, a = owner()
     local result = optional(req.result_json)
+    plan_settlement(j, 'completed')
     j.result_json, j.finished_at, a.result_json = result, now, result
     begin_write()
     end_attempt(j, a, 'completed')
@@ -773,7 +876,7 @@ function handlers.expire_jobs()
     for _, key in ipairs(keys) do
         local j = fetch('jobs', key)
         if j and waiting(j.status) and j.expires_at and j.expires_at <= now then
-            if j.run_id then get('runs', j.run_id) end
+            plan_settlement(j, 'cancelled')
             expired_rows[#expired_rows + 1] = j
         else
             repairs[key] = j and waiting(j.status) and j.expires_at or false
@@ -806,6 +909,7 @@ end
 function handlers.fail_or_retry()
     local j, a = owner()
     local code, message, retry = optional(req.error_code), text(req.error_message), instant(req.retry_at)
+    plan_failure(j, retry)
     begin_write()
     return fail(j, a, code, message, retry, false)
 end
@@ -819,6 +923,7 @@ function handlers.rescue_expired_leases()
     for _, key in ipairs(rows) do
         local j = get('jobs', key)
         if j.status == 'running' and j.locked_until <= now then
+            plan_failure(j, now)
             victims[key] = {job=j, attempt=current(j)}
         end
     end
@@ -849,7 +954,8 @@ function handlers.retry_dead_job()
         check(not j.run_id and token(req.expected_fencing_token) == j.fencing_token, 'invalid_state_transition')
     end
     if j.run_id then
-        check(get('runs', j.run_id).control_status ~= 'cancelled', 'invalid_state_transition')
+        local r = get('runs', j.run_id)
+        check(r.control_status ~= 'cancelled' and r.terminal_generation ~= max_token, 'invalid_state_transition')
     end
     if j.dedup_key then
         check(call('HEXISTS', qkey(j.queue) .. ':dedup', j.dedup_key) == 0, 'already_exists')
@@ -865,6 +971,7 @@ local function prepare_cancel(j)
     check(waiting(j.status) or j.status == 'running', 'invalid_state_transition')
     -- Unlike acquisition, revocation needs no new proof. At the ceiling the
     -- terminal state and cleared owner already invalidate the old Attempt.
+    plan_settlement(j, 'cancelled')
     local next_token = j.fencing_token == max_token and max_token or increment(j.fencing_token)
     return {job=j, attempt=j.status == 'running' and current(j), next_token=next_token}
 end
@@ -981,6 +1088,9 @@ end
 
 function handlers.submit_run()
     local run = new_run(req.id, req.task_type, req.queue, req.run_concurrency, req.metadata_json)
+    if req.on_finish ~= nil then
+        run.on_finish, run.terminal_generation = target_fields(req.on_finish, true), '0'
+    end
     return commit_run(run, req.items, false)
 end
 
@@ -1039,13 +1149,11 @@ function handlers.cancel_run()
             plans[#plans + 1] = prepare_cancel(j)
         end
     end
+    check(#plans > 0 and #plans + run.completed_items + run.failed_items + run.cancelled_items == run.total_items,
+          'invalid_state_transition')
     begin_write()
     for _, plan in ipairs(plans) do cancel(plan) end
-    run = get('runs', run.id)
-    local previous = run.status
-    run.control_status, run.status, run.finished_at = 'cancelled', 'cancelled', now
-    save_run(run, previous)
-    return run
+    return get('runs', run.id)
 end
 
 function handlers.cache_get()
@@ -1111,18 +1219,44 @@ function handlers.release()
     return true
 end
 
-local function save_schedule(s)
-    s.updated_at = now
-    put('schedules', s)
+-- schedule_ids includes retired definitions for history GC. Only active
+-- definitions are visible to the ordinary inventory. Due discovery never
+-- reads either inventory, even when all schedules are in the future.
+local function index_schedule(s)
+    if s.deleted then
+        call('ZREM', p .. 'schedule_ids:active', s.id)
+    else
+        call('ZADD', p .. 'schedule_ids:active', 0, s.id)
+        if s.enabled and not s.paused and s.next_run_at then
+            call('ZADD', p .. 'schedules:due', 0, member(s.next_run_at, s.id))
+        end
+    end
 end
 
-function handlers.upsert_schedule()
+local function save_schedule(s)
+    local old = fetch('schedules', s.id)
+    if old and old.next_run_at then
+        call('ZREM', p .. 'schedules:due', member(old.next_run_at, s.id))
+    end
+    if not old then call('ZADD', p .. 'schedule_ids', 0, s.id) end
+    s.updated_at = now
+    put('schedules', s)
+    index_schedule(s)
+end
+
+local function bump_revision(s)
+    check(s.revision < max_int, 'invalid_state_transition')
+    s.revision = s.revision + 1
+end
+
+local function write_schedule(enqueue)
     local key = text(req.id)
-    local def = {id=key, name=text(req.name), description=optional(req.description),
+    local kind = enqueue and 'enqueue' or 'callback'
+    local def = {id=key, name=text(req.name, key), description=optional(req.description),
                  cron_expr=optional(req.cron_expr), timezone=text(req.timezone, 'UTC'),
-                 mode=text(req.mode, 'cas'), allow_concurrent=req.allow_concurrent}
+                 mode=text(req.mode, 'cas'), allow_concurrent=req.allow_concurrent, target_kind=kind}
     if def.allow_concurrent == nil then def.allow_concurrent = false end
-    check(type(def.allow_concurrent) == 'boolean')
+    check(type(def.allow_concurrent) == 'boolean' and not (enqueue and def.allow_concurrent))
     check(def.mode == 'cas' or def.mode == 'leader')
     if def.cron_expr then
         check(req.interval_seconds == nil and not def.cron_expr:find('[^%d%*/,%s%-]'))
@@ -1134,39 +1268,91 @@ function handlers.upsert_schedule()
     end
     local initial = instant(req.initial_next_run_at)
     local s = fetch('schedules', key)
+    if enqueue or req.expected_revision ~= nil or (s and s.retired_once) then
+        check(req.expected_revision ~= nil, 'invalid_state_transition')
+        check(number(req.expected_revision, 0, max_int) == (s and s.revision or 0), 'invalid_state_transition')
+    end
+    if enqueue then
+        def.target = target_fields(req.target, false)
+        check(initial)
+        check(initial > now and (not s or not s.last_scheduled_for or initial > s.last_scheduled_for),
+              'invalid_state_transition')
+    else
+        check(req.target == nil)
+    end
     if s then
-        local changed = false
+        check(s.target_kind == kind, 'invalid_state_transition')
+        local changed = enqueue or s.deleted
         for _, field in ipairs({'name','description','cron_expr','interval_seconds','timezone',
                                 'mode','allow_concurrent'}) do
             if def[field] ~= s[field] then changed = true end
             s[field] = def[field]
         end
         if not changed then return s end
-        check(s.revision < max_int, 'invalid_state_transition')
-        s.revision = s.revision + 1
+        if s.deleted then s.enabled, s.paused, s.deleted = true, false, false end
+        bump_revision(s)
+        s.target = def.target
     else
         s = def
         s.enabled, s.paused, s.revision, s.consecutive_failures = true, false, 1, 0
+        s.retired_once, s.deleted = false, false
     end
     s.next_run_at = initial
     begin_write()
-    call('ZADD', p .. 'schedule_ids', 0, key)
     save_schedule(s)
     return s
 end
 
+function handlers.upsert_schedule() return write_schedule(false) end
+function handlers.declare_schedule() return write_schedule(true) end
 function handlers.get_schedule() return get('schedules', req.schedule_id) end
 
 function handlers.list_schedules()
     local out = {}
-    for i, key in ipairs(call('ZRANGE', p .. 'schedule_ids', 0, -1)) do
+    for i, key in ipairs(call('ZRANGE', p .. 'schedule_ids:active', 0, -1)) do
         out[i] = get('schedules', key)
+    end
+    return out, true
+end
+
+function handlers.list_schedule_definitions()
+    local rows
+    if req.schedule_id then rows = {fetch('schedules', text(req.schedule_id))}
+    else rows = handlers.list_schedules() end
+    local out = {}
+    for i, s in ipairs(rows) do
+        local view = {id=s.id, kind=s.target_kind, deleted=s.deleted, revision=s.revision}
+        if not s.deleted then
+            view.schedule = {}
+            for _, k in ipairs({'id','name','cron_expr','interval_seconds','timezone','mode',
+                               'allow_concurrent','enabled','paused','running_run_id','next_run_at',
+                               'last_run_at','last_status','last_duration_ms','consecutive_failures'}) do
+                view.schedule[k] = s[k]
+            end
+            if s.target then view.queue, view.job_type = s.target.queue, s.target.job_type end
+        end
+        out[i] = view
+    end
+    return out, true
+end
+
+function handlers.list_due_schedules()
+    local limit = number(req.limit, 1, 64, 64)
+    local cutoff = number(req.cutoff, 0, max_time)
+    check((req.after_ms == nil) == (req.after_id == nil))
+    local after = req.after_ms and '(' .. member(instant(req.after_ms), text(req.after_id)) or '-'
+    local high = math.min(cutoff, now)
+    local upper = high == max_time and '+' or '(' .. member(high + 1, '')
+    local out = {}
+    for i, entry in ipairs(call('ZRANGEBYLEX', p .. 'schedules:due', after, upper, 'LIMIT', 0, limit)) do
+        out[i] = get('schedules', row_id(entry))
     end
     return out, true
 end
 
 local function pause_schedule(value)
     local s = get('schedules', req.schedule_id)
+    check(not s.deleted and s.target_kind == 'callback', 'invalid_state_transition')
     begin_write()
     s.paused = value
     save_schedule(s)
@@ -1180,6 +1366,36 @@ local function active(sid)
     return p .. 'schedule:active:' .. sid
 end
 
+local function observed_schedule()
+    local s = get('schedules', req.schedule_id)
+    local seen = number(req.expected_revision, 1, max_int)
+    check(not s.deleted and s.revision == seen, 'invalid_state_transition')
+    return s
+end
+
+function handlers.set_schedule_paused()
+    local s = observed_schedule()
+    check(s.target_kind == 'enqueue', 'invalid_state_transition')
+    check(type(req.paused) == 'boolean')
+    if s.paused == req.paused then return s end
+    bump_revision(s)
+    s.paused = req.paused
+    begin_write()
+    save_schedule(s)
+    return s
+end
+
+function handlers.unregister_schedule()
+    local s = observed_schedule()
+    check(call('SCARD', active(s.id)) == 0, 'schedule_already_running')
+    bump_revision(s)
+    s.deleted, s.retired_once, s.enabled, s.paused = true, true, false, false
+    s.target, s.next_run_at, s.running_run_id = nil, nil, nil
+    begin_write()
+    save_schedule(s)
+    return s
+end
+
 local function history(sid)
     return p .. 'schedule:history:' .. sid
 end
@@ -1188,24 +1404,31 @@ local function finished(sid)
     return p .. 'schedule:finished:' .. sid
 end
 
+local function reserve_tick(s, run)
+    local scheduled, next_at = instant(req.scheduled_for), instant(req.next_run_at)
+    local revision_seen = number(req.expected_revision, 1, max_int)
+    check(scheduled and next_at)
+    check(not s.paused and s.revision == revision_seen and s.next_run_at == scheduled
+          and scheduled <= now and next_at > now, 'invalid_state_transition')
+    local last = call('HGET', p .. 'last_tick', s.id)
+    check(not last or scheduled > tonumber(last), 'invalid_state_transition')
+    if s.mode == 'leader' then
+        check(req.generation and matches('scheduler', run.instance_id, token(req.generation)), 'fencing_mismatch')
+    end
+    run.scheduled_for, s.next_run_at = scheduled, next_at
+end
+
 function handlers.claim_schedule_run()
     local s = get('schedules', req.schedule_id)
     local run = {id=id(req.run_id), schedule_id=s.id, instance_id=text(req.instance_id),
                  trigger_source=text(req.trigger_source), status='running',
                  locked_until=deadline(), started_at=now}
-    check(s.enabled, 'invalid_state_transition')
+    check(s.enabled and not s.deleted and s.target_kind == 'callback', 'invalid_state_transition')
+    if s.retired_once or req.expected_revision ~= nil then
+        check(req.expected_revision == s.revision, 'invalid_state_transition')
+    end
     if run.trigger_source == 'schedule' then
-        local scheduled, next_at = instant(req.scheduled_for), instant(req.next_run_at)
-        local revision_seen = number(req.expected_revision, 1, max_int)
-        check(scheduled and next_at)
-        check(not s.paused and s.revision == revision_seen and s.next_run_at == scheduled
-              and scheduled <= now and next_at > now, 'invalid_state_transition')
-        local last = call('HGET', p .. 'last_tick', s.id)
-        check(not last or scheduled > tonumber(last), 'invalid_state_transition')
-        if s.mode == 'leader' then
-            check(matches('scheduler', run.instance_id, token(req.generation)), 'fencing_mismatch')
-        end
-        run.scheduled_for, s.next_run_at = scheduled, next_at
+        reserve_tick(s, run)
     else
         check(run.trigger_source == 'manual' or run.trigger_source == 'event')
         check(req.scheduled_for == nil)
@@ -1241,8 +1464,8 @@ function handlers.heartbeat_schedule_run()
     return true
 end
 
-local function finish_schedule(run, state, summary, message, cap)
-    local s = get('schedules', run.schedule_id)
+local function finish_schedule(run, state, summary, message, cap, schedule)
+    local s = schedule or get('schedules', run.schedule_id)
     run.status, run.finished_at, run.locked_until = state, now, nil
     run.duration_ms = math.max(0, now - run.started_at)
     run.summary, run.error_message = summary, message
@@ -1267,6 +1490,67 @@ local function finish_schedule(run, state, summary, message, cap)
         end
     end
     return run
+end
+
+local function delivery(r)
+    return {id=r.id, schedule_id=r.schedule_id, revision=r.schedule_revision,
+            trigger_source=r.trigger_source, scheduled_for=r.scheduled_for or cjson.null,
+            started_at=r.started_at, outcome=r.delivery_outcome, job_id=r.job_id,
+            job_status=job_status(r.job_id)}
+end
+
+function handlers.dispatch_schedule()
+    local s = observed_schedule()
+    check(s.enabled and s.target_kind == 'enqueue', 'invalid_state_transition')
+    check(req.target == nil and req.payload_json == nil and req.job_type == nil and req.queue == nil)
+    local cap = number(req.history_limit, 1, 1000, 100)
+    local r = {instance_id=text(req.instance_id), schedule_id=s.id, schedule_revision=s.revision,
+               trigger_source=text(req.trigger_source), started_at=now}
+    if r.trigger_source == 'schedule' then
+        check(not req.request_id)
+        r.id = id(req.run_id)
+        reserve_tick(s, r)
+        s.last_scheduled_for = r.scheduled_for
+    else
+        check(r.trigger_source == 'manual' and not req.scheduled_for and not req.next_run_at and not req.run_id)
+        local intent = text(req.request_id)
+        check(#intent == 32 and not intent:find('[^0-9a-f]'))
+        r.id = 'srun_' .. intent
+    end
+    local prior = fetch('schedule_runs', r.id)
+    if prior then
+        check(r.trigger_source == 'manual' and prior.trigger_source == 'manual'
+              and prior.schedule_id == s.id and prior.schedule_revision == s.revision, 'already_exists')
+        return delivery(prior)
+    end
+    local j = prepare_job(s.target, req.job_id)
+    local other = j.dedup_key and call('HGET', qkey(j.queue) .. ':dedup', j.dedup_key)
+    if other then
+        local found = get('jobs', other)
+        check(not found.run_id and found.queue == j.queue and found.job_type == j.job_type
+              and found.dedup_key == j.dedup_key and (waiting(found.status) or found.status == 'running')
+              and (not found.expires_at or found.expires_at > now), 'already_exists')
+        r.job_id, r.delivery_outcome = found.id, 'deduplicated'
+    else
+        reserve_job(j)
+        r.job_id, r.delivery_outcome = j.id, 'enqueued'
+    end
+    begin_write()
+    if not other then insert(j) end
+    if r.scheduled_for then call('HSET', p .. 'last_tick', s.id, r.scheduled_for) end
+    call('ZADD', history(s.id), 0, member(now, r.id))
+    finish_schedule(r, 'completed', nil, nil, cap, s)
+    return delivery(r)
+end
+
+function handlers.list_schedule_deliveries()
+    local s = get('schedules', req.schedule_id)
+    -- An ID cannot change kind, even across retirement. Its existing
+    -- history index is already the exact filtered delivery index.
+    if s.target_kind ~= 'enqueue' then page(); return {}, true end
+    local rows = list('schedule_runs', history(s.id))
+    for i, r in ipairs(rows) do rows[i] = delivery(r) end
+    return rows, true
 end
 
 function handlers.finish_schedule_run()
@@ -1544,7 +1828,7 @@ function handlers.cleanup()
     for _, r in ipairs(plan.runs) do
         call('ZREM', p .. 'runs:all', r.entry)
         call('ZREM', p .. 'runs:' .. r.status, r.entry)
-        call('UNLINK', run_jobs(r.id), run_ready(r.id))
+        call('UNLINK', run_jobs(r.id), run_ready(r.id), run_history(r.id))
         call('HDEL', p .. 'runs', r.id)
     end
     for _, run in ipairs(plan.executions) do
@@ -1826,9 +2110,7 @@ end
 -- Offline only. Walk one bounded page of an immutable 0001 index per call.
 -- Rebuilding a page is idempotent, even after a lost response. All regular
 -- operations reject 0001; the operator must have fenced old writers first.
-function handlers.upgrade_storage()
-    check(req.from_version == '0001' and req.to_version == '0002')
-    local limit = number(req.limit, 1, 64, 16)
+local function upgrade_governance(limit)
     if revision == '0002' then return {version=revision, done=true, inspected=0} end
     check(revision == '0001', 'invalid_state_transition')
     local state = call('GET', p .. 'upgrade')
@@ -1879,12 +2161,53 @@ function handlers.upgrade_storage()
     return {version='0002', done=true, inspected=#rows}
 end
 
+-- Version 0002 already has an ordered ID index. Backfill one immutable
+-- page under the same offline barrier. Never infer completion from row count.
+function handlers.upgrade_storage()
+    local source, target = req.from_version, req.to_version
+    local limit = number(req.limit, 1, 64, 16)
+    if target == '0002' and source == '0001' then return upgrade_governance(limit) end
+    check(target == '0003' and (source == '0001' or source == '0002'))
+    if revision == '0003' then return {version=revision, done=true, inspected=0} end
+    if revision == '0001' and source == '0001' then
+        local page = upgrade_governance(limit)
+        page.done = false
+        return page
+    end
+    check(revision == '0002', 'invalid_state_transition')
+    local index = p .. 'schedule_ids'
+    check(call('HLEN', p .. 'schedules') == call('ZCARD', index), 'invalid_state_transition')
+    local state, batch = call('GET', p .. 'upgrade'), {}
+    local cursor = walk(index, state and decode(state) or nil, limit, function(key)
+        local s = get('schedules', key)
+        check(s.id == key and (not s.target_kind or s.target_kind == 'callback')
+              and not s.target and not s.deleted, 'invalid_state_transition')
+        instant(s.next_run_at)
+        s.target_kind, s.retired_once, s.deleted = 'callback', false, false
+        batch[#batch+1] = s
+        return true
+    end)
+    begin_write()
+    for _, s in ipairs(batch) do
+        put('schedules', s)
+        index_schedule(s)
+    end
+    if cursor then
+        call('SET', p .. 'upgrade', encode(cursor))
+        return {version=revision, done=false, inspected=#batch}
+    end
+    call('DEL', p .. 'upgrade')
+    call('MSET', p .. 'initialized', '1', p .. 'version', '0003')
+    return {version='0003', done=true, inspected=#batch}
+end
+
 local function dispatch()
     check(#KEYS == 1 and #KEYS[1] <= 128 and KEYS[1]:match('^[%w_%.:%-]+$'))
     check(#ARGV == 2 and handlers[op] and #raw <= 8388608 and raw:match('^%s*{'))
     p = KEYS[1] .. ':v1/'
     revision = call('GET', p .. 'version')
-    check(not revision or revision == '0002' or (op == 'upgrade_storage' and revision == '0001'),
+    check(not revision or revision == '0003' or
+          (op == 'upgrade_storage' and (revision == '0001' or revision == '0002')),
           'invalid_state_transition')
     if not revision then
         -- A missing marker alongside persistent rows must not silently
@@ -1892,6 +2215,7 @@ local function dispatch()
         check(call('EXISTS', p .. 'initialized', p .. 'upgrade', p .. 'jobs', p .. 'runs',
                    p .. 'schedules', p .. 'schedule_runs', p .. 'generations', p .. 'workers',
                    p .. 'resource_limits', p .. 'configs', p .. 'config_schemas', p .. 'pauses',
+                   p .. 'schedule_ids:active', p .. 'schedules:due', p .. 'schedule_ids',
                    p .. 'queues', p .. 'cleanup:cursors') == 0, 'invalid_state_transition')
     end
     local ok, decoded = pcall(decode, raw)

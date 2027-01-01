@@ -5,8 +5,8 @@ the executable contract; **all SDKs ship the same bytes**. One invocation is
 one atomic operation, including multi-index updates. Never replace it with a
 sequence of client reads and writes. This implementation targets standalone
 Redis 7+; keys are derived inside the script and Redis Cluster is not supported.
-This script implements [layout 0002](#governance-layout-0002-m8).
-Do not deploy it over 0001 without the explicit offline barrier below.
+This script implements [layout 0003](#dispatch-layout-0003-m9-review).
+Do not deploy it over 0001 or 0002 without the explicit offline barrier below.
 
 ## Wire protocol
 
@@ -306,7 +306,7 @@ pause. Keep disposable fallback traffic on a separate authority.
 
 ## Dispatch layout 0003 (M9 review)
 
-**Target, not the current Lua implementation.** Apply the [namespace
+Apply the [namespace
 barrier](README.md#dispatch-cutover-m9-review). Upgrade 0002 offline
 through the explicit paged operation (limit 1–64, default 16). Keep the
 marker at 0002 until the last verified page. Fence all old clients even
@@ -314,6 +314,18 @@ between pages. Reject normal operations on an incomplete upgrade.
 Preserve older version checks; a 0001 prefix must complete its 0002
 upgrade first. Retain existing Schedule IDs, revisions, cursor, history,
 leases and Runs without adding retroactive effects.
+
+Use `upgrade_storage` with `{"from_version":"0001","to_version":"0003","limit":16}`
+to advance a 0001 or 0002 namespace one page at a time. At the intermediate
+0002 boundary `done` is **false**. An explicit 0002 → 0003 upgrade also works.
+Stop only when `done` is true and `version` is 0003. A 0003 retry is a no-op.
+Old scripts must stay fenced while the marker is still readable by them.
+
+Use the [private field encoding](schema/README.md#private-input-also-used-by-redis).
+Private Schedule rows add target_kind, target (live Enqueue only), deleted,
+retired_once and optional last_scheduled_for. Only get_schedule and exact
+definition lookup can read tombstones. Private Run rows may include on_finish
+and terminal_generation. Map raw records to public DTOs by allowlist.
 
 Use the v1 envelope, same clock and existing leader proof. Do not fetch
 or execute a second script to admit the related Job. In particular, no
@@ -329,7 +341,7 @@ local Memory substitution even when the producer marks work disposable.
 | dispatch_schedule | schedule_id, instance_id, expected_revision, new job_id, trigger_source; automatic run_id, scheduled_for, next_run_at and leader generation if applicable; manual request_id instead | Finished delivery and Job association |
 | list_schedule_deliveries | schedule_id, page | Enqueue history with current Job status when retained |
 | submit_run | optional on_finish with when and private target | Run, no upfront finish Job |
-| list_run_finishes | run_id | Latest 16 generations and truncation flag |
+| list_run_finishes | run_id | Summary array, newest first, at most 16; SDK sets truncated if newest generation > 16 |
 
 - Store due entries in one ordered index. For example, use a score-zero
   ZSET with a fixed-width 14-digit Unix ms prefix followed by the raw
