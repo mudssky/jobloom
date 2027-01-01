@@ -63,7 +63,13 @@ impl JobLoom {
         };
         let attempts = item.job.attempts;
         let cancellation = CancellationToken::new();
-        let _cancel_on_drop = cancellation.clone().drop_guard();
+        // Share the immutable proof and phase throttle in the existing
+        // per-execution allocation; plain Jobs never consult a StepStore.
+        let scope = std::sync::Arc::new(crate::steps::ExecutionScope::new(
+            lease,
+            cancellation.clone(),
+        ));
+        let lease = &scope.lease;
         let context = JobContext {
             runtime: self.runtime.clone(),
             backend: self.backend.clone(),
@@ -71,13 +77,13 @@ impl JobLoom {
             attempt_id: lease.attempt_id.clone(),
             fencing_token: lease.fencing_token,
             lease_duration_ms: self.lease_duration_ms,
-            cancellation,
+            cancellation: cancellation.clone(),
             execution_deadline: item.attempt.execution_deadline,
-            last_phase: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            scope: scope.clone(),
         };
         let cache = if registered.cache.enabled {
             self.backend
-                .job_cache(&lease)
+                .job_cache(lease)
                 .zip(item.job.cache_key.clone())
         } else {
             None
@@ -113,6 +119,9 @@ impl JobLoom {
             if let Some(gate) = &registered.gate {
                 gate.pace().await;
             }
+            // Detached context clones lose step permissions when the handler returns,
+            // even if final settlement has to wait for a storage lock.
+            let _end_handler = cancellation.drop_guard();
             Ok((
                 (registered.handler)(context, item.job).await,
                 false,
@@ -123,7 +132,7 @@ impl JobLoom {
         // Keep the lane through both fenced completion and cache publication.
         // Early errors or a dropped worker release only this Job's guards.
         let active = leased(self.lease_duration_ms, work, || {
-            self.backend.heartbeat(&lease, self.lease_duration_ms, None)
+            self.backend.heartbeat(lease, self.lease_duration_ms, None)
         });
         let alarm = async {
             if let Some(end) = cutoff {
@@ -138,12 +147,12 @@ impl JobLoom {
         let (outcome, cache_hit, _permit, _lane) = tokio::select! {
             biased;
             () = alarm => return Err(lost()),
-            () = self.backend.wait_for_revocation(&lease) => return Err(lost()),
+            () = self.backend.wait_for_revocation(lease) => return Err(lost()),
             result = active => result?,
         };
         let settled = match outcome {
             ExecutionResult::Completed { result_json } => {
-                self.backend.complete(&lease, result_json).await?
+                self.backend.complete(lease, result_json).await?
             }
             ExecutionResult::Retry {
                 error_code,
@@ -153,9 +162,9 @@ impl JobLoom {
                 let ms =
                     retry_after_ms.unwrap_or_else(|| registered.retry.compute_delay_ms(attempts));
                 let delay = i64::try_from(ms).map_err(|_| invalid("retry delay overflow"))?;
-                let retry_at = add_ms(self.backend.job_now(&lease).await?, delay)?;
+                let retry_at = add_ms(self.backend.job_now(lease).await?, delay)?;
                 self.backend
-                    .fail_or_retry(&lease, error_code, error_message, Some(retry_at))
+                    .fail_or_retry(lease, error_code, error_message, Some(retry_at))
                     .await?
             }
             ExecutionResult::Failed {
@@ -166,7 +175,7 @@ impl JobLoom {
                     crate::types::validate_error_code(code)?;
                 }
                 self.backend
-                    .fail_or_retry(&lease, error_code, error_message, None)
+                    .fail_or_retry(lease, error_code, error_message, None)
                     .await?
             }
         };
@@ -186,7 +195,7 @@ impl JobLoom {
                 (settled.result_json.as_ref(), registered.cache.ttl_seconds)
         {
             let save = async {
-                let expires = add_ms(self.backend.job_now(&lease).await?, ttl as i64 * 1000)?;
+                let expires = add_ms(self.backend.job_now(lease).await?, ttl as i64 * 1000)?;
                 store.cache_set(&key, result.clone(), Some(expires)).await
             };
             if let Err(error) = save.await {

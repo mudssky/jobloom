@@ -27,6 +27,8 @@ mod c29;
 mod dispatch;
 #[path = "ops/governance.rs"]
 mod governance;
+#[path = "ops/steps.rs"]
+mod steps;
 use c29::{get, message, post, send};
 
 fn writable(loom: &JobLoom) -> OpsService {
@@ -80,7 +82,7 @@ async fn redis() -> JobLoom {
 }
 
 macro_rules! ops_cases {
-    ($store:ident, $base:ident, $preview:ident, $replay:ident, $grants:ident, $permissions:ident, $views:ident $(,$reason:literal)?) => {
+    ($store:ident, $base:ident, $preview:ident, $replay:ident, $grants:ident, $permissions:ident, $views:ident, $steps:ident $(,$reason:literal)?) => {
         $(#[ignore = $reason])?
         #[tokio::test]
         async fn $base() { c29::check($store().await).await; }
@@ -99,14 +101,17 @@ macro_rules! ops_cases {
         $(#[ignore = $reason])?
         #[tokio::test]
         async fn $views() { dispatch::views($store().await).await; }
+        $(#[ignore = $reason])?
+        #[tokio::test]
+        async fn $steps() { steps::check($store().await).await; }
     }
 }
 ops_cases!(
-    memory, c29_memory, c49_memory, c50_memory, c51_memory, c73_memory, c74_memory
+    memory, c29_memory, c49_memory, c50_memory, c51_memory, c73_memory, c74_memory, c84_memory
 );
 #[cfg(feature = "sqlite")]
 ops_cases!(
-    sqlite, c29_sqlite, c49_sqlite, c50_sqlite, c51_sqlite, c73_sqlite, c74_sqlite
+    sqlite, c29_sqlite, c49_sqlite, c50_sqlite, c51_sqlite, c73_sqlite, c74_sqlite, c84_sqlite
 );
 #[cfg(feature = "postgres")]
 ops_cases!(
@@ -117,6 +122,7 @@ ops_cases!(
     c51_postgres,
     c73_postgres,
     c74_postgres,
+    c84_postgres,
     "needs disposable JOBLOOM_TEST_PG_DSN"
 );
 #[cfg(feature = "redis")]
@@ -128,6 +134,7 @@ ops_cases!(
     c51_redis,
     c73_redis,
     c74_redis,
+    c84_redis,
     "needs disposable JOBLOOM_TEST_REDIS_URL"
 );
 

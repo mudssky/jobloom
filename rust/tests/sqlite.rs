@@ -337,12 +337,16 @@ async fn upgrades_existing_0001_database_and_validates_the_full_ledger() {
             (
                 "0005".into(),
                 hex(include_bytes!("../contracts/sqlite_0005.sql"))
+            ),
+            (
+                "0006".into(),
+                hex(include_bytes!("../contracts/sqlite_0006.sql"))
             )
         ]
     );
 
-    // Unknown revision 0006 is rejected.
-    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0006','future',2000)")
+    // Unknown revision 0007 is rejected.
+    sqlx::query("INSERT INTO legacy_schema_migrations (version,checksum,applied_at) VALUES ('0007','future',2000)")
         .execute(&pool)
         .await
         .unwrap();
@@ -440,7 +444,7 @@ async fn c56_governance_cutover() {
         .await
         .unwrap();
     let upgraded = SqliteBackend::connect(upgrade).await.unwrap();
-    assert_eq!(ledger().await.unwrap(), "0005");
+    assert_eq!(ledger().await.unwrap(), "0006");
     assert!(
         upgraded
             .get_resource_limit("A")
@@ -463,7 +467,12 @@ mod sqlite_commit;
 
 #[tokio::test]
 async fn c75_dispatch_and_finish_lost_reply() {
-    sqlite_commit::check().await;
+    sqlite_commit::check(lost_reply::Case::Dispatch).await;
+}
+
+#[tokio::test]
+async fn c87_step_lost_acknowledgement() {
+    sqlite_commit::check(lost_reply::Case::Step).await;
 }
 
 #[path = "sql/exact_input.rs"]
@@ -486,6 +495,15 @@ mod legacy;
 
 #[tokio::test]
 async fn c76_dispatch_layout_barrier() {
+    layout_barrier(4).await;
+}
+
+#[tokio::test]
+async fn c88_step_layout_barrier() {
+    layout_barrier(5).await;
+}
+
+async fn layout_barrier(revision: usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("previous.db");
     let options = sqlx::sqlite::SqliteConnectOptions::new()
@@ -496,7 +514,7 @@ async fn c76_dispatch_layout_barrier() {
         .connect_with(options)
         .await
         .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(legacy::previous(false)))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(legacy::previous(false, revision)))
         .execute(&pool)
         .await
         .unwrap();
@@ -521,7 +539,8 @@ async fn c76_dispatch_layout_barrier() {
             .fetch_all(&pool)
     };
     let previous = ledger().await.unwrap();
-    assert_eq!(previous, ["0001", "0002", "0003", "0004"]);
+    let current = ["0001", "0002", "0003", "0004", "0005", "0006"];
+    assert_eq!(previous, current[..revision]);
     let upgraded = SqliteBackend::connect(SqliteConfig {
         auto_migrate: true,
         ..cfg.clone()
@@ -532,8 +551,20 @@ async fn c76_dispatch_layout_barrier() {
     // The persisted ledger is longer than the exact prefix accepted by a
     // freshly opened pre-dispatch scheduler or Worker.
     let versions = ledger().await.unwrap();
-    assert_eq!(versions[..4], previous);
-    assert_eq!(versions[4..], ["0005"]);
+    assert_eq!(versions, current);
     let reader = SqliteBackend::connect(cfg).await.unwrap();
     cutover::verify_dispatch(&reader).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c83_step_cleanup_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(store(&dir, "step_", true).await);
+    let peer = Arc::new(store(&dir, "step_", false).await);
+    support::cleanup_steps(db.clone(), peer).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM step_job_steps")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }

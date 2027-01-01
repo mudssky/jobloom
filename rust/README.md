@@ -66,17 +66,65 @@ Do not enable local Redis fallback for durable work; only newly submitted
 disposable jobs are eligible. Consult the [contract](https://github.com/mudssky/jobloom/tree/main/spec/v1)
 for storage, recovery, safety and compatibility.
 
+## Reuse a step on retry
+
+Start with a stable, versioned key. Supply a closure, not a spawned task:
+the closure is never invoked on a hit. No extra store operations are
+needed for handlers that do not call `step`.
+
+```rust
+use jobloom::{ExecutionResult, JobLoom};
+
+fn register(loom: &JobLoom) -> jobloom::Result<()> {
+    loom.register_job("index", |ctx, job| async move {
+        let parsed = ctx.step_with_label("parse@v1", "parse", || async {
+            // Replace this with expensive, idempotent work.
+            Ok(job.payload_json["text"].as_str().unwrap_or_default()
+                .split_whitespace().count())
+        }).await;
+        match parsed {
+            Ok(words) => ExecutionResult::completed(Some(words.into())),
+            Err(error) => ExecutionResult::retry(error.code(), None),
+        }
+    })
+}
+```
+
+Use `ctx.step("parse@v1", || async { Ok(42) }).await` without a label.
+A new format, input or meaning needs a new version. The typed result must
+round-trip through serde as portable JSON: null, booleans, strings, safe
+integers (±9007199254740991), arrays or objects with unique string names,
+depth at most 16. Encode decimals and larger identifiers as strings. Each
+Job retains at most 32 successful steps of up to 4096 UTF-8 bytes each,
+16384 bytes total, including JSON quotes. Never store credentials.
+
+A failed, cancelled or fenced call cannot publish a late success. Overlapping
+calls with the same key are rejected. Capacity is checked at commit, **after**
+the closure may have run. Protect external effects separately, e.g. with a
+downstream idempotency key based on Job ID and full step key. After
+`outcome_unknown`, let a later attempt load that key on the original store;
+do not repeat the effect or the commit blindly. An incompatible saved value
+fails with `invalid_state_transition`, never a silent recomputation.
+
+Automatic retry, rescue and in-place dead replay preserve steps. A clone or
+failed-member rerun starts empty. Cleanup removes steps with their Job, not
+on a separate timer. Memory lasts only for the process. Explicit Redis
+`FallbackMemory` handles reject both owner operations and timeline reads
+even when connected; use a separate `FailClosed` handle. The read-only
+`GET /api/v1/jobs/{id}/steps` timeline contains no private key or result;
+`OpsService::with_public_labels` controls which labels appear.
+
 ## Claim protection and recovery
 
 **Upgrade the whole namespace together.** Stop old producers, consumers,
 controllers and maintenance processes, drain or fence active work and take
-a recoverable backup. SQL revision `0005` uses the normal migration ledger;
+a recoverable backup. SQL revision `0006` uses the normal migration ledger;
 apply it once before restarting any reader, scheduler or Worker. Older
 clients already connected are not forcibly evicted. To undo a storage
 upgrade, restore the backup offline; never edit ledger versions in place.
-For a quiescent Redis `0001` or `0002` prefix call
+For a quiescent Redis `0001`, `0002` or `0003` prefix call
 `RedisBackend::upgrade_storage(&config, 16).await?` one page at a time until
-`done` and `version == "0003"`. The `0002` boundary is intermediate.
+`done` and `version == "0004"`. Both `0002` and `0003` are intermediate.
 Never infer completion from an empty page.
 A reader does not upgrade. Keep every governed Redis client on `FailClosed`;
 reserve a separate prefix for disposable fallback traffic. Reconcile a lost

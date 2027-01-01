@@ -4,6 +4,7 @@
 
 mod dispatch;
 mod governance;
+mod steps;
 pub use governance::RedisUpgrade;
 mod operations;
 mod queue;
@@ -152,6 +153,10 @@ impl Backend for RedisBackend {
         } else {
             None
         }
+    }
+
+    fn step_store(&self) -> Option<&dyn crate::StepStore> {
+        Some(self)
     }
 
     fn cache_store(&self) -> Option<&dyn CacheStore> {

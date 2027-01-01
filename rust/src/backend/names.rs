@@ -65,6 +65,15 @@ pub(super) const REVISIONS: &[Revision] = &[
             include_str!("../../contracts/postgres_0005.sql"),
         ),
     },
+    Revision {
+        tables: &["job_steps"],
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        sql: (
+            "0006",
+            include_str!("../../contracts/sqlite_0006.sql"),
+            include_str!("../../contracts/postgres_0006.sql"),
+        ),
+    },
 ];
 
 pub(super) fn tables() -> impl Iterator<Item = &'static str> {

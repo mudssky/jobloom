@@ -60,6 +60,11 @@ async fn exercise(backend: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, i64
             .unwrap()
             .pop()
             .unwrap();
+        let steps = store.step_store().unwrap();
+        steps
+            .commit_step(&owner.lease(), "wide@v1", "null", None)
+            .await
+            .unwrap();
         store
             .fail_or_retry(&owner.lease(), None, "failed".into(), None)
             .await
@@ -87,6 +92,31 @@ async fn exercise(backend: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, i64
             (replayed.status, replayed.fencing_token, replayed.attempts),
             (JobStatus::Pending, 9_007_199_254_740_993, 0)
         );
+        // C84 companion: reuse a real checkpoint above JavaScript's safe
+        // range and read both exact ordinals through the Tower adapter.
+        let owner = store
+            .claim(ClaimRequest::new("b"))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            steps
+                .load_step(&owner.lease(), "wide@v1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("null")
+        );
+        let request = http::Request::get(format!("/api/v1/jobs/{}/steps", job.id))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = ops.handle(request).await;
+        assert_eq!(response.status(), 200);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["steps"][0]["committed_attempt"], "9007199254740993");
+        assert_eq!(data["steps"][0]["reused_attempt"], "9007199254740994");
         store.cancel_job(&job.id).await.unwrap();
     }
     let job = store

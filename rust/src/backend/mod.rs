@@ -37,6 +37,11 @@ pub use retention::{CleanupReport, RetentionPolicy, RetentionStore};
 /// Pages are newest first, with a bytewise descending ID tiebreaker.
 #[async_trait]
 pub trait OpsReader: Send + Sync {
+    /// Read a bounded timeline, including a distinct missing-Job state.
+    /// A reader without this capability reports an absent route instead.
+    async fn list_job_steps(&self, _job_id: &str) -> Result<crate::JobSteps> {
+        Err(crate::JobLoomError::NotFound("step timeline".into()))
+    }
     /// Optional definition and delivery reads, never a control capability.
     fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
         None
@@ -301,6 +306,10 @@ pub trait Backend:
 
     /// Public, sanitized diagnostic for a degraded backend.
     fn degraded_reason(&self) -> Option<String> {
+        None
+    }
+    /// Optional owner-only step operations. Ordinary execution never consults this.
+    fn step_store(&self) -> Option<&dyn crate::StepStore> {
         None
     }
     /// Optional result cache, not required by read-only consumers.

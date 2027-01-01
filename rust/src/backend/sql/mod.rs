@@ -79,6 +79,7 @@ mod reader;
 mod retention;
 mod runs;
 mod schedules;
+mod steps;
 mod workers;
 
 struct Layout {
@@ -294,6 +295,10 @@ impl<D: Database> Backend for SqlBackend<D> {
     async fn now(&self) -> Result<Time> {
         read!(self, s, s.now().await)
     }
+    fn step_store(&self) -> Option<&dyn crate::StepStore> {
+        Some(self)
+    }
+
     fn cache_store(&self) -> Option<&dyn CacheStore> {
         Some(self)
     }

@@ -17,6 +17,15 @@ use crate::{
 
 #[async_trait]
 impl OpsReader for RedisBackend {
+    async fn list_job_steps(&self, job_id: &str) -> Result<crate::JobSteps> {
+        self.require_steps()?;
+        let rows = self
+            .remote
+            .read("list_job_steps", json!({"job_id":job_id}))
+            .await?;
+        crate::JobSteps::new(job_id, rows)
+    }
+
     fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
         Some(self)
     }

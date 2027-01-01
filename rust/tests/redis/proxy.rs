@@ -164,7 +164,10 @@ async fn forward_requests(
             let pos = line.len();
             line.resize(pos + size + 2, 0);
             input.read_exact(&mut line[pos..]).await?;
-            if matches!(&line[pos..pos + size], b"dispatch_schedule" | b"complete") {
+            if matches!(
+                &line[pos..pos + size],
+                b"dispatch_schedule" | b"complete" | b"commit_step"
+            ) {
                 gate.submissions.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -204,7 +207,8 @@ async fn forward_replies(
                 let data = &reply["data"];
                 let delivered = data["outcome"] == "enqueued" && data["job_id"].is_string();
                 let settled = data["status"] == "completed" && data["run_id"].is_string();
-                if (delivered || settled) && dispatch.armed.swap(false, Ordering::SeqCst) {
+                let step = data == true;
+                if (delivered || settled || step) && dispatch.armed.swap(false, Ordering::SeqCst) {
                     dispatch.commits.fetch_add(1, Ordering::SeqCst);
                     break;
                 }

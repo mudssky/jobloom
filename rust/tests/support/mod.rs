@@ -3,6 +3,10 @@
 //! isolated database/namespace per test. For live stores pass None as clock:
 //! the harness waits on the store's real UTC deadlines, never overrides them.
 
+mod step_probe;
+pub use step_probe::*;
+mod steps;
+pub use steps::*;
 mod dispatch;
 pub use dispatch::*;
 mod finishes;
@@ -1540,6 +1544,14 @@ macro_rules! conformance {
         check!(c60_delivery_dedup_binding);
         check!(c61_retire_recreate_and_stale_tick);
         check!(c62_callback_retirement_fence);
+        check!(c77_step_lazy_retry_and_version);
+        check!(c78_step_portable_codec);
+        check!(c79_step_takeover_fences_old_owner);
+        check!(c80_step_capacity_race);
+        check!(c81_step_same_key_and_recursion);
+        check!(c82_step_replay_and_new_job_isolation);
+        check!(c85_step_capability_and_plain_fast_path);
+        check!(c86_step_execution_cutoff_and_cancel);
     };
 }
 pub(crate) use conformance;

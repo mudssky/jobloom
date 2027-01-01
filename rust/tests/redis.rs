@@ -117,7 +117,7 @@ async fn c56_governance_cutover() {
         );
     }
     assert_eq!(inspected, 3);
-    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0003");
+    assert_eq!(conn.get::<_, String>(&marker).await.unwrap(), "0004");
     let done = RedisBackend::upgrade_storage(&cfg, 1).await.unwrap();
     assert!(done.done && done.inspected == 0);
     let store = RedisBackend::connect(cfg).await.unwrap();
@@ -224,16 +224,26 @@ async fn c76_dispatch_layout_barrier() {
         );
         // Every page opens a new connection, with no in-process cursor.
         let page = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
-        assert_eq!((page.inspected, page.done), (n, n == 3));
+        assert_eq!((page.inspected, page.done), (n, false));
         assert_eq!(page.version, if n == 3 { "0003" } else { "0002" });
     }
+    assert_eq!(
+        RedisBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    let barrier = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
+    assert!(barrier.done && barrier.version == "0004" && barrier.inspected == 0);
     let again = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
     assert!(again.done && again.inspected == 0);
     assert_eq!(
         conn.get::<_, String>(format!("{prefix}version"))
             .await
             .unwrap(),
-        "0003"
+        "0004"
     );
     assert!(
         !conn
@@ -250,4 +260,94 @@ async fn c76_dispatch_layout_barrier() {
     assert!(rows.iter().all(|s| s.def.id != "cb"));
     cutover::declare(&db).await;
     cutover::verify_dispatch(&RedisBackend::connect(cfg).await.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires test Redis"]
+async fn c83_step_cleanup_and_replay() {
+    use redis::AsyncCommands;
+    let cfg = RedisConfig {
+        url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("set JOBLOOM_TEST_REDIS_URL"),
+        key_prefix: format!("step-{}", Uuid::new_v4().simple()),
+        ..Default::default()
+    };
+    let db = Arc::new(RedisBackend::connect(cfg.clone()).await.unwrap());
+    let peer = Arc::new(RedisBackend::connect(cfg.clone()).await.unwrap());
+    let ids = support::cleanup_steps(db, peer).await;
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    for id in ids {
+        assert!(
+            !conn
+                .exists::<_, bool>(format!("{}:v1/steps:{id}", cfg.key_prefix))
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c88_step_layout_barrier() {
+    use jobloom::OpsReader;
+    use redis::AsyncCommands;
+    use serde_json::json;
+    let cfg = RedisConfig {
+        url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("set JOBLOOM_TEST_REDIS_URL"),
+        key_prefix: format!("step-upgrade-{}", Uuid::new_v4().simple()),
+        ..Default::default()
+    };
+    let p = format!("{}:v1/", cfg.key_prefix);
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let job = json!({"id":"j","job_type":"fetch","queue":"default","status":"completed",
+        "payload_json":"{}","priority":0,"attempts":1,"max_attempts":3,"fencing_token":"9007199254740993",
+        "created_at":1000,"updated_at":1000,"run_at":1000,"started_at":1000,"finished_at":1000}).to_string();
+    redis::pipe()
+        .atomic()
+        .set(format!("{p}version"), "0003")
+        .ignore()
+        .set(format!("{p}initialized"), "1")
+        .ignore()
+        .hset(format!("{p}jobs"), "j", &job)
+        .ignore()
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        RedisBackend::connect(cfg.clone())
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_state_transition"
+    );
+    assert_eq!(
+        conn.get::<_, String>(format!("{p}version")).await.unwrap(),
+        "0003"
+    );
+    for _ in 0..2 {
+        let page = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
+        assert!(page.done && page.version == "0004" && page.inspected == 0);
+    }
+    let store = RedisBackend::connect(cfg).await.unwrap();
+    assert_eq!(
+        store.get_job("j").await.unwrap().fencing_token,
+        9_007_199_254_740_993
+    );
+    assert_eq!(
+        conn.hget::<_, _, String>(format!("{p}jobs"), "j")
+            .await
+            .unwrap(),
+        job
+    );
+    let timeline = store.list_job_steps("j").await.unwrap();
+    assert!(timeline.present && timeline.steps.is_empty());
+    assert!(!conn.exists::<_, bool>(format!("{p}steps:j")).await.unwrap());
 }

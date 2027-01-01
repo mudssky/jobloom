@@ -22,6 +22,8 @@ pub use monitor::Monitor;
 #[cfg(feature = "webhook")]
 pub use monitor::{DeliveryStatus, Webhook, WebhookOptions};
 mod runtime;
+mod steps;
+pub use steps::{JobStep, JobSteps, StepStore};
 mod timezone;
 pub use timezone::canonical_timezone;
 pub mod types;
@@ -94,7 +96,7 @@ pub struct JobContext {
     /// Cancelled on lease loss, forced shutdown or the end of this execution.
     pub cancellation: CancellationToken,
     lease_duration_ms: i64,
-    last_phase: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+    scope: Arc<steps::ExecutionScope>,
 }
 
 impl JobContext {
@@ -130,7 +132,11 @@ impl JobContext {
             });
         }
         {
-            let guard = self.last_phase.lock().expect("phase throttle poisoned");
+            let guard = self
+                .scope
+                .last_phase
+                .lock()
+                .expect("phase throttle poisoned");
             let now = std::time::Instant::now();
             if let Some((prev, at)) = guard.as_ref()
                 && prev == &phase
@@ -140,8 +146,11 @@ impl JobContext {
             }
         }
         self.write_phase(phase.clone()).await?;
-        *self.last_phase.lock().expect("phase throttle poisoned") =
-            Some((phase, std::time::Instant::now()));
+        *self
+            .scope
+            .last_phase
+            .lock()
+            .expect("phase throttle poisoned") = Some((phase, std::time::Instant::now()));
         Ok(())
     }
 }

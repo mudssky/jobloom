@@ -124,6 +124,10 @@ impl Session<'_> {
 
 #[async_trait]
 impl<D: Database> OpsReader for SqlBackend<D> {
+    async fn list_job_steps(&self, job_id: &str) -> Result<crate::JobSteps> {
+        read!(self, s, s.step_timeline(job_id).await)
+    }
+
     fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
         Some(self)
     }

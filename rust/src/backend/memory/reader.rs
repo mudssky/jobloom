@@ -36,6 +36,21 @@ fn page<'a, T: Clone + 'a>(
 
 #[async_trait]
 impl OpsReader for MemoryBackend {
+    async fn list_job_steps(&self, job_id: &str) -> Result<crate::JobSteps> {
+        self.require_steps()?;
+        let state = self.lock()?;
+        let rows = state.jobs.contains_key(job_id).then(|| {
+            state
+                .steps
+                .get(job_id)
+                .into_iter()
+                .flatten()
+                .map(|r| r.metadata.clone())
+                .collect()
+        });
+        crate::JobSteps::new(job_id, rows)
+    }
+
     fn dispatch_reader(&self) -> Option<&dyn crate::DispatchReader> {
         Some(self)
     }

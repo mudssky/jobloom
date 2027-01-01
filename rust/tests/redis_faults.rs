@@ -815,7 +815,7 @@ mod lost_reply;
 
 #[tokio::test]
 #[ignore = "requires test Redis"]
-async fn c75_dispatch_and_finish_lost_reply() {
+async fn c87_step_lost_acknowledgement() {
     let cfg = config();
     let link = Proxy::new(&cfg.url, true).await;
     let writer = RedisBackend::connect(RedisConfig {
@@ -826,8 +826,59 @@ async fn c75_dispatch_and_finish_lost_reply() {
     .unwrap();
     let peer = RedisBackend::connect(cfg.clone()).await.unwrap();
     lost_reply::check(
+        lost_reply::Case::Step,
         &writer,
-        &peer,
+        Arc::new(peer),
+        || link.drop_dispatch_reply(),
+        || link.dispatch_counts(),
+        async || connected(&writer, true).await,
+    )
+    .await;
+    let fallback = RedisBackend::connect(RedisConfig {
+        fallback: FallbackPolicy::FallbackMemory,
+        ..cfg
+    })
+    .await
+    .unwrap();
+    let lease = JobLease {
+        job_id: "j".into(),
+        attempt_id: "a".into(),
+        fencing_token: 1,
+    };
+    unavailable(fallback.list_job_steps("j").await);
+    unavailable(
+        fallback
+            .step_store()
+            .unwrap()
+            .load_step(&lease, "x@v1")
+            .await,
+    );
+    unavailable(
+        fallback
+            .step_store()
+            .unwrap()
+            .commit_step(&lease, "x@v1", "0", None)
+            .await,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
+async fn c75_dispatch_and_finish_lost_reply() {
+    let cfg = config();
+    let link = Proxy::new(&cfg.url, true).await;
+    let writer = RedisBackend::connect(RedisConfig {
+        url: link.url(),
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    let peer = RedisBackend::connect(cfg.clone()).await.unwrap();
+    let peer = Arc::new(peer);
+    lost_reply::check(
+        lost_reply::Case::Dispatch,
+        &writer,
+        peer.clone(),
         || link.drop_dispatch_reply(),
         || link.dispatch_counts(),
         async || connected(&writer, true).await,

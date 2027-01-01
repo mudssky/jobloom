@@ -32,6 +32,7 @@ pub(super) enum Route<'a> {
     History(&'a str),
     Jobs,
     Attempts(&'a str),
+    Steps(&'a str),
     Runs,
     RunNow(&'a str),
     PauseSchedule(&'a str),
@@ -86,6 +87,7 @@ impl<'a> Route<'a> {
             (&Method::POST, "configs", Some("delete"), None) => Self::DeleteConfig,
             (&Method::GET, "schedules", Some(id), Some("runs")) => Self::History(id),
             (&Method::GET, "jobs", None, None) => Self::Jobs,
+            (&Method::GET, "jobs", Some(id), Some("steps")) => Self::Steps(id),
             (&Method::GET, "jobs", Some(id), Some("attempts")) => Self::Attempts(id),
             (&Method::GET, "runs", None, None) => Self::Runs,
             (&Method::POST, "schedules", Some(id), Some("run")) => Self::RunNow(id),
@@ -118,6 +120,7 @@ impl<'a> Route<'a> {
             | Self::ConfigSchemas
             | Self::History(_)
             | Self::Jobs
+            | Self::Steps(_)
             | Self::Attempts(_)
             | Self::Runs => Permission::Read,
             Self::Expire => Permission::Maintenance,

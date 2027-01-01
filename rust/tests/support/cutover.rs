@@ -39,6 +39,8 @@ pub async fn check(store: &dyn Backend) {
         (1, 9_007_199_254_740_994)
     );
     assert!(claim.attempt.execution_deadline.is_none());
+    let timeline = store.list_job_steps(&claim.job.id).await.unwrap();
+    assert!(timeline.present && timeline.steps.is_empty());
     store.complete(&claim.lease(), None).await.unwrap();
 }
 
@@ -104,6 +106,8 @@ pub async fn verify_dispatch(store: &dyn Backend) {
         (x.status, x.run_id.as_deref(), x.attempts),
         (JobStatus::Completed, Some("r"), 1)
     );
+    let timeline = store.list_job_steps("x").await.unwrap();
+    assert!(timeline.present && timeline.steps.is_empty());
     let rows = store
         .run_finish_store()
         .unwrap()

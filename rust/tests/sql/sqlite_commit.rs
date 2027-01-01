@@ -25,7 +25,10 @@ extern "C" fn after_commit(_: *mut c_void, _: *mut c_void, _: *const c_char, _: 
     } // SQLITE_IOERR
 }
 
-pub async fn check() {
+pub async fn check(case: lost_reply::Case) {
+    // The two isolated WAL hook tests share process-local counters.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wal.db");
     let peer = SqliteBackend::connect(SqliteConfig {
@@ -69,9 +72,11 @@ pub async fn check() {
     let writer = SqliteBackend::from_pool(pool, Default::default(), false)
         .await
         .unwrap();
+    let peer = std::sync::Arc::new(peer);
     lost_reply::check(
+        case,
         &writer,
-        &peer,
+        peer.clone(),
         || ARMED.store(true, Ordering::SeqCst),
         || {
             (
@@ -82,6 +87,9 @@ pub async fn check() {
         async || {},
     )
     .await;
+    if matches!(case, lost_reply::Case::Step) {
+        return;
+    }
     sqlx::raw_sql(
         "CREATE TRIGGER block_receipt BEFORE INSERT ON jobloom_schedule_runs
         WHEN NEW.schedule_id='broken' BEGIN SELECT RAISE(ABORT,'blocked'); END;
@@ -91,5 +99,5 @@ pub async fn check() {
     .execute(peer.pool())
     .await
     .unwrap();
-    super::rollback::rollback(&peer).await;
+    super::rollback::rollback(peer.as_ref()).await;
 }

@@ -184,6 +184,7 @@ impl OpsService {
                 | Route::Stats
                 | Route::Schedules
                 | Route::Finishes(_)
+                | Route::Steps(_)
                 | Route::Declare
                 | Route::SetPaused
                 | Route::Unregister
@@ -319,6 +320,18 @@ impl OpsService {
                 let fetch = filters.page.limit;
                 let rows = self.reader.list_runs(filters).await?;
                 view::page("runs", fetch, &rows, |r| (r.created_at, &r.id), view::run)
+            }
+            Route::Steps(parent) => {
+                let id = decode_id(parent)?;
+                let mut timeline = self.reader.list_job_steps(&id).await?;
+                timeline.check(&id)?;
+                for step in &mut timeline.steps {
+                    step.label = step
+                        .label
+                        .take()
+                        .filter(|label| self.labels.contains(label));
+                }
+                json!(timeline)
             }
             Route::Attempts(id) => {
                 let page = request::history(uri)?;

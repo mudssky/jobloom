@@ -56,7 +56,7 @@ async fn forward(
     }
 }
 
-pub async fn check(cfg: PostgresConfig) {
+pub async fn check(cfg: PostgresConfig, case: lost_reply::Case) {
     let peer = PostgresBackend::connect(cfg.clone()).await.unwrap();
     let options = cfg
         .dsn
@@ -99,9 +99,11 @@ pub async fn check(cfg: PostgresConfig) {
     let writer = PostgresBackend::from_pool(pool, cfg.naming.clone(), false, false)
         .await
         .unwrap();
+    let peer = std::sync::Arc::new(peer);
     lost_reply::check(
+        case,
         &writer,
-        &peer,
+        peer.clone(),
         || monitor.armed.store(true, Ordering::SeqCst),
         || {
             (
@@ -114,6 +116,9 @@ pub async fn check(cfg: PostgresConfig) {
     .await;
     writer.pool().close().await;
     proxy.abort();
+    if matches!(case, lost_reply::Case::Step) {
+        return;
+    }
     let names = cfg.naming.postgres().unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE {} ADD CONSTRAINT block_receipt CHECK(schedule_id <> 'broken');
@@ -124,5 +129,5 @@ pub async fn check(cfg: PostgresConfig) {
     .execute(peer.pool())
     .await
     .unwrap();
-    rollback::rollback(&peer).await;
+    rollback::rollback(peer.as_ref()).await;
 }

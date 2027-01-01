@@ -9,10 +9,10 @@ use super::{RedisBackend, transport::Remote, wire};
 use crate::backend::governance::*;
 use crate::{FallbackPolicy, Job, JobLoomError, RedisConfig, Result};
 
-/// Progress of one explicit offline 0001 → 0002 → 0003 migration page.
+/// Progress of one explicit offline 0001 → 0002 → 0003 → 0004 migration page.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RedisUpgrade {
-    /// Current marker. The 0002 boundary is not completion.
+    /// Current marker. Intermediate barriers are not completion.
     pub version: String,
     /// Only this flag, not a short or empty page, signals completion.
     pub done: bool,

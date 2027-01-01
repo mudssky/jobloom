@@ -67,6 +67,7 @@ impl MemoryState {
     fn remove_job(&mut self, id: &str) {
         let job = self.jobs.remove(id).expect("checked terminal job");
         self.attempts.remove(id);
+        self.steps.remove(id);
         if let Some(key) = job.receipt()
             && self.receipts.get(&key) == Some(&job.id)
         {

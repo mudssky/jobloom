@@ -2,7 +2,7 @@
 //! synthesize old checksums from a modified version of the current schema.
 use sha2::{Digest, Sha256};
 
-pub fn previous(pg: bool) -> String {
+pub fn previous(pg: bool, revision: usize) -> String {
     let (sources, at, cursor) = if pg {
         (
             [
@@ -10,6 +10,7 @@ pub fn previous(pg: bool) -> String {
                 include_str!("../../contracts/postgres_0002.sql"),
                 include_str!("../../contracts/postgres_0003.sql"),
                 include_str!("../../contracts/postgres_0004.sql"),
+                include_str!("../../contracts/postgres_0005.sql"),
             ],
             "to_timestamp(1)",
             "to_timestamp(60)",
@@ -21,13 +22,14 @@ pub fn previous(pg: bool) -> String {
                 include_str!("../../contracts/sqlite_0002.sql"),
                 include_str!("../../contracts/sqlite_0003.sql"),
                 include_str!("../../contracts/sqlite_0004.sql"),
+                include_str!("../../contracts/sqlite_0005.sql"),
             ],
             "1000",
             "60000",
         )
     };
     let mut sql = String::new();
-    for (i, source) in sources.into_iter().enumerate() {
+    for (i, source) in sources.into_iter().take(revision).enumerate() {
         sql.push_str(source);
         let checksum = Sha256::digest(source.as_bytes())
             .iter()

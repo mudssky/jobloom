@@ -7,6 +7,7 @@ mod reader;
 mod retention;
 mod runs;
 mod schedules;
+mod steps;
 mod waiting;
 
 use std::cmp::Reverse;
@@ -37,6 +38,7 @@ struct MemoryState {
     members: HashMap<String, Vec<String>>,
     jobs: HashMap<String, Job>,
     attempts: HashMap<String, Vec<Attempt>>,
+    steps: HashMap<String, Vec<steps::Checkpoint>>,
     waiting: HashMap<String, waiting::Waiting>,
     expiries: BTreeSet<(Instant, String)>,
     pauses: HashMap<(String, Option<String>), crate::QueuePause>,
@@ -168,6 +170,10 @@ impl Backend for MemoryBackend {
 
     fn degraded_reason(&self) -> Option<String> {
         self.degraded_reason.clone()
+    }
+
+    fn step_store(&self) -> Option<&dyn crate::StepStore> {
+        Some(self)
     }
 
     fn cache_store(&self) -> Option<&dyn CacheStore> {

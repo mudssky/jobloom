@@ -133,3 +133,9 @@ async fn deadline_overflow_rejects_every_reservation_before_any_write() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c83_step_cleanup_and_replay() {
+    let db = Arc::new(MemoryBackend::new());
+    support::cleanup_steps(db.clone(), db).await;
+}

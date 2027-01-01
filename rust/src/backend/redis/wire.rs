@@ -101,6 +101,8 @@ fn row<T: DeserializeOwned>(mut data: Value) -> Result<T> {
         "created_at",
         "updated_at",
         "started_at",
+        "committed_at",
+        "reused_at",
         "finished_at",
         "locked_until",
         "run_at",
@@ -139,6 +141,12 @@ fn business_json(data: &mut Value, name: &str) -> Result<Option<Value>> {
 /// Decode all typed replies under the transport's write-uncertainty boundary.
 pub(super) trait Reply: Sized {
     fn decode(data: Value) -> Result<Self>;
+}
+
+impl Reply for crate::JobStep {
+    fn decode(data: Value) -> Result<Self> {
+        row(data)
+    }
 }
 
 impl Reply for Job {
@@ -284,7 +292,7 @@ impl Reply for super::RedisUpgrade {
         if page.inspected > 64
             || !matches!(
                 (page.done, page.version.as_str()),
-                (true, "0003") | (false, "0001" | "0002")
+                (true, "0004") | (false, "0001" | "0002" | "0003")
             )
         {
             return Err(malformed());
