@@ -3,10 +3,14 @@ import { JobLoomApiError } from 'jobloom'
 import { describe, expect, it, vi } from 'vitest'
 import { type Action, actions, type Change, commit } from '../src/commands'
 import { connect, problem, type Service } from '../src/data'
+import { scheduleInventory } from '../src/dispatch'
 import {
   attempt,
   death,
+  definition,
+  delivery,
   event,
+  finish,
   gateway,
   health,
   job,
@@ -153,7 +157,7 @@ describe('OpenAPI projections and receipts', () => {
     expect(result.attempts[0]?.attempt_no).toBe('9007199254740993')
     expect(workers.workers[0]?.worker_id).toBe('worker-py-1')
     expect(send).toHaveBeenCalledTimes(8)
-    expect(Object.keys(operations)).toHaveLength(29)
+    expect(Object.keys(operations)).toHaveLength(36)
   })
   it('rejects broadened, repeated and private preview rows, including the exclusive time boundary', async () => {
     const send = vi.fn<typeof fetch>()
@@ -371,5 +375,125 @@ it('checks config targets, CAS receipts, duplicate keys and list filters', async
   send.mockResolvedValueOnce(json({ schemas: [schema, schema] }))
   await expect(service.call(signal, 'listConfigSchemas')).rejects.toMatchObject({
     code: 'invalid_response',
+  })
+})
+
+describe('dispatch authority and original-target binding', () => {
+  it('never downgrades a known dispatch profile on an inventory error', async () => {
+    const send = vi.fn<typeof fetch>()
+    const s = await one(send)
+    for (const status of [404, 403, 503]) {
+      send.mockResolvedValueOnce(
+        json({ code: status === 404 ? 'not_found' : 'forbidden', message: '' }, status),
+      )
+      await expect(scheduleInventory(s, signal, true)).rejects.toMatchObject({ status })
+    }
+    expect(send.mock.calls.map(([path]) => path)).toEqual(
+      Array(3).fill('/tools/ops/api/v1/schedules/definitions'),
+    )
+  })
+  const target = { id: schedule.id, expected_revision: 3 }
+  const intent = { ...target, request_id: delivery.id.slice(5) }
+  const request = {
+    id: schedule.id,
+    expected_revision: 2,
+    name: schedule.name,
+    queue: job.queue,
+    job_type: job.job_type,
+    interval_seconds: 3600,
+    input: { page: 1 },
+  }
+  const retired = { id: schedule.id, kind: 'enqueue', revision: 4, deleted: true }
+  it('keeps all four writes independent of legacy grants and checks all seven routes', async () => {
+    const send = vi.fn<typeof fetch>()
+    const denied = await one(send, [...single.permissions, 'ops:maintenance'])
+    await expect(denied.call(signal, 'declareSchedule', request)).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(
+      denied.call(signal, 'setSchedulePaused', { ...target, paused: true }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(denied.call(signal, 'unregisterSchedule', target)).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(denied.call(signal, 'dispatchScheduleNow', intent)).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    const s = await one(send, ['ops:read', 'ops:dispatch'])
+    await expect(s.call(signal, 'triggerScheduleNow', schedule.id)).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    expect(send).not.toHaveBeenCalled()
+    for (const response of [
+      definition,
+      { definitions: [definition] },
+      { ...definition, revision: 4, schedule: { ...schedule, paused: true } },
+      delivery,
+      { deliveries: [delivery] },
+      retired,
+      { finishes: [finish], truncated: false },
+    ])
+      send.mockResolvedValueOnce(json(response))
+    await s.call(signal, 'declareSchedule', request)
+    await s.call(signal, 'listScheduleDefinitions', { id: schedule.id })
+    await s.call(signal, 'setSchedulePaused', { ...target, paused: true })
+    await s.call(signal, 'dispatchScheduleNow', intent)
+    await s.call(signal, 'listScheduleDeliveries', schedule.id, { limit: 20 })
+    await s.call(signal, 'unregisterSchedule', target)
+    await s.call(signal, 'listRunFinishes', run.id)
+    expect(send.mock.calls.map(([path]) => String(path).split('/api/v1/')[1])).toEqual([
+      'schedules/declare',
+      'schedules/definitions?id=hourly',
+      'schedules/set-paused',
+      'schedules/dispatch',
+      'schedules/hourly/deliveries?limit=20',
+      'schedules/unregister',
+      'runs/batch/finishes',
+    ])
+    expect(send.mock.calls.filter(([, opts]) => opts?.method === 'POST')).toHaveLength(4)
+    expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toEqual(request)
+  })
+  it('does not accept another intent, parent, revision, private fields or truncated numbers', async () => {
+    const send = vi.fn<typeof fetch>()
+    const s = await one(send, ['ops:read', 'ops:dispatch'])
+    for (const row of [
+      { ...delivery, id: `srun_${'d'.repeat(32)}` },
+      { ...delivery, revision: 4 },
+      { ...delivery, input: {} },
+    ]) {
+      send.mockResolvedValueOnce(json(row))
+      await expect(s.call(signal, 'dispatchScheduleNow', intent)).rejects.toMatchObject({
+        code: 'outcome_unknown',
+      })
+    }
+    for (const row of [
+      { ...definition, schedule: { ...schedule, id: 'other' } },
+      { ...definition, input: {} },
+      retired,
+    ]) {
+      send.mockResolvedValueOnce(json({ definitions: [row] }))
+      await expect(s.call(signal, 'listScheduleDefinitions')).rejects.toMatchObject({
+        code: 'invalid_response',
+      })
+    }
+    send.mockResolvedValueOnce(json({ definitions: [retired] }))
+    await expect(s.call(signal, 'listScheduleDefinitions', { id: 'prefix' })).rejects.toMatchObject({
+      code: 'invalid_response',
+    })
+    for (const row of [
+      { ...finish, terminal_generation: 1 },
+      { ...finish, result: 'hidden' },
+      { ...finish, run_id: 'elsewhere' },
+      { ...finish, completed_items: 1 },
+    ]) {
+      send.mockResolvedValueOnce(json({ finishes: [row], truncated: false }))
+      await expect(s.call(signal, 'listRunFinishes', run.id)).rejects.toMatchObject({
+        code: 'invalid_response',
+      })
+    }
+    send.mockResolvedValueOnce(json({ deliveries: [{ ...delivery, schedule_id: 'other' }] }))
+    await expect(s.call(signal, 'listScheduleDeliveries', schedule.id)).rejects.toMatchObject({
+      code: 'invalid_response',
+    })
   })
 })

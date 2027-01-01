@@ -2,11 +2,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { AttemptView, JobView, RunView, ScheduleRunView } from 'jobloom'
 import { useState } from 'react'
 import { useConsole } from './context'
+import { Dispatch } from './Dispatch'
+import { Finishes } from './DispatchHistory'
 import type { Service } from './data'
 import { type Entity, entityName, lag, runStats, type Status, scheduleState } from './domain'
 import { useLocale } from './i18n'
 import { Icon } from './icons'
 import { ServiceFacts } from './Overview'
+import { useScheduleIndex } from './queries'
 import {
   Button,
   ChangeButton,
@@ -204,6 +207,7 @@ function RunDetail({ item, service, at }: { item: RunView; service: Service; at:
           </Link>
         )}
       </div>
+      <Finishes service={service} id={item.id} />
       <h4>{t('detail.replay')}</h4>
       <div className="actions">
         {!!item.failed_items && <ChangeButton change={{ action: 'rerunFailed', target }} />}
@@ -347,6 +351,35 @@ function DetailActions({ target }: { target: Entity }) {
 }
 
 export function Details({ target }: { target: Entity }) {
+  if (target.kind === 'schedule') return <ScheduleDrawer target={target} />
+  return <EntityDetails target={target} />
+}
+
+// Search and Overview expose the legacy projection, which contains no
+// target kind. Resolve it on the same service before showing controls.
+function ScheduleDrawer({ target }: { target: ScheduleTarget }) {
+  const { t } = useLocale()
+  const { open } = useConsole()
+  const q = useScheduleIndex(target.service)
+  if (!q.isSuccess)
+    return (
+      <Dialog kind="drawer" title={t('detail.schedule')} close={() => open(null)}>
+        {q.isError ? <Issue error={q.error} retry={() => void q.refetch()} /> : <Loading />}
+      </Dialog>
+    )
+  const row = q.data.rows.find((r) => r.item.id === target.item.id)
+  if (q.data.supported && row?.definition?.kind !== 'callback')
+    return <Dispatch service={target.service} id={target.item.id} />
+  if (!row)
+    return (
+      <Dialog kind="drawer" title={t('detail.schedule')} close={() => open(null)}>
+        {t('dispatch.absent')}
+      </Dialog>
+    )
+  return <EntityDetails target={{ ...target, item: row.item }} />
+}
+
+function EntityDetails({ target }: { target: Entity }) {
   const { open, snapshots } = useConsole()
   const { t } = useLocale()
   const [copied, setCopied] = useState<'app.copied' | 'app.copyFailed'>()

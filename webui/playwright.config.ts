@@ -4,7 +4,7 @@ const url = 'http://127.0.0.1:43915'
 const native = process.env.JOBLOOM_BROWSER_NATIVE === '1'
 export default defineConfig({
   testDir: './e2e',
-  testMatch: native ? '**/native.spec.ts' : '**/console.spec.ts',
+  testMatch: native ? '**/native.spec.ts' : ['**/console.spec.ts', '**/dispatch.spec.ts'],
   workers: 1,
   timeout: 30000,
   use: {

@@ -4,7 +4,10 @@ import type {
   HealthSnapshot,
   JobView,
   QueueStatsView,
+  RunFinish,
   RunView,
+  ScheduleDefinition,
+  ScheduleDelivery,
   ScheduleRunView,
   ScheduleView,
   WorkerView,
@@ -120,3 +123,37 @@ export const services = ['east', 'west'].map((id) => ({
   base_path: `/services/${id}`,
   permissions: single.permissions,
 }))
+
+export const definition: ScheduleDefinition = {
+  id: schedule.id,
+  kind: 'enqueue',
+  revision: 3,
+  deleted: false,
+  schedule,
+  queue: job.queue,
+  job_type: job.job_type,
+}
+export const delivery: ScheduleDelivery = {
+  id: `srun_${'c'.repeat(32)}`,
+  schedule_id: schedule.id,
+  revision: definition.revision,
+  trigger_source: 'manual',
+  started_at: stamp,
+  scheduled_for: null,
+  outcome: 'enqueued',
+  job_id: job.id,
+  job_status: job.status,
+}
+export const finish: RunFinish = {
+  run_id: run.id,
+  terminal_generation: '1',
+  status: 'failed',
+  total_items: 2,
+  completed_items: 0,
+  failed_items: 2,
+  cancelled_items: 0,
+  finished_at: stamp,
+  outcome: 'enqueued',
+  job_id: job.id,
+  job_status: 'pending',
+}

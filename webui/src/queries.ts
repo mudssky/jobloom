@@ -1,8 +1,26 @@
-import { type QueryClient, useQueries } from '@tanstack/react-query'
+import { type QueryClient, useQueries, useQuery } from '@tanstack/react-query'
 import type { DeadJobQuery, DeadJobView, QueuePauseQuery } from 'jobloom'
 import type { GovernanceChange } from './commands'
 import type { Service } from './data'
+import { scheduleInventory } from './dispatch'
 import type { Snapshot } from './domain'
+
+type ScheduleIndex = Awaited<ReturnType<typeof scheduleInventory>>
+const indexKey = (service: Service) => [service.id, 'scheduleIndex'] as const
+
+export function useScheduleIndex(service: Service) {
+  return useQuery({
+    queryKey: indexKey(service),
+    queryFn: ({ client, signal, queryKey }) =>
+      scheduleInventory(service, signal, client.getQueryData<ScheduleIndex>(queryKey)?.supported),
+  })
+}
+
+export function currentCallback(client: QueryClient, service: Service, id: string) {
+  const state = client.getQueryState<ScheduleIndex>(indexKey(service))
+  if (state?.status !== 'success' || state.isInvalidated || state.fetchStatus !== 'idle') return false
+  return state.data?.rows.some((row) => row.item.id === id && row.definition?.kind !== 'enqueue') ?? false
+}
 
 export const pauseKey = (s: Service, query: QueuePauseQuery) => [s.id, 'pauses', query] as const
 export const previewKey = (s: Service, query: DeadJobQuery) => [s.id, 'dead', query] as const

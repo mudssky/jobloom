@@ -80,21 +80,17 @@ demonstrates them.
 
 ## M9 dispatch inventory
 
-These are [review targets](../README.md#19-declarative-dispatch-and-run-finishes-m9-review),
-**not** SDK results. Keep all 196 existing native checks, C30 and the
-independent M8 exchanges. Add 78 applicable cases per SDK, not 20 per
-backend. No source inspection or passing schema example certifies a case.
+The [dispatch profile](../README.md#19-declarative-dispatch-and-run-finishes-m9)
+adds 78 applicable cases per SDK to the 196 baseline checks. C30 and
+M8 governance exchanges remain independent. No source inspection or
+passing schema example certifies a case.
 
 | Suite | Backends | Cases |
 | --- | --- | --- |
 | `dispatch` | All four | C57–C62 schedule identity and admission, C63–C64 bounded discovery, C65–C69 terminal generations, C70–C72 local selection, C73–C74 HTTP |
 | `dispatch_durable` | SQLite, PostgreSQL, Redis | C75 ambiguous acknowledgements, C76 upgrade barrier |
 
-Until a `*_0005.sql` migration exists, the first native dispatch result
-from an SDK, or `--require-dispatch`, activates its **entire** M9 matrix.
-A partial implementation fails instead of issuing partial reports.
-Otherwise the runner explicitly reports the M8 baseline only. From the
-first migration all four native gates require **274 pairs / 40 reports**
+All four native gates require **274 pairs / 40 reports**
 (Memory 64, SQLite 68, PostgreSQL 70, Redis 72). Preserve M8 C56's
 historical boundary separately from the new C76 cutover.
 
@@ -333,15 +329,15 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable baseline C01–C29 or C31–C56 item is missing for its backend,
+It fails if any applicable C01–C29 or C31–C76 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 196 baseline case/backend pairs across 33 suite/backend reports,
-plus the [M9 cases](#m9-dispatch-inventory) once required.
+pass all 274 case/backend pairs across 40 suite/backend reports,
+including the [M9 cases](#m9-dispatch-inventory).
 Rust uses the backend test binaries or `ops::cNN_<backend>` for C29 and
-C49–C51 and proposed C73–C74. The runner also requires its separate DST check. Go's race detector
+C49–C51 and C73–C74. The runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
 these gates as regression checks, not a proof of exactly-once delivery.

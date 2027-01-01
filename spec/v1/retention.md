@@ -94,7 +94,7 @@ ineligible immediately but settlement awaits the next pass. The explicit
   Report `workers` removed separately. Presence is not a Job lease:
   never cancel an Attempt or release capacity by deleting a Worker.
 
-## Dispatch history (M9 review)
+## Dispatch history (M9)
 
 Use the existing bounded finished ScheduleRun history (default 100,
 1–1000) and enabled schedule_runs_ms window, including Enqueue deliveries.
@@ -127,7 +127,7 @@ caps within each queue. Claim only a free slot. This is local fairness across
 queues, not a distributed quota or starvation protection within one queue.
 Separate latency-sensitive work and bulk imports into different queues.
 
-### Local queue policies (M9 review)
+### Local queue policies (M9)
 
 An explicit `queue_policy` selects an ordered list of 1–64 distinct
 nonblank queue names and exactly one strategy. It is exclusive with a

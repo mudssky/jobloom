@@ -1,4 +1,4 @@
-import type { DeadJobView } from 'jobloom'
+import type { DeadJobView, DispatchScheduleRequest } from 'jobloom'
 import { createContext, useContext } from 'react'
 import type { Change, Outcome } from './commands'
 import type { Layout, Mount, Service, Theme } from './data'
@@ -8,6 +8,8 @@ export type Overlay =
   | { type: 'scope' | 'nav' | 'settings' | 'access' | 'search' }
   | { type: 'service'; service: Service }
   | { type: 'history'; service: Service; item: DeadJobView }
+  | { type: 'dispatch'; service: Service; id?: string }
+  | { type: 'attempts'; service: Service; id: string }
   | { type: 'confirm'; change: Change; back?: Entity }
   | { type: 'error'; error: unknown; change: Change }
   | Outcome
@@ -20,6 +22,7 @@ export interface ConsoleState {
   snapshots: Snapshot[]
   visible: Snapshot[]
   revision: number
+  pendingDispatches: Map<string, DispatchScheduleRequest>
   overlay: Overlay | null
   busy: boolean
   fetching: boolean

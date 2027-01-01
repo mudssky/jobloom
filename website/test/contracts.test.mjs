@@ -44,7 +44,8 @@ test('each download supplies exactly the standalone sources shown, in both langu
     const archive = unzipSync(readFileSync(join(out, 'files', name + '.zip')))
     for (const file of Object.keys(archive)) {
       assert.ok(file.startsWith(name + '/'))
-      assert.doesNotMatch(file, /(?:^|\/)(?:\.|node_modules|target|__pycache__)|\.(?:db|sqlite|log|pem|key)$|\\/)
+      // Exclude build directories by path segment, not source names such as target.go.
+      assert.doesNotMatch(file, /(?:^|\/)(?:\.|(?:node_modules|target|__pycache__)(?:\/|$))|\.(?:db|sqlite|log|pem|key)$|\\/)
     }
     const bundled = file => strFromU8(archive[name + '/' + file]).trimEnd()
     assert.equal(bundled('LICENSE'), read('../LICENSE').trimEnd())

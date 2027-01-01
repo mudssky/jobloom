@@ -674,6 +674,157 @@ paths:
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
+  /api/v1/schedules/definitions:
+    get:
+      tags: [Dispatch]
+      operationId: listScheduleDefinitions
+      summary: Read live definitions, or include a tombstone by exact ID
+      x-permission: ops:read
+      parameters:
+        - name: id
+          in: query
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Sanitized records for this service only
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleDefinitions" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/schedules/declare:
+    post:
+      tags: [Dispatch]
+      operationId: declareSchedule
+      summary: Conditionally create, replace or recreate an Enqueue definition
+      x-permission: ops:dispatch
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeclareScheduleRequest" }
+      responses: &definitionResponses
+        "200":
+          description: Resulting live definition or tombstone
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleDefinition" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/schedules/set-paused:
+    post:
+      tags: [Dispatch]
+      operationId: setSchedulePaused
+      summary: Pause or resume this Enqueue revision only
+      x-permission: ops:dispatch
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetSchedulePausedRequest" }
+      responses: *definitionResponses
+
+  /api/v1/schedules/unregister:
+    post:
+      tags: [Dispatch]
+      operationId: unregisterSchedule
+      summary: Retire an Enqueue definition without cancelling its Jobs
+      x-permission: ops:dispatch
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UnregisterScheduleRequest" }
+      responses: *definitionResponses
+
+  /api/v1/schedules/dispatch:
+    post:
+      tags: [Dispatch]
+      operationId: dispatchScheduleNow
+      summary: Admit one manual delivery without advancing the automatic cursor
+      x-permission: ops:dispatch
+      security: [{ Bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DispatchScheduleRequest" }
+      responses:
+        "200":
+          description: Confirmed admission or retained receipt, not execution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleDelivery" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/schedules/{id}/deliveries:
+    get:
+      tags: [Dispatch]
+      operationId: listScheduleDeliveries
+      summary: List retained Enqueue deliveries, newest first
+      x-permission: ops:read
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Sanitized records for this service only
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScheduleDeliveryPage" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /api/v1/runs/{id}/finishes:
+    get:
+      tags: [Dispatch]
+      operationId: listRunFinishes
+      summary: List the latest terminal generations and their independent Job associations
+      x-permission: ops:read
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+      responses:
+        "200":
+          description: Sanitized records for this service only
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunFinishHistory" }
+        "400": { $ref: "#/components/responses/InvalidArgument" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
 components:
   securitySchemes:
     Bearer:
@@ -1250,162 +1401,6 @@ components:
       properties:
         expired: { type: integer, minimum: 0, maximum: 64 }
 
-# M9 review only. Validate the merged profile; do not generate these operations
-# into the public client until all SDKs, CLI and the console agree.
-x-jobloom-dispatch:
-  paths:
-    /api/v1/schedules/definitions:
-      get:
-        tags: [Dispatch]
-        operationId: listScheduleDefinitions
-        summary: Read live definitions, or include a tombstone by exact ID
-        x-permission: ops:read
-        parameters:
-          - name: id
-            in: query
-            schema: { type: string, minLength: 1 }
-        responses:
-          "200":
-            description: Sanitized records for this service only
-            content:
-              application/json:
-                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinitions" }
-          "400": { $ref: "#/components/responses/InvalidArgument" }
-          "401": { $ref: "#/components/responses/Unauthorized" }
-          "403": { $ref: "#/components/responses/Forbidden" }
-          "429": { $ref: "#/components/responses/RateLimited" }
-          "500": { $ref: "#/components/responses/Internal" }
-          "503": { $ref: "#/components/responses/Unavailable" }
-
-    /api/v1/schedules/declare:
-      post:
-        tags: [Dispatch]
-        operationId: declareSchedule
-        summary: Conditionally create, replace or recreate an Enqueue definition
-        x-permission: ops:dispatch
-        security: [{ Bearer: [] }]
-        requestBody:
-          required: true
-          content:
-            application/json:
-              schema: { $ref: "#/x-jobloom-dispatch/schemas/DeclareScheduleRequest" }
-        responses: &definitionResponses
-          "200":
-            description: Resulting live definition or tombstone
-            content:
-              application/json:
-                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinition" }
-          "400": { $ref: "#/components/responses/InvalidArgument" }
-          "401": { $ref: "#/components/responses/Unauthorized" }
-          "403": { $ref: "#/components/responses/Forbidden" }
-          "404": { $ref: "#/components/responses/NotFound" }
-          "409": { $ref: "#/components/responses/Conflict" }
-          "429": { $ref: "#/components/responses/RateLimited" }
-          "500": { $ref: "#/components/responses/Internal" }
-          "503": { $ref: "#/components/responses/Unavailable" }
-
-    /api/v1/schedules/set-paused:
-      post:
-        tags: [Dispatch]
-        operationId: setSchedulePaused
-        summary: Pause or resume this Enqueue revision only
-        x-permission: ops:dispatch
-        security: [{ Bearer: [] }]
-        requestBody:
-          required: true
-          content:
-            application/json:
-              schema: { $ref: "#/x-jobloom-dispatch/schemas/SetSchedulePausedRequest" }
-        responses: *definitionResponses
-
-    /api/v1/schedules/unregister:
-      post:
-        tags: [Dispatch]
-        operationId: unregisterSchedule
-        summary: Retire an Enqueue definition without cancelling its Jobs
-        x-permission: ops:dispatch
-        security: [{ Bearer: [] }]
-        requestBody:
-          required: true
-          content:
-            application/json:
-              schema: { $ref: "#/x-jobloom-dispatch/schemas/UnregisterScheduleRequest" }
-        responses: *definitionResponses
-
-    /api/v1/schedules/dispatch:
-      post:
-        tags: [Dispatch]
-        operationId: dispatchScheduleNow
-        summary: Admit one manual delivery without advancing the automatic cursor
-        x-permission: ops:dispatch
-        security: [{ Bearer: [] }]
-        requestBody:
-          required: true
-          content:
-            application/json:
-              schema: { $ref: "#/x-jobloom-dispatch/schemas/DispatchScheduleRequest" }
-        responses:
-          "200":
-            description: Confirmed admission or retained receipt, not execution
-            content:
-              application/json:
-                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDelivery" }
-          "400": { $ref: "#/components/responses/InvalidArgument" }
-          "401": { $ref: "#/components/responses/Unauthorized" }
-          "403": { $ref: "#/components/responses/Forbidden" }
-          "404": { $ref: "#/components/responses/NotFound" }
-          "409": { $ref: "#/components/responses/Conflict" }
-          "429": { $ref: "#/components/responses/RateLimited" }
-          "500": { $ref: "#/components/responses/Internal" }
-          "503": { $ref: "#/components/responses/Unavailable" }
-
-    /api/v1/schedules/{id}/deliveries:
-      get:
-        tags: [Dispatch]
-        operationId: listScheduleDeliveries
-        summary: List retained Enqueue deliveries, newest first
-        x-permission: ops:read
-        parameters:
-          - { $ref: "#/components/parameters/Id" }
-          - { $ref: "#/components/parameters/Limit" }
-          - { $ref: "#/components/parameters/Cursor" }
-        responses:
-          "200":
-            description: Sanitized records for this service only
-            content:
-              application/json:
-                schema: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDeliveryPage" }
-          "400": { $ref: "#/components/responses/InvalidArgument" }
-          "401": { $ref: "#/components/responses/Unauthorized" }
-          "403": { $ref: "#/components/responses/Forbidden" }
-          "404": { $ref: "#/components/responses/NotFound" }
-          "429": { $ref: "#/components/responses/RateLimited" }
-          "500": { $ref: "#/components/responses/Internal" }
-          "503": { $ref: "#/components/responses/Unavailable" }
-
-    /api/v1/runs/{id}/finishes:
-      get:
-        tags: [Dispatch]
-        operationId: listRunFinishes
-        summary: List the latest terminal generations and their independent Job associations
-        x-permission: ops:read
-        parameters:
-          - { $ref: "#/components/parameters/Id" }
-        responses:
-          "200":
-            description: Sanitized records for this service only
-            content:
-              application/json:
-                schema: { $ref: "#/x-jobloom-dispatch/schemas/RunFinishHistory" }
-          "400": { $ref: "#/components/responses/InvalidArgument" }
-          "401": { $ref: "#/components/responses/Unauthorized" }
-          "403": { $ref: "#/components/responses/Forbidden" }
-          "404": { $ref: "#/components/responses/NotFound" }
-          "429": { $ref: "#/components/responses/RateLimited" }
-          "500": { $ref: "#/components/responses/Internal" }
-          "503": { $ref: "#/components/responses/Unavailable" }
-
-  schemas:
     DeclareScheduleRequest:
       type: object
       additionalProperties: false
@@ -1491,7 +1486,7 @@ x-jobloom-dispatch:
       properties:
         definitions:
           type: array
-          items: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDefinition" }
+          items: { $ref: "#/components/schemas/ScheduleDefinition" }
 
     ScheduleDelivery:
       type: object
@@ -1527,7 +1522,7 @@ x-jobloom-dispatch:
         deliveries:
           type: array
           maxItems: 200
-          items: { $ref: "#/x-jobloom-dispatch/schemas/ScheduleDelivery" }
+          items: { $ref: "#/components/schemas/ScheduleDelivery" }
         next_cursor: { $ref: "#/components/schemas/Cursor" }
 
     RunFinish:
@@ -1565,5 +1560,5 @@ x-jobloom-dispatch:
         finishes:
           type: array
           maxItems: 16
-          items: { $ref: "#/x-jobloom-dispatch/schemas/RunFinish" }
+          items: { $ref: "#/components/schemas/RunFinish" }
         truncated: { type: boolean }

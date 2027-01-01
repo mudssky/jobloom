@@ -20,7 +20,7 @@ assets, unknown paths or API errors. Public static files have no secrets.
 
 - `single`: use the mount itself as the Ops service base. `permissions` is
   a list of UI affordances for the host. Default to read only. A host may
-  advertise control, replay and maintenance independently, but must still authorize every
+  advertise control, replay, maintenance and dispatch independently, but must still authorize every
   request. The bundle works as plain files beside an existing Ops adapter.
 - `gateway`: the Go CLI uses `{"source":"gateway","layout":"standalone"}`.
   Request `GET services?permissions=1` from the same mount. Authorization is
@@ -110,9 +110,9 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
   refresh from the original service before offering a new confirmation.
   No raw keys or error text in the UI, URLs, storage or notifications.
 
-## Dispatch tracking (M9 review)
+## Dispatch tracking (M9)
 
-- Use a successful [definitions read](ops.md#dispatch-operations-m9-review)
+- Use a successful [definitions read](ops.md#dispatch-operations-m9)
   to detect this profile per service. A missing route is not an empty
   inventory. Preserve old service reads and callback controls. Do not use
   the legacy control path to work around a missing or denied dispatch grant.

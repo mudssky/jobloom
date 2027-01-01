@@ -1,6 +1,6 @@
 # Dispatch storage, revision 0005
 
-Apply [the offline barrier](../README.md#dispatch-cutover-m9-review) and
+Apply [the offline barrier](../README.md#dispatch-cutover-m9) and
 the usual ledger rules. Add `run_finishes` to the table allowlist, and
 `schedules_seek` and `deliveries` to the index allowlist. Existing schedules
 are callbacks. Never synthesize past deliveries or finishes.
@@ -56,7 +56,7 @@ Job before commit. Prune generations ≤ current − 16. A failed admission
 aborts the entire write. Reopening retains the generation and summaries.
 Deleting the source cascades to its summaries only. Neither receipt has a
 foreign key to its independent Job: left join the current status, returning
-null after cleanup. See [retention](../retention.md#dispatch-history-m9-review).
+null after cleanup. See [retention](../retention.md#dispatch-history-m9).
 
 # Governance storage, revision 0004
 

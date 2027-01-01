@@ -28,6 +28,13 @@ const descriptions: Record<string,string> = {
   resumeClaims: '只解除指定暂停，不覆盖其他限制',
   previewDeadJobs: '按条件预览独立死信，不锁定记录',
   replayDeadJobs: '按原 ID 与十进制令牌逐条限速重放',
+  listScheduleDefinitions: '查看计划定义，按精确 ID 可查已注销版本',
+  declareSchedule: '按版本创建、替换或重建入队计划',
+  setSchedulePaused: '按版本暂停或恢复自动派发',
+  unregisterSchedule: '注销入队计划，保留已投递任务',
+  dispatchScheduleNow: '立即派发一次，不推进自动排期',
+  listScheduleDeliveries: '查询投递回执及目标任务的当前状态',
+  listRunFinishes: '查询每代批次终态与收尾任务',
   expireJobs: '单次限量作废到期等待任务，不删除历史',
 }
 const operations = Object.entries(document.paths).flatMap(([path,item]) => Object.entries(item).map(([method,op]) => {
@@ -66,9 +73,14 @@ const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme
   'Pausing claims does not block admission or interrupt active attempts. A queue and a type within it can both be paused. Resuming one does not override the other, a paused Run, Worker draining or a resource limit.'}</p>
 <p>{zh?'死信箱只预览独立任务。核对服务、筛选和时间窗，再从当前页选取至多 100 条，默认每秒启动 10 条重放。确认绑定原 ID 和令牌；入队不代表执行成功，结果未知时先查原服务。旧服务缺少接口时不会降级成仅凭 ID 重试。':
   'Dead letters previews standalone jobs only. Verify the service, filters and time window before selecting up to 100 entries on one page. Replay uses the reviewed IDs and tokens, with 10 starts/s by default. Requeued does not mean completed. Resolve unknown outcomes on the original service; never substitute ID-only retries on a legacy host.'}</p>
+<h2>{zh?'核对派发和批次收尾':'Inspect dispatch and batch finishes'}</h2>
+<p>{zh?'在定时调度中，先区分本地回调与直接入队。派发回执只说明已入队或命中去重，目标任务仍可能重试或进入死信。按原服务和任务 ID 查看尝试记录。批次重开后再次终结会产生新一代收尾记录。':
+  'Schedules distinguishes callbacks from direct enqueue. A receipt confirms admission or a deduplication hit; the target can still retry or die. Check attempts by service and job ID. A reopened batch has a new generation when it reaches a terminal state again.'}</p>
+<p>{zh?'入队计划需要独立的 ops:dispatch 权限及宿主对目标的批准。替换时重新提供非敏感输入；注销不取消已派发的任务。重建前先查原 ID，确认注销版本。':
+  'Enqueue writes require ops:dispatch and host approval for the target. Supply fresh non-sensitive input on replacement. Retiring a schedule does not cancel its jobs. Look up the original ID and confirm its retired revision before recreating it.'}</p>
 <h2 id="api">{zh?'接口与授权':'Operations and access'}</h2>
-<p>{zh?`以下 ${operations.length} 个操作相对于宿主挂载点解析。读取、控制、重放和维护分别授权。维护仅允许单次作废过期任务，不开放清理历史。收到 202 只表示受理，请继续查询执行历史。`:
-  `These ${operations.length} operations resolve beneath your mount. Grant read, control, replay and maintenance separately. Maintenance allows one expiry pass, never physical deletion. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
+<p>{zh?`以下 ${operations.length} 个操作相对于宿主挂载点解析。读取、控制、重放、维护和派发分别授权。维护仅允许单次作废过期任务，不开放清理历史。收到 202 只表示受理，请继续查询执行历史。`:
+  `These ${operations.length} operations resolve beneath your mount. Grant read, control, replay, maintenance and dispatch separately. Maintenance allows one expiry pass, never physical deletion. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
 <a href={base+'files/openapi.yaml'} download="openapi.yaml">{zh?'下载 OpenAPI 契约':'Download OpenAPI'} ↓</a>
 <dl class="route-list">
   {operations.map(op=>

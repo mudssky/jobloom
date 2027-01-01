@@ -362,3 +362,24 @@ dialog .history-time { align-items:center }
 }
 
 
+/* The exact service and revision stay visible throughout dispatch review. */
+.definition-meta,.target-job { display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+.definition-meta { justify-content:flex-end; text-align:right }
+.sched-row .cadence small,.sched-row .tick-time,.definition-meta small { font-size:13px }
+.target-job { margin-top:6px; justify-content:space-between }
+.target-job button { min-width:0; max-width:100%; white-space:normal; text-align:left }
+.target-job code,.dispatch-draft b,.dispatch-draft label { overflow-wrap:anywhere }
+.dispatch-draft,.dispatch-draft label,.dispatch-pair { display:grid; min-width:0; gap:14px }
+.dispatch-draft { margin-top:16px }
+.dispatch-draft label { gap:6px; font-size:13px; font-weight:500 }
+.dispatch-draft select,.dispatch-draft textarea {
+  width:100%; min-width:0; color:var(--text); background:var(--surface); padding:7px 10px;
+  border:1px solid var(--control); border-radius:var(--radius-control); font-size:14px; font-weight:400
+}
+.dispatch-draft textarea { font:13px/1.6 var(--mono); resize:vertical }
+.dispatch-pair { grid-template-columns:repeat(auto-fit,minmax(min(148px,100%),1fr)); gap:12px }
+@media(max-width:560px) {
+  .inventory .table-meta { flex-wrap:wrap }
+  .definition-meta { flex:1 1 auto }
+  .dispatch-draft :is(textarea,input,select) { font-size:16px }
+}

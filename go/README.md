@@ -73,7 +73,7 @@ Redis **0001** or **0002** prefix, call `redis.UpgradeStorage(ctx, cfg, 16)` onc
 confirmed page until `Done` is true and `Version` is **0003**. The 0002
 boundary reports `Done=false`; an empty page is not completion. Never repeat a page after a lost response without
 checking the original authority. Readers never migrate. Follow the
-[cutover and rollback rules](../spec/v1/README.md#dispatch-cutover-m9-review).
+[cutover and rollback rules](../spec/v1/README.md#dispatch-cutover-m9).
 
 - `loom.PauseQueue(ctx, "bulk")` and
   `loom.PauseJobType(ctx, "bulk", "fetch")` block future claims, not
@@ -197,7 +197,7 @@ The four Enqueue mutations accept **only** a reviewed JSON body on stdin via
 `--endpoint` and `JOBLOOM_TOKEN`. The mount must enable writes, authorize
 `jl.OpsDispatch` (`ops:dispatch`) at both federation hops and separately
 approve the action and target in the host policy. Do not put private input
-or credentials in CLI arguments. See the [closed request bodies](../spec/v1/ops.md#dispatch-operations-m9-review).
+or credentials in CLI arguments. See the [closed request bodies](../spec/v1/ops.md#dispatch-operations-m9).
 
 ```sh
 jobloom schedule definitions --id articles.scan --endpoint "$OPS_BASE" --json

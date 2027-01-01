@@ -107,9 +107,9 @@ never wait for delivery under a storage lock or on the worker's critical path.
 Allow overload to drop alerts, expose a safe failure indication and provide
 bounded cancellation/shutdown. Transport failure never changes a Job result.
 
-## Dispatch signals (M9 review)
+## Dispatch signals (M9)
 
-The [proposed dispatch operations](ops.md#dispatch-operations-m9-review)
+The [dispatch operations](ops.md#dispatch-operations-m9)
 add no telemetry routes, labels, event kinds or grants. A committed
 Enqueue delivery can invalidate schedule history via `schedule_settled`.
 It is not a Job completion. A later failure of the target or an independent
@@ -122,7 +122,7 @@ IDs or terminal summaries in invalidations, alerts or metric labels.
 Validate this document separately from the base OpenAPI contract. With
 PyYAML, jsonschema and openapi-spec-validator installed,
 `python3 scripts/check-extensions.py` checks the route set, authorization
-and closed event shapes. It also validates the core governance operations
+and closed event shapes. It also validates the core governance and dispatch operations
 and their grants, without exposing them as telemetry routes.
 These are static checks, not SDK results.
 To verify a real implementation, the host test may use a new, empty

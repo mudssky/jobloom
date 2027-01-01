@@ -384,8 +384,7 @@ def check_vectors(doc, scenarios=SCENARIOS):
     api = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
     check_phase_fixture(scenarios.with_name("phase-labels.json"), api)
     check_http(doc["scenarios"], api["paths"], "governance", "Governance", 6)
-    paths = api["paths"] | api["x-jobloom-dispatch"]["paths"]
-    check_http(doc["scenarios"], paths, "dispatch", "Dispatch", 7)
+    check_http(doc["scenarios"], api["paths"], "dispatch", "Dispatch", 7)
     return ids
 
 

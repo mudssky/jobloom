@@ -32,6 +32,7 @@ const permissions = [
   'ops:control',
   'ops:replay',
   'ops:maintenance',
+  'ops:dispatch',
 ] as const satisfies readonly Permission[]
 const bootstrap = z.strictObject({
   source: z.enum(['single', 'gateway']),

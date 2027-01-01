@@ -104,16 +104,12 @@ def check_governance(base):
             "expiry budget drift")
 
 
-def check_dispatch(base, telemetry):
-    """Validate the M9 overlay without enabling its writes on M8 clients."""
-    from openapi_spec_validator import validate
-
-    profile = base["x-jobloom-dispatch"]
-    paths, schemas = profile["paths"], profile["schemas"]
-    prefix = "#/x-jobloom-dispatch/schemas/"
-    require(not paths.keys() & (base["paths"].keys() | telemetry.keys()), "dispatch shadows an existing route")
-    validate({**base, "paths": base["paths"] | paths})
-    require(len(paths) == 7, "unexpected dispatch paths")
+def check_dispatch(base):
+    """Keep the seven Dispatch operations distinct from legacy callback controls."""
+    paths = base["paths"]
+    schemas = base["components"]["schemas"]
+    prefix = "#/components/schemas/"
+    require(sum(len(item) for item in paths.values()) == 36, "unexpected core operation count")
     check_routes(paths, "Dispatch", prefix, {
         "listScheduleDefinitions": ("schedules/definitions", "read", None, "ScheduleDefinitions"),
         "declareSchedule": ("schedules/declare", "dispatch", "DeclareScheduleRequest", "ScheduleDefinition"),
@@ -139,7 +135,7 @@ def check_dispatch(base, telemetry):
                       "failed_items", "cancelled_items", "finished_at", "outcome", "job_id", "job_status"},
         "RunFinishHistory": {"finishes", "truncated"},
     }
-    require(schemas.keys() == fields.keys(), "unexpected dispatch schemas")
+    require(fields.keys() <= schemas.keys(), "missing dispatch schemas")
     check_fields(schemas, fields)
     require(schemas["DeclareScheduleRequest"]["properties"]["input"]["writeOnly"] is True,
             "dispatch input must be write-only")
@@ -212,8 +208,8 @@ def check_spec(*, static=False):
 
         validate(base)
         check_governance(base)
-        check_dispatch(base, doc["paths"])
-        print("Core governance and M9 review routes valid; no SDK handlers executed.")
+        check_dispatch(base)
+        print("Core governance and dispatch routes valid; no SDK handlers executed.")
     require(doc["security"] == [{"Bearer": []}], "extensions must require authentication")
     require(set(doc["paths"]) == {"/api/v1/metrics", "/api/v1/events"}, "unexpected paths")
     require(not doc["paths"].keys() & base["paths"].keys(), "extension overlaps core API")

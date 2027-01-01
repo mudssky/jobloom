@@ -107,10 +107,10 @@ on `jlq_` followed by the first 32 lowercase hex digits of SHA-256 over the
 UTF-8 string `physical_schema:table_prefix`. A subscriber need not own a
 scheduler or maintenance lease.
 
-## Dispatch capabilities (M9 review)
+## Dispatch capabilities (M9)
 
 Use separate optional store capabilities for [atomic dispatch and
-finishes](README.md#19-declarative-dispatch-and-run-finishes-m9-review).
+finishes](README.md#19-declarative-dispatch-and-run-finishes-m9).
 Do not widen a required callback, reader or third-party backend interface.
 An old adapter can run the existing callback-only loop on its original
 layout, never interpret new rows or emulate an admission with two calls.
@@ -136,7 +136,7 @@ is `invalid_state_transition`. Preserve the browser-safe TS root.
   caused by later authorized cancellation or retry. No Ops command can
   install or edit a finish. All settling stores, including maintenance-only
   processes, must honor the stored policy without a local registry.
-- Use a single immutable [queue policy](retention.md#local-queue-policies-m9-review)
+- Use a single immutable [queue policy](retention.md#local-queue-policies-m9)
   per consuming runtime. Validate before registration or claims. Keep
   handler eligibility, availability, admission stop and hot slot checks
   on each sweep. The registry advertises queue names once, not weights.

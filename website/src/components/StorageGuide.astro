@@ -38,8 +38,8 @@ const choices = zh ? [
 <p>{zh?'收到 outcome_unknown 时先核对原后端的提交回执，不要切换后端补投。删除回执后，相同的 submission_id 不再保证复用原任务。':
   'If you receive outcome_unknown, reconcile the submission on its original store before retrying. Never switch stores to resubmit it. A deleted receipt can no longer prevent a duplicate admission.'}</p>
 <h2>{zh?'迁移前的检查':'Before migrating'}</h2>
-<p>{zh?'本页描述当前源码，不能从已安装包的 v1 标识推断已支持治理。SQL 0004 和 Redis 0002 要求整个命名空间一起切换。停写、排空、隔离旧进程并做好备份后再升级。旧 Redis 前缀必须显式逐页升级。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
-  'This guide describes the source tree. A v1 label alone does not imply governance support. SQL 0004 and Redis 0002 require a namespace-wide cutover: stop writes, drain, fence legacy processes and back up. Upgrade an old Redis prefix explicitly in bounded pages. Keep all governed clients on FailClosed; use another prefix for disposable fallback traffic.'}</p>
+<p>{zh?'本页描述当前源码，不能从已安装包的 v1 标识推断已支持治理或派发。SQL 0005 和 Redis 0003 要求整个命名空间一起切换。停写、排空、隔离旧进程并做好备份后再升级。旧 Redis 前缀必须显式逐页升级。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
+  'This guide describes the source tree. A v1 label alone does not imply governance or dispatch support. SQL 0005 and Redis 0003 require a namespace-wide cutover: stop writes, drain, fence legacy processes and back up. Upgrade an old Redis prefix explicitly in bounded pages. Keep all governed clients on FailClosed; use another prefix for disposable fallback traffic.'}</p>
 <p>{zh?'先停止旧库的生产者和自动调度，排空或显式迁移待处理任务，核对延迟重试、死信、回执和调度游标，再启用新库。改连接字符串不会自动搬迁数据。':
   'Stop admission and automatic scheduling on the old store. Drain or explicitly migrate work, reconcile delayed retries, dead letters, receipts and schedule cursors, then start the new store. Changing a connection string moves no data.'}</p>
 <a href={repository + '/blob/main/docs/polyglot-workers.md#5-upgrading-the-shared-store'}>{zh?'升级与回滚步骤':'Cutover and rollback'} ↗</a>

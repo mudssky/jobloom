@@ -7,14 +7,11 @@ A process may die between a side effect and its acknowledgement. Handlers must
 use an idempotent business key, an outbox, or a downstream conditional write;
 per-job fencing is not a global lock on an external resource.
 
-**Compatibility boundary:** [M8 governance](#18-claim-protection-and-recovery-m8)
-in this source tree requires SQL revision `0004` or Redis layout `0002`.
-Apply the [rollout barrier](#governance-cutover) before sharing a store.
+**Compatibility boundary:** the [M9 dispatch profile](#19-declarative-dispatch-and-run-finishes-m9)
+in this source tree requires SQL revision `0005` or Redis layout `0003`.
+Apply the [offline cutover](#dispatch-cutover-m9) before sharing a store.
 Neither the `v1` protocol label nor an older published package implies
 support for these operations.
-
-The [M9 dispatch profile](#19-declarative-dispatch-and-run-finishes-m9-review)
-is under review, not part of that current storage or public API.
 
 ## 1. Domain and atomic transitions
 
@@ -143,7 +140,7 @@ poll interval does not participate in this check.
 
 ### 1.4 Schedule and ScheduleRun
 
-These are the callback rules. The [proposed Enqueue target](#enqueue-occurrences)
+These are the callback rules. The [Enqueue target](#enqueue-occurrences)
 shares the calendar and automatic CAS, not the callback execution lease.
 
 Use exactly one positive integral interval_seconds or a numeric 5-field cron
@@ -401,11 +398,10 @@ Never resolve a replacement and cancel it on the caller's behalf.
 For dead standalone Jobs use [preview and confirmed replay](ops.md#governance-operations-m8);
 the preview is neither an authorization nor a lock.
 
-### 1.9 Declarative dispatch and Run finishes (M9 review)
+### 1.9 Declarative dispatch and Run finishes (M9)
 
-**Proposed, not enabled by v1.** The current SDKs and public paths remain
-at M8. See the [capability boundary](sdk.md#dispatch-capabilities-m9-review),
-[Ops grants](ops.md#dispatch-operations-m9-review) and
+See the [capability boundary](sdk.md#dispatch-capabilities-m9),
+[Ops grants](ops.md#dispatch-operations-m9) and
 [executable inventory](conformance/README.md#m9-dispatch-inventory).
 This adds two ways to admit an ordinary Job, not another execution engine.
 
@@ -499,7 +495,7 @@ Validation, authorization, storage conflicts or a failed CAS leave **no**
 partial transition. After an ambiguous commit report `outcome_unknown`;
 reconcile the original occurrence or manual ID on the same store. Never
 blindly repeat, choose a fresh request ID or switch authority. See
-[receipt lifetimes](retention.md#dispatch-history-m9-review).
+[receipt lifetimes](retention.md#dispatch-history-m9).
 
 #### One finish per terminal generation
 
@@ -557,6 +553,8 @@ Revision [0004](schema/README.md) adds `jobloom_queue_pauses`, nullable Job
 time bounds, an Attempt cutoff, an independent resource cooldown and bounded
 access paths. It clears stale ordinary pacing **only** when the interval is
 absent or zero. It does not create another lease table or rewrite tokens.
+Revision [0005](schema/README.md) adds Schedule tombstones, dispatch
+targets, a due index, delivery receipts and per-generation Run finishes.
 Physical names default to jobloom_ + fixed logical suffix. DatabaseNamingConfig accepts only lower ASCII identifiers
 matching ^[a-z_][a-z0-9_]*$ for a supplied prefix/schema, empty prefix means
 default. SQLite ignores schema. Validate final table/index names at most 63
@@ -644,9 +642,9 @@ acquisition and **skip the contested work**, never treat a skipped gate as
 absent. Protect absent-row races too. Recheck the store clock and capacity
 after locking. A deadlock or ambiguous commit is not a successful empty claim.
 
-### Dispatch cutover (M9 review)
+### Dispatch cutover (M9)
 
-Target SQL `0005` and [Redis `0003`](redis-model.md#dispatch-layout-0003-m9-review).
+Use SQL `0005` and [Redis `0003`](redis-model.md#dispatch-layout-0003-m9).
 Use the [offline barrier](#governance-cutover) again. Older schedulers
 could treat an Enqueue definition as a callback; older consumers could
 settle the last member without its finish. Drain callback executions,
@@ -737,8 +735,7 @@ Governance capabilities (see [SDK boundaries](sdk.md#governance-capabilities-m8)
 | Confirmed replay | `replay_dead_jobs` | `ReplayDeadJobs` | `replay_dead_jobs` | `replayDeadJobs` |
 | Bounded expiry pass | `expire_jobs` | `ExpireJobs` | `expire_jobs` | `expireJobs` |
 
-[Dispatch review targets](#19-declarative-dispatch-and-run-finishes-m9-review)
-(not yet SDK capabilities):
+[Dispatch capabilities](#19-declarative-dispatch-and-run-finishes-m9):
 
 | Operation | Rust | Go | Python | TypeScript |
 | --- | --- | --- | --- | --- |
@@ -770,4 +767,3 @@ Core SDK crates/packages MUST NOT depend on any opinionated Web framework:
 - **Rust**: implement framework-agnostic `OpsService` and standard `http` / `tower::Service` adapter; framework glue (e.g. `axum`) MUST remain a thin, optional feature flag.
 - **Python**: expose a standard **ASGI 3.0** callable — works with FastAPI, Starlette, Litestar, Uvicorn with zero framework dependency.
 - **TypeScript**: expose a Web-standard Fetch API handler `(req: Request) => Promise<Response>` — works with Hono, Bun, Deno, Next.js, Node 20+.
-

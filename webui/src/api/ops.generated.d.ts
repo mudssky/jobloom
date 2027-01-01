@@ -499,6 +499,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/schedules/definitions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read live definitions, or include a tombstone by exact ID */
+        get: operations["listScheduleDefinitions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/schedules/declare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Conditionally create, replace or recreate an Enqueue definition */
+        post: operations["declareSchedule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/schedules/set-paused": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause or resume this Enqueue revision only */
+        post: operations["setSchedulePaused"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/schedules/unregister": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retire an Enqueue definition without cancelling its Jobs */
+        post: operations["unregisterSchedule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/schedules/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Admit one manual delivery without advancing the automatic cursor */
+        post: operations["dispatchScheduleNow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/schedules/{id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List retained Enqueue deliveries, newest first */
+        get: operations["listScheduleDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/runs/{id}/finishes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the latest terminal generations and their independent Job associations */
+        get: operations["listRunFinishes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -792,6 +911,109 @@ export interface components {
         };
         ExpireJobsResponse: {
             expired: number;
+        };
+        DeclareScheduleRequest: {
+            id: string;
+            expected_revision: number;
+            name?: string;
+            interval_seconds?: number;
+            cron_expr?: string;
+            /** @default UTC */
+            timezone: string;
+            /**
+             * @default cas
+             * @enum {string}
+             */
+            mode: "cas" | "leader";
+            queue: string;
+            job_type: string;
+            /** @description At most 16 KiB of non-sensitive UTF-8 JSON, approved for this target and never echoed. */
+            input: Record<string, never>;
+        } & (unknown | unknown);
+        SetSchedulePausedRequest: {
+            id: string;
+            expected_revision: number;
+            paused: boolean;
+        };
+        UnregisterScheduleRequest: {
+            id: string;
+            expected_revision: number;
+        };
+        DispatchScheduleRequest: {
+            id: string;
+            expected_revision: number;
+            /** @description Random manual intent, not a business identifier or a Job submission receipt. */
+            request_id: string;
+        };
+        ScheduleDefinition: {
+            id: string;
+            revision: number;
+            /** @enum {string} */
+            kind: "callback" | "enqueue";
+            deleted: boolean;
+            schedule?: components["schemas"]["ScheduleView"];
+            queue?: string;
+            job_type?: string;
+        } & ({
+            /** @constant */
+            deleted?: true;
+        } | {
+            /** @constant */
+            deleted?: false;
+            /** @constant */
+            kind?: "callback";
+        } | {
+            /** @constant */
+            deleted?: false;
+            /** @constant */
+            kind?: "enqueue";
+            schedule: {
+                /** @constant */
+                allow_concurrent?: false;
+                running_run_id?: null;
+            };
+        });
+        ScheduleDefinitions: {
+            definitions: components["schemas"]["ScheduleDefinition"][];
+        };
+        ScheduleDelivery: {
+            id: string;
+            schedule_id: string;
+            revision: number;
+            /** @enum {string} */
+            trigger_source: "schedule" | "manual";
+            scheduled_for: components["schemas"]["OptionalInstant"];
+            started_at: components["schemas"]["Instant"];
+            /** @enum {string} */
+            outcome: "enqueued" | "deduplicated";
+            job_id: string;
+            /** @description Current Job status, or null after removal. Not part of the immutable receipt. */
+            job_status: components["schemas"]["JobStatus"] | null;
+        };
+        ScheduleDeliveryPage: {
+            deliveries: components["schemas"]["ScheduleDelivery"][];
+            next_cursor?: components["schemas"]["Cursor"];
+        };
+        RunFinish: {
+            run_id: string;
+            /** @description Positive signed 64-bit integer, never a JSON number. */
+            terminal_generation: string;
+            /** @enum {string} */
+            status: "completed" | "failed" | "partial_failed" | "cancelled";
+            total_items: number;
+            completed_items: components["schemas"]["Count"];
+            failed_items: components["schemas"]["Count"];
+            cancelled_items: components["schemas"]["Count"];
+            finished_at: components["schemas"]["Instant"];
+            /** @enum {string} */
+            outcome: "enqueued" | "skipped";
+            job_id?: string;
+            /** @description Current Job status, or null after removal. Not part of the immutable receipt. */
+            job_status?: components["schemas"]["JobStatus"] | null;
+        };
+        RunFinishHistory: {
+            finishes: components["schemas"]["RunFinish"][];
+            truncated: boolean;
         };
     };
     responses: {
@@ -1782,6 +2004,226 @@ export interface operations {
             400: components["responses"]["InvalidArgument"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listScheduleDefinitions: {
+        parameters: {
+            query?: {
+                id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized records for this service only */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDefinitions"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    declareSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclareScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Resulting live definition or tombstone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDefinition"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    setSchedulePaused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSchedulePausedRequest"];
+            };
+        };
+        responses: {
+            /** @description Resulting live definition or tombstone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDefinition"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    unregisterSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UnregisterScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Resulting live definition or tombstone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDefinition"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    dispatchScheduleNow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DispatchScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Confirmed admission or retained receipt, not execution */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDelivery"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listScheduleDeliveries: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                /** @description Opaque next_cursor from the same service, path and filters. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                /** @description Opaque identifier encoded as one path segment. */
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized records for this service only */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleDeliveryPage"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    listRunFinishes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque identifier encoded as one path segment. */
+                id: components["parameters"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized records for this service only */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunFinishHistory"];
+                };
+            };
+            400: components["responses"]["InvalidArgument"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Unavailable"];

@@ -5,6 +5,7 @@ import { Access, Navigation, Preferences, ScopeMenu } from './Chrome'
 import { actions, authority, type Change, destructive, disposition, type Outcome } from './commands'
 import { type Overlay, useConsole } from './context'
 import { Attempts, Details, ServiceDetails } from './Details'
+import { Dispatch } from './Dispatch'
 import { problem } from './data'
 import { type Entity, entityName, matches } from './domain'
 import { LanguagePicker, useLocale } from './i18n'
@@ -305,6 +306,18 @@ export function Overlays() {
               ? t('governance.expired', { size: overlay.expired })
               : t(overlay.change.action === 'pauseClaims' ? 'governance.paused' : 'governance.resumed')}
           </p>
+        </Dialog>
+      )
+    case 'dispatch':
+      return <Dispatch key={JSON.stringify([overlay.service.id, overlay.id])} {...overlay} />
+    case 'attempts':
+      return (
+        <Dialog kind="drawer" title={t('detail.attempts')} close={() => open(null)}>
+          <div className="detail-header">
+            <b>{overlay.service.id}</b>
+            <code>{overlay.id}</code>
+          </div>
+          <Attempts service={overlay.service} item={{ id: overlay.id }} />
         </Dialog>
       )
     case 'history':

@@ -22,7 +22,7 @@ import { Mark } from './icons'
 import { Lists } from './Lists'
 import { Overlays } from './Overlays'
 import { Overview } from './Overview'
-import { currentPreview, useSnapshots } from './queries'
+import { currentCallback, currentPreview, useSnapshots } from './queries'
 import { Button, Issue, Loading } from './ui'
 
 interface Identity {
@@ -77,6 +77,8 @@ function Workspace() {
   const [overlay, setOverlay] = useState<Overlay | null>(null)
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
+  // Survive closing a drawer, but not a change of caller. Never retain input.
+  const [pendingDispatches] = useState<ConsoleState['pendingDispatches']>(() => new Map())
   const body = useRef<HTMLElement>(null)
   const submitting = useRef(false)
   const snapshots = useSnapshots(mount.services)
@@ -130,7 +132,8 @@ function Workspace() {
     const service = authority(change)
     const s = visible.find((s) => s.service === service)
     if (!s || !permitted(service, change.action)) return false
-    if ('target' in change) return true
+    if ('target' in change)
+      return change.target.kind !== 'schedule' || currentCallback(queries, service, change.target.item.id)
     return !!s.health && !s.health.degraded && !s.error && !!s.queues && currentPreview(queries, change)
   }
   async function confirm(change: Change) {
@@ -169,6 +172,7 @@ function Workspace() {
     snapshots,
     visible,
     revision,
+    pendingDispatches,
     overlay,
     busy,
     fetching,

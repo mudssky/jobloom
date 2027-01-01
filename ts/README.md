@@ -447,7 +447,7 @@ timestamps with the other SDKs. Always await `close()` **after** draining
 workers. Opening without `autoMigrate` verifies an existing namespace.
 Setting `autoMigrate: true` permits initialization or an additive upgrade
 through SQL 0005; unversioned tables, unknown revisions and checksum drift
-are not adopted. This is a [namespace cutover](../spec/v1/README.md#dispatch-cutover-m9-review),
+are not adopted. This is a [namespace cutover](../spec/v1/README.md#dispatch-cutover-m9),
 not a rolling upgrade. Drain and stop **all** old writers, fence their
 connections, reconcile uncertain operations and back up before upgrading.
 An opening-time check cannot evict an already connected legacy worker.
@@ -555,7 +555,7 @@ try {
 ```
 
 - Governed and dispatch prefixes require `fail_closed` on **every** client. Use a fresh
-  prefix or follow the [offline barrier](../spec/v1/redis-model.md#dispatch-layout-0003-m9-review)
+  prefix or follow the [offline barrier](../spec/v1/redis-model.md#dispatch-layout-0003-m9)
   for layout 0001 or 0002: with writers fenced, call
   `await RedisBackend.upgradeStorage(options, 16)` for one bounded page.
   Repeat confirmed pages until `done` is true and `version` is `0003`;

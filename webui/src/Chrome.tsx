@@ -127,6 +127,8 @@ export function role(service: Service) {
   const control = service.permissions.includes('ops:control')
   const replay = service.permissions.includes('ops:replay')
   if (!service.permissions.includes('ops:read')) return 'role.denied'
+  if (service.permissions.includes('ops:dispatch'))
+    return service.permissions.length === 2 ? 'role.dispatch' : 'role.withDispatch'
   if (service.permissions.includes('ops:maintenance'))
     return control || replay ? 'role.withMaintenance' : 'role.maintenance'
   if (control && replay) return 'role.full'
@@ -364,6 +366,7 @@ const permLabels = {
   'ops:control': 'perm.control',
   'ops:replay': 'perm.replay',
   'ops:maintenance': 'perm.maintenance',
+  'ops:dispatch': 'perm.dispatch',
 } as const
 
 export function Access() {

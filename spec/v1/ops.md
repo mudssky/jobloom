@@ -19,9 +19,10 @@ never decode user input twice.
 | Host permission | Scope |
 | --- | --- |
 | `ops:read` | All GETs, including health, stats, workers, configs, config schemas and history. No business handlers needed. |
-| `ops:control` | Run Now, pause/resume, cancellation and dynamic config writes/deletes. |
+| `ops:control` | Callback Run Now, callback/Run/queue pause and resume, cancellation and dynamic config writes/deletes. |
 | `ops:replay` | Retry a job or a selection, rerun failed items, clone a Run. |
 | `ops:maintenance` | Run one bounded expiry pass; no physical deletion or policy changes. |
+| `ops:dispatch` | Declare, pause/resume, retire or manually dispatch an Enqueue schedule. Requires target authorization. |
 
 Permissions are independent. A default embedded mount is **read-only**;
 reject POST with `403 forbidden` until a controller and explicit write
@@ -229,12 +230,11 @@ not a live filter or an ID-only list. Direct database reads stay read-only;
 controls and replay require an authorized endpoint. Never provide a raw
 dedup-key command or a remote purge shortcut.
 
-## Dispatch operations (M9 review)
+## Dispatch operations (M9)
 
-The proposed `x-jobloom-dispatch` section of [openapi.yaml](openapi.yaml)
-is checked as a separate overlay. It is **not** advertised by existing
-services. Do not change the closed shapes or meanings of the 29 existing
-operations. Older readers can keep using the live inventory and ordinary
+The seven `Dispatch` operations in [openapi.yaml](openapi.yaml) supplement
+the existing 29 operations without changing their closed shapes. Older
+readers can keep using the live inventory and ordinary
 ScheduleRun history. An Enqueue ScheduleRun reports **delivery**, never
 Job execution. The new operations expose the distinction explicitly.
 
@@ -246,7 +246,7 @@ Job execution. The new operations expose the distinction explicitly.
 | POST `/schedules/unregister` | `ops:dispatch` | Retire one Enqueue revision, not physical deletion |
 | POST `/schedules/dispatch` | `ops:dispatch` | Manual Enqueue for an exact revision and request_id; return the committed delivery |
 | GET `/schedules/{id}/deliveries` | `ops:read` | Retained Enqueue receipts, newest first by started_at then ID, normal cursor and limits |
-| GET `/runs/{id}/finishes` | `ops:read` | Bounded, unpaged [terminal history](retention.md#dispatch-history-m9-review) |
+| GET `/runs/{id}/finishes` | `ops:read` | Bounded, unpaged [terminal history](retention.md#dispatch-history-m9) |
 
 - Use HTTP 200 for these successes. Only the named GETs accept the specified
   query parameters. Require closed JSON POST objects ≤64 KiB. Reject
@@ -271,7 +271,7 @@ Job execution. The new operations expose the distinction explicitly.
 - `ops:dispatch` is a **new independent** grant. Require a writable host
   and explicit grant at each federation hop before lookup or forwarding.
   Even this grant is insufficient without host authorization of the exact
-  [action and target](sdk.md#dispatch-capabilities-m9-review). Deny
+  [action and target](sdk.md#dispatch-capabilities-m9). Deny
   by default (403), including an unapproved queue/type or input. A
   read-only deployment never starts a dispatcher. Callback-only
   `/schedules/{id}/run`, `/pause` and `/resume` cannot operate on Enqueue;
@@ -294,7 +294,7 @@ Job execution. The new operations expose the distinction explicitly.
   the JSON Schema's string pattern. Refuse mismatched write receipts.
   Apply [request identity and retention](README.md#enqueue-occurrences)
   on both SDK and HTTP; a lost reply is not a new intent.
-- In the CLI plan `schedule definitions|deliveries`, `run finishes` and
+- In the CLI use `schedule definitions|deliveries`, `run finishes` and
   `schedule declare|set-paused|unregister|dispatch`. The latter four take
   the exact JSON body on stdin and require an authorized endpoint. Keep
   direct database viewing read-only, credentials service-local and
@@ -348,7 +348,7 @@ are separate from authorization on this inventory and all API routes.
   the authorized operation and return sanitized v1 views. Unsafe or malformed
   replies cannot confirm a write; signal `outcome_unknown` rather than retry.
 - `--json` returns a single safe JSON result or a machine error. A successful
-  manual dispatch is an acceptance, not a completed callback. Browser access
+  manual dispatch confirms admission, not Job completion. Browser access
   to a live installation requires its own trusted host and security policy.
 
 In the CLI use `health`, `queue stats`, `schedule list|run|pause|resume|runs`,

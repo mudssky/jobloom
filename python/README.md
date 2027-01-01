@@ -182,11 +182,11 @@ the test's own loopback proxy, not the server or peer connections.
 ## Claim controls and recovery
 
 Stop all old clients and back up the authority before the
-[dispatch cutover](../spec/v1/README.md#dispatch-cutover-m9-review)
+[dispatch cutover](../spec/v1/README.md#dispatch-cutover-m9)
 to SQL 0005 or Redis 0003. For Redis call
 `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)`
 once per offline page until it returns True. Do not retry a lost response
-without inspecting the original [marker and cursor](../spec/v1/redis-model.md#dispatch-layout-0003-m9-review).
+without inspecting the original [marker and cursor](../spec/v1/redis-model.md#dispatch-layout-0003-m9).
 When upgrading from 0001, 0002 is an intermediate offline step, not completion.
 
 ```python

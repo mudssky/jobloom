@@ -1,9 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
-import type { JobView, RunView, ScheduleView, WorkerView } from 'jobloom'
+import type { JobView, RunView, ScheduleDefinition, ScheduleView, WorkerView } from 'jobloom'
 import type { ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { Input } from '@/components/ui/input'
 import { useConsole } from './context'
+import { canDispatch } from './dispatch'
 import {
   type Filters,
   lag,
@@ -18,6 +19,7 @@ import { DeadLetters, QueuePauses } from './Governance'
 import { type Key, useLocale } from './i18n'
 import { Icon } from './icons'
 import { Warnings } from './Overview'
+import { useScheduleIndex } from './queries'
 import {
   Button,
   ChangeButton,
@@ -129,7 +131,17 @@ function Head({ columns, kind }: { columns: (Key | null)[]; kind: string }) {
   )
 }
 
-function Group({ snapshot, count, children }: { snapshot: Snapshot; count: number; children: ReactNode }) {
+function Group({
+  snapshot,
+  count,
+  children,
+  tools,
+}: {
+  snapshot: Snapshot
+  count: number
+  children: ReactNode
+  tools?: ReactNode
+}) {
   const { t, fmt } = useLocale()
   const { route, open } = useConsole()
   return (
@@ -143,6 +155,7 @@ function Group({ snapshot, count, children }: { snapshot: Snapshot; count: numbe
         >
           <b>{snapshot.service.id}</b> · {t('app.count', { size: fmt.number(count) })}
         </button>
+        {tools}
       </div>
       {count ? (
         <div className="listing">{children}</div>
@@ -153,19 +166,38 @@ function Group({ snapshot, count, children }: { snapshot: Snapshot; count: numbe
   )
 }
 
-function ScheduleRow({ item, s }: { item: ScheduleView; s: Snapshot }) {
+function ScheduleRow({
+  item,
+  s,
+  definition,
+}: {
+  item: ScheduleView
+  s: Snapshot
+  definition?: ScheduleDefinition
+}) {
   const { t, fmt } = useLocale()
   const { open } = useConsole()
   const target = { kind: 'schedule', service: s.service, item } as const
   const delay = lag(item, s.at)
+  const enqueue = definition?.kind === 'enqueue'
+  const subtitle = definition
+    ? [item.id, t(`dispatch.${definition.kind}`), `r${definition.revision}`].join(' · ')
+    : `${s.title} · ${item.id}`
   return (
     <div className="data-row sched-row" data-open={item.id}>
-      <Identity title={item.name} sub={`${s.title} · ${item.id}`} target={target} />
+      <Identity title={item.name} sub={subtitle} target={target} />
       <div className="cadence">
         <code>
           {item.cron_expr ?? t('table.every', { time: fmt.duration((item.interval_seconds ?? 0) * 1000) })}
         </code>
-        <small>{item.timezone}</small>
+        <small>
+          {item.timezone} · {item.mode === 'cas' ? 'CAS' : t('status.leader')}
+        </small>
+        {enqueue && (
+          <small>
+            {definition.queue} / {definition.job_type}
+          </small>
+        )}
       </div>
       <div className="tick-time">
         <span className="mobile-label">{t('table.last')} </span>
@@ -182,12 +214,24 @@ function ScheduleRow({ item, s }: { item: ScheduleView; s: Snapshot }) {
       </span>
       <Pill status={scheduleState(item)} />
       <div className="table-actions">
-        {item.enabled && <ChangeButton change={{ target, action: 'triggerScheduleNow' }} compact />}
-        <Mini
-          icon="history"
-          title={`${t('detail.recent')} · ${item.id}`}
-          onClick={() => open({ type: 'detail', target })}
-        />
+        {enqueue ? (
+          <Button
+            kind="compact"
+            icon="history"
+            onClick={() => open({ type: 'dispatch', service: s.service, id: item.id })}
+          >
+            {t('dispatch.receipts')}
+          </Button>
+        ) : (
+          <>
+            {item.enabled && <ChangeButton change={{ target, action: 'triggerScheduleNow' }} compact />}
+            <Mini
+              icon="history"
+              title={`${t('detail.recent')} · ${item.id}`}
+              onClick={() => open({ type: 'detail', target })}
+            />
+          </>
+        )}
       </div>
     </div>
   )
@@ -195,21 +239,47 @@ function ScheduleRow({ item, s }: { item: ScheduleView; s: Snapshot }) {
 
 function Schedules({ s }: { s: Snapshot }) {
   const {
+    open,
     route: { filters },
   } = useConsole()
-  const q = useQuery({
-    queryKey: [s.service.id, 'schedules'],
-    queryFn: ({ signal }) => s.service.call(signal, 'listSchedules'),
-  })
+  const { t } = useLocale()
+  const q = useScheduleIndex(s.service)
   if (q.isError) return <Issue error={q.error} name={s.service.id} retry={() => void q.refetch()} />
   if (!q.isSuccess) return <Loading />
-  const rows = q.data.schedules.filter(
-    (item) =>
+  const rows = q.data.rows.filter(
+    ({ item, definition }) =>
       (!filters.schedule || filters.schedule === scheduleState(item)) &&
-      matches(filters.search ?? '', item.id, item.name),
+      matches(filters.search ?? '', item.id, item.name, definition?.queue, definition?.job_type),
   )
   return (
-    <Group snapshot={s} count={rows.length}>
+    <Group
+      snapshot={s}
+      count={rows.length}
+      tools={
+        q.data.supported ? (
+          <div className="definition-meta">
+            {!canDispatch(s) && (
+              <small>
+                {t(
+                  s.service.permissions.includes('ops:dispatch')
+                    ? 'governance.unready'
+                    : 'dispatch.readOnly',
+                )}
+              </small>
+            )}
+            <Button
+              icon="search"
+              kind="compact"
+              onClick={() => open({ type: 'dispatch', service: s.service })}
+            >
+              {t(canDispatch(s) ? 'dispatch.findCreate' : 'dispatch.find')}
+            </Button>
+          </div>
+        ) : (
+          <small>{t('dispatch.legacy')}</small>
+        )
+      }
+    >
       <Head
         kind="sched-row"
         columns={[
@@ -222,8 +292,8 @@ function Schedules({ s }: { s: Snapshot }) {
           'table.action',
         ]}
       />
-      {rows.map((item) => (
-        <ScheduleRow key={item.id} s={s} item={item} />
+      {rows.map(({ item, definition }) => (
+        <ScheduleRow key={item.id} s={s} item={item} definition={definition} />
       ))}
     </Group>
   )

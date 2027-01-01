@@ -5,7 +5,7 @@ the executable contract; **all SDKs ship the same bytes**. One invocation is
 one atomic operation, including multi-index updates. Never replace it with a
 sequence of client reads and writes. This implementation targets standalone
 Redis 7+; keys are derived inside the script and Redis Cluster is not supported.
-This script implements [layout 0003](#dispatch-layout-0003-m9-review).
+This script implements [layout 0003](#dispatch-layout-0003-m9).
 Do not deploy it over 0001 or 0002 without the explicit offline barrier below.
 
 ## Wire protocol
@@ -186,7 +186,7 @@ bounded passes at a host-controlled interval, not a busy loop until empty.
 ## Keys and costs
 
 All keys are private under `prefix:v1/`; the layout marker is `version`
-("0002"). Unknown revisions fail closed. Never initialize over an unversioned
+("0003"). Unknown revisions fail closed. Never initialize over an unversioned
 prototype: migrate offline or choose a new namespace. Dynamic composite key
 segments are length-delimited. Operate a dedicated namespace, with noeviction,
 adequate memory, consistent script permissions, and persistence appropriate
@@ -304,10 +304,10 @@ on **all** clients of a governed namespace. Do not admit governed work to a
 fallback queue, even before send: a local worker cannot observe a remote
 pause. Keep disposable fallback traffic on a separate authority.
 
-## Dispatch layout 0003 (M9 review)
+## Dispatch layout 0003 (M9)
 
 Apply the [namespace
-barrier](README.md#dispatch-cutover-m9-review). Upgrade 0002 offline
+barrier](README.md#dispatch-cutover-m9). Upgrade 0002 offline
 through the explicit paged operation (limit 1–64, default 16). Keep the
 marker at 0002 until the last verified page. Fence all old clients even
 between pages. Reject normal operations on an incomplete upgrade.
