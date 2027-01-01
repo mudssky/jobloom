@@ -99,6 +99,7 @@ class SQLStore:
         self._writable()
         try:
             q.notify = self._notify
+            q.woke = False  # Pooled sessions must not replay a prior commit hint.
             await q.execute("BEGIN" if q.pg else "BEGIN IMMEDIATE")
             if q.pg:
                 await q.execute("""SELECT set_config('lock_timeout','5s',true)
@@ -147,7 +148,10 @@ class SQLStore:
         """Borrow an active native transaction, never retry, commit or roll it back."""
         self._writable()
         require(self._has_transaction(connection))
-        return await jobs.admit(Session(connection, self._layout), request.normalized())
+        q = Session(connection, self._layout)
+        # pg_notify is transactional: the host still owns commit or rollback.
+        q.notify = self._notify
+        return await jobs.admit(q, request.normalized())
 
     async def enqueue(self, request: EnqueueRequest) -> EnqueueOutcome:
         """Submit one standalone job or return its retained receipt."""

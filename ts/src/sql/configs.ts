@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto'
 import type { ConfigScopeType } from '../types.js'
 import {
   extractRuntimeGlobalLimit, GLOBAL_SCOPE_ID, normalizeConfigObject, normalizeScope,
-  RUNTIME_NAMESPACE, validConfigNamespace, validScopeType, validateConfigSchema,
+  RUNTIME_NAMESPACE, validConfigNamespace, validScopeType, validateConfigSchema, validateConfigWrite, rejectSensitiveConfig,
 } from '../worker/config.js'
 import type { ConfigEntry, ConfigFilter, ConfigSchema, JsonObject, UpsertConfigInput } from '../worker/domain.js'
-import { check, integer, optional, text } from '../worker/validation.js'
+import { check, optional, text } from '../worker/validation.js'
 import type { Row, Session, Value } from './driver.js'
 import { time } from './records.js'
 
@@ -60,62 +61,61 @@ export async function getConfig(
 }
 
 export async function clampGlobalLimit(q: Session, queue: string, limit: number): Promise<number> {
-  const qCfg = await getConfig(q, 'queue', queue, RUNTIME_NAMESPACE)
-  const qCap = qCfg ? extractRuntimeGlobalLimit(qCfg.config) : undefined
-  if (qCap !== undefined) {
-    if (q.pg) {
-      await q.rows('SELECT pg_advisory_xact_lock(hashtextextended(?,0))',
-        ['jobloom:glim:' + q.layout.schema + ':' + q.layout.prefix + ':q:' + queue])
-    }
-    const row = await q.one('SELECT count(*) AS cnt FROM ' + q.t.jobs + " WHERE queue=? AND status='running'", [queue])
-    const rem = qCap - Number(row.cnt)
-    if (rem <= 0) return 0
-    limit = Math.min(limit, rem)
+  // The same PostgreSQL rows may be reached via search_path or a named
+  // schema. Lock those rows (global, queue), then count under a fresh snapshot.
+  let sql = 'SELECT scope_type,config_json FROM ' + q.t.configs +
+    " WHERE namespace=? AND ((scope_type='global' AND scope_id=?) OR (scope_type='queue' AND scope_id=?))"
+  if (q.pg) {
+    sql += " AND jsonb_typeof(config_json->'global_limit')='number' ORDER BY scope_type" + q.collation + q.lock()
   }
-  const gCfg = await getConfig(q, 'global', GLOBAL_SCOPE_ID, RUNTIME_NAMESPACE)
-  const gCap = gCfg ? extractRuntimeGlobalLimit(gCfg.config) : undefined
-  if (gCap !== undefined) {
-    if (q.pg) {
-      await q.rows('SELECT pg_advisory_xact_lock(hashtextextended(?,0))',
-        ['jobloom:glim:' + q.layout.schema + ':' + q.layout.prefix + ':global'])
-    }
-    const row = await q.one('SELECT count(*) AS cnt FROM ' + q.t.jobs + " WHERE status='running'")
-    const rem = gCap - Number(row.cnt)
-    if (rem <= 0) return 0
-    limit = Math.min(limit, rem)
+  const caps = await q.rows(sql, [RUNTIME_NAMESPACE, GLOBAL_SCOPE_ID, queue])
+  for (const row of caps) {
+    const cap = extractRuntimeGlobalLimit(parseJsonObject(row.config_json))
+    if (cap === undefined) continue
+    const count = 'SELECT count(*) AS cnt FROM ' + q.t.jobs + " WHERE status='running'"
+    const running = row.scope_type === 'queue' ? await q.one(count + ' AND queue=?', [queue]) : await q.one(count)
+    const remaining = cap - Number(running.cnt)
+    if (remaining <= 0) return 0
+    limit = Math.min(limit, remaining)
   }
   return limit
+}
+
+// The writer need not listen itself. PostgreSQL only delivers the hint at commit.
+async function wakeConfig(q: Session) {
+  if (!q.pg) return
+  const namespace = q.layout.schema + ':' + q.layout.prefix
+  const channel = 'jlq_' + createHash('sha256').update(namespace).digest('hex').slice(0, 32)
+  await q.exec("SELECT pg_notify(?, '')", [channel])
 }
 
 export async function upsertConfig(q: Session, input: UpsertConfigInput): Promise<ConfigEntry> {
   const s = normalizeScope(input.scopeType, input.scopeId, input.namespace)
   const updatedBy = optional(input.updatedBy)
-  if (input.expectedRevision !== undefined) integer(input.expectedRevision, 0, Number.MAX_SAFE_INTEGER)
   const canonical = normalizeConfigObject(input.config)
+  const schema = s.namespace === RUNTIME_NAMESPACE ? undefined : await getConfigSchema(q, s.namespace)
+  validateConfigWrite(s, canonical, schema, input.expectedRevision, input.updatedBy)
   const now = await q.now()
-  const prev = await q.first(
-    'SELECT revision FROM ' + q.t.configs + ' WHERE scope_type=? AND scope_id=? AND namespace=?' + q.lock(),
-    [s.scopeType, s.scopeId, s.namespace],
-  )
-  const cur = prev ? Number(prev.revision) : 0
-  if (input.expectedRevision !== undefined) check(cur === input.expectedRevision, 'invalid_state_transition')
-  const nextRev = cur + 1
-  const encoded = JSON.stringify(canonical)
-  if (prev) {
-    await q.change(
-      'UPDATE ' + q.t.configs + ' SET config_json=?,revision=?,updated_by=?,updated_at=? WHERE scope_type=? AND scope_id=? AND namespace=?',
-      [encoded, nextRev, updatedBy ?? null, q.stamp(now), s.scopeType, s.scopeId, s.namespace],
-    )
+  // A missing row cannot be locked. Let the unique key decide concurrent
+  // creates, and translate a rejected comparison into the same CAS error.
+  const args: Value[] = [JSON.stringify(canonical), updatedBy ?? null, q.stamp(now), s.scopeType, s.scopeId, s.namespace]
+  let sql: string
+  if (input.expectedRevision !== undefined && input.expectedRevision > 0) {
+    sql = 'UPDATE ' + q.t.configs + ' SET config_json=?,updated_by=?,updated_at=?,revision=revision+1' +
+      ' WHERE scope_type=? AND scope_id=? AND namespace=? AND revision=?'
+    args.push(input.expectedRevision)
   } else {
-    await q.change(
-      'INSERT INTO ' + q.t.configs + ' (scope_type,scope_id,namespace,config_json,revision,updated_by,updated_at) VALUES (?,?,?,?,?,?,?)',
-      [s.scopeType, s.scopeId, s.namespace, encoded, nextRev, updatedBy ?? null, q.stamp(now)],
-      'already_exists',
-    )
+    sql = 'INSERT INTO ' + q.t.configs + ' AS c (config_json,updated_by,updated_at,scope_type,scope_id,namespace)' +
+      ' VALUES (?,?,?,?,?,?) ON CONFLICT(scope_type,scope_id,namespace) DO '
+    sql += input.expectedRevision === undefined
+      ? 'UPDATE SET config_json=excluded.config_json,updated_by=excluded.updated_by,updated_at=excluded.updated_at,revision=c.revision+1'
+      : 'NOTHING'
   }
+  const row = await q.one(sql + ' RETURNING revision', args, 'invalid_state_transition')
+  await wakeConfig(q)
   return {
     scopeType: s.scopeType, scopeId: s.scopeId, namespace: s.namespace,
-    config: canonical, revision: nextRev, updatedBy, updatedAt: now,
+    config: canonical, revision: Number(row.revision), updatedBy, updatedAt: now,
   }
 }
 
@@ -130,6 +130,7 @@ export async function deleteConfig(
     'DELETE FROM ' + q.t.configs + ' WHERE scope_type=? AND scope_id=? AND namespace=?',
     [s.scopeType, s.scopeId, s.namespace],
   )
+  if (n > 0) await wakeConfig(q)
   return n > 0
 }
 
@@ -166,7 +167,8 @@ export async function upsertConfigSchema(
   schema: JsonObject,
   description?: string,
 ): Promise<ConfigSchema> {
-  check(validConfigNamespace(namespace))
+  check(validConfigNamespace(namespace) && namespace !== RUNTIME_NAMESPACE)
+  rejectSensitiveConfig(description)
   const desc = optional(description)
   const canonical = validateConfigSchema(schema)
   const now = await q.now()

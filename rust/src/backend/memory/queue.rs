@@ -200,39 +200,32 @@ impl MemoryState {
         now: Instant,
     ) -> Result<(Vec<String>, HashMap<String, Instant>)> {
         let mut effective_limit = req.limit;
-        if let Some(q_cfg) = self.configs.get(&(
-            crate::config::RUNTIME_NAMESPACE.to_owned(),
-            crate::ConfigScopeType::Queue,
-            req.queue.clone(),
-        )) && let Some(cap) = crate::config::extract_runtime_global_limit(&q_cfg.config_json)
-        {
-            let running = self
-                .jobs
-                .values()
-                .filter(|j| j.status == JobStatus::Running && j.queue == req.queue)
-                .count();
-            let rem = cap.saturating_sub(running);
-            if rem == 0 {
+        for (scope, id) in [
+            (crate::ConfigScopeType::Global, crate::GLOBAL_SCOPE_ID),
+            (crate::ConfigScopeType::Queue, req.queue.as_str()),
+        ] {
+            let key = (crate::RUNTIME_NAMESPACE.to_owned(), scope, id.to_owned());
+            let Some(cap) = self
+                .configs
+                .get(&key)
+                .and_then(|entry| crate::config::extract_runtime_global_limit(&entry.config_json))
+            else {
+                continue;
+            };
+            // Only running jobs have leases. Retained history must not
+            // increase the cost of every capped claim.
+            let running = if scope == crate::ConfigScopeType::Global {
+                self.leases.len()
+            } else {
+                self.leases
+                    .iter()
+                    .filter(|(_, id)| self.jobs[id].queue == req.queue)
+                    .count()
+            };
+            effective_limit = effective_limit.min(cap.saturating_sub(running));
+            if effective_limit == 0 {
                 return Ok((Vec::new(), HashMap::new()));
             }
-            effective_limit = effective_limit.min(rem);
-        }
-        if let Some(g_cfg) = self.configs.get(&(
-            crate::config::RUNTIME_NAMESPACE.to_owned(),
-            crate::ConfigScopeType::Global,
-            crate::config::GLOBAL_SCOPE_ID.to_owned(),
-        )) && let Some(cap) = crate::config::extract_runtime_global_limit(&g_cfg.config_json)
-        {
-            let running = self
-                .jobs
-                .values()
-                .filter(|j| j.status == JobStatus::Running)
-                .count();
-            let rem = cap.saturating_sub(running);
-            if rem == 0 {
-                return Ok((Vec::new(), HashMap::new()));
-            }
-            effective_limit = effective_limit.min(rem);
         }
         let mut selected = Vec::new();
         let mut remaining: HashMap<&str, u64> = HashMap::new();

@@ -13,6 +13,17 @@ func (b *Backend) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) 
 	if err != nil {
 		return jl.ConfigEntry{}, err
 	}
+	if req.Namespace != jl.ConfigNamespaceRuntime {
+		schema, err := b.GetConfigSchema(ctx, req.Namespace)
+		if err != nil {
+			return jl.ConfigEntry{}, err
+		}
+		if schema != nil {
+			if err := jl.ValidateConfigAgainstSchema(req.Config, schema.Schema, req.ScopeType == jl.ConfigScopeGlobal); err != nil {
+				return jl.ConfigEntry{}, err
+			}
+		}
+	}
 	p := args{
 		"scope_type":  string(req.ScopeType),
 		"scope_id":    req.ScopeID,
@@ -109,7 +120,7 @@ func (b *Backend) ListConfigs(ctx context.Context, filter jl.ConfigFilter) ([]jl
 
 // UpsertConfigSchema creates or updates a custom namespace JSON Schema in Redis.
 func (b *Backend) UpsertConfigSchema(ctx context.Context, namespace string, schema json.RawMessage, description string) (jl.ConfigSchema, error) {
-	if !jl.ValidConfigNamespace(namespace) {
+	if !jl.ValidConfigNamespace(namespace) || namespace == jl.ConfigNamespaceRuntime || jl.RejectSensitiveConfig(description) != nil {
 		return jl.ConfigSchema{}, jl.ErrInvalidArgument
 	}
 	canonical, err := jl.ValidateConfigSchema(schema)

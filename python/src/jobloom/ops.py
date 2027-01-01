@@ -173,10 +173,9 @@ def _path(scope: Scope) -> tuple[str, str | None]:
     return "/".join(parts), resource
 
 
-def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
-    # Python 3.10 strict parse_qsl treats an empty query as an invalid field.
+def _fields(raw: bytes, allowed: set[str]) -> dict[str, str]:
     if not raw:
-        return {"limit": 51, "before": None}
+        return {}
     require(not _ESCAPE.search(raw))
     try:
         pairs = parse_qsl(
@@ -184,15 +183,18 @@ def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
             keep_blank_values=True,
             strict_parsing=True,
             errors="strict",
-            max_num_fields=6,
+            max_num_fields=len(allowed),
         )
     except ValueError:
         fail("invalid_argument")
     params = dict(pairs)
-    require(
-        len(params) == len(pairs) and params.keys() <= {"limit", "cursor", *filters}
-    )
+    require(len(params) == len(pairs) and params.keys() <= allowed)
     require(all(valid_text(v) for v in params.values()))
+    return params
+
+
+def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
+    params = _fields(raw, {"limit", "cursor", *filters})
     value = params.pop("limit", "50")
     require(re.fullmatch(r"[1-9][0-9]{0,2}", value) is not None and int(value) <= 200)
     if "status" in params:
@@ -204,49 +206,14 @@ def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
 
 
 def _worker_query(raw: bytes) -> dict[str, str]:
-    if not raw:
-        return {}
-    require(not _ESCAPE.search(raw))
-    try:
-        pairs = parse_qsl(
-            raw.decode("ascii"),
-            keep_blank_values=True,
-            strict_parsing=True,
-            errors="strict",
-            max_num_fields=4,
-        )
-    except ValueError:
-        fail("invalid_argument")
-    params = dict(pairs)
-    require(
-        len(params) == len(pairs) and params.keys() <= {"status", "queue", "job_type"}
-    )
-    require(all(valid_text(v) for v in params.values()))
+    params = _fields(raw, {"status", "queue", "job_type"})
     if "status" in params:
         require(params["status"] in WORKER_STATUSES)
     return params
 
 
 def _config_query(raw: bytes) -> dict[str, str]:
-    if not raw:
-        return {}
-    require(not _ESCAPE.search(raw))
-    try:
-        pairs = parse_qsl(
-            raw.decode("ascii"),
-            keep_blank_values=True,
-            strict_parsing=True,
-            errors="strict",
-            max_num_fields=4,
-        )
-    except ValueError:
-        fail("invalid_argument")
-    params = dict(pairs)
-    require(
-        len(params) == len(pairs)
-        and params.keys() <= {"namespace", "scope_type", "scope_id"}
-    )
-    require(all(valid_text(v) for v in params.values()))
+    params = _fields(raw, {"namespace", "scope_type", "scope_id"})
     if "namespace" in params:
         require(valid_config_namespace(params["namespace"]))
     if "scope_type" in params:
@@ -254,8 +221,10 @@ def _config_query(raw: bytes) -> dict[str, str]:
     return params
 
 
-async def _json_object_body(scope: Scope, receive: Receive) -> dict[str, Any]:
-    limit = 65536
+async def _json_object_body(
+    scope: Scope, receive: Receive, *, empty: bool = False
+) -> dict[str, Any]:
+    limit = 0 if empty else 65536
     lengths = _headers(scope, b"content-length")
     if lengths:
         require(
@@ -265,7 +234,7 @@ async def _json_object_body(scope: Scope, receive: Receive) -> dict[str, Any]:
         )
     require(not _headers(scope, b"content-encoding"))
     types = _headers(scope, b"content-type")
-    if types:
+    if types and not empty:
         require(
             len(types) == 1
             and types[0].split(b";")[0].strip().lower() == b"application/json"
@@ -280,6 +249,8 @@ async def _json_object_body(scope: Scope, receive: Receive) -> dict[str, Any]:
         if not msg.get("more_body", False):
             break
     require(not lengths or len(buf) == int(lengths[0]))
+    if empty:
+        return {}
     require(bool(buf))
 
     def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -298,44 +269,10 @@ async def _json_object_body(scope: Scope, receive: Receive) -> dict[str, Any]:
 
 
 async def _body(scope: Scope, receive: Receive, batch: bool) -> list[str]:
-    limit = 65536 if batch else 0
-    lengths = _headers(scope, b"content-length")
-    if lengths:
-        require(
-            len(lengths) == 1
-            and re.fullmatch(rb"[0-9]{1,8}", lengths[0]) is not None
-            and int(lengths[0]) <= limit
-        )
-    require(not _headers(scope, b"content-encoding"))
-    types = _headers(scope, b"content-type")
-    if batch and types:
-        require(
-            len(types) == 1
-            and types[0].split(b";")[0].strip().lower() == b"application/json"
-        )
-    buf = bytearray()
-    while True:
-        msg = await receive()
-        require(msg.get("type") == "http.request")
-        chunk = msg.get("body", b"")
-        require(len(buf) + len(chunk) <= limit)
-        buf.extend(chunk)
-        if not msg.get("more_body", False):
-            break
-    require(not lengths or len(buf) == int(lengths[0]))
+    data = await _json_object_body(scope, receive, empty=not batch)
     if not batch:
         return []
-
-    # Distinguish a single object member from duplicate keys and array pairs.
-    def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        require(len(items) == 1 and items[0][0] == "job_ids")
-        return dict(items)
-
-    try:
-        data = json.loads(buf.decode("utf-8"), object_pairs_hook=unique)
-    except (ValueError, RecursionError):
-        fail("invalid_argument")
-    require(isinstance(data, dict))
+    require(data.keys() == {"job_ids"})
     ids = data["job_ids"]
     require(isinstance(ids, list) and 1 <= len(ids) <= 100)
     require(all(valid_id(i) and len(i.encode()) <= 255 for i in ids))
@@ -415,9 +352,7 @@ class ASGIApp:
             by_ns = {s.namespace: s for s in stored}
             by_ns[RUNTIME_NAMESPACE] = builtin_runtime_config_schema()
             return {
-                "schemas": [
-                    views.config_schema_view(by_ns[k]) for k in sorted(by_ns)
-                ]
+                "schemas": [views.config_schema_view(by_ns[k]) for k in sorted(by_ns)]
             }
         if path == "health":
             if self.health is not None:
@@ -469,39 +404,39 @@ class ASGIApp:
         permission, operation, view, status = _WRITES[path]
         await self._allow(scope, permission)
         require(not query)
-        if operation == "upsert_config":
+        if operation in ("upsert_config", "delete_config"):
             body = await _json_object_body(scope, receive)
+            st, sid = body.get("scope_type"), body.get("scope_id")
+            ns = body.get("namespace", RUNTIME_NAMESPACE)
+            require(st in CONFIG_SCOPE_TYPES and valid_text(sid) and len(sid) <= 255)
+            require(valid_config_namespace(ns))
+            target = {"scope_type", "scope_id", "namespace"}
+            if operation == "delete_config":
+                require(body.keys() <= target)
+                deleted = await self.controller.delete_config(st, sid, namespace=ns)
+                return status, {"deleted": deleted}
             require(
-                body.keys()
-                <= {
-                    "scope_type",
-                    "scope_id",
-                    "namespace",
-                    "config",
-                    "expected_revision",
-                    "updated_by",
-                }
+                body.keys() <= target | {"config", "expected_revision", "updated_by"}
             )
-            require("scope_type" in body and "scope_id" in body and "config" in body)
+            require(isinstance(body.get("config"), dict))
+            if "expected_revision" in body:
+                require(
+                    type(body["expected_revision"]) is int
+                    and body["expected_revision"] >= 0
+                )
+            if "updated_by" in body:
+                require(
+                    valid_text(body["updated_by"]) and len(body["updated_by"]) <= 255
+                )
             entry = await self.controller.upsert_config(
-                body["scope_type"],
-                body["scope_id"],
+                st,
+                sid,
                 body["config"],
-                namespace=body.get("namespace") or RUNTIME_NAMESPACE,
+                namespace=ns,
                 expected_revision=body.get("expected_revision"),
                 updated_by=body.get("updated_by"),
             )
             return status, views.config_view(entry)
-        if operation == "delete_config":
-            body = await _json_object_body(scope, receive)
-            require(body.keys() <= {"scope_type", "scope_id", "namespace"})
-            require("scope_type" in body and "scope_id" in body)
-            deleted = await self.controller.delete_config(
-                body["scope_type"],
-                body["scope_id"],
-                namespace=body.get("namespace") or RUNTIME_NAMESPACE,
-            )
-            return status, {"deleted": deleted}
         ids = await _body(scope, receive, operation == "batch")
         if operation == "batch":
             return status, await self._batch(ids)

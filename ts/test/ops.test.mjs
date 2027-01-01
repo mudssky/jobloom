@@ -137,3 +137,21 @@ test('typed failures do not include response bodies, and writes are never retrie
     await assert.rejects(client(async () => Response.json({jobs:[row]})).listJobs(), {code:'invalid_response'})
   }
 })
+
+test('config writes reject lossy JSON, and inventory reads reject raw storage rows', async () => {
+  const target = { scope_type: 'global', scope_id: 'default' }
+  let calls = 0
+  const c = client(async () => { calls++; return Response.json({}) })
+  for (const value of [NaN, Infinity, -Infinity, [undefined]]) {
+    assert.throws(() => c.upsertConfig({ ...target, config: { value } }), TypeError)
+  }
+  assert.throws(() => c.deleteConfig({ ...target, scope_id: 'x'.repeat(65536) }), RangeError)
+  assert.equal(calls, 0)
+  const privateRows = client(async () => Response.json({ configs: [{ config_json: '{}' }] }))
+  await assert.rejects(privateRows.listConfigs(), { code: 'invalid_response' })
+  const privateSchemas = client(async () => Response.json({ schemas: [{ schema_json: '{}' }] }))
+  await assert.rejects(privateSchemas.listConfigSchemas(), { code: 'invalid_response' })
+  // Arbitrary business fields inside a public config are not storage columns.
+  const data = { configs: [{ config: { config_json: 'public' } }] }
+  assert.deepEqual(await client(async () => Response.json(data)).listConfigs(), data)
+})

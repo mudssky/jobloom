@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import type { ConfigSchemaView, ConfigScopeType, ConfigView } from 'jobloom'
-import { lazy, Suspense, useState } from 'react'
+import type { ConfigSchemaView, ConfigScopeType, ConfigView, WorkerView } from 'jobloom'
+import { lazy, Suspense, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
 import { useConsole } from './context'
 import { permitted, problem } from './data'
 import type { Snapshot } from './domain'
@@ -38,14 +39,9 @@ interface FreeformRow {
   value: string
 }
 
+const ALL_NAMESPACES = '*'
 const INHERIT_SENTINEL = '__jobloom_inherit__'
 const SCOPES: readonly ConfigScopeType[] = ['global', 'service', 'queue', 'worker']
-const SCOPE_RANK: Record<ConfigScopeType, number> = {
-  global: 0,
-  service: 1,
-  queue: 2,
-  worker: 3,
-}
 const SCOPE_LABEL_KEYS: Record<ConfigScopeType, Key> = {
   global: 'config.scope.global',
   service: 'config.scope.service',
@@ -88,12 +84,7 @@ function getConfigKind(namespace: string, schemaNamespaces: ReadonlySet<string>)
 
 function KindBadge({ kind }: { kind: ConfigKind }) {
   const { t } = useLocale()
-  const extra =
-    kind === 'builtin'
-      ? 'config-kind-builtin'
-      : kind === 'schema'
-        ? 'config-kind-schema'
-        : 'config-kind-custom'
+  const extra = `config-kind-${kind}`
   return (
     <Badge variant="outline" className={`px-1.5 py-0 text-[11px] ${extra}`}>
       {t(KIND_LABEL_KEYS[kind])}
@@ -103,7 +94,7 @@ function KindBadge({ kind }: { kind: ConfigKind }) {
 
 function extractProps(schema: ConfigSchemaView | undefined): Record<string, PropSchema> {
   if (!schema || typeof schema.schema !== 'object' || schema.schema === null) return {}
-  const raw = (schema.schema as Record<string, unknown>).properties
+  const raw = schema.schema.properties
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   return raw as Record<string, PropSchema>
 }
@@ -133,10 +124,11 @@ function objectToFreeformRows(obj: Record<string, unknown>): FreeformRow[] {
 }
 
 function freeformRowsToObject(rows: readonly FreeformRow[]): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {}
+  const out: Record<string, unknown> = Object.create(null)
   for (const row of rows) {
     const k = row.key.trim()
-    if (!k) continue
+    if (!k && !row.value) continue
+    if (!k || Object.hasOwn(out, k)) return null
     if (row.type === 'boolean') {
       out[k] = row.value === 'true'
     } else if (row.type === 'number') {
@@ -145,7 +137,7 @@ function freeformRowsToObject(rows: readonly FreeformRow[]): Record<string, unkn
       out[k] = n
     } else if (row.type === 'json') {
       try {
-        out[k] = JSON.parse(row.value)
+        out[k] = parseJson(row.value)
       } catch {
         return null
       }
@@ -156,36 +148,52 @@ function freeformRowsToObject(rows: readonly FreeformRow[]): Record<string, unkn
   return out
 }
 
-/**
- * Resolves the closest inherited value from strictly higher-precedence-base tiers
- * (global, and the current service tier when editing queue/worker tiers) so the
- * editor can tell the operator what leaving a field unset actually falls back to.
- */
+// JSON.stringify silently turns overflows such as 1e400 into null, which
+// would remove an inherited key rather than store the requested number.
+function parseJson(text: string): unknown {
+  return JSON.parse(text, (_, value: unknown) => {
+    if (typeof value === 'number' && !Number.isFinite(value)) throw new RangeError()
+    return value
+  })
+}
+
+// Preview nested RFC 7396 patches without mutating cached rows or copying
+// inherited data into the user's draft. Arrays and scalars replace as a unit.
+function inheritedValue(base: unknown, patch: unknown): unknown {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch
+  const out: Record<string, unknown> = Object.create(null)
+  if (base && typeof base === 'object' && !Array.isArray(base)) Object.assign(out, base)
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete out[key]
+    else out[key] = inheritedValue(out[key], value)
+  }
+  return out
+}
+
 function resolveInherited(
   configs: readonly ConfigView[],
   namespace: string,
   scopeType: ConfigScopeType,
   serviceName: string | undefined,
-): Record<string, { scope: ConfigScopeType; value: unknown }> {
-  const rank = SCOPE_RANK[scopeType]
-  if (rank === 0) return {}
-  const inherited: Record<string, { scope: ConfigScopeType; value: unknown }> = {}
-  const globalEntry = configs.find(
-    (c) => c.namespace === namespace && c.scope_type === 'global' && c.scope_id === 'default',
-  )
-  if (globalEntry) {
-    for (const [k, v] of Object.entries(globalEntry.config)) {
-      if (v !== undefined && v !== null) inherited[k] = { scope: 'global', value: v }
-    }
+  worker: WorkerView | undefined,
+) {
+  const inherited: Record<string, { scope: ConfigScopeType; value: unknown }> = Object.create(null)
+  const ids: Partial<Record<ConfigScopeType, string | undefined>> = {
+    global: 'default',
+    service: scopeType === 'worker' ? worker?.service_name : serviceName,
+    queue: worker?.queues[0],
   }
-  if (rank > SCOPE_RANK.service && serviceName) {
-    const svcEntry = configs.find(
-      (c) => c.namespace === namespace && c.scope_type === 'service' && c.scope_id === serviceName,
+  for (const scope of SCOPES) {
+    if (scope === scopeType) break
+    const id = ids[scope]
+    if (!id) continue
+    const layer = configs.find(
+      (c) => c.namespace === namespace && c.scope_type === scope && c.scope_id === id,
     )
-    if (svcEntry) {
-      for (const [k, v] of Object.entries(svcEntry.config)) {
-        if (v !== undefined && v !== null) inherited[k] = { scope: 'service', value: v }
-      }
+    if (!layer) continue
+    for (const [key, value] of Object.entries(layer.config)) {
+      if (value === null) delete inherited[key]
+      else inherited[key] = { scope, value: inheritedValue(inherited[key]?.value, value) }
     }
   }
   return inherited
@@ -217,7 +225,8 @@ function ConfigEditorDialog({
   schemas,
   schemaNamespaces,
   configs,
-  workerIds,
+  workers,
+  knownNamespaces,
   canWrite,
   onClose,
   onSaved,
@@ -227,7 +236,8 @@ function ConfigEditorDialog({
   schemas: readonly ConfigSchemaView[]
   schemaNamespaces: ReadonlySet<string>
   configs: readonly ConfigView[]
-  workerIds: readonly string[]
+  workers: readonly WorkerView[]
+  knownNamespaces: readonly string[]
   canWrite: boolean
   onClose: () => void
   onSaved: () => Promise<void>
@@ -251,7 +261,9 @@ function ConfigEditorDialog({
     objectToFreeformRows(initial ? initial.config : {}),
   )
   const [rawJson, setRawJson] = useState(() => (initial ? JSON.stringify(initial.config, null, 2) : '{}'))
+  const [structured, setStructured] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
+  const submitting = useRef(false)
 
   const trimmedNamespace = namespace.trim()
   const activeSchema = schemas.find((s) => s.namespace === trimmedNamespace)
@@ -259,44 +271,42 @@ function ConfigEditorDialog({
   const propKeys = Object.keys(props)
   const hasSchema = propKeys.length > 0
   const activeKind = getConfigKind(trimmedNamespace || 'custom', schemaNamespaces)
-  const inherited = resolveInherited(configs, trimmedNamespace, scopeType, snapshot.health?.service_name)
+  const worker = scopeType === 'worker' ? workers.find((w) => w.worker_id === scopeId) : undefined
+  const inherited = resolveInherited(
+    configs,
+    trimmedNamespace,
+    scopeType,
+    snapshot.health?.service_name,
+    worker,
+  )
   const formId = `cfg-form-${service.id}`
   const scopeDatalistId = `cfg-scope-list-${service.id}-${scopeType}`
   const nsDatalistId = `cfg-ns-list-${service.id}`
 
-  const knownNamespaces = [
-    ...new Set([...schemas.map((s) => s.namespace), ...configs.map((c) => c.namespace)]),
-  ].sort()
-
-  const scopeSuggestions = (() => {
-    const set = new Set<string>()
-    if (scopeType === 'service') {
-      if (snapshot.health?.service_name) set.add(snapshot.health.service_name)
-      for (const c of configs) if (c.scope_type === 'service') set.add(c.scope_id)
-    } else if (scopeType === 'queue') {
-      set.add('default')
-      for (const q of snapshot.queues ?? []) set.add(q.queue)
-      for (const c of configs) if (c.scope_type === 'queue') set.add(c.scope_id)
-    } else if (scopeType === 'worker') {
-      for (const id of workerIds) set.add(id)
-      for (const c of configs) if (c.scope_type === 'worker') set.add(c.scope_id)
-    }
-    return [...set].sort()
-  })()
+  const scopeSuggestions = new Set(configs.filter((c) => c.scope_type === scopeType).map((c) => c.scope_id))
+  if (scopeType === 'service' && snapshot.health?.service_name)
+    scopeSuggestions.add(snapshot.health.service_name)
+  if (scopeType === 'queue') {
+    scopeSuggestions.add('default')
+    for (const q of snapshot.queues ?? []) scopeSuggestions.add(q.queue)
+  }
+  if (scopeType === 'worker') {
+    for (const w of workers) scopeSuggestions.add(w.worker_id)
+  }
 
   function selectNamespace(next: string) {
+    if (next === namespace) return
     setNamespace(next)
+    setStructured({})
     setValues({})
     setFreeformRows([{ id: 1, key: '', type: 'string', value: '' }])
     setRawJson('{}')
   }
 
   function updateField(key: string, next: unknown) {
-    const copy = { ...values }
-    if (next === '' || next === undefined) delete copy[key]
-    else copy[key] = next
+    const copy = { ...values, [key]: next }
+    if (next === undefined) delete copy[key]
     setValues(copy)
-    setRawJson(JSON.stringify(copy, null, 2))
   }
 
   function updateFreeformRow(id: number, patch: Partial<Omit<FreeformRow, 'id'>>) {
@@ -326,94 +336,72 @@ function ConfigEditorDialog({
     })
   }
 
+  // Switching modes and saving must interpret the exact same draft.
+  function payloadFromEditor(): Record<string, unknown> | null {
+    try {
+      if (editorMode === 'json') {
+        const value = parseJson(rawJson)
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+        return value as Record<string, unknown>
+      }
+      if (!hasSchema) return freeformRowsToObject(freeformRows)
+      const payload: Record<string, unknown> = Object.assign(Object.create(null), values)
+      for (const [key, draft] of Object.entries(structured)) {
+        if (draft.trim() === '') delete payload[key]
+        else payload[key] = parseJson(draft)
+      }
+      return payload
+    } catch {
+      return null
+    }
+  }
+
   function switchEditorMode(target: 'visual' | 'json') {
     if (target === editorMode) return
-    if (target === 'json') {
-      if (hasSchema) {
-        setRawJson(JSON.stringify(values, null, 2))
-      } else {
-        const obj = freeformRowsToObject(freeformRows)
-        if (!obj) {
-          notify(t('error.invalid_argument'))
-          return
-        }
-        setRawJson(JSON.stringify(obj, null, 2))
-      }
-      setEditorMode('json')
-    } else {
-      try {
-        const parsed: unknown = JSON.parse(rawJson)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          notify(t('error.invalid_argument'))
-          return
-        }
-        const obj = parsed as Record<string, unknown>
-        if (hasSchema) {
-          setValues(obj)
-        } else {
-          setFreeformRows(objectToFreeformRows(obj))
-        }
-        setEditorMode('visual')
-      } catch {
-        notify(t('error.invalid_argument'))
-      }
+    const payload = payloadFromEditor()
+    if (!payload) {
+      notify(t('error.invalid_argument'))
+      return
     }
+    if (target === 'json') setRawJson(JSON.stringify(payload, null, 2))
+    else if (hasSchema) {
+      setStructured({})
+      setValues(payload)
+    } else setFreeformRows(objectToFreeformRows(payload))
+    setEditorMode(target)
   }
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
-    if (!canWrite || saving) return
-    if (!trimmedNamespace) {
+    if (!canWrite || submitting.current) return
+    const payload = payloadFromEditor()
+    const targetScopeId = initial?.scope_id ?? (scopeType === 'global' ? 'default' : scopeId.trim())
+    if (!trimmedNamespace || !targetScopeId || !payload) {
       notify(t('error.invalid_argument'))
       return
     }
-    let payload: Record<string, unknown>
-    if (editorMode === 'json') {
-      try {
-        const parsed: unknown = JSON.parse(rawJson)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          notify(t('error.invalid_argument'))
-          return
-        }
-        payload = parsed as Record<string, unknown>
-      } catch {
-        notify(t('error.invalid_argument'))
-        return
-      }
-    } else if (hasSchema) {
-      payload = values
-    } else {
-      const built = freeformRowsToObject(freeformRows)
-      if (!built) {
-        notify(t('error.invalid_argument'))
-        return
-      }
-      payload = built
-    }
-    const targetScopeId = scopeType === 'global' ? 'default' : scopeId.trim()
-    if (!targetScopeId) {
-      notify(t('error.invalid_argument'))
-      return
-    }
+    submitting.current = true
     setSaving(true)
     try {
-      const existing = configs.find(
-        (c) =>
-          c.namespace === trimmedNamespace && c.scope_type === scopeType && c.scope_id === targetScopeId,
-      )
       await service.call(undefined, 'upsertConfig', {
         scope_type: scopeType,
         scope_id: targetScopeId,
         namespace: trimmedNamespace,
         config: payload,
-        expected_revision: existing?.revision,
+        // Never adopt a newer revision from a background refetch. A create
+        // is conditional on absence, not permission to overwrite an entry.
+        expected_revision: initial?.revision ?? 0,
       })
       await onSaved()
       notify(t('config.saved'))
       onClose()
     } catch (error) {
-      notify(t(`error.${problem(error)}`))
+      if (problem(error) === 'invalid_state_transition') {
+        notify(t(initial ? 'config.conflict' : 'config.exists'))
+        await onSaved()
+      } else notify(t(`error.${problem(error)}`))
     } finally {
+      submitting.current = false
       setSaving(false)
     }
   }
@@ -519,7 +507,7 @@ function ConfigEditorDialog({
                     else if (next === 'service' && snapshot.health?.service_name)
                       setScopeId(snapshot.health.service_name)
                     else if (next === 'queue') setScopeId(snapshot.queues?.[0]?.queue ?? 'default')
-                    else if (next === 'worker') setScopeId(workerIds[0] ?? '')
+                    else if (next === 'worker') setScopeId(workers[0]?.worker_id ?? '')
                   }}
                 >
                   <SelectTrigger id={`${formId}-scope-type`}>
@@ -540,14 +528,14 @@ function ConfigEditorDialog({
                   id={`${formId}-scope-id`}
                   variant="field"
                   type="text"
-                  list={scopeType !== 'global' && scopeSuggestions.length > 0 ? scopeDatalistId : undefined}
+                  list={scopeType !== 'global' && scopeSuggestions.size > 0 ? scopeDatalistId : undefined}
                   value={scopeType === 'global' ? 'default' : scopeId}
                   disabled={saving || scopeType === 'global'}
                   onChange={(e) => setScopeId(e.target.value)}
                 />
-                {scopeType !== 'global' && scopeSuggestions.length > 0 && (
+                {scopeType !== 'global' && scopeSuggestions.size > 0 && (
                   <datalist id={scopeDatalistId}>
-                    {scopeSuggestions.map((item) => (
+                    {[...scopeSuggestions].sort().map((item) => (
                       <option key={item} value={item} />
                     ))}
                   </datalist>
@@ -593,14 +581,19 @@ function ConfigEditorDialog({
           <div className="config-schema-fields">
             {propKeys.map((key) => {
               const def = props[key] ?? {}
-              const val = values[key]
+              const val = Object.hasOwn(values, key) ? values[key] : undefined
               const base = inherited[key]
               const inheritLabel = base
                 ? t('config.inheritedFrom', {
                     scope: t(SCOPE_LABEL_KEYS[base.scope]),
                     value: formatConfigValue(base.value),
                   })
-                : t('config.inherit')
+                : def.default !== undefined
+                  ? t('config.defaultHint', { value: formatConfigValue(def.default) })
+                  : t('config.inherit')
+              const choices = def.enum ?? (def.type === 'boolean' ? [true, false] : undefined)
+              const selected =
+                choices?.findIndex((opt) => JSON.stringify(opt) === JSON.stringify(val)) ?? -1
               const runtimeKeys = trimmedNamespace === 'runtime' ? RUNTIME_FIELD_KEYS[key] : undefined
               const label = runtimeKeys ? t(runtimeKeys.title) : (def.title ?? key)
               const description = runtimeKeys ? t(runtimeKeys.desc) : def.description
@@ -615,12 +608,12 @@ function ConfigEditorDialog({
                       </Badge>
                     )}
                   </Label>
-                  {def.type === 'boolean' ? (
+                  {choices ? (
                     <Select
-                      value={val === undefined ? INHERIT_SENTINEL : String(val)}
+                      value={selected === -1 ? INHERIT_SENTINEL : String(selected)}
                       disabled={!canWrite || saving}
                       onValueChange={(next) =>
-                        updateField(key, next === INHERIT_SENTINEL ? undefined : next === 'true')
+                        updateField(key, next === INHERIT_SENTINEL ? undefined : choices[Number(next)])
                       }
                     >
                       <SelectTrigger id={fieldId}>
@@ -628,30 +621,30 @@ function ConfigEditorDialog({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value={INHERIT_SENTINEL}>{inheritLabel}</SelectItem>
-                        <SelectItem value="true">{t('config.boolTrue')}</SelectItem>
-                        <SelectItem value="false">{t('config.boolFalse')}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  ) : Array.isArray(def.enum) ? (
-                    <Select
-                      value={val === undefined ? INHERIT_SENTINEL : String(val)}
-                      disabled={!canWrite || saving}
-                      onValueChange={(next) =>
-                        updateField(key, next === INHERIT_SENTINEL ? undefined : next)
-                      }
-                    >
-                      <SelectTrigger id={fieldId}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value={INHERIT_SENTINEL}>{inheritLabel}</SelectItem>
-                        {def.enum.map((opt) => (
-                          <SelectItem key={String(opt)} value={String(opt)}>
-                            {String(opt)}
+                        {choices.map((opt, index) => (
+                          <SelectItem key={JSON.stringify(opt)} value={String(index)}>
+                            {typeof opt === 'boolean'
+                              ? t(opt ? 'config.boolTrue' : 'config.boolFalse')
+                              : opt === ''
+                                ? '""'
+                                : formatConfigValue(opt)}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
+                  ) : def.type === 'object' || def.type === 'array' ? (
+                    <Textarea
+                      id={fieldId}
+                      className="mono"
+                      disabled={!canWrite || saving}
+                      placeholder={inheritLabel}
+                      value={
+                        Object.hasOwn(structured, key)
+                          ? structured[key]
+                          : (JSON.stringify(val, null, 2) ?? '')
+                      }
+                      onChange={(e) => setStructured({ ...structured, [key]: e.target.value })}
+                    />
                   ) : def.type === 'integer' || def.type === 'number' ? (
                     <Input
                       id={fieldId}
@@ -679,7 +672,7 @@ function ConfigEditorDialog({
                       placeholder={inheritLabel}
                       disabled={!canWrite || saving}
                       value={val === undefined ? '' : String(val)}
-                      onChange={(e) => updateField(key, e.target.value)}
+                      onChange={(e) => updateField(key, e.target.value || undefined)}
                     />
                   )}
                   {description && <small className="muted">{description}</small>}
@@ -829,10 +822,11 @@ function ConfigServicePanel({ snapshot }: { snapshot: Snapshot }) {
     queryFn: ({ signal }) => service.call(signal, 'listWorkers', {}),
   })
 
-  const [nsFilter, setNsFilter] = useState<string>('all')
+  const [nsFilter, setNsFilter] = useState(ALL_NAMESPACES)
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [pendingDelete, setPendingDelete] = useState<ConfigView | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const removing = useRef(false)
 
   if (schemasQ.isError || configsQ.isError) {
     return (
@@ -851,43 +845,62 @@ function ConfigServicePanel({ snapshot }: { snapshot: Snapshot }) {
   const schemas = schemasQ.data.schemas
   const schemaNamespaces = new Set(schemas.map((s) => s.namespace))
   const configs = configsQ.data.configs
-  const workerIds = workersQ.isSuccess ? workersQ.data.workers.map((w) => w.worker_id) : []
+  const workers = workersQ.data?.workers ?? []
 
   const namespaces = [
     ...new Set([...schemas.map((s) => s.namespace), ...configs.map((c) => c.namespace)]),
   ].sort()
-  const visibleConfigs = nsFilter === 'all' ? configs : configs.filter((c) => c.namespace === nsFilter)
+  const selectedNs = namespaces.includes(nsFilter) ? nsFilter : ALL_NAMESPACES
+  const visibleConfigs =
+    selectedNs === ALL_NAMESPACES ? configs : configs.filter((c) => c.namespace === selectedNs)
 
   async function refreshConfigs() {
     await queries.invalidateQueries({ queryKey: [service.id, 'configs'] })
   }
 
   async function confirmDelete() {
-    if (!pendingDelete || !canWrite || deleting) return
+    if (!pendingDelete || !canWrite || removing.current) return
+    const current = configs.find(
+      (c) =>
+        c.scope_type === pendingDelete.scope_type &&
+        c.scope_id === pendingDelete.scope_id &&
+        c.namespace === pendingDelete.namespace,
+    )
+    if (
+      !current ||
+      current.revision !== pendingDelete.revision ||
+      current.updated_at !== pendingDelete.updated_at
+    ) {
+      notify(t('config.conflict'))
+      setPendingDelete(null)
+      return
+    }
+    removing.current = true
     setDeleting(true)
     try {
-      await service.call(undefined, 'deleteConfig', {
+      const result = await service.call(undefined, 'deleteConfig', {
         scope_type: pendingDelete.scope_type,
         scope_id: pendingDelete.scope_id,
         namespace: pendingDelete.namespace,
       })
       await refreshConfigs()
-      notify(t('config.deleted'))
+      notify(t(result.deleted ? 'config.deleted' : 'error.not_found'))
       setPendingDelete(null)
     } catch (error) {
       notify(t(`error.${problem(error)}`))
     } finally {
+      removing.current = false
       setDeleting(false)
     }
   }
 
   const defaultCreateNs =
-    nsFilter !== 'all'
-      ? nsFilter
+    selectedNs !== ALL_NAMESPACES
+      ? selectedNs
       : (schemas.find((s) => s.namespace === 'runtime')?.namespace ?? schemas[0]?.namespace ?? 'runtime')
 
   return (
-    <section className="panel config-panel">
+    <section className="panel config-panel" aria-label={service.id}>
       <div className="panel-head config-panel-head">
         <div>
           <strong>{snapshot.title}</strong>
@@ -895,9 +908,9 @@ function ConfigServicePanel({ snapshot }: { snapshot: Snapshot }) {
         </div>
         <div className="config-toolbar">
           {namespaces.length > 1 && (
-            <Tabs value={nsFilter} onValueChange={setNsFilter}>
+            <Tabs value={selectedNs} onValueChange={setNsFilter}>
               <TabsList aria-label={t('config.namespace')}>
-                <TabsTrigger value="all">{t('config.allNamespaces')}</TabsTrigger>
+                <TabsTrigger value={ALL_NAMESPACES}>{t('config.allNamespaces')}</TabsTrigger>
                 {namespaces.map((ns) => (
                   <TabsTrigger key={ns} value={ns}>
                     {ns}
@@ -973,7 +986,8 @@ function ConfigServicePanel({ snapshot }: { snapshot: Snapshot }) {
           schemas={schemas}
           schemaNamespaces={schemaNamespaces}
           configs={configs}
-          workerIds={workerIds}
+          workers={workers}
+          knownNamespaces={namespaces}
           canWrite={canWrite}
           onClose={() => setEditor(null)}
           onSaved={refreshConfigs}

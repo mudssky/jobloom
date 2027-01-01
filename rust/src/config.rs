@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{JobLoomError, Result};
+use crate::{JobLoomError, Result, invalid};
 
 /// Built-in namespace for hot-reloaded runtime controls.
 pub const RUNTIME_NAMESPACE: &str = "runtime";
@@ -37,7 +37,9 @@ impl ConfigScopeType {
             "service" => Ok(Self::Service),
             "queue" => Ok(Self::Queue),
             "worker" => Ok(Self::Worker),
-            _ => Err(JobLoomError::InvalidArgument("invalid config scope_type".into())),
+            _ => Err(JobLoomError::InvalidArgument(
+                "invalid config scope_type".into(),
+            )),
         }
     }
 }
@@ -74,7 +76,11 @@ pub struct UpsertConfigRequest {
 }
 
 impl UpsertConfigRequest {
-    pub fn new(scope_type: ConfigScopeType, scope_id: impl Into<String>, config_json: Value) -> Self {
+    pub fn new(
+        scope_type: ConfigScopeType,
+        scope_id: impl Into<String>,
+        config_json: Value,
+    ) -> Self {
         Self {
             scope_type,
             scope_id: scope_id.into(),
@@ -105,23 +111,42 @@ impl UpsertConfigRequest {
             self.scope_id = GLOBAL_SCOPE_ID.to_owned();
         }
         validate_text(&self.scope_id)?;
+        if self.scope_type == ConfigScopeType::Global && self.scope_id != GLOBAL_SCOPE_ID {
+            return Err(invalid("invalid global scope_id"));
+        }
         if self.namespace.is_empty() {
             self.namespace = RUNTIME_NAMESPACE.to_owned();
         }
         validate_config_namespace(&self.namespace)?;
         if let Some(ref by) = self.updated_by {
             validate_text(by)?;
+            reject_sensitive_text(by)?;
         }
         if let Some(rev) = self.expected_revision
             && rev < 0
         {
-            return Err(JobLoomError::InvalidArgument("negative expected_revision".into()));
+            return Err(JobLoomError::InvalidArgument(
+                "negative expected_revision".into(),
+            ));
         }
         if !self.config_json.is_object() {
-            return Err(JobLoomError::InvalidArgument("config_json must be a JSON object".into()));
+            return Err(JobLoomError::InvalidArgument(
+                "config_json must be a JSON object".into(),
+            ));
         }
         reject_sensitive_config(&self.config_json)?;
+        if self.namespace == RUNTIME_NAMESPACE {
+            self.validate_against(&builtin_runtime_config_schema())?;
+        }
         Ok(self)
+    }
+
+    pub(crate) fn validate_against(&self, schema: &ConfigSchema) -> Result<()> {
+        validate_config_against_schema(
+            &self.config_json,
+            &schema.schema_json,
+            self.scope_type == ConfigScopeType::Global,
+        )
     }
 }
 
@@ -204,11 +229,13 @@ pub fn validate_config_namespace(ns: &str) -> Result<()> {
     if bytes.is_empty()
         || bytes.len() > 64
         || !bytes[0].is_ascii_lowercase()
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
     {
-        return Err(JobLoomError::InvalidArgument("invalid config namespace".into()));
+        return Err(JobLoomError::InvalidArgument(
+            "invalid config namespace".into(),
+        ));
     }
     Ok(())
 }
@@ -234,14 +261,37 @@ pub fn normalize_scope(
 }
 
 const SENSITIVE_WORDS: &[&str] = &[
-    "password", "passwd", "pwd", "secret", "token", "cookie", "cookies", "apikey", "accesskey",
-    "secretkey", "privatekey", "credential", "credentials", "authorization", "bearer", "dsn",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "cookie",
+    "cookies",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearer",
+    "dsn",
     "passphrase",
 ];
 
 const SENSITIVE_PAIRS: &[&str] = &[
-    "api_key", "access_key", "secret_key", "private_key", "auth_header", "session_id",
-    "session_key", "connection_string", "client_secret", "refresh_token", "access_token",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "auth_header",
+    "session_id",
+    "session_key",
+    "connection_string",
+    "client_secret",
+    "refresh_token",
+    "access_token",
 ];
 
 fn split_tokens(key: &str) -> Vec<String> {
@@ -277,41 +327,36 @@ fn split_tokens(key: &str) -> Vec<String> {
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let tokens = split_tokens(key);
-    if tokens.is_empty() {
-        return false;
-    }
-    let joined = tokens.join("_");
-    if SENSITIVE_WORDS.contains(&joined.as_str()) || SENSITIVE_PAIRS.contains(&joined.as_str()) {
-        return true;
-    }
-    for (i, tok) in tokens.iter().enumerate() {
-        if SENSITIVE_WORDS.contains(&tok.as_str()) {
-            return true;
-        }
-        if let Some(next) = tokens.get(i + 1) {
-            let pair = format!("{tok}_{next}");
-            if SENSITIVE_PAIRS.contains(&pair.as_str()) {
-                return true;
-            }
-        }
-    }
-    false
+    tokens
+        .iter()
+        .any(|word| SENSITIVE_WORDS.contains(&word.as_str()))
+        || tokens
+            .windows(2)
+            .any(|pair| SENSITIVE_PAIRS.contains(&pair.join("_").as_str()))
 }
 
-fn contains_url_credentials(s: &str) -> bool {
-    let Some(scheme_pos) = s.find("://") else {
-        return false;
-    };
-    let rest = &s[scheme_pos + 3..];
-    let authority = rest.split('/').next().unwrap_or("");
-    let Some(at_pos) = authority.find('@') else {
-        return false;
-    };
-    let userinfo = &authority[..at_pos];
-    if let Some((user, pass)) = userinfo.split_once(':') {
-        return !user.is_empty() && !pass.is_empty();
+fn reject_sensitive_text(s: &str) -> Result<()> {
+    let lower = s.trim().to_ascii_lowercase();
+    let embedded = lower.split("://").skip(1).any(|part| {
+        let authority = part
+            .split(['/', ' ', '\t', '\n'])
+            .next()
+            .unwrap_or_default();
+        authority
+            .split_once('@')
+            .and_then(|(user_info, _)| user_info.split_once(':'))
+            .is_some_and(|(_, password)| !password.is_empty())
+    });
+    if embedded
+        || lower.starts_with("bearer ")
+        || lower.starts_with("bearer\t")
+        || (lower.contains("-----begin ") && lower.contains("private key-----"))
+    {
+        return Err(invalid(
+            "credential-like values are forbidden in dynamic configs",
+        ));
     }
-    false
+    Ok(())
 }
 
 /// Recursively reject keys and values resembling secrets, tokens, cookies, or embedded-password DSNs.
@@ -332,57 +377,63 @@ pub fn reject_sensitive_config(value: &Value) -> Result<()> {
                 reject_sensitive_config(item)?;
             }
         }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-                || contains_url_credentials(trimmed)
-            {
-                return Err(JobLoomError::InvalidArgument(
-                    "credential-like values are forbidden in dynamic configs".into(),
-                ));
-            }
-        }
+        Value::String(s) => reject_sensitive_text(s)?,
         _ => {}
     }
     Ok(())
 }
 
-/// Validate a JSON Schema subset object before persisting it.
-pub fn validate_config_schema(schema: &Value) -> Result<()> {
-    let Some(obj) = schema.as_object() else {
-        return Err(JobLoomError::InvalidArgument("schema must be a JSON object".into()));
-    };
-    if let Some(t) = obj.get("type")
-        && t.as_str() != Some("object")
-    {
-        return Err(JobLoomError::InvalidArgument("schema root type must be object".into()));
+pub(crate) fn validate_registration(
+    namespace: &str,
+    schema: &Value,
+    description: Option<&str>,
+) -> Result<()> {
+    validate_config_namespace(namespace)?;
+    if namespace == RUNTIME_NAMESPACE {
+        return Err(invalid("cannot overwrite built-in runtime config schema"));
     }
-    if let Some(props) = obj.get("properties") {
-        let Some(prop_map) = props.as_object() else {
-            return Err(JobLoomError::InvalidArgument("schema properties must be an object".into()));
-        };
-        for (prop_name, prop_def) in prop_map {
-            if is_sensitive_key(prop_name) {
-                return Err(JobLoomError::InvalidArgument(
-                    "sensitive property names are forbidden in config schemas".into(),
-                ));
-            }
-            let Some(def_map) = prop_def.as_object() else {
-                return Err(JobLoomError::InvalidArgument("property schema must be an object".into()));
-            };
-            if let Some(pt) = def_map.get("type")
-                && !matches!(
-                    pt.as_str(),
-                    Some("string" | "integer" | "number" | "boolean" | "array" | "object")
-                )
-            {
-                return Err(JobLoomError::InvalidArgument("unsupported schema property type".into()));
-            }
-        }
+    if let Some(desc) = description {
+        validate_text(desc)?;
+        reject_sensitive_text(desc)?;
+    }
+    validate_config_schema(schema)
+}
+
+/// Validate nested constraints and defaults before a schema is persisted.
+pub fn validate_config_schema(schema: &Value) -> Result<()> {
+    reject_sensitive_config(schema)?;
+    if schema.get("type").is_some_and(|t| t != "object") || !valid_schema_node(schema) {
+        return Err(invalid("invalid config schema"));
     }
     Ok(())
+}
+
+fn valid_schema_node(node: &Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    obj.iter().all(|(key, value)| match key.as_str() {
+        "type" => matches!(
+            value.as_str(),
+            Some("string" | "integer" | "number" | "boolean" | "array" | "object")
+        ),
+        "properties" => value
+            .as_object()
+            .is_some_and(|properties| properties.values().all(valid_schema_node)),
+        "required" => value.as_array().is_some_and(|names| {
+            let mut seen = std::collections::HashSet::new();
+            names.iter().all(|name| {
+                name.as_str()
+                    .is_some_and(|s| !is_sensitive_key(s) && seen.insert(s))
+            })
+        }),
+        "enum" => value.as_array().is_some_and(|items| !items.is_empty()),
+        "title" | "description" => value.is_string(),
+        "minimum" | "maximum" => value.is_number(),
+        "minLength" | "maxLength" => value.is_u64(),
+        "additionalProperties" => value.is_boolean(),
+        _ => true,
+    })
 }
 
 /// Validate a config JSON object against a JSON Schema subset.
@@ -392,10 +443,14 @@ pub fn validate_config_against_schema(
     enforce_required: bool,
 ) -> Result<()> {
     let Some(obj) = config.as_object() else {
-        return Err(JobLoomError::InvalidArgument("config must be a JSON object".into()));
+        return Err(JobLoomError::InvalidArgument(
+            "config must be a JSON object".into(),
+        ));
     };
     let Some(schema_obj) = schema.as_object() else {
-        return Err(JobLoomError::InvalidArgument("schema must be a JSON object".into()));
+        return Err(JobLoomError::InvalidArgument(
+            "schema must be a JSON object".into(),
+        ));
     };
     validate_object(obj, schema_obj, enforce_required)
 }
@@ -406,121 +461,77 @@ fn validate_object(
     enforce_required: bool,
 ) -> Result<()> {
     let props = schema.get("properties").and_then(Value::as_object);
-    let additional = schema
-        .get("additionalProperties")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if enforce_required
-        && let Some(reqs) = schema.get("required").and_then(Value::as_array)
-    {
-        for req in reqs {
-            if let Some(name) = req.as_str() {
-                match obj.get(name) {
-                    Some(v) if !v.is_null() => {}
-                    _ => {
-                        return Err(JobLoomError::InvalidArgument(
-                            "missing required config field".into(),
-                        ));
-                    }
-                }
+    if enforce_required && let Some(names) = schema.get("required").and_then(Value::as_array) {
+        for key in names {
+            if key
+                .as_str()
+                .and_then(|name| obj.get(name))
+                .is_none_or(Value::is_null)
+            {
+                return Err(invalid("missing required config field"));
             }
         }
     }
-    for (k, v) in obj {
-        if v.is_null() {
-            if !additional && !props.is_some_and(|p| p.contains_key(k)) {
-                return Err(JobLoomError::InvalidArgument("unknown config field".into()));
-            }
-            continue;
-        }
-        let prop_schema = props.and_then(|p| p.get(k)).and_then(Value::as_object);
-        let Some(ps) = prop_schema else {
-            if !additional {
-                return Err(JobLoomError::InvalidArgument("unknown config field".into()));
+    for (key, value) in obj {
+        let Some(property) = props.and_then(|p| p.get(key)).and_then(Value::as_object) else {
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                return Err(invalid("unknown config field"));
             }
             continue;
         };
-        validate_value(v, ps)?;
+        if !value.is_null() {
+            validate_value(value, property, enforce_required)?;
+        }
     }
     Ok(())
 }
 
-fn validate_value(v: &Value, schema: &Map<String, Value>) -> Result<()> {
+fn validate_value(
+    value: &Value,
+    schema: &Map<String, Value>,
+    enforce_required: bool,
+) -> Result<()> {
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
-        && !allowed.iter().any(|item| item == v)
+        && !allowed.contains(value)
     {
-        return Err(JobLoomError::InvalidArgument("value not in enum".into()));
+        return Err(invalid("value not in enum"));
     }
-    match schema.get("type").and_then(Value::as_str) {
-        Some("string") => {
-            let Some(s) = v.as_str() else {
-                return Err(JobLoomError::InvalidArgument("expected string".into()));
-            };
-            let len = s.chars().count() as f64;
-            if let Some(min_l) = schema.get("minLength").and_then(Value::as_f64)
-                && len < min_l
-            {
-                return Err(JobLoomError::InvalidArgument("string too short".into()));
-            }
-            if let Some(max_l) = schema.get("maxLength").and_then(Value::as_f64)
-                && len > max_l
-            {
-                return Err(JobLoomError::InvalidArgument("string too long".into()));
-            }
-        }
-        Some("boolean") => {
-            if !v.is_boolean() {
-                return Err(JobLoomError::InvalidArgument("expected boolean".into()));
-            }
-        }
-        Some("integer") => {
-            let Some(n) = v.as_i64() else {
-                return Err(JobLoomError::InvalidArgument("expected integer".into()));
-            };
-            let f = n as f64;
-            if let Some(min_v) = schema.get("minimum").and_then(Value::as_f64)
-                && f < min_v
-            {
-                return Err(JobLoomError::InvalidArgument("integer below minimum".into()));
-            }
-            if let Some(max_v) = schema.get("maximum").and_then(Value::as_f64)
-                && f > max_v
-            {
-                return Err(JobLoomError::InvalidArgument("integer above maximum".into()));
-            }
-        }
-        Some("number") => {
-            let Some(f) = v.as_f64() else {
-                return Err(JobLoomError::InvalidArgument("expected number".into()));
-            };
-            if !f.is_finite() {
-                return Err(JobLoomError::InvalidArgument("number must be finite".into()));
-            }
-            if let Some(min_v) = schema.get("minimum").and_then(Value::as_f64)
-                && f < min_v
-            {
-                return Err(JobLoomError::InvalidArgument("number below minimum".into()));
-            }
-            if let Some(max_v) = schema.get("maximum").and_then(Value::as_f64)
-                && f > max_v
-            {
-                return Err(JobLoomError::InvalidArgument("number above maximum".into()));
-            }
-        }
-        Some("array") => {
-            if !v.is_array() {
-                return Err(JobLoomError::InvalidArgument("expected array".into()));
-            }
-        }
-        Some("object") => {
-            let Some(child) = v.as_object() else {
-                return Err(JobLoomError::InvalidArgument("expected object".into()));
-            };
-            validate_object(child, schema, true)?;
-        }
-        _ => {}
+    let valid_type = match schema.get("type").and_then(Value::as_str) {
+        Some("string") => value.is_string(),
+        Some("boolean") => value.is_boolean(),
+        Some("integer") => value.is_i64(),
+        Some("number") => value.is_number(),
+        Some("array") => value.is_array(),
+        Some("object") => value.is_object(),
+        _ => true,
+    };
+    if !valid_type {
+        return Err(invalid("unexpected config field type"));
     }
-    Ok(())
+    let bounds = |n: f64, min: &str, max: &str| {
+        if schema
+            .get(min)
+            .and_then(Value::as_f64)
+            .is_some_and(|lo| n < lo)
+            || schema
+                .get(max)
+                .and_then(Value::as_f64)
+                .is_some_and(|hi| n > hi)
+        {
+            return Err(invalid("config value out of range"));
+        }
+        Ok(())
+    };
+    match value {
+        Value::String(s) => bounds(s.chars().count() as f64, "minLength", "maxLength"),
+        Value::Number(n) => bounds(
+            n.as_f64().ok_or_else(|| invalid("invalid number"))?,
+            "minimum",
+            "maximum",
+        ),
+        Value::Object(child) => validate_object(child, schema, enforce_required),
+        _ => Ok(()),
+    }
 }
 
 /// Apply an RFC 7396 JSON Merge Patch onto `base`.
@@ -533,8 +544,8 @@ pub fn merge_config_patch(base: &Value, patch: &Value) -> Value {
         if v.is_null() {
             out.remove(k);
         } else if v.is_object() {
-            let prev = out.get(k).cloned().unwrap_or_else(|| Value::Object(Map::new()));
-            out.insert(k.clone(), merge_config_patch(&prev, v));
+            let merged = merge_config_patch(out.get(k).unwrap_or(&Value::Null), v);
+            out.insert(k.clone(), merged);
         } else {
             out.insert(k.clone(), v.clone());
         }

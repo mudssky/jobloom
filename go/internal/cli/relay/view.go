@@ -14,7 +14,7 @@ import (
 	"github.com/mudssky/jobloom/go/internal/opswire"
 )
 
-type object map[string]any
+type object = map[string]any
 
 // A regular map unmarshal silently accepts duplicate keys. Parse just the
 // shallow Ops envelopes, retaining integer lexemes and exact field names.
@@ -70,8 +70,8 @@ func parseValue(d *json.Decoder, depth int) (any, bool) {
 	}
 }
 
-// Each accepted value is a validated scalar. No object, unreviewed label,
-// arbitrary error message, handler output or storage field is copied.
+// Only the two config views allow nested non-sensitive JSON. Other views
+// remain limited to reviewed scalars and explicit lists.
 type rule func(any) bool
 type fields map[string]rule
 type schema struct {
@@ -119,6 +119,39 @@ func instant(v any) bool {
 	return ok && err == nil && strings.HasSuffix(s, "Z") && t.Nanosecond()%1_000_000 == 0 && jl.ValidInstant(t)
 }
 
+func namespace(v any) bool {
+	s, ok := v.(string)
+	return ok && jl.ValidConfigNamespace(s)
+}
+
+func configDocument(v any) bool {
+	doc, ok := v.(object)
+	return ok && jl.RejectSensitiveConfig(doc) == nil
+}
+
+func containsCredential(v any, token string) bool {
+	if token == "" {
+		return false
+	}
+	switch value := v.(type) {
+	case string:
+		return value == token || len(token) >= 8 && strings.Contains(value, token)
+	case object:
+		for key, child := range value {
+			if containsCredential(key, token) || containsCredential(child, token) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if containsCredential(child, token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var count = integer(0, math.MaxInt64)
 var positive = integer(1, math.MaxInt64)
 
@@ -159,6 +192,16 @@ var views = map[string]schema{
 			"status": oneOf("running", "completed", "failed", "skipped"), "started_at": instant},
 		optional: fields{"scheduled_for": instant, "finished_at": instant, "duration_ms": count},
 	},
+	"config": {
+		required: fields{"scope_type": oneOf("global", "service", "queue", "worker"), "scope_id": text,
+			"namespace": namespace, "revision": positive, "updated_at": instant, "config": configDocument},
+		optional: fields{"updated_by": text},
+	},
+	"configSchema": {
+		required: fields{"namespace": namespace, "schema": configDocument, "updated_at": instant},
+		optional: fields{"description": text},
+	},
+	"configDelete": {required: fields{"deleted": flag}},
 	"worker": {
 		required: fields{"worker_id": id, "service_name": text, "queues": stringList(64), "job_types": stringList(1024),
 			"concurrency": positive, "status": oneOf("online", "draining", "offline"),
@@ -201,15 +244,8 @@ func (op operation) row(src object, token string) (object, bool) {
 		out[k] = val
 	}
 	for k, v := range out {
-		if s, ok := v.(string); ok && token != "" && (s == token || len(token) >= 8 && strings.Contains(s, token)) {
+		if containsCredential(v, token) {
 			return nil, false
-		}
-		if items, ok := v.([]any); ok && token != "" {
-			for _, item := range items {
-				if s, ok := item.(string); ok && (s == token || len(token) >= 8 && strings.Contains(s, token)) {
-					return nil, false
-				}
-			}
 		}
 		if strings.HasSuffix(k, "_at") || k == "timestamp" || k == "scheduled_for" {
 			t, _ := time.Parse(time.RFC3339Nano, v.(string))
@@ -217,6 +253,12 @@ func (op operation) row(src object, token string) (object, bool) {
 		}
 	}
 	switch op.view {
+	case "config":
+		for key, values := range op.filters {
+			if out[key] != values[0] {
+				return nil, false
+			}
+		}
 	case "health":
 		if out["backend_mode"] == "redis_memory_fallback" {
 			out["degraded"], out["degraded_reason"] = true, "local memory fallback"
@@ -240,6 +282,15 @@ func (op operation) row(src object, token string) (object, bool) {
 // A well-shaped success for a different resource cannot acknowledge a write.
 func (op operation) receipt(row object) bool {
 	switch op.key {
+	case "configs":
+		target := op.config
+		if target == nil || row["scope_type"] != target.ScopeType || row["scope_id"] != target.ScopeID || row["namespace"] != target.Namespace {
+			return false
+		}
+		revision, _ := row["revision"].(json.Number).Int64()
+		return target.ExpectedRevision == nil || revision-1 == *target.ExpectedRevision
+	case "configs/delete":
+		return op.config != nil
 	case "schedules/{id}/run":
 		return row["status"] == "running" && row["trigger_source"] == "manual" && row["scheduled_for"] == nil
 	case "schedules/{id}/pause", "schedules/{id}/resume":

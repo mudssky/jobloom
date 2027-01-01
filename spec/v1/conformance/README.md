@@ -61,7 +61,7 @@ The first two commands check the vectors and inventory only. `--evidence`
 is repeatable. Each JSON file covers one SDK/backend/suite and contains
 `spec_version` (`v1`), `sdk` (`rust`, `go`, `python`, `ts`), `backend`, `suite`,
 `peer_sdk` (interop only), and `results`: one object per required case
-with `id` (C01–C30), `test` (actual test name) and `status` (only `passed`
+with `id` (C01–C38), `test` (actual test name) and `status` (only `passed`
 counts). The native runner must aggregate all subtests and preserve failures
 and skips. The checker validates supplied reports only; it does not execute
 tests, infer results from source names, or certify unreported targets.
@@ -103,12 +103,12 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable C01–C29 item is missing for its specific backend,
+It fails if any applicable C01–C29 or C31–C38 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 102 applicable case/backend pairs across 16 suites.
+pass all 134 applicable case/backend pairs across 24 suites.
 The Rust runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
@@ -121,4 +121,4 @@ directory. Go also checks contention on every backend; set
 `scripts/test-services.sh python3 scripts/check-chaos.py` with the installed
 Python SDK to kill a worker after automatic renewal, race recovery on
 all three durable stores and reject stale writes. These probes supplement,
-rather than increase, the 30 numbered scenarios.
+rather than increase, the 38 numbered scenarios.

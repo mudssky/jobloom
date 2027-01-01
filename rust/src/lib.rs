@@ -55,11 +55,11 @@ pub use crate::backend::{
     SubmitRunItem, SubmitRunRequest, WorkerFilter, WorkerHeartbeatRequest, WorkerStore,
     WorkerUpsertRequest,
 };
+use crate::backend::{invalid, millis};
 pub use crate::config::{
     ConfigEntry, ConfigFilter, ConfigSchema, ConfigScopeType, EffectiveConfig, GLOBAL_SCOPE_ID,
     RUNTIME_NAMESPACE, UpsertConfigRequest, builtin_runtime_config_schema,
 };
-use crate::backend::{invalid, millis};
 pub use crate::error::{JobLoomError, Result};
 #[cfg(feature = "http-service")]
 pub use crate::ops::{MonitorService, OpsService, Permission};
@@ -259,7 +259,12 @@ impl JobLoom {
 
     /// Return backend-aware recommended runtime defaults (SQLite vs Postgres vs Redis vs Memory).
     pub fn default_runtime_options(&self) -> RuntimeOptions {
-        RuntimeOptions::for_backend(self.backend.mode())
+        let mode = self.backend.mode();
+        let mut options = RuntimeOptions::for_backend(mode);
+        if mode == BackendMode::Postgres && !self.backend.listen_notify_enabled() {
+            options.poll_interval = std::time::Duration::from_secs(1);
+        }
+        options
     }
 
     /// Access the underlying storage capabilities directly.
@@ -498,20 +503,10 @@ impl JobLoom {
     /// Validate against the secret guard and built-in/registered schema, then persist.
     pub async fn upsert_config(&self, req: UpsertConfigRequest) -> Result<ConfigEntry> {
         let req = req.normalized()?;
-        let enforce_required = req.scope_type == ConfigScopeType::Global;
-        if req.namespace == RUNTIME_NAMESPACE {
-            let builtin = builtin_runtime_config_schema();
-            config::validate_config_against_schema(
-                &req.config_json,
-                &builtin.schema_json,
-                enforce_required,
-            )?;
-        } else if let Some(schema) = self.backend.get_config_schema(&req.namespace).await? {
-            config::validate_config_against_schema(
-                &req.config_json,
-                &schema.schema_json,
-                enforce_required,
-            )?;
+        if req.namespace != RUNTIME_NAMESPACE
+            && let Some(schema) = self.backend.get_config_schema(&req.namespace).await?
+        {
+            req.validate_against(&schema)?;
         }
         self.backend.upsert_config(req).await
     }
@@ -580,14 +575,7 @@ impl JobLoom {
         schema: serde_json::Value,
         description: Option<String>,
     ) -> Result<ConfigSchema> {
-        config::validate_config_namespace(namespace)?;
-        if namespace == RUNTIME_NAMESPACE {
-            return Err(invalid("cannot overwrite built-in runtime config schema"));
-        }
-        if let Some(ref desc) = description {
-            config::validate_text(desc)?;
-        }
-        config::validate_config_schema(&schema)?;
+        config::validate_registration(namespace, &schema, description.as_deref())?;
         self.backend
             .upsert_config_schema(namespace, schema, description)
             .await

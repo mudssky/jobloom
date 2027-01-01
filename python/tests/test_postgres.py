@@ -189,3 +189,42 @@ async def test_new_leader_generation_survives_same_holder_reacquisition(tmp_path
         assert current.generation > old.generation
         assert not await store.release(old) and await store.renew(old, 5000) is None
         assert await peer.release(current)
+
+
+async def test_config_cap_serializes_equivalent_pg_schema_names(tmp_path):
+    """Explicit schema and search_path can address the same physical rows."""
+    import os
+
+    from psycopg.conninfo import make_conninfo
+
+    from jobloom import DatabaseNamingConfig
+    from jobloom.postgres import PostgresBackend
+
+    async with (
+        namespace("postgres", tmp_path) as db,
+        await db.open(auto_migrate=True) as first,
+    ):
+        dsn = make_conninfo(
+            os.environ["JOBLOOM_TEST_PG_DSN"],
+            options=f"-csearch_path={db.naming.schema}",
+        )
+        naming = DatabaseNamingConfig(table_prefix=db.naming.table_prefix)
+        async with await PostgresBackend.open(dsn, naming=naming) as peer:
+            for scope in ("queue", "global"):
+                await JobLoom(first).upsert_config(
+                    scope, "default", {"global_limit": 1}
+                )
+                for _ in range(4):
+                    # Disjoint job types rule out incidental serialization on a job lock.
+                    await first.enqueue_batch(
+                        [EnqueueRequest("a"), EnqueueRequest("b")]
+                    )
+                    a, b = await asyncio.gather(
+                        first.claim("a", accepted_job_types=["a"]),
+                        peer.claim("b", accepted_job_types=["b"]),
+                    )
+                    assert len(a) + len(b) == 1
+                    await first.complete(*(a or b)[0].owner)
+                    (other,) = await peer.claim("c")
+                    await peer.complete(*other.owner)
+                assert await JobLoom(first).delete_config(scope, "default")

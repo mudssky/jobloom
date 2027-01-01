@@ -80,6 +80,10 @@ test('direct SQLite viewer reads without migrations or service credentials in th
   await page.goto(url)
   await expect(page.getByText('SQLite', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Access: Read only' })).toBeVisible()
+  await page.getByRole('navigation').getByText('Configs', { exact: true }).click()
+  await expect(page.getByText('No dynamic config entries configured')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'New config' })).toHaveCount(0)
+  expect(events.some((e) => e.path === '/api/v1/configs' && e.status === 200)).toBe(true)
   await page.getByRole('navigation').getByText('Jobs', { exact: true }).click()
   await expect(page.getByText('No records in this scope')).toBeVisible()
   expect(events.some((e) => e.path === '/api/v1/jobs' && e.status === 200)).toBe(true)
@@ -123,7 +127,12 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
   await action(modal, 'Pause schedule').click()
   await confirm('Pause schedule', 'rust')
   await expect(action(modal, 'Resume schedule')).toBeVisible()
+  // Radix hides the background from assistive technology while a dialog
+  // is open. Verify the two real inventories before reopening the target.
+  await dismiss()
   await expect(go.getByText('Enabled')).toBeVisible()
+  await expect(rust.getByText('Paused', { exact: true })).toBeVisible()
+  await rust.getByText('library.scan', { exact: true }).click()
   await action(modal, 'Resume schedule').click()
   await confirm('Resume schedule', 'rust')
   await expect(action(modal, 'Pause schedule')).toBeVisible()
@@ -187,4 +196,47 @@ test('Cobra federation: authenticate once, then route all eleven mutations to th
   expect(problems).toEqual([])
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Authentication required' })).toBeVisible()
+})
+
+test('federated config creates, edits and deletes stay on their selected authority', async ({ page }) => {
+  const url = mount('FEDERATED')
+  const { events, problems } = monitor(page, url)
+  await page.goto(url)
+  const token = process.env.JOBLOOM_BROWSER_CALLER
+  if (!token) throw Error('No temporary caller credential')
+  await page.getByLabel(/Bearer/i).fill(token)
+  await action(page, 'Connect').click()
+  await page.getByRole('navigation').getByText('Configs', { exact: true }).click()
+  const modal = page.getByRole('dialog')
+  for (const id of ['go', 'rust']) {
+    const target = page.getByRole('region', { name: id, exact: true })
+    const other = page.getByRole('region', { name: id === 'go' ? 'rust' : 'go', exact: true })
+    await action(target, 'New config').click()
+    await modal.getByLabel(/Local concurrency limit/).fill('2')
+    await action(modal, 'Save config').click()
+    await expect(target.getByText('r1', { exact: true })).toBeVisible()
+    await expect(other.getByText('No dynamic config entries configured')).toBeVisible()
+    await action(target, 'Edit').click()
+    await modal.getByRole('tab', { name: 'JSON editor' }).click()
+    const editor = modal.locator('.cm-content')
+    await expect(editor).toContainText('"local_limit": 2')
+    await editor.click()
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.insertText('{"local_limit":3}')
+    await action(modal, 'Save config').click()
+    await expect(target.getByText('r2', { exact: true })).toBeVisible()
+    await action(target, 'Delete').click()
+    await action(modal, 'Delete config').click()
+    await expect(target.getByText('No dynamic config entries configured')).toBeVisible()
+  }
+  expect(events.filter((e) => e.method === 'POST')).toEqual(
+    ['go', 'rust'].flatMap((id) =>
+      ['', '', '/delete'].map((suffix) => ({
+        method: 'POST',
+        path: `/services/${id}/api/v1/configs${suffix}`,
+        status: 200,
+      })),
+    ),
+  )
+  expect(problems).toEqual([])
 })

@@ -64,27 +64,25 @@ func (m *MemoryBackend) UpsertConfig(ctx context.Context, req UpsertConfigReques
 		return ConfigEntry{}, err
 	}
 	return locked(m, ctx, func(now time.Time) (ConfigEntry, error) {
-		k := configKey{req.Namespace, req.ScopeType, req.ScopeID}
-		prev := m.configs[k]
-		if req.ExpectedRevision != nil {
-			var cur int64
-			if prev != nil {
-				cur = prev.Revision
-			}
-			if cur != *req.ExpectedRevision {
-				return ConfigEntry{}, ErrInvalidTransition
+		if schema := m.configSchemas[req.Namespace]; schema != nil {
+			if err := ValidateConfigAgainstSchema(req.Config, schema.Schema, req.ScopeType == ConfigScopeGlobal); err != nil {
+				return ConfigEntry{}, err
 			}
 		}
-		var rev int64 = 1
-		if prev != nil {
-			rev = prev.Revision + 1
+		k := configKey{req.Namespace, req.ScopeType, req.ScopeID}
+		var current int64
+		if prev := m.configs[k]; prev != nil {
+			current = prev.Revision
+		}
+		if req.ExpectedRevision != nil && current != *req.ExpectedRevision {
+			return ConfigEntry{}, ErrInvalidTransition
 		}
 		entry := &ConfigEntry{
 			ScopeType: req.ScopeType,
 			ScopeID:   req.ScopeID,
 			Namespace: req.Namespace,
-			Config:    bytes.Clone(req.Config),
-			Revision:  rev,
+			Config:    req.Config,
+			Revision:  current + 1,
 			UpdatedBy: req.UpdatedBy,
 			UpdatedAt: now,
 		}
@@ -182,7 +180,7 @@ func (m *MemoryBackend) ListConfigs(ctx context.Context, filter ConfigFilter) ([
 
 // UpsertConfigSchema creates or updates a custom namespace JSON Schema in memory.
 func (m *MemoryBackend) UpsertConfigSchema(ctx context.Context, namespace string, schema json.RawMessage, description string) (ConfigSchema, error) {
-	if !ValidConfigNamespace(namespace) {
+	if !ValidConfigNamespace(namespace) || namespace == ConfigNamespaceRuntime || RejectSensitiveConfig(description) != nil {
 		return ConfigSchema{}, ErrInvalidArgument
 	}
 	canonical, err := ValidateConfigSchema(schema)

@@ -138,3 +138,48 @@ test('embedded page follows language, confirms a manual trigger and checks its e
   expect(writes).toEqual(['/api/v1/schedules/hourly/run', '/api/v1/jobs/id-1/retry'])
   expect(errors).toEqual([])
 })
+
+test('config editor preserves numeric enums, JSON field types and rejected drafts', async ({ page }) => {
+  const { errors } = await fixture(page, false)
+  const writes: unknown[] = []
+  const target = { namespace: 'crawler', scope_type: 'queue', scope_id: 'default' }
+  const schema = {
+    properties: {
+      depth: { type: 'integer', enum: [1, 2, 3] },
+      nested: { type: 'object' },
+    },
+  }
+  await page.route('**/api/v1/config-schemas', (route) =>
+    route.fulfill({ json: { schemas: [{ namespace: 'crawler', schema, updated_at: stamp }] } }),
+  )
+  await page.route('**/api/v1/configs', (route) => {
+    const req = route.request()
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        json: { configs: [{ ...target, revision: 2, config: { depth: 1 }, updated_at: stamp }] },
+      })
+    }
+    writes.push(req.postDataJSON())
+    return route.fulfill({ status: 409, json: { code: 'invalid_state_transition', message: 'conflict' } })
+  })
+  await page.goto('/?lang=en')
+  await page.getByRole('button', { name: 'Configs' }).click()
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('combobox', { name: 'depth' }).click()
+  await page.getByRole('option', { name: '3', exact: true }).click()
+  await dialog.getByLabel('nested').fill('{"flag":false}')
+  await dialog.getByRole('tab', { name: 'JSON editor' }).click()
+  const editor = dialog.locator('.cm-content')
+  await expect(editor).toContainText('"depth": 3')
+  await editor.click()
+  await page.keyboard.press('ControlOrMeta+a')
+  await page.keyboard.insertText('{"depth":2,"nested":{"flag":false}}')
+  await dialog.getByRole('button', { name: 'Save config' }).click()
+  await expect(page.getByText(/This config changed/).first()).toBeVisible()
+  await expect(editor).toContainText('"depth":2')
+  expect(writes).toEqual([
+    { ...target, expected_revision: 2, config: { depth: 2, nested: { flag: false } } },
+  ])
+  expect(errors).toEqual([])
+})

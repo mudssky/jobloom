@@ -58,7 +58,7 @@ func TestEndpointValidation(t *testing.T) {
 	}
 }
 
-// Exercise all 18 public routes against the actual SDK handler, including
+// Exercise all public routes against the actual SDK handler, including
 // opaque path IDs, filtered queries, a mixed retry selection and a manual run.
 func TestClientAgainstMountedSDK(t *testing.T) {
 	ctx := t.Context()
@@ -113,11 +113,8 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 		if !ok {
 			t.Fatal("unknown route")
 		}
-		method := http.MethodGet
-		if r.permission != jl.OpsRead {
-			method = http.MethodPost
-		}
-		path := apiPrefix + strings.ReplaceAll(key, "{id}", url.PathEscape(id))
+		method, pattern, _ := strings.Cut(key, " ")
+		path := apiPrefix + strings.ReplaceAll(pattern, "{id}", url.PathEscape(id))
 		status, raw, err := c.Do(ctx, method, path, query, []byte(body))
 		if err != nil || status != r.status || bytes.Contains(raw, []byte("PRIVATE")) {
 			t.Fatalf("route %s: status=%d err=%v", key, status, err)
@@ -129,41 +126,45 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 		}
 		return out
 	}
-	do("health", "", nil, "")
-	do("schedules", "", nil, "")
-	do("queues/stats", "", nil, "")
-	workersResp := do("workers", "", url.Values{"status": {"online"}, "queue": {"default"}}, "")
+	do("GET health", "", nil, "")
+	do("GET schedules", "", nil, "")
+	do("GET queues/stats", "", nil, "")
+	workersResp := do("GET workers", "", url.Values{"status": {"online"}, "queue": {"default"}}, "")
 	if len(workersResp["workers"].([]any)) != 1 {
 		t.Fatal("expected projected worker")
 	}
-	do("schedules/{id}/pause", schedule, nil, "")
-	do("schedules/{id}/resume", schedule, nil, "")
-	do("schedules/{id}/run", schedule, nil, "")
-	do("schedules/{id}/runs", schedule, nil, "")
-	page := do("runs", "", url.Values{"limit": {"1"}}, "")
+	do("POST schedules/{id}/pause", schedule, nil, "")
+	do("POST schedules/{id}/resume", schedule, nil, "")
+	do("POST schedules/{id}/run", schedule, nil, "")
+	do("GET schedules/{id}/runs", schedule, nil, "")
+	page := do("GET runs", "", url.Values{"limit": {"1"}}, "")
 	cursor, ok := page["next_cursor"].(string)
 	if !ok {
 		t.Fatal("expected next page")
 	}
-	do("runs", "", url.Values{"limit": {"1"}, "cursor": {cursor}}, "")
-	do("runs/{id}/pause", pending.ID, nil, "")
-	do("runs/{id}/resume", pending.ID, nil, "")
-	do("runs/{id}/clone", pending.ID, nil, "")
-	do("runs/{id}/cancel", pending.ID, nil, "")
-	do("runs/{id}/rerun-failed", failed.ID, nil, "")
-	jobs := do("jobs", "", url.Values{"queue": {"a & b"}, "job_type": {"fetch"}, "status": {"pending"}}, "")
+	do("GET runs", "", url.Values{"limit": {"1"}, "cursor": {cursor}}, "")
+	do("POST runs/{id}/pause", pending.ID, nil, "")
+	do("POST runs/{id}/resume", pending.ID, nil, "")
+	do("POST runs/{id}/clone", pending.ID, nil, "")
+	do("POST runs/{id}/cancel", pending.ID, nil, "")
+	do("POST runs/{id}/rerun-failed", failed.ID, nil, "")
+	jobs := do("GET jobs", "", url.Values{"queue": {"a & b"}, "job_type": {"fetch"}, "status": {"pending"}}, "")
 	if len(jobs["jobs"].([]any)) != 1 {
 		t.Fatal("query lost escaping")
 	}
-	do("jobs/{id}/attempts", first.ID, nil, "")
-	do("jobs/{id}/cancel", waiting.ID, nil, "")
-	do("jobs/{id}/retry", first.ID, nil, "")
-	result := do("jobs/retry-batch", "", nil, `{"job_ids":["`+second.ID+`","missing"]}`)
+	do("GET jobs/{id}/attempts", first.ID, nil, "")
+	do("POST jobs/{id}/cancel", waiting.ID, nil, "")
+	do("POST jobs/{id}/retry", first.ID, nil, "")
+	result := do("POST jobs/retry-batch", "", nil, `{"job_ids":["`+second.ID+`","missing"]}`)
 	items := result["results"].([]any)
 	if len(items) != 2 || items[0].(object)["ok"] != true || items[1].(object)["error"].(object)["code"] != "not_found" {
 		t.Fatal("mixed retry outcomes changed")
 	}
-	if len(seen) != 19 || len(routes) != 19 {
+	do("POST configs", "", nil, `{"scope_type":"queue","scope_id":"a & b","config":{"local_limit":2},"expected_revision":0}`)
+	do("GET configs", "", url.Values{"namespace": {"runtime"}, "scope_type": {"queue"}, "scope_id": {"a & b"}}, "")
+	do("GET config-schemas", "", nil, "")
+	do("POST configs/delete", "", nil, `{"scope_type":"queue","scope_id":"a & b"}`)
+	if len(seen) != 23 || len(routes) != 23 {
 		t.Fatal("missing v1 route")
 	}
 }

@@ -1,9 +1,9 @@
 import { errorCodes } from '../types.js'
 import type { ConfigScopeType, ErrorCode, HealthSnapshot, JobStatus, LeadershipState } from '../types.js'
 import {
-  BUILTIN_RUNTIME_SCHEMA, builtinRuntimeConfigSchema, GLOBAL_SCOPE_ID, mergeConfigPatch,
+  builtinRuntimeConfigSchema, GLOBAL_SCOPE_ID, mergeConfigPatch,
   normalizeConfigObject, normalizeScope, RUNTIME_NAMESPACE, validConfigNamespace,
-  validateConfigAgainstSchema, validateConfigSchema,
+  rejectSensitiveConfig, validateConfigWrite, validateConfigSchema,
 } from './config.js'
 import { JobLoomError } from './domain.js'
 import type {
@@ -18,6 +18,7 @@ import type { Monitor } from './monitor.js'
 import { abortable, CacheFills, normalizeRetry, PermanentFailure, ResourceGate, RetryAfter, retryDelay, wait } from './policy.js'
 import type { Awaitable, JobHandler, JobOptions, RetryPolicy, ScheduleHandler } from './policy.js'
 import { Scheduler, scheduleAvailable } from './scheduler.js'
+import { localWakeups, Wakeup } from './wakeup.js'
 import { check, compare, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
 
 /** Best-effort postcommit notifications. No application identifiers or error text. */
@@ -71,6 +72,9 @@ interface Registration {
 class Group {
   readonly admission = new AbortController()
   readonly work = new AbortController()
+  readonly workersChanged = new Wakeup()
+  readonly scheduleChanged = new Wakeup()
+  slotAvailable?: Wakeup
   readonly tasks = new Set<Promise<unknown>>()
   done!: Promise<void>
 
@@ -146,11 +150,11 @@ export class JobLoom {
   #group?: Group
   #ticking = false
   readonly #configSubscribers = new Map<string, Array<(effective: EffectiveConfig) => Awaitable<void>>>()
-  #localLimit = 1
+  #localLimit: number
   #inFlight = 0
   #draining = false
-  #dynPollMs = 250
-  #dynSchedMs = 1000
+  #dynPollMs: number
+  #dynSchedMs: number
   #spawnedWorkers = 0
 
   constructor(options: JobLoomOptions = {}) {
@@ -180,7 +184,12 @@ export class JobLoom {
     this.#dynPollMs = this.#options.pollIntervalMs
     this.#dynSchedMs = this.#options.schedulerIntervalMs
     const { leaseMs, leaderTtlMs, schedulerIntervalMs, schedulerOnly } = this.#options
-    check(typeof schedulerOnly === 'boolean' && leaseMs >= 3 && leaderTtlMs >= schedulerIntervalMs * 3)
+    check(typeof schedulerOnly === 'boolean' && leaseMs >= 3)
+    if (leaderTtlMs < 3 * schedulerIntervalMs) {
+      const error = new JobLoomError('invalid_argument')
+      error.message += `: leaderTtlMs must be at least ${3 * schedulerIntervalMs} (3 × schedulerIntervalMs ${schedulerIntervalMs})`
+      throw error
+    }
     this.#scheduler = new Scheduler(this.backend, this.instanceId, leaseMs, leaderTtlMs,
       leadership => this.#emit({ kind: 'leadership', leadership }),
       run => {
@@ -499,13 +508,8 @@ export class JobLoom {
     const store = this.#configStore()
     const s = normalizeScope(input.scopeType, input.scopeId, input.namespace)
     const canonical = normalizeConfigObject(input.config)
-    const enforceRequired = s.scopeType === 'global'
-    if (s.namespace === RUNTIME_NAMESPACE) {
-      validateConfigAgainstSchema(canonical, BUILTIN_RUNTIME_SCHEMA, enforceRequired)
-    } else {
-      const schema = await store.getConfigSchema(s.namespace)
-      if (schema) validateConfigAgainstSchema(canonical, schema.schema, enforceRequired)
-    }
+    const schema = s.namespace === RUNTIME_NAMESPACE ? undefined : await store.getConfigSchema(s.namespace)
+    validateConfigWrite(s, canonical, schema, input.expectedRevision, input.updatedBy)
     return store.upsertConfig({
       scopeType: s.scopeType,
       scopeId: s.scopeId,
@@ -557,6 +561,7 @@ export class JobLoom {
   /** Register a JSON Schema for a custom business config namespace. */
   async registerConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
     check(validConfigNamespace(namespace) && namespace !== RUNTIME_NAMESPACE)
+    rejectSensitiveConfig(description)
     const canonical = validateConfigSchema(schema)
     return this.#configStore().upsertConfigSchema(namespace, canonical, description)
   }
@@ -577,16 +582,12 @@ export class JobLoom {
     this.#configSubscribers.set(namespace, list)
   }
 
-  async #loop(group: Group, interval: () => number, step: () => Promise<boolean>) {
+  async #loop(group: Group, interval: () => number, step: () => Promise<void>, changed?: Wakeup) {
     const signal = group.admission.signal
-    let busy = 0
     while (!signal.aborted) {
-      let more = false
-      try { more = await step() } catch (error) { if (!signal.aborted) this.#error(error) }
-      // Yield to timers even with an always-ready in-memory queue.
-      if (more && ++busy < 32) continue
-      busy = 0
-      await wait(more ? 0 : interval(), signal)
+      const sleeping = changed ? AbortSignal.any([signal, changed.signal]) : signal
+      try { await step() } catch (error) { if (!signal.aborted) this.#error(error) }
+      await wait(interval(), sleeping)
     }
   }
 
@@ -604,37 +605,29 @@ export class JobLoom {
     })
   }
 
-  #applyRuntimeConfig(group: Group, workersEnabled: boolean, cfg: JsonObject) {
-    let localLimit = this.#options.concurrency
-    if (typeof cfg.local_limit === 'number' && Number.isInteger(cfg.local_limit) && cfg.local_limit >= 1 && cfg.local_limit <= 4096) {
-      localLimit = cfg.local_limit
-    }
-    const draining = typeof cfg.draining === 'boolean' ? cfg.draining : false
-    let pollMs = this.#options.pollIntervalMs
-    if (typeof cfg.poll_interval_ms === 'number' && Number.isInteger(cfg.poll_interval_ms) && cfg.poll_interval_ms >= 1 && cfg.poll_interval_ms <= 86400000) {
-      pollMs = cfg.poll_interval_ms
-    }
-    let schedMs = this.#options.schedulerIntervalMs
-    if (typeof cfg.scheduler_interval_ms === 'number' && Number.isInteger(cfg.scheduler_interval_ms) &&
-      cfg.scheduler_interval_ms >= 1 && cfg.scheduler_interval_ms <= 86400000 &&
-      cfg.scheduler_interval_ms * 3 <= this.#options.leaderTtlMs) {
-      schedMs = cfg.scheduler_interval_ms
-    }
-    this.#localLimit = localLimit
-    this.#draining = draining
-    this.#dynPollMs = pollMs
-    this.#dynSchedMs = schedMs
-    if (workersEnabled && !group.admission.signal.aborted) {
-      while (this.#spawnedWorkers < localLimit) {
-        this.#spawnedWorkers++
-        group.track(this.#workerLoop(group))
-      }
+  #ensureWorkers(group: Group) {
+    while (this.#spawnedWorkers < this.#localLimit && !group.admission.signal.aborted) {
+      const slot = this.#spawnedWorkers++
+      group.track(this.#workerLoop(group, slot), this.#error)
     }
   }
 
-  async #syncConfigsOnce(group: Group, workersEnabled: boolean, revs: Map<string, number>) {
-    const store = this.backend as Partial<ConfigStore>
-    if (typeof store.getConfig !== 'function') return
+  #applyRuntimeConfig(group: Group, workersEnabled: boolean, cfg: JsonObject) {
+    const positive = (value: JsonValue | undefined, max: number, fallback: number) =>
+      typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max ? value : fallback
+    this.#localLimit = positive(cfg.local_limit, 4096, this.#options.concurrency)
+    this.#draining = cfg.draining === true
+    this.#dynPollMs = positive(cfg.poll_interval_ms, 86400000, this.#options.pollIntervalMs)
+    const schedMs = positive(cfg.scheduler_interval_ms, this.#options.leaderTtlMs / 3, this.#options.schedulerIntervalMs)
+    if (this.#dynSchedMs !== schedMs) {
+      this.#dynSchedMs = schedMs
+      group.scheduleChanged.notify()
+    }
+    group.workersChanged.notify()
+    if (workersEnabled) this.#ensureWorkers(group)
+  }
+
+  async #syncConfigsOnce(group: Group, workersEnabled: boolean, previous: Map<string, string>) {
     const namespaces = [RUNTIME_NAMESPACE]
     for (const ns of this.#configSubscribers.keys()) {
       if (ns !== RUNTIME_NAMESPACE) namespaces.push(ns)
@@ -643,11 +636,12 @@ export class JobLoom {
       if (group.admission.signal.aborted) return
       try {
         const eff = await this.getEffectiveConfig(ns)
-        if (revs.get(ns) === eff.revision) continue
-        revs.set(ns, eff.revision)
+        const snapshot = JSON.stringify(eff)
+        if (previous.get(ns) === snapshot) continue
+        previous.set(ns, snapshot)
         if (ns === RUNTIME_NAMESPACE) this.#applyRuntimeConfig(group, workersEnabled, eff.config)
         for (const cb of this.#configSubscribers.get(ns) ?? []) {
-          try { await cb(eff) } catch (error) { this.#error(error) }
+          try { await cb(structuredClone(eff)) } catch (error) { this.#error(error) }
         }
       } catch (error) {
         if (!group.admission.signal.aborted) this.#error(error)
@@ -655,15 +649,24 @@ export class JobLoom {
     }
   }
 
-  async #workerLoop(group: Group) {
+  async #workerLoop(group: Group, slot: number) {
     const admission = group.admission.signal, work = group.work.signal
+    const wake = localWakeups.get(this.backend)
     let busy = 0
     while (!admission.aborted) {
-      if (this.#draining || this.#inFlight >= this.#localLimit) {
+      const changed = group.workersChanged.signal
+      if (this.#draining || slot >= this.#localLimit) {
         busy = 0
-        await wait(this.#dynPollMs, admission)
+        await wait(this.#dynPollMs, AbortSignal.any([admission, changed]))
         continue
       }
+      if (this.#inFlight >= this.#localLimit) {
+        // A job admitted before a shrink still owns its slot.
+        const available = group.slotAvailable ??= new Wakeup()
+        await wait(this.#dynPollMs, AbortSignal.any([admission, changed, available.signal]))
+        continue
+      }
+      const hint = wake?.signal
       this.#inFlight++
       let more = false
       try {
@@ -672,10 +675,14 @@ export class JobLoom {
         if (!admission.aborted) this.#error(error)
       } finally {
         this.#inFlight--
+        group.slotAvailable?.notify()
+        group.slotAvailable = undefined
       }
+      // Yield periodically even when a memory queue is always ready.
       if (more && ++busy < 32) continue
       busy = 0
-      await wait(more ? 0 : this.#dynPollMs, admission)
+      const sleeping = AbortSignal.any(hint ? [admission, changed, hint] : [admission, changed])
+      await wait(more ? 0 : this.#dynPollMs, sleeping)
     }
   }
 
@@ -692,14 +699,16 @@ export class JobLoom {
     this.#dynSchedMs = this.#options.schedulerIntervalMs
     this.#spawnedWorkers = 0
     const workersEnabled = !schedulerOnly && this.#handlers.size > 0
-    const revs = new Map<string, number>()
     if (!admission.aborted && typeof (this.backend as Partial<ConfigStore>).getConfig === 'function') {
-      await this.#syncConfigsOnce(group, workersEnabled, revs)
+      const previous = new Map<string, string>()
+      await this.#syncConfigsOnce(group, false, previous)
       const watchPeriod = Math.max(50, Math.min(Math.floor(leaseMs / 3), 5000))
-      group.track(this.#loop(group, () => watchPeriod, async () => {
-        await this.#syncConfigsOnce(group, workersEnabled, revs)
-        return false
-      }))
+      group.track((async () => {
+        while (!admission.aborted) {
+          await wait(watchPeriod, admission)
+          if (!admission.aborted) await this.#syncConfigsOnce(group, workersEnabled, previous)
+        }
+      })(), this.#error)
     }
     let registered = false
     if (!admission.aborted) {
@@ -736,18 +745,11 @@ export class JobLoom {
         }
       }
     })())
-    if (workersEnabled) {
-      const target = Math.max(this.#localLimit, concurrency)
-      while (this.#spawnedWorkers < target) {
-        this.#spawnedWorkers++
-        group.track(this.#workerLoop(group))
-      }
-    }
+    if (workersEnabled) this.#ensureWorkers(group)
     group.track(this.#loop(group, () => this.#dynSchedMs, async () => {
       await this.#scheduler.tick(admission, work, task => group.track(task, this.#error))
-      return false
-    }).finally(() => this.#scheduler.release()))
-    group.track(this.#loop(group, () => rescueIntervalMs, async () => { await this.#rescue(); return false }))
+    }, group.scheduleChanged).finally(() => this.#scheduler.release()))
+    group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue()))
     if (!admission.aborted) await new Promise<void>(resolve => {
       admission.addEventListener('abort', () => resolve(), { once: true })
     })

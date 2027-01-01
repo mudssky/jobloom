@@ -257,6 +257,12 @@ pub trait Backend:
         self.cache_store()
     }
 
+    /// Whether this handle listens for PostgreSQL notifications. Poll-only
+    /// backends need not implement this hint.
+    fn listen_notify_enabled(&self) -> bool {
+        false
+    }
+
     /// Notification is a latency optimization only. Implementations with
     /// LISTEN must also wake on a bounded timeout if the listener disconnects.
     async fn wait_for_work(&self, _queue: &str, timeout: std::time::Duration) {

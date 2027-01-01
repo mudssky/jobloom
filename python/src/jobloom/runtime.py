@@ -19,7 +19,6 @@ from typing import Any
 
 from .calendar import stamp, wall_ms
 from .config import (
-    BUILTIN_RUNTIME_SCHEMA,
     GLOBAL_SCOPE_ID,
     RUNTIME_NAMESPACE,
     ConfigEntry,
@@ -29,9 +28,10 @@ from .config import (
     merge_config_patch,
     normalize_config_object,
     normalize_scope,
+    reject_sensitive_config,
     valid_config_namespace,
-    validate_config_against_schema,
     validate_config_schema,
+    validate_config_write,
 )
 from .contracts import (
     BackendMode,
@@ -58,6 +58,7 @@ from .models import (
     WorkerFilter,
     WorkerStatus,
     check_int,
+    encode_json,
     new_id,
     snapshot_json,
     valid_text,
@@ -81,6 +82,18 @@ def _backend_default_intervals(backend: Backend) -> tuple[int, int]:
     if mode in (BackendMode.REDIS, BackendMode.REDIS_MEMORY_FALLBACK):
         return 500, 2000
     return 250, 1000
+
+
+class _LeaderTTLTooShort(JobLoomError):
+    def __init__(self, interval_ms: int):
+        super().__init__("invalid_argument")
+        self.interval_ms = interval_ms
+
+    def __str__(self) -> str:
+        return (
+            f"{self.code}: leader_ttl_ms must be at least {3 * self.interval_ms} "
+            f"(3 × scheduler_interval_ms {self.interval_ms})"
+        )
 
 
 class JobLoom:
@@ -141,14 +154,15 @@ class JobLoom:
             shutdown_timeout_ms,
         ):
             check_int(ms, maximum=86_400_000)
-        require(lease_ms >= 3 and leader_ttl_ms >= resolved_sched * 3)
+        require(lease_ms >= 3)
+        if leader_ttl_ms < 3 * resolved_sched:
+            raise _LeaderTTLTooShort(resolved_sched)
         self.instance_id = instance_id or new_id("inst")
         self.service_name = service_name
         self.queue, self.concurrency, self.lease_ms = queue, concurrency, lease_ms
         self.poll_interval_ms = resolved_poll
         self.scheduler_interval_ms = resolved_sched
         self._leader_ttl_ms = leader_ttl_ms
-        self._slots = asyncio.Semaphore(concurrency)
         self._poll = resolved_poll / 1000
         self._tick = resolved_sched / 1000
         self._dyn_poll = self._poll
@@ -158,8 +172,9 @@ class JobLoom:
         self._draining = False
         self._spawned_workers = 0
         self._config_subscribers: dict[str, list[Callable[[EffectiveConfig], Any]]] = {}
-        self._config_wake = asyncio.Event()
-        self._slot_release = asyncio.Event()
+        self._worker_wake = asyncio.Event()
+        self._scheduler_wake = asyncio.Event()
+        self._slot_release: asyncio.Event | None = None
         self._rescue = rescue_interval_ms / 1000
         self._grace = shutdown_timeout_ms / 1000
         self._scheduler_only = scheduler_only
@@ -418,7 +433,18 @@ class JobLoom:
         types = list(self._executor.jobs)
         require(bool(types), "registry_not_configured")
         for count in range(limit):
-            async with self._slots:
+            # Both one-shot and supervised calls share the live ceiling. No
+            # await between the capacity check and reservation on this loop.
+            while self._in_flight >= self._local_limit:
+                if self._draining or (self._stop and self._stop.is_set()):
+                    return count
+                if self._slot_release is None:
+                    self._slot_release = asyncio.Event()
+                await self._wait_events(None, self._slot_release, self._stop)
+            if self._draining:
+                return count
+            self._in_flight += 1
+            try:
                 claim = await self._claim(queue, types)
                 if claim is None:
                     return count
@@ -427,7 +453,15 @@ class JobLoom:
                         max(0, claim.attempt.started_at - claim.job.run_at)
                     )
                 await self._executor.job(claim)
+            finally:
+                self._in_flight -= 1
+                self._wake_slots()
         return limit
+
+    def _wake_slots(self) -> None:
+        if self._slot_release is not None:
+            self._slot_release.set()
+            self._slot_release = None
 
     async def tick(self) -> int:
         """Make one scheduler pass, returning the admitted execution count."""
@@ -527,14 +561,10 @@ class JobLoom:
         action: Callable,
         pause: float,
         stop: asyncio.Event,
-        *,
-        worker: bool = False,
     ) -> None:
         while not stop.is_set():
             try:
-                result = await action()
-                if worker and result:
-                    continue
+                await action()
             except Exception as exc:  # noqa: BLE001 - isolate each backend failure, emit only its public code
                 self._emit(Observation("error", code=error_code(exc)))
             try:
@@ -575,18 +605,10 @@ class JobLoom:
         """Validate against secret guard and built-in/registered schema, then persist."""
         require(hasattr(self.backend, "upsert_config"), "backend_unavailable")
         st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
+        reject_sensitive_config(updated_by)
         canonical = normalize_config_object(config)
-        enforce_required = st == "global"
-        if ns == RUNTIME_NAMESPACE:
-            validate_config_against_schema(
-                canonical, BUILTIN_RUNTIME_SCHEMA, enforce_required=enforce_required
-            )
-        else:
-            schema = await self.backend.get_config_schema(ns)
-            if schema is not None:
-                validate_config_against_schema(
-                    canonical, schema.schema_json, enforce_required=enforce_required
-                )
+        schema = None if ns == RUNTIME_NAMESPACE else await self.backend.get_config_schema(ns)
+        validate_config_write(st, sid, ns, canonical, schema)
         return await self.backend.upsert_config(
             st,
             sid,
@@ -633,7 +655,7 @@ class JobLoom:
         require(hasattr(self.backend, "get_config"), "backend_unavailable")
         require(valid_config_namespace(namespace))
         svc = self.service_name if service_name is None else service_name
-        qname = self.queue if queue is None else queue
+        qname = self._worker_queues()[0] if queue is None else queue
         wid = self.instance_id if worker_id is None else worker_id
         merged: dict[str, Any] = {}
         rev_sum = 0
@@ -663,6 +685,7 @@ class JobLoom:
         require(valid_config_namespace(namespace) and namespace != RUNTIME_NAMESPACE)
         if description is not None:
             require(valid_text(description))
+            reject_sensitive_config(description)
         canonical = validate_config_schema(schema)
         return await self.backend.upsert_config_schema(
             namespace, canonical, description=description
@@ -728,70 +751,51 @@ class JobLoom:
             except Exception as exc:  # noqa: BLE001 - isolate backend failures
                 self._emit(Observation("error", code=error_code(exc)))
 
-    async def _wait_events(self, timeout: float, *events: asyncio.Event | None) -> None:
-        active = [ev for ev in events if ev is not None]
-        if not active:
-            await asyncio.sleep(timeout)
-            return
-        tasks = [asyncio.create_task(ev.wait()) for ev in active]
+    @staticmethod
+    async def _wait_events(timeout: float | None, *events: asyncio.Event | None) -> None:
+        tasks = [asyncio.create_task(ev.wait()) for ev in events if ev is not None]
         try:
-            done, pending = await asyncio.wait(
-                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-            )
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for t in done:
-                with suppress(Exception):
-                    t.result()
-        except BaseException:
-            for t in tasks:
-                t.cancel()
+            await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            raise
 
-    async def _worker_loop(self, stop: asyncio.Event) -> None:
-        wakeup: asyncio.Event | None = getattr(self.backend, "wakeup_event", None)
+    def _wake_workers(self) -> None:
+        # Replace instead of clearing a shared event: one sleeper must not
+        # consume another's wakeup while a claim is still in progress.
+        self._worker_wake.set()
+        self._worker_wake = asyncio.Event()
+
+    def _ensure_workers(self, stop: asyncio.Event) -> None:
+        while self._spawned_workers < self._local_limit and not stop.is_set():
+            self._spawn(self._worker_loop(stop, self._spawned_workers))
+            self._spawned_workers += 1
+
+    async def _worker_loop(self, stop: asyncio.Event, slot: int) -> None:
         while not stop.is_set():
-            if self._draining:
-                self._config_wake.clear()
-                await self._wait_events(self._dyn_poll, stop, self._config_wake)
+            wake = self._worker_wake
+            if self._draining or slot >= self._local_limit:
+                await self._wait_events(None, stop, wake)
                 continue
-            if self._in_flight >= self._local_limit:
-                self._slot_release.clear()
-                self._config_wake.clear()
-                await self._wait_events(
-                    self._dyn_poll, stop, self._slot_release, self._config_wake
-                )
-                continue
-            self._in_flight += 1
             try:
-                result = await self._run_once()
+                if await self._run_once():
+                    continue
             except Exception as exc:  # noqa: BLE001 - isolate backend failures
                 self._emit(Observation("error", code=error_code(exc)))
-                result = 0
-            finally:
-                self._in_flight -= 1
-                self._slot_release.set()
-            if result:
-                continue
-            if wakeup is not None and wakeup.is_set():
-                wakeup.clear()
-            self._config_wake.clear()
-            await self._wait_events(self._dyn_poll, stop, self._config_wake, wakeup)
+            await self._wait_events(self._dyn_poll, stop, wake)
 
     async def _scheduler_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            wake = self._scheduler_wake
             try:
                 await self.tick()
             except Exception as exc:  # noqa: BLE001
                 self._emit(Observation("error", code=error_code(exc)))
-            self._config_wake.clear()
-            await self._wait_events(self._dyn_tick, stop, self._config_wake)
+            await self._wait_events(self._dyn_tick, stop, wake)
 
     def _apply_runtime_config(
-        self, cfg: dict[str, Any], stop: asyncio.Event | None, workers_enabled: bool
+        self, cfg: dict[str, Any], stop: asyncio.Event, workers_enabled: bool
     ) -> None:
         local_limit = self.concurrency
         val = cfg.get("local_limit")
@@ -813,39 +817,41 @@ class JobLoom:
         self._local_limit = local_limit
         self._draining = draining
         self._dyn_poll = poll
-        self._dyn_tick = tick
-        if workers_enabled and stop is not None and not stop.is_set():
-            while self._spawned_workers < local_limit:
-                self._spawned_workers += 1
-                self._spawn(self._worker_loop(stop))
-        self._config_wake.set()
-        self._slot_release.set()
+        if tick != self._dyn_tick:
+            self._dyn_tick = tick
+            self._scheduler_wake.set()
+            self._scheduler_wake = asyncio.Event()
+        self._wake_workers()
+        self._wake_slots()
+        if workers_enabled:
+            self._ensure_workers(stop)
 
     async def _sync_configs_once(
         self,
-        revs: dict[str, int],
-        stop: asyncio.Event | None,
+        previous: dict[str, tuple[int, str]],
+        stop: asyncio.Event,
         workers_enabled: bool,
     ) -> None:
         namespaces = [RUNTIME_NAMESPACE] + [
             ns for ns in self._config_subscribers if ns != RUNTIME_NAMESPACE
         ]
         for ns in namespaces:
-            if stop is not None and stop.is_set():
+            if stop.is_set():
                 return
             try:
                 eff = await self.get_effective_config(ns)
             except Exception as exc:  # noqa: BLE001
                 self._emit(Observation("error", code=error_code(exc)))
                 continue
-            if ns in revs and revs[ns] == eff.revision:
+            snapshot = (eff.revision, encode_json(eff.config))
+            if previous.get(ns) == snapshot:
                 continue
-            revs[ns] = eff.revision
+            previous[ns] = snapshot
             if ns == RUNTIME_NAMESPACE:
                 self._apply_runtime_config(eff.config, stop, workers_enabled)
             for cb in list(self._config_subscribers.get(ns, ())):
                 try:
-                    res = cb(eff)
+                    res = cb(replace(eff, config=snapshot_json(eff.config)))
                     if inspect.isawaitable(res):
                         await res
                 except Exception as exc:  # noqa: BLE001
@@ -853,7 +859,7 @@ class JobLoom:
 
     async def _config_watch_loop(
         self,
-        revs: dict[str, int],
+        previous: dict[str, tuple[int, str]],
         stop: asyncio.Event,
         workers_enabled: bool,
     ) -> None:
@@ -863,10 +869,12 @@ class JobLoom:
             await self._wait_events(period, stop, wakeup)
             if stop.is_set():
                 return
-            if wakeup is not None and wakeup.is_set():
+            notified = wakeup is not None and wakeup.is_set()
+            if notified:
                 wakeup.clear()
-                self._config_wake.set()
-            await self._sync_configs_once(revs, stop, workers_enabled)
+            await self._sync_configs_once(previous, stop, workers_enabled)
+            if notified:
+                self._wake_workers()
 
     async def start(self, stop: asyncio.Event | None = None) -> None:
         """Run workers, scheduling and lease recovery until stop or cancellation."""
@@ -876,7 +884,6 @@ class JobLoom:
         self._stop = stop
         self._done.clear()
         self._local_limit = self.concurrency
-        self._in_flight = 0
         self._draining = False
         self._dyn_poll = self._poll
         self._dyn_tick = self._tick
@@ -886,9 +893,9 @@ class JobLoom:
             if self._scheduler.available():
                 await self.prepare()
             if self._supports_configs():
-                revs: dict[str, int] = {}
-                await self._sync_configs_once(revs, stop, workers_enabled)
-                self._spawn(self._config_watch_loop(revs, stop, workers_enabled))
+                previous: dict[str, tuple[int, str]] = {}
+                await self._sync_configs_once(previous, stop, workers_enabled=False)
+                self._spawn(self._config_watch_loop(previous, stop, workers_enabled))
             if not self._scheduler_only and self._supports_workers():
                 try:
                     await self._register_worker()
@@ -896,10 +903,7 @@ class JobLoom:
                     self._emit(Observation("error", code=error_code(exc)))
                 self._spawn(self._worker_heartbeat_loop(stop))
             if workers_enabled:
-                target = max(self._local_limit, self.concurrency)
-                while self._spawned_workers < target:
-                    self._spawned_workers += 1
-                    self._spawn(self._worker_loop(stop))
+                self._ensure_workers(stop)
             self._spawn(self._scheduler_loop(stop))
             self._spawn(self._loop(self._reconcile, self._rescue, stop))
             await stop.wait()
@@ -909,6 +913,9 @@ class JobLoom:
                 await self._drain()
             finally:
                 self._stop = None
+                self._local_limit = self.concurrency
+                self._draining = False
+                self._wake_slots()
                 self._done.set()
 
     async def _drain(self) -> None:

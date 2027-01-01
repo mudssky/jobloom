@@ -291,6 +291,10 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 		"DROP TABLE custom_schedule_runs",
 		"DROP TABLE custom_workers",
 		"DROP TABLE custom_configs",
+		"DELETE FROM custom_schema_migrations WHERE version='0002'",
+		"DELETE FROM custom_schema_migrations WHERE version='0003'",
+		"DELETE FROM custom_schema_migrations",
+		"DROP TABLE custom_config_schemas",
 	} {
 		cfg := config(t)
 		cfg.Naming.TablePrefix = "custom_"

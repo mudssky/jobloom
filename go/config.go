@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ConfigScopeType identifies the precedence tier of a dynamic config entry.
@@ -86,7 +86,7 @@ type ConfigChangeHandler func(ctx context.Context, effective EffectiveConfig)
 
 var (
 	configNamespacePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
-	urlCredPattern         = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`)
+	urlCredPattern         = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]+@`)
 	sensitiveWords         = map[string]bool{
 		"password": true, "passwd": true, "pwd": true, "secret": true, "token": true,
 		"cookie": true, "cookies": true, "apikey": true, "accesskey": true, "secretkey": true,
@@ -101,6 +101,14 @@ var (
 )
 
 const runtimeSchemaLiteral = `{"type":"object","additionalProperties":false,"properties":{"global_limit":{"type":"integer","minimum":1,"maximum":100000,"title":"Global concurrency limit","description":"Cluster-wide concurrent running job ceiling across all workers"},"local_limit":{"type":"integer","minimum":1,"maximum":4096,"title":"Local concurrency limit","description":"Per-worker process concurrent slot ceiling"},"draining":{"type":"boolean","title":"Draining mode","description":"Pause claiming new jobs while allowing in-flight attempts to finish"},"poll_interval_ms":{"type":"integer","minimum":1,"maximum":86400000,"title":"Poll interval (ms)","description":"Fallback poll interval in milliseconds"},"scheduler_interval_ms":{"type":"integer","minimum":1,"maximum":86400000,"title":"Scheduler interval (ms)","description":"Schedule scan interval in milliseconds"}}}`
+
+var runtimeProperties = func() map[string]any {
+	obj, _, err := parseConfigObject(json.RawMessage(runtimeSchemaLiteral))
+	if err != nil {
+		panic("invalid built-in runtime schema")
+	}
+	return obj
+}()
 
 // BuiltinRuntimeConfigSchema returns the immutable built-in schema for the "runtime" namespace.
 func BuiltinRuntimeConfigSchema() ConfigSchema {
@@ -139,7 +147,7 @@ func (r UpsertConfigRequest) Normalize() (UpsertConfigRequest, error) {
 	if !ValidConfigNamespace(r.Namespace) {
 		return UpsertConfigRequest{}, ErrInvalidArgument
 	}
-	if r.UpdatedBy != "" && !validName(r.UpdatedBy) {
+	if r.UpdatedBy != "" && (!validName(r.UpdatedBy) || RejectSensitiveConfig(r.UpdatedBy) != nil) {
 		return UpsertConfigRequest{}, ErrInvalidArgument
 	}
 	if r.ExpectedRevision != nil && *r.ExpectedRevision < 0 {
@@ -154,6 +162,14 @@ func (r UpsertConfigRequest) Normalize() (UpsertConfigRequest, error) {
 	}
 	if err := RejectSensitiveConfig(obj); err != nil {
 		return UpsertConfigRequest{}, err
+	}
+	if r.ScopeType == ConfigScopeGlobal && r.ScopeID != ConfigGlobalScopeID {
+		return UpsertConfigRequest{}, ErrInvalidArgument
+	}
+	if r.Namespace == ConfigNamespaceRuntime {
+		if err := validateObjectAgainstSchema(obj, runtimeProperties, true); err != nil {
+			return UpsertConfigRequest{}, err
+		}
 	}
 	r.Config = canonical
 	return r, nil
@@ -179,12 +195,8 @@ func parseConfigObject(raw json.RawMessage) (map[string]any, json.RawMessage, er
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return nil, nil, ErrInvalidArgument
-	}
-	obj, ok := parsed.(map[string]any)
-	if !ok {
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return nil, nil, ErrInvalidArgument
 	}
 	canonical, err := json.Marshal(obj)
@@ -215,7 +227,10 @@ func RejectSensitiveConfig(v any) error {
 		}
 	case string:
 		trimmed := strings.TrimSpace(node)
-		if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") || urlCredPattern.MatchString(trimmed) {
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "bearer\t") ||
+			(strings.Contains(lower, "-----begin ") && strings.Contains(lower, "private key-----")) ||
+			urlCredPattern.MatchString(trimmed) {
 			return ErrInvalidArgument
 		}
 	}
@@ -224,13 +239,6 @@ func RejectSensitiveConfig(v any) error {
 
 func isSensitiveKey(key string) bool {
 	tokens := splitIdentifierTokens(key)
-	if len(tokens) == 0 {
-		return false
-	}
-	joined := strings.Join(tokens, "_")
-	if sensitiveWords[joined] || sensitivePairs[joined] {
-		return true
-	}
 	for i, tok := range tokens {
 		if sensitiveWords[tok] {
 			return true
@@ -279,28 +287,70 @@ func ValidateConfigSchema(raw json.RawMessage) (json.RawMessage, error) {
 	if t, ok := obj["type"]; ok && t != "object" {
 		return nil, ErrInvalidArgument
 	}
-	if props, ok := obj["properties"]; ok {
-		propMap, ok := props.(map[string]any)
-		if !ok {
-			return nil, ErrInvalidArgument
-		}
-		for propName, propDef := range propMap {
-			if isSensitiveKey(propName) {
-				return nil, ErrInvalidArgument
+	if RejectSensitiveConfig(obj) != nil || !validSchemaNode(obj) {
+		return nil, ErrInvalidArgument
+	}
+	return canonical, nil
+}
+
+// Reject malformed constraints at registration rather than silently treating
+// them as absent when a later writer uses a different SDK.
+func validSchemaNode(node map[string]any) bool {
+	for key, value := range node {
+		switch key {
+		case "type":
+			t, ok := value.(string)
+			if !ok || !slices.Contains([]string{"string", "integer", "number", "boolean", "array", "object"}, t) {
+				return false
 			}
-			defMap, ok := propDef.(map[string]any)
+		case "properties":
+			props, ok := value.(map[string]any)
 			if !ok {
-				return nil, ErrInvalidArgument
+				return false
 			}
-			if pt, ok := defMap["type"]; ok {
-				s, ok := pt.(string)
-				if !ok || !slices.Contains([]string{"string", "integer", "number", "boolean", "array", "object"}, s) {
-					return nil, ErrInvalidArgument
+			for _, property := range props {
+				child, ok := property.(map[string]any)
+				if !ok || !validSchemaNode(child) {
+					return false
 				}
+			}
+		case "required":
+			names, ok := value.([]any)
+			if !ok {
+				return false
+			}
+			seen := make(map[string]bool, len(names))
+			for _, raw := range names {
+				name, ok := raw.(string)
+				if !ok || seen[name] || isSensitiveKey(name) {
+					return false
+				}
+				seen[name] = true
+			}
+		case "enum":
+			if values, ok := value.([]any); !ok || len(values) == 0 {
+				return false
+			}
+		case "minimum", "maximum":
+			if _, ok := asFloat(value); !ok {
+				return false
+			}
+		case "minLength", "maxLength":
+			n, ok := value.(json.Number)
+			if size, err := n.Int64(); !ok || err != nil || size < 0 {
+				return false
+			}
+		case "additionalProperties":
+			if _, ok := value.(bool); !ok {
+				return false
+			}
+		case "title", "description":
+			if _, ok := value.(string); !ok {
+				return false
 			}
 		}
 	}
-	return canonical, nil
+	return true
 }
 
 // ValidateConfigAgainstSchema validates a config JSON object against a JSON Schema subset.
@@ -319,128 +369,84 @@ func ValidateConfigAgainstSchema(configRaw, schemaRaw json.RawMessage, enforceRe
 
 func validateObjectAgainstSchema(obj, schema map[string]any, enforceRequired bool) error {
 	props, _ := schema["properties"].(map[string]any)
-	additionalAllowed := true
-	if ap, ok := schema["additionalProperties"].(bool); ok {
-		additionalAllowed = ap
-	}
 	if enforceRequired {
-		if reqs, ok := schema["required"].([]any); ok {
-			for _, req := range reqs {
-				name, _ := req.(string)
-				if val, exists := obj[name]; !exists || val == nil {
-					return ErrInvalidArgument
-				}
+		names, _ := schema["required"].([]any)
+		for _, key := range names {
+			if name, ok := key.(string); !ok || obj[name] == nil {
+				return ErrInvalidArgument
 			}
 		}
 	}
-	for k, v := range obj {
-		if v == nil {
-			// RFC 7396 null deletes an inherited key in sparse overrides;
-			// at global tier reject null for required fields above.
-			if !additionalAllowed && (props == nil || props[k] == nil) {
-				return ErrInvalidArgument
-			}
-			continue
+	for key, value := range obj {
+		property, declared := props[key].(map[string]any)
+		if !declared && schema["additionalProperties"] == false {
+			return ErrInvalidArgument
 		}
-		var propSchema map[string]any
-		if props != nil {
-			if ps, ok := props[k].(map[string]any); ok {
-				propSchema = ps
+		// A null is an RFC 7396 deletion, not a typed value.
+		if declared && value != nil {
+			if err := validateValueAgainstSchema(value, property, enforceRequired); err != nil {
+				return err
 			}
-		}
-		if propSchema == nil {
-			if !additionalAllowed {
-				return ErrInvalidArgument
-			}
-			continue
-		}
-		if err := validateValueAgainstSchema(v, propSchema); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
-func validateValueAgainstSchema(v any, schema map[string]any) error {
-	if enumVals, ok := schema["enum"].([]any); ok {
-		matched := false
-		for _, allowed := range enumVals {
-			if jsonEqual(v, allowed) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return ErrInvalidArgument
-		}
+func validateValueAgainstSchema(v any, schema map[string]any, enforceRequired bool) error {
+	if allowed, ok := schema["enum"].([]any); ok && !slices.ContainsFunc(allowed, func(item any) bool {
+		return jsonEqual(v, item)
+	}) {
+		return ErrInvalidArgument
 	}
-	expectedType, _ := schema["type"].(string)
-	switch expectedType {
-	case "string":
-		s, ok := v.(string)
-		if !ok {
+	expected, _ := schema["type"].(string)
+	switch typed := v.(type) {
+	case string:
+		if expected != "" && expected != "string" || !withinBounds(float64(utf8.RuneCountInString(typed)), schema["minLength"], schema["maxLength"]) {
 			return ErrInvalidArgument
 		}
-		if minLen, ok := asFloat(schema["minLength"]); ok && float64(len([]rune(s))) < minLen {
+	case json.Number:
+		if expected == "integer" {
+			// Runtime controls decode into integers. Accepting 1.0 or 1e0
+			// here would let the entire document fail during hot reload.
+			if _, err := typed.Int64(); err != nil {
+				return ErrInvalidArgument
+			}
+		} else if expected != "" && expected != "number" {
 			return ErrInvalidArgument
 		}
-		if maxLen, ok := asFloat(schema["maxLength"]); ok && float64(len([]rune(s))) > maxLen {
+		if n, err := typed.Float64(); err != nil || !withinBounds(n, schema["minimum"], schema["maximum"]) {
 			return ErrInvalidArgument
 		}
-	case "boolean":
-		if _, ok := v.(bool); !ok {
+	case bool:
+		if expected != "" && expected != "boolean" {
 			return ErrInvalidArgument
 		}
-	case "integer":
-		f, ok := asFloat(v)
-		if !ok || math.Trunc(f) != f {
+	case []any:
+		if expected != "" && expected != "array" {
 			return ErrInvalidArgument
 		}
-		if minVal, ok := asFloat(schema["minimum"]); ok && f < minVal {
+	case map[string]any:
+		if expected != "" && expected != "object" {
 			return ErrInvalidArgument
 		}
-		if maxVal, ok := asFloat(schema["maximum"]); ok && f > maxVal {
-			return ErrInvalidArgument
-		}
-	case "number":
-		f, ok := asFloat(v)
-		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
-			return ErrInvalidArgument
-		}
-		if minVal, ok := asFloat(schema["minimum"]); ok && f < minVal {
-			return ErrInvalidArgument
-		}
-		if maxVal, ok := asFloat(schema["maximum"]); ok && f > maxVal {
-			return ErrInvalidArgument
-		}
-	case "array":
-		if _, ok := v.([]any); !ok {
-			return ErrInvalidArgument
-		}
-	case "object":
-		child, ok := v.(map[string]any)
-		if !ok {
-			return ErrInvalidArgument
-		}
-		return validateObjectAgainstSchema(child, schema, true)
+		return validateObjectAgainstSchema(typed, schema, enforceRequired)
 	}
 	return nil
+}
+
+func withinBounds(value float64, lower, upper any) bool {
+	minimum, hasMin := asFloat(lower)
+	maximum, hasMax := asFloat(upper)
+	return (!hasMin || value >= minimum) && (!hasMax || value <= maximum)
 }
 
 func asFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
-	case float64:
-		return n, true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	default:
+	n, ok := v.(json.Number)
+	if !ok {
 		return 0, false
 	}
+	f, err := n.Float64()
+	return f, err == nil
 }
 
 func jsonEqual(a, b any) bool {
@@ -464,11 +470,8 @@ func MergeConfigPatch(base, patch map[string]any) map[string]any {
 			continue
 		}
 		if patchObj, ok := v.(map[string]any); ok {
-			if baseObj, ok := out[k].(map[string]any); ok {
-				out[k] = MergeConfigPatch(baseObj, patchObj)
-				continue
-			}
-			out[k] = MergeConfigPatch(nil, patchObj)
+			baseObj, _ := out[k].(map[string]any)
+			out[k] = MergeConfigPatch(baseObj, patchObj)
 			continue
 		}
 		out[k] = v
@@ -498,18 +501,13 @@ func (l *Loom) UpsertConfig(ctx context.Context, req UpsertConfigRequest) (Confi
 	if err != nil {
 		return ConfigEntry{}, err
 	}
-	enforceRequired := req.ScopeType == ConfigScopeGlobal
-	if req.Namespace == ConfigNamespaceRuntime {
-		if err := ValidateConfigAgainstSchema(req.Config, BuiltinRuntimeConfigSchema().Schema, enforceRequired); err != nil {
-			return ConfigEntry{}, err
-		}
-	} else {
+	if req.Namespace != ConfigNamespaceRuntime {
 		schema, err := store.GetConfigSchema(ctx, req.Namespace)
 		if err != nil {
 			return ConfigEntry{}, err
 		}
 		if schema != nil {
-			if err := ValidateConfigAgainstSchema(req.Config, schema.Schema, enforceRequired); err != nil {
+			if err := ValidateConfigAgainstSchema(req.Config, schema.Schema, req.ScopeType == ConfigScopeGlobal); err != nil {
 				return ConfigEntry{}, err
 			}
 		}
@@ -625,7 +623,7 @@ func (l *Loom) RegisterConfigSchema(ctx context.Context, namespace string, schem
 	if !ValidConfigNamespace(namespace) || namespace == ConfigNamespaceRuntime {
 		return ConfigSchema{}, ErrInvalidArgument
 	}
-	if description != "" && strings.ContainsAny(description, "\x00\r\n") {
+	if description != "" && (strings.ContainsAny(description, "\x00\r\n") || RejectSensitiveConfig(description) != nil) {
 		return ConfigSchema{}, ErrInvalidArgument
 	}
 	canonical, err := ValidateConfigSchema(schema)
@@ -641,22 +639,20 @@ func (l *Loom) ListConfigSchemas(ctx context.Context) ([]ConfigSchema, error) {
 	if !ok {
 		return nil, ErrBackendUnavailable
 	}
+	return listConfigSchemas(ctx, reader)
+}
+
+func listConfigSchemas(ctx context.Context, reader ConfigReader) ([]ConfigSchema, error) {
 	stored, err := reader.ListConfigSchemas(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ConfigSchema, 0, len(stored)+1)
-	hasRuntime := false
+	out = append(out, BuiltinRuntimeConfigSchema())
 	for _, s := range stored {
-		if s.Namespace == ConfigNamespaceRuntime {
-			hasRuntime = true
-			out = append(out, BuiltinRuntimeConfigSchema())
-			continue
+		if s.Namespace != ConfigNamespaceRuntime {
+			out = append(out, s)
 		}
-		out = append(out, s)
-	}
-	if !hasRuntime {
-		out = append(out, BuiltinRuntimeConfigSchema())
 	}
 	slices.SortFunc(out, func(a, b ConfigSchema) int {
 		return strings.Compare(a.Namespace, b.Namespace)

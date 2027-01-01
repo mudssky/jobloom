@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from ..config import (
@@ -13,33 +12,26 @@ from ..config import (
     extract_runtime_global_limit,
     normalize_config_object,
     normalize_scope,
+    reject_sensitive_config,
     valid_config_namespace,
     valid_scope_type,
     validate_config_schema,
+    validate_config_write,
 )
 from ..errors import require
-from ..models import check_int, encode_json, valid_text
+from ..models import check_int, valid_text
 from .session import Session
-
-
-def _decode_json_obj(q: Session, raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str):
-        parsed = json.loads(raw)
-        require(isinstance(parsed, dict), "invalid_state_transition")
-        return parsed
-    require(False, "invalid_state_transition")
-    raise AssertionError("unreachable")
 
 
 def _row_to_entry(q: Session, row: tuple[Any, ...]) -> ConfigEntry:
     scope_type, scope_id, namespace, cfg_raw, rev, updated_by, updated_at = row
+    config = q.decode("config_json", cfg_raw)
+    require(isinstance(config, dict), "invalid_state_transition")
     return ConfigEntry(
         scope_type=scope_type,
         scope_id=scope_id,
         namespace=namespace,
-        config_json=_decode_json_obj(q, cfg_raw),
+        config_json=config,
         revision=int(rev),
         updated_by=updated_by,
         updated_at=q.decode("updated_at", updated_at),
@@ -48,9 +40,11 @@ def _row_to_entry(q: Session, row: tuple[Any, ...]) -> ConfigEntry:
 
 def _row_to_schema(q: Session, row: tuple[Any, ...]) -> ConfigSchema:
     namespace, schema_raw, desc, updated_at = row
+    schema = q.decode("schema_json", schema_raw)
+    require(isinstance(schema, dict), "invalid_state_transition")
     return ConfigSchema(
         namespace=namespace,
-        schema_json=_decode_json_obj(q, schema_raw),
+        schema_json=schema,
         description=desc,
         updated_at=q.decode("updated_at", updated_at),
     )
@@ -71,43 +65,30 @@ async def get_config(
 
 
 async def clamp_global_limit(q: Session, queue: str, limit: int) -> int:
-    q_cfg = await get_config(q, "queue", queue, RUNTIME_NAMESPACE)
-    if q_cfg is not None:
-        cap = extract_runtime_global_limit(q_cfg.config_json)
-        if cap is not None:
-            if q.pg:
-                await q.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
-                    f"jobloom:glim:{q._layout.namespace}:q:{queue}",
-                )
-            running = int(
-                await q.scalar(
-                    f"SELECT count(*) FROM {q.jobs} WHERE queue=? AND status='running'",
-                    queue,
-                )
-            )
-            rem = cap - running
-            if rem <= 0:
-                return 0
-            limit = min(limit, rem)
-    g_cfg = await get_config(q, "global", GLOBAL_SCOPE_ID, RUNTIME_NAMESPACE)
-    if g_cfg is not None:
-        cap = extract_runtime_global_limit(g_cfg.config_json)
-        if cap is not None:
-            if q.pg:
-                await q.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
-                    f"jobloom:glim:{q._layout.namespace}:global",
-                )
-            running = int(
-                await q.scalar(
-                    f"SELECT count(*) FROM {q.jobs} WHERE status='running'"
-                )
-            )
-            rem = cap - running
-            if rem <= 0:
-                return 0
-            limit = min(limit, rem)
+    # Lock the cap rows themselves (global then queue) so an explicit
+    # schema and an equivalent search_path cannot bypass each other.
+    sql = (
+        f"SELECT scope_type,config_json FROM {q.configs} WHERE namespace=? AND "
+        "((scope_type='global' AND scope_id=?) OR (scope_type='queue' AND scope_id=?))"
+    )
+    if q.pg:
+        sql += (
+            " AND jsonb_typeof(config_json->'global_limit')='number'"
+            f" ORDER BY scope_type{q.collation} FOR UPDATE"
+        )
+    caps = await q.rows(sql, RUNTIME_NAMESPACE, GLOBAL_SCOPE_ID, queue)
+    for scope, doc in caps:
+        cap = extract_runtime_global_limit(q.decode("config_json", doc))
+        if cap is None:
+            continue
+        count = f"SELECT count(*) FROM {q.jobs} WHERE status='running'"
+        if scope == "queue":
+            running = await q.scalar(count + " AND queue=?", queue)
+        else:
+            running = await q.scalar(count)
+        if running >= cap:
+            return 0
+        limit = min(limit, cap - running)
     return limit
 
 
@@ -124,47 +105,38 @@ async def upsert_config(
     st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
     if updated_by is not None:
         require(valid_text(updated_by))
+        reject_sensitive_config(updated_by)
     if expected_revision is not None:
         check_int(expected_revision, minimum=0)
     canonical = normalize_config_object(config)
+    schema = None if ns == RUNTIME_NAMESPACE else await get_config_schema(q, ns)
+    validate_config_write(st, sid, ns, canonical, schema)
     now = await q.now()
-    rows = await q.rows(
-        f"SELECT revision FROM {q.configs} WHERE scope_type=? AND scope_id=? AND namespace=?{q.lock()}",
-        st,
-        sid,
-        ns,
-    )
-    exists = bool(rows)
-    cur_rev = int(rows[0][0]) if exists else 0
-    if expected_revision is not None:
-        require(cur_rev == expected_revision, "invalid_state_transition")
-    next_rev = cur_rev + 1
-    encoded = q.encode("config_json", canonical)
-    if exists:
-        await q.change(
-            f"UPDATE {q.configs} SET config_json=?,revision=?,updated_by=?,updated_at=? "
-            f"WHERE scope_type=? AND scope_id=? AND namespace=?",
-            encoded,
-            next_rev,
-            updated_by,
-            q.stamp(now),
-            st,
-            sid,
-            ns,
+    # SELECT FOR UPDATE cannot lock an absent row. An empty RETURNING
+    # result means another writer won the create or update comparison.
+    args = [q.encode("config_json", canonical), updated_by, q.stamp(now), st, sid, ns]
+    if expected_revision is not None and expected_revision > 0:
+        sql = (
+            f"UPDATE {q.configs} SET config_json=?,updated_by=?,updated_at=?,revision=revision+1 "
+            "WHERE scope_type=? AND scope_id=? AND namespace=? AND revision=?"
         )
+        args.append(expected_revision)
     else:
-        await q.change(
-            f"INSERT INTO {q.configs} (scope_type,scope_id,namespace,config_json,revision,updated_by,updated_at) "
-            f"VALUES (?,?,?,?,?,?,?)",
-            st,
-            sid,
-            ns,
-            encoded,
-            next_rev,
-            updated_by,
-            q.stamp(now),
+        sql = (
+            f"INSERT INTO {q.configs} AS c (config_json,updated_by,updated_at,scope_type,scope_id,namespace) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(scope_type,scope_id,namespace) DO "
         )
-    await q.wake()
+        if expected_revision is None:
+            sql += (
+                "UPDATE SET config_json=excluded.config_json,updated_by=excluded.updated_by,"
+                "updated_at=excluded.updated_at,revision=c.revision+1"
+            )
+        else:
+            sql += "NOTHING"
+    rows = await q.rows(sql + " RETURNING revision", *args)
+    require(bool(rows), "invalid_state_transition")
+    next_rev = int(rows[0][0])
+    await q.wake(config=True)
     return ConfigEntry(
         scope_type=st,
         scope_id=sid,
@@ -177,7 +149,10 @@ async def upsert_config(
 
 
 async def delete_config(
-    q: Session, scope_type: str, scope_id: str | None, namespace: str = RUNTIME_NAMESPACE
+    q: Session,
+    scope_type: str,
+    scope_id: str | None,
+    namespace: str = RUNTIME_NAMESPACE,
 ) -> bool:
     st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
     count = await q.execute(
@@ -187,7 +162,7 @@ async def delete_config(
         ns,
     )
     if count > 0:
-        await q.wake()
+        await q.wake(config=True)
     return count > 0
 
 
@@ -225,12 +200,13 @@ async def list_configs(
 async def upsert_config_schema(
     q: Session, namespace: str, schema: dict[str, Any], description: str | None = None
 ) -> ConfigSchema:
-    require(valid_config_namespace(namespace))
+    require(valid_config_namespace(namespace) and namespace != RUNTIME_NAMESPACE)
     if description is not None:
         require(valid_text(description))
+        reject_sensitive_config(description)
     canonical = validate_config_schema(schema)
     now = await q.now()
-    encoded = q.encode("schema_json", canonical) if q.pg else encode_json(canonical)
+    encoded = q.encode("schema_json", canonical)
     await q.execute(
         f"INSERT INTO {q.config_schemas} (namespace,schema_json,description,updated_at) VALUES (?,?,?,?) "
         f"ON CONFLICT(namespace) DO UPDATE SET schema_json=excluded.schema_json,"

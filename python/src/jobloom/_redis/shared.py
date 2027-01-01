@@ -15,9 +15,11 @@ from ..config import (
     ConfigSchema,
     normalize_config_object,
     normalize_scope,
+    reject_sensitive_config,
     valid_config_namespace,
     valid_scope_type,
     validate_config_schema,
+    validate_config_write,
 )
 from ..contracts import ScheduleDef
 from ..errors import require
@@ -526,9 +528,12 @@ class SharedStore:
         st, sid, ns = normalize_scope(scope_type, scope_id, namespace)
         if updated_by is not None:
             require(valid_text(updated_by))
+            reject_sensitive_config(updated_by)
         if expected_revision is not None:
             check_int(expected_revision, minimum=0)
         canonical = normalize_config_object(config)
+        schema = None if ns == RUNTIME_NAMESPACE else await self.get_config_schema(ns)
+        validate_config_write(st, sid, ns, canonical, schema)
         args: dict[str, Any] = {
             "scope_type": st,
             "scope_id": sid,
@@ -595,9 +600,10 @@ class SharedStore:
         *,
         description: str | None = None,
     ) -> ConfigSchema:
-        require(valid_config_namespace(namespace))
+        require(valid_config_namespace(namespace) and namespace != RUNTIME_NAMESPACE)
         if description is not None:
             require(valid_text(description))
+            reject_sensitive_config(description)
         canonical = validate_config_schema(schema)
         args: dict[str, Any] = {
             "namespace": namespace,

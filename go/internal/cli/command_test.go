@@ -166,22 +166,30 @@ func TestMigrationAndDirectCommands(t *testing.T) {
 	const prefix = "custom_"
 	for _, driver := range []string{"sqlite", "postgres"} {
 		out := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix)
-		if !strings.Contains(out, `"custom_jobs"`) || !strings.Contains(out, "COMMIT;") {
+		if !strings.Contains(out, `"custom_jobs"`) || !strings.Contains(out, `"custom_configs"`) ||
+			!strings.Contains(out, `"custom_config_schemas"`) || !strings.Contains(out, "COMMIT;") {
 			t.Fatal("incomplete SQL")
 		}
 		raw := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix, "--json")
 		var v map[string]string
 		check(t, json.Unmarshal([]byte(raw), &v))
-		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0002" {
+		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0003" ||
+			!strings.Contains(out, "VALUES ('"+v["version"]+"',") {
 			t.Fatal("inconsistent SQL modes")
 		}
 	}
 	reject(t, source, "backend_unavailable", "job", "list", "--prefix", prefix)
 	invoke(t, source, "db", "upgrade", "--prefix", prefix)
-	invoke(t, source, "db", "upgrade", "--prefix", prefix, "--json")
+	var receipt map[string]string
+	check(t, json.Unmarshal([]byte(invoke(t, source, "db", "upgrade", "--prefix", prefix, "--json")), &receipt))
 	writer, err := sqlite.Open(t.Context(), sqlite.Config{DSN: path, Naming: jl.DatabaseNamingConfig{TablePrefix: prefix}})
 	check(t, err)
 	defer writer.Close()
+	var installed string
+	check(t, writer.DB().QueryRowContext(t.Context(), "SELECT MAX(version) FROM custom_schema_migrations").Scan(&installed))
+	if receipt["version"] != installed || receipt["status"] != "verified" {
+		t.Fatalf("upgrade reported %q, installed %q", receipt["version"], installed)
+	}
 	for range 3 {
 		_, err = writer.Enqueue(t.Context(), jl.EnqueueRequest{JobType: "sync", Payload: json.RawMessage(`"INPUT_SENTINEL"`)})
 		check(t, err)

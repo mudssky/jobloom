@@ -824,7 +824,7 @@ scenarios:
     category: runtime
     suite: dynamic_config
     applies_to: *all
-    summary: Omitted poll_interval and scheduler_interval resolve to backend-aware defaults while explicit caller values always win.
+    summary: Resolve backend defaults and explicit overrides, then reject a leader TTL shorter than three scheduler intervals before startup.
     clock: *t0
     actors: [w1]
     initial_state: {}

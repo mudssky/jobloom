@@ -222,12 +222,12 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 			return failure(jl.ErrForbidden)
 		}
 	}
-	// ParseQuery drops bare separators. Reject them before a non-paged GET
-	// can be forwarded as a request with no query.
-	if op.permission == jl.OpsRead && !op.paged && op.key != "workers" && r.URL.RawQuery != "" {
-		return failure(jl.ErrInvalidArgument)
-	}
-	if op.key == "workers" && r.URL.RawQuery != "" {
+	// Reject raw separators before ParseQuery drops them. Config writes
+	// never take a target or a revision from the query string.
+	if r.URL.RawQuery != "" && !op.paged {
+		if op.list != "workers" && op.list != "configs" {
+			return failure(jl.ErrInvalidArgument)
+		}
 		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
 			if seg == "" {
 				return failure(jl.ErrInvalidArgument)
@@ -239,7 +239,7 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 		return failure(jl.ErrInvalidArgument)
 	}
 	var body []byte
-	if op.view == "batch" {
+	if op.acceptsBody() {
 		if !jsonContent(r.Header) || r.Body == nil {
 			return failure(jl.ErrInvalidArgument)
 		}

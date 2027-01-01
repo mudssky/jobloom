@@ -77,7 +77,8 @@ cursor. GET `/schedules`, `/queues/stats`, `/config-schemas` and `/health` accep
 records as `offline` and omitting raw worker `metadata_json` from public wire
 views. GET `/configs` accepts optional exact conjunctive filters `namespace`,
 `scope_type` and `scope_id`. POST `/configs` and POST `/configs/delete` require
-`ops:control` and enforce secret-key rejection and schema validation before write. After authorization, reject any unexpected or duplicate query parameter
+`ops:control` and take no query parameters. After authorization, reject any
+unexpected or duplicate query parameter
 (including `limit=5`, empty values or just separators on parameterless routes)
 with 400 `invalid_argument` before reading or forwarding. A trailing `?` alone
 is equivalent to no query. Clients that used to rely on ignored parameters must
@@ -112,7 +113,19 @@ A next page at the same millisecond can include `job_a`, not `job_b`.
 
 ## Mutations and errors
 
-Single-resource commands carry no request body. Return the updated view
+`POST /api/v1/configs` and `POST /api/v1/configs/delete` require a JSON
+object (at most 64 KiB) with explicit `scope_type` and `scope_id`. Only
+omitting `namespace` selects `runtime`. Reject unknown or duplicate request
+fields, explicit nulls and invalid targets before mutation. Inside the
+upsert's `config` object, null is a valid merge-patch deletion marker.
+Check the schema and reject suspected secrets before writing. Omit
+`expected_revision` for an unconditional upsert, use `0` to create only,
+or send the revision originally read to update an existing row. On 409
+`invalid_state_transition`, preserve the draft and reload for comparison;
+do not silently retry with a newer revision. Delete is unconditional and
+returns `{"deleted": true}` or `{"deleted": false}`.
+
+Other single-resource commands carry no request body. Return the updated view
 on 200 and the newly created child Run on 201. Run Now checks that a
 handler is registered, atomically reserves the manual ScheduleRun, and
 returns **202** with its initial `running` view without waiting for the
@@ -164,7 +177,9 @@ A direct `--dsn` (or `JOBLOOM_DSN`) read opens the selected SQL or Redis
 namespace read-only, with no upgrades, workers or scheduler. Only the explicit
 `db upgrade` command can initialize SQL storage. `db upgrade-sql` emits a
 fail-fast bootstrap for an **empty** namespace without connecting; never
-silently adopt old tables. SQL naming accepts `--schema` and `--prefix`;
+silently adopt old tables. Both commands report the latest SQL migration
+revision in the JSON `version` field, not the CLI release or protocol version.
+SQL naming accepts `--schema` and `--prefix`;
 for Redis the prefix is the entire key namespace. Avoid passing credentials
 on command lines; prefer environment injection. Never include connection
 details in diagnostic output.

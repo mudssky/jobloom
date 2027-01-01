@@ -12,13 +12,14 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 
 很多框架放在商业版 Pro 或需要外挂多套中间件才能获得的能力，在 JobLoom 中以 MIT 开源开箱即用：
 
-- **跨语言多进程原生协同**：Rust / Go / Python / TypeScript 四语言 SDK 严格对齐同一份 `spec/v1` 契约与统一动词表；Go 与 Python 共享同一个命名空间隔离的 PostgreSQL `LISTEN/NOTIFY` 实时唤醒频道。
-- **全局 `global_limit` + 单节点 `local_limit` 并发双上限热控**：无需重启容器，通过数据库或 Ops WebUI 在线热调集群总并发上限、单进程并发槽位上限、`draining` 优雅停接新活与轮询间隔（严格上限语义：在线容器不足上限时正常接活，不越权启停容器）。
-- **跨进程资源级限流**：给任务附加 `concurrency_key`，在 SQL/Redis 原子层跨语言强制执行 `max_concurrency` 与 `min_interval_ms`（如同一目标站点全局限速），同时绝不饿死其他无关队列。
+- **跨语言多进程协同**：四种 SDK 遵循同一份 `spec/v1`。在 PostgreSQL 上，Go 和 Rust 可显式开启 `LISTEN`，Python 可写连接默认开启，TypeScript 轮询。四端写入配置都会在提交时通知监听者。
+- **Worker 自动发现**：在 Workers 视图查看在线状态、队列、任务类型和并发槽位，不暴露 Worker 原始元数据。
+- **全局 `global_limit` + 单节点 `local_limit` 并发双上限热控**：无需重启容器，通过 SDK 或已授权的 Ops WebUI 在线热调集群总并发上限、单进程并发槽位上限、`draining` 优雅停接新活与轮询间隔（严格上限语义：在线容器不足上限时正常接活，不越权启停容器）。
+- **跨进程资源级限流**：给任务附加 `concurrency_key`，在 SQL/Redis 原子层跨语言强制执行 `max_concurrency` 与 `min_interval_ms`（如同一目标站点全局限速），不阻塞其他可用资源键。
 - **轻量 DB 驱动动态配置 + Schema 注册校验**：内置 `global < service < queue < worker` 四层继承（RFC 7396 合并），支持非敏感业务默认配置热重载；写入时框架强制拦截疑似 `password` / `secret` / `cookie` / `token` / `api_key` 等凭据键，并按已注册 JSON Schema 自动校验 + 驱动 WebUI 自动渲染表单。
 - **按存储后端区分的合理默认频率**：PostgreSQL 开启 `LISTEN/NOTIFY` 时兜底轮询自动放宽至 `2s`；SQLite 采用同进程提交即唤醒 + `750ms` 温和兜底轮询避免写锁竞争；用户显式传参始终优先。
 - **批任务 `Run` 控制面与差异化留存清理**：支持暂停/恢复/取消批次、一键 `rerun_failed` 只重跑失败项、`clone` 复制；按需开启的分级留存清理允许给成功任务与死信报错设置不同保留窗口（如成功保留 1 天、报错死信保留 7 天便于排查），防止大业务表无限膨胀。
-- **内嵌 & 多服务联邦 Ops WebUI**：自带零依赖 React 控制台（中英文 + 明暗主题），可单机独立启动（`jobloom ui`）或直接嵌入现有后台，默认只读并严格隔离 `ops:read` / `ops:control` / `ops:replay` 权限。
+- **内嵌与联邦 Ops WebUI**：内置中英文控制台，可通过 `jobloom ui` 启动或嵌入宿主。默认只读，变更需显式授权 `ops:control` 或 `ops:replay`。
 
 ## 诚实清晰的同类框架对比
 
@@ -35,39 +36,57 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 
 ## 跨语言实战：Go 控制面 + Python 外部 Worker
 
-Go 控制面把任务写入共享 PostgreSQL 并在线下发并发天花板；独立运行的 Python Worker 通过同一数据库的 `LISTEN/NOTIFY` 毫秒级唤醒消费并热响应业务配置变更：
+Go 控制面先设置 `default` 队列的并发上限，再入队。Python Worker 监听同一个 PostgreSQL 命名空间。`global_limit` 写在 `global/default` 时限制整个命名空间，写在 `queue/<名称>` 时只限制该队列；两者同时生效。
 
-**Go 控制面（入队 + 在线热调集群并发上限）**
+此示例针对 M7（目标版本 `v0.3.0`），需要支持动态配置的 SDK 和 SQL 修订 `0003`。先按[升级说明](./docs/polyglot-workers.md)升级，再运行两端；下方安装命令仅用于 SQLite 入门。
 
-```go
-// 带跨进程资源限流 key 入队
-_, _ = loom.Enqueue(ctx, "crawl.feed", map[string]any{"source_id": "news"},
-    jobloom.WithConcurrencyKey("site:news"),
-)
-
-// 不重启容器，直接热调 default 队列集群总上限与单节点并发槽位
-_, _ = loom.UpsertConfig(ctx, jobloom.UpsertConfigRequest{
-    ScopeType: jobloom.ConfigScopeQueue,
-    ScopeID:   "default",
-    Namespace: jobloom.ConfigNamespaceRuntime,
-    Config:    json.RawMessage(`{"global_limit": 4, "local_limit": 2}`),
-})
+```text
+Go 控制面 ── 写配置、入队 ──► PostgreSQL ◄── 领取任务、心跳 ── Python Worker
+                                  └──── 提交后 NOTIFY ─────► Worker
 ```
 
-**Python Worker（直连同一 PG，默认开启 `LISTEN/NOTIFY` 实时唤醒）**
+**Go 控制面**（使用 `github.com/mudssky/jobloom/go` 及其 `backend/postgres` 包）
+
+```go
+func submit(ctx context.Context, dsn string) error {
+    db, err := postgres.Open(ctx, postgres.Config{DSN: dsn, EnableListenNotify: true})
+    if err != nil {
+        return err
+    }
+    defer db.Close()
+    loom := jobloom.New(jobloom.WithBackend(db))
+    _, err = loom.UpsertConfig(ctx, jobloom.UpsertConfigRequest{
+        ScopeType: jobloom.ConfigScopeQueue,
+        ScopeID:   "default",
+        Namespace: jobloom.ConfigNamespaceRuntime,
+        Config:    json.RawMessage(`{"global_limit": 4, "local_limit": 2}`),
+    })
+    if err != nil {
+        return err
+    }
+    _, err = loom.Enqueue(ctx, "crawl.feed", map[string]any{"source_id": "news"},
+        jobloom.WithConcurrencyKey("site:news"))
+    return err
+}
+```
+
+**Python Worker（同一个 PostgreSQL 命名空间）**
 
 ```python
-backend = await PostgresBackend.open(dsn, auto_migrate=True)
-app = JobLoom(backend, service_name="crawler-worker", concurrency=2)
+from jobloom import JobLoom, set_phase
+from jobloom.postgres import PostgresBackend
 
-@app.task("crawl.feed")
-async def crawl(payload):
-    await set_phase("fetching")
-    ...
-    return {"fetched": 42}
+async def work(dsn):
+    async with await PostgresBackend.open(dsn) as backend:
+        app = JobLoom(backend, service_name="crawler-worker", concurrency=2)
 
-app.on_config_change("crawler", lambda eff: print("业务默认配置已热更新:", eff.config))
-await app.start()
+        @app.task("crawl.feed")
+        async def crawl(job):
+            await set_phase("fetching")
+            return {"source_id": job.payload_json["source_id"]}
+
+        app.on_config_change("runtime", lambda cfg: print("runtime revision:", cfg.revision))
+        await app.start()
 ```
 
 ## 在自己的项目里安装
@@ -89,13 +108,13 @@ cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-mult
 **Go**（纯 Go，零 CGO）
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
 ```
 
 ## 一分钟跑通 SQLite 任务
@@ -126,6 +145,7 @@ try {
   await app.runOnce()
 
   const saved = await app.backend.getJob(job.id)
+  if (saved.status !== 'completed') throw new Error('Job did not complete')
   console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
 } finally {
   await backend.close()
@@ -141,7 +161,7 @@ go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 
-也可以将同一份 [WebUI](webui/README.md) 直接嵌入宿主后台（`/_jobloom/?layout=embed&theme=auto&lang=zh-CN`）。默认挂载严格**只读**（`ops:read`），动态配置编辑与控制类操作（`ops:control`）、死信重放（`ops:replay`）均需宿主显式开启并独立鉴权。
+也可以将同一份 [WebUI](webui/README.md) 直接嵌入宿主后台（`/_jobloom/?layout=embed&theme=auto&lang=zh-CN`）。CLI 直连数据库时只读，宿主默认挂载也**只读**（`ops:read`），动态配置编辑与控制类操作（`ops:control`）、死信重放（`ops:replay`）均需宿主显式开启并独立鉴权。
 
 ## 四种存储后端与默认运行频率
 

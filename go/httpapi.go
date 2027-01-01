@@ -334,35 +334,30 @@ func (o *ops) listExecutions(r *http.Request) (any, error) {
 	return pageDTO("runs", p, rows, executionDTO, func(s ScheduleRun) (time.Time, string) { return s.StartedAt, s.ID }), err
 }
 
-func (o *ops) listWorkers(r *http.Request) (any, error) {
-	var filter WorkerFilter
-	if r.URL.RawQuery != "" {
-		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
-			if seg == "" {
-				return nil, ErrInvalidArgument
-			}
-		}
-		v, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
+func inventoryQuery(raw string, allowed ...string) (url.Values, error) {
+	if raw != "" && slices.Contains(strings.Split(raw, "&"), "") {
+		return nil, ErrInvalidArgument
+	}
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, ErrInvalidArgument
+	}
+	for key, items := range values {
+		if !slices.Contains(allowed, key) || len(items) != 1 || !validName(items[0]) {
 			return nil, ErrInvalidArgument
 		}
-		for k, values := range v {
-			if len(values) != 1 || !validName(values[0]) {
-				return nil, ErrInvalidArgument
-			}
-			switch k {
-			case "status":
-				filter.Status = WorkerStatus(values[0])
-			case "queue":
-				filter.Queue = values[0]
-			case "job_type":
-				filter.JobType = values[0]
-			default:
-				return nil, ErrInvalidArgument
-			}
-		}
 	}
-	filter, err := filter.Normalize()
+	return values, nil
+}
+
+func (o *ops) listWorkers(r *http.Request) (any, error) {
+	v, err := inventoryQuery(r.URL.RawQuery, "status", "queue", "job_type")
+	if err != nil {
+		return nil, err
+	}
+	filter, err := (WorkerFilter{
+		Status: WorkerStatus(v.Get("status")), Queue: v.Get("queue"), JobType: v.Get("job_type"),
+	}).Normalize()
 	if err != nil {
 		return nil, err
 	}
@@ -375,34 +370,13 @@ func (o *ops) listWorkers(r *http.Request) (any, error) {
 }
 
 func (o *ops) listConfigs(r *http.Request) (any, error) {
-	var filter ConfigFilter
-	if r.URL.RawQuery != "" {
-		for _, seg := range strings.Split(r.URL.RawQuery, "&") {
-			if seg == "" {
-				return nil, ErrInvalidArgument
-			}
-		}
-		v, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			return nil, ErrInvalidArgument
-		}
-		for k, values := range v {
-			if len(values) != 1 || !validName(values[0]) {
-				return nil, ErrInvalidArgument
-			}
-			switch k {
-			case "namespace":
-				filter.Namespace = values[0]
-			case "scope_type":
-				filter.ScopeType = ConfigScopeType(values[0])
-			case "scope_id":
-				filter.ScopeID = values[0]
-			default:
-				return nil, ErrInvalidArgument
-			}
-		}
+	v, err := inventoryQuery(r.URL.RawQuery, "namespace", "scope_type", "scope_id")
+	if err != nil {
+		return nil, err
 	}
-	filter, err := filter.Normalize()
+	filter, err := (ConfigFilter{
+		Namespace: v.Get("namespace"), ScopeType: ConfigScopeType(v.Get("scope_type")), ScopeID: v.Get("scope_id"),
+	}).Normalize()
 	if err != nil {
 		return nil, err
 	}
@@ -419,69 +393,52 @@ func (o *ops) listConfigSchemas(r *http.Request) (any, error) {
 	if !ok {
 		return nil, ErrBackendUnavailable
 	}
-	stored, err := reader.ListConfigSchemas(r.Context())
+	out, err := listConfigSchemas(r.Context(), reader)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ConfigSchema, 0, len(stored)+1)
-	hasRuntime := false
-	for _, s := range stored {
-		if s.Namespace == ConfigNamespaceRuntime {
-			hasRuntime = true
-			out = append(out, BuiltinRuntimeConfigSchema())
-			continue
-		}
-		out = append(out, s)
-	}
-	if !hasRuntime {
-		out = append(out, BuiltinRuntimeConfigSchema())
-	}
-	slices.SortFunc(out, func(a, b ConfigSchema) int {
-		return strings.Compare(a.Namespace, b.Namespace)
-	})
 	return map[string]any{"schemas": project(out, configSchemaDTO)}, nil
 }
 
-func readJSONBody(r *http.Request, dst any) error {
+func readJSONBody(r *http.Request) ([]byte, error) {
 	const maxBytes = 64 << 10
+	if r.Body == nil || r.ContentLength > maxBytes || r.Header.Get("Content-Encoding") != "" || len(r.Header.Values("Content-Type")) > 1 {
+		return nil, ErrInvalidArgument
+	}
 	if content := r.Header.Get("Content-Type"); content != "" {
 		if typ, _, err := mime.ParseMediaType(content); err != nil || typ != "application/json" {
-			return ErrInvalidArgument
+			return nil, ErrInvalidArgument
 		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxBytes || !utf8.Valid(raw) || !json.Valid(raw) {
-		return ErrInvalidArgument
+	if err != nil || len(raw) > maxBytes {
+		return nil, ErrInvalidArgument
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return ErrInvalidArgument
+	return raw, nil
+}
+
+func configAction(r *http.Request, deleting bool) (opswire.ConfigAction, error) {
+	if r.URL.RawQuery != "" {
+		return opswire.ConfigAction{}, ErrInvalidArgument
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return ErrInvalidArgument
+	raw, err := readJSONBody(r)
+	if err != nil {
+		return opswire.ConfigAction{}, err
 	}
-	return nil
+	body, ok := opswire.DecodeConfigAction(raw, deleting)
+	if !ok {
+		return opswire.ConfigAction{}, ErrInvalidArgument
+	}
+	return body, nil
 }
 
 func (o *ops) upsertConfig(r *http.Request) (any, error) {
-	var body struct {
-		ScopeType        ConfigScopeType `json:"scope_type"`
-		ScopeID          string          `json:"scope_id"`
-		Namespace        string          `json:"namespace"`
-		Config           json.RawMessage `json:"config"`
-		ExpectedRevision *int64          `json:"expected_revision"`
-		UpdatedBy        string          `json:"updated_by"`
-	}
-	if err := readJSONBody(r, &body); err != nil {
+	body, err := configAction(r, false)
+	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(body.Config)) == 0 {
-		return nil, ErrInvalidArgument
-	}
 	entry, err := o.control.UpsertConfig(r.Context(), UpsertConfigRequest{
-		ScopeType:        body.ScopeType,
+		ScopeType:        ConfigScopeType(body.ScopeType),
 		ScopeID:          body.ScopeID,
 		Namespace:        body.Namespace,
 		Config:           body.Config,
@@ -495,15 +452,11 @@ func (o *ops) upsertConfig(r *http.Request) (any, error) {
 }
 
 func (o *ops) deleteConfig(r *http.Request) (any, error) {
-	var body struct {
-		ScopeType ConfigScopeType `json:"scope_type"`
-		ScopeID   string          `json:"scope_id"`
-		Namespace string          `json:"namespace"`
-	}
-	if err := readJSONBody(r, &body); err != nil {
+	body, err := configAction(r, true)
+	if err != nil {
 		return nil, err
 	}
-	deleted, err := o.control.DeleteConfig(r.Context(), body.ScopeType, body.ScopeID, body.Namespace)
+	deleted, err := o.control.DeleteConfig(r.Context(), ConfigScopeType(body.ScopeType), body.ScopeID, body.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -519,14 +472,8 @@ type retryResult struct {
 // Decode exactly one job_ids key. Normal struct unmarshalling accepts
 // duplicate or differently cased keys, which would obscure the selection.
 func batchIDs(r *http.Request) ([]string, error) {
-	const maxBytes = 64 << 10
-	if content := r.Header.Get("Content-Type"); content != "" {
-		if typ, _, err := mime.ParseMediaType(content); err != nil || typ != "application/json" {
-			return nil, ErrInvalidArgument
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil || len(raw) > maxBytes || !utf8.Valid(raw) || !json.Valid(raw) {
+	raw, err := readJSONBody(r)
+	if err != nil || !utf8.Valid(raw) || !json.Valid(raw) {
 		return nil, ErrInvalidArgument
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -17,7 +16,7 @@ RUNTIME_NAMESPACE = "runtime"
 GLOBAL_SCOPE_ID = "default"
 
 _NAMESPACE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
-_URL_CRED_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
+_URL_CRED_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]+@", re.IGNORECASE)
 _SENSITIVE_WORDS = frozenset(
     {
         "password",
@@ -56,7 +55,7 @@ _SENSITIVE_PAIRS = frozenset(
 )
 _SCHEMA_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object"})
 
-BUILTIN_RUNTIME_SCHEMA: dict[str, Any] = {
+_RUNTIME_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
@@ -97,6 +96,11 @@ BUILTIN_RUNTIME_SCHEMA: dict[str, Any] = {
 }
 
 
+# The public snapshot is mutable for callers building forms. It is not
+# the authority used to validate subsequent writes.
+BUILTIN_RUNTIME_SCHEMA = copy.deepcopy(_RUNTIME_SCHEMA)
+
+
 @dataclass(slots=True)
 class ConfigEntry:
     scope_type: str
@@ -126,7 +130,7 @@ class EffectiveConfig:
 def builtin_runtime_config_schema() -> ConfigSchema:
     return ConfigSchema(
         namespace=RUNTIME_NAMESPACE,
-        schema_json=copy.deepcopy(BUILTIN_RUNTIME_SCHEMA),
+        schema_json=copy.deepcopy(_RUNTIME_SCHEMA),
         description="Built-in worker runtime concurrency, draining, and polling controls",
         updated_at=0,
     )
@@ -165,11 +169,6 @@ def _split_tokens(key: str) -> list[str]:
 
 def is_sensitive_key(key: str) -> bool:
     tokens = _split_tokens(key)
-    if not tokens:
-        return False
-    joined = "_".join(tokens)
-    if joined in _SENSITIVE_WORDS or joined in _SENSITIVE_PAIRS:
-        return True
     for i, tok in enumerate(tokens):
         if tok in _SENSITIVE_WORDS:
             return True
@@ -189,7 +188,12 @@ def reject_sensitive_config(value: Any) -> None:
             reject_sensitive_config(item)
     elif isinstance(value, str):
         trimmed = value.strip()
-        if trimmed.lower().startswith("bearer ") or _URL_CRED_RE.search(trimmed):
+        lower = trimmed.lower()
+        if (
+            lower.startswith(("bearer ", "bearer\t"))
+            or ("-----begin " in lower and "private key-----" in lower)
+            or _URL_CRED_RE.search(trimmed)
+        ):
             fail("invalid_argument")
 
 
@@ -208,102 +212,121 @@ def normalize_config_object(raw: Any) -> dict[str, Any]:
 
 
 def validate_config_schema(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
-            fail("invalid_argument")
-    require(isinstance(raw, dict))
-    canonical = json.loads(encode_json(raw))
-    require(isinstance(canonical, dict))
-    if "type" in canonical:
-        require(canonical["type"] == "object")
-    if "properties" in canonical:
-        props = canonical["properties"]
-        require(isinstance(props, dict))
-        for prop_name, prop_def in props.items():
-            require(isinstance(prop_name, str) and not is_sensitive_key(prop_name))
-            require(isinstance(prop_def, dict))
-            if "type" in prop_def:
-                require(prop_def["type"] in _SCHEMA_TYPES)
+    """Validate nested definitions and defaults before persisting a schema."""
+    canonical = normalize_config_object(raw)
+    require(canonical.get("type", "object") == "object")
+    _validate_schema_node(canonical)
     return canonical
+
+
+def _validate_schema_node(node: dict[str, Any]) -> None:
+    if "type" in node:
+        require(isinstance(node["type"], str) and node["type"] in _SCHEMA_TYPES)
+    if "additionalProperties" in node:
+        require(type(node["additionalProperties"]) is bool)
+    for key in ("minimum", "maximum"):
+        if key in node:
+            require(type(node[key]) in (int, float))
+    for key in ("minLength", "maxLength"):
+        if key in node:
+            require(type(node[key]) is int and node[key] >= 0)
+    for key in ("title", "description"):
+        if key in node:
+            require(isinstance(node[key], str))
+    if "enum" in node:
+        require(isinstance(node["enum"], list) and bool(node["enum"]))
+    names = node.get("required", [])
+    require(isinstance(names, list))
+    require(all(isinstance(k, str) and not is_sensitive_key(k) for k in names))
+    require(len(names) == len(set(names)))
+    props = node.get("properties", {})
+    require(isinstance(props, dict))
+    for child in props.values():
+        require(isinstance(child, dict))
+        _validate_schema_node(child)
+
+
+def validate_config_write(
+    scope_type: str,
+    scope_id: str,
+    namespace: str,
+    config: dict[str, Any],
+    registered: ConfigSchema | None,
+) -> None:
+    """Apply the same guard to facade and direct store writes."""
+    require(scope_type != "global" or scope_id == GLOBAL_SCOPE_ID)
+    if namespace == RUNTIME_NAMESPACE:
+        schema = _RUNTIME_SCHEMA
+    elif registered is not None:
+        schema = registered.schema_json
+    else:
+        return
+    validate_config_against_schema(
+        config, schema, enforce_required=scope_type == "global"
+    )
 
 
 def validate_config_against_schema(
     obj: dict[str, Any], schema: dict[str, Any], *, enforce_required: bool
 ) -> None:
     require(isinstance(obj, dict) and isinstance(schema, dict))
-    props = schema.get("properties")
-    if props is not None:
-        require(isinstance(props, dict))
-    additional = schema.get("additionalProperties", True)
+    props = schema.get("properties", {})
+    require(isinstance(props, dict))
     if enforce_required:
-        reqs = schema.get("required") or []
-        for req_key in reqs:
-            require(req_key in obj and obj[req_key] is not None)
-    for k, v in obj.items():
-        if v is None:
-            if additional is False and (not props or k not in props):
-                fail("invalid_argument")
-            continue
-        prop_schema = props.get(k) if isinstance(props, dict) else None
-        if prop_schema is None:
-            if additional is False:
-                fail("invalid_argument")
-            continue
-        _validate_value(v, prop_schema)
+        for key in schema.get("required", []):
+            require(obj.get(key) is not None)
+    for key, value in obj.items():
+        if key not in props:
+            require(schema.get("additionalProperties") is not False)
+        elif value is not None:
+            # Nested RFC 7396 patches have the same sparse semantics as the root.
+            _validate_value(value, props[key], enforce_required)
 
 
-def _validate_value(v: Any, schema: dict[str, Any]) -> None:
-    if "enum" in schema:
-        require(isinstance(schema["enum"], list))
-        matched = any(
-            type(v) is type(a) and v == a
-            or (
-                isinstance(v, (int, float))
-                and not isinstance(v, bool)
-                and isinstance(a, (int, float))
-                and not isinstance(a, bool)
-                and v == a
-            )
-            for a in schema["enum"]
+def _json_equal(left: Any, right: Any) -> bool:
+    if type(left) in (int, float):
+        return type(right) in (int, float) and left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(v, right[k]) for k, v in left.items()
         )
-        require(matched)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_equal(v, right[i]) for i, v in enumerate(left)
+        )
+    return left == right
+
+
+def _validate_value(v: Any, schema: dict[str, Any], enforce_required: bool) -> None:
+    if "enum" in schema:
+        require(any(_json_equal(v, allowed) for allowed in schema["enum"]))
     expected = schema.get("type")
-    if expected == "string":
-        require(isinstance(v, str))
+    if isinstance(v, str):
+        require(expected in (None, "string"))
         if "minLength" in schema:
             require(len(v) >= schema["minLength"])
         if "maxLength" in schema:
             require(len(v) <= schema["maxLength"])
-    elif expected == "boolean":
-        require(type(v) is bool)
-    elif expected == "integer":
-        require(type(v) is int)
-        if "minimum" in schema:
-            require(v >= schema["minimum"])
-        if "maximum" in schema:
-            require(v <= schema["maximum"])
-    elif expected == "number":
+    elif type(v) is bool:
+        require(expected in (None, "boolean"))
+    elif type(v) in (int, float):
         require(
-            isinstance(v, (int, float))
-            and not isinstance(v, bool)
-            and math.isfinite(v)
+            expected in (None, "number") or (expected == "integer" and type(v) is int)
         )
         if "minimum" in schema:
             require(v >= schema["minimum"])
         if "maximum" in schema:
             require(v <= schema["maximum"])
-    elif expected == "array":
-        require(isinstance(v, list))
-    elif expected == "object":
-        require(isinstance(v, dict))
-        validate_config_against_schema(v, schema, enforce_required=True)
+    elif isinstance(v, list):
+        require(expected in (None, "array"))
+    elif isinstance(v, dict):
+        require(expected in (None, "object"))
+        validate_config_against_schema(v, schema, enforce_required=enforce_required)
 
 
-def merge_config_patch(
-    base: dict[str, Any], patch: dict[str, Any]
-) -> dict[str, Any]:
+def merge_config_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     """RFC 7396 JSON Merge Patch returning a fresh deep copy."""
     out = copy.deepcopy(base)
     for k, v in patch.items():
@@ -332,8 +355,12 @@ def normalize_scope(
     scope_type: str, scope_id: str | None, namespace: str | None = None
 ) -> tuple[str, str, str]:
     require(valid_scope_type(scope_type))
-    sid = GLOBAL_SCOPE_ID if (not scope_id and scope_type == "global") else scope_id
+    sid = (
+        GLOBAL_SCOPE_ID
+        if (scope_id in (None, "") and scope_type == "global")
+        else scope_id
+    )
     require(valid_text(sid))
-    ns = RUNTIME_NAMESPACE if not namespace else namespace
+    ns = RUNTIME_NAMESPACE if namespace is None or namespace == "" else namespace
     require(valid_config_namespace(ns))
     return scope_type, str(sid), ns

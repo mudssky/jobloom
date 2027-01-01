@@ -12,6 +12,7 @@ import (
 	"github.com/mudssky/jobloom/go/backend/postgres"
 	"github.com/mudssky/jobloom/go/backend/redis"
 	"github.com/mudssky/jobloom/go/backend/sqlite"
+	"github.com/mudssky/jobloom/go/internal/sqlstore"
 )
 
 type store interface {
@@ -84,7 +85,7 @@ func (a application) upgrade(ctx context.Context, c command) error {
 	if err != nil {
 		return err
 	}
-	data := map[string]string{"backend": string(src.mode), "version": "0002"}
+	data := map[string]string{"backend": string(src.mode), "version": sqlstore.LatestRevision()}
 	if c.name == "db upgrade-sql" {
 		var ddl string
 		switch src.mode {

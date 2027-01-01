@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -59,7 +59,10 @@ async fn c35_dynamic_config_layered_merge_and_cas() {
         .get_effective_config("crawler", Some("ingest"), Some("default"), Some("w1"))
         .await
         .unwrap();
-    assert_eq!(eff.config, json!({"max_pages": 10, "nested": {"a": 1, "b": 3}}));
+    assert_eq!(
+        eff.config,
+        json!({"max_pages": 10, "nested": {"a": 1, "b": 3}})
+    );
     assert!(
         loom.delete_config(ConfigScopeType::Worker, "w1", "crawler")
             .await
@@ -103,7 +106,10 @@ async fn c36_schema_validation_and_secret_guard() {
         ("custom", json!({"nested": {"password": "123"}})),
         ("custom", json!({"cookie": "sid=abc"})),
         ("custom", json!({"header": "Bearer secret"})),
-        ("custom", json!({"dsn": "postgres://user:pass@localhost/db"})),
+        (
+            "custom",
+            json!({"dsn": "postgres://example:***@example.invalid/db"}),
+        ),
     ] {
         assert_eq!(
             loom.upsert_config(
@@ -151,8 +157,16 @@ async fn c37_runtime_global_limit_and_draining_hot_reload() {
     ))
     .await
     .unwrap();
-    loom.enqueue("work", json!({})).unwrap().send().await.unwrap();
-    loom.enqueue("work", json!({})).unwrap().send().await.unwrap();
+    loom.enqueue("work", json!({}))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    loom.enqueue("work", json!({}))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
 
     let c1 = store
         .claim(ClaimRequest {
@@ -191,10 +205,10 @@ async fn c37_runtime_global_limit_and_draining_hot_reload() {
     store.complete(&c3[0].lease(), None).await.unwrap();
 
     // Hot-reload draining + on_config_change.
-    let cb_hits = Arc::new(AtomicUsize::new(0));
-    let cb_ref = cb_hits.clone();
-    loom.on_config_change("crawler", move |_| {
-        cb_ref.fetch_add(1, Ordering::Relaxed);
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let cb_ref = reloaded.clone();
+    loom.on_config_change("crawler", move |cfg| {
+        cb_ref.store(cfg.config["max_pages"] == 12, Ordering::Relaxed);
     })
     .unwrap();
 
@@ -221,23 +235,25 @@ async fn c37_runtime_global_limit_and_draining_hot_reload() {
     let runner = {
         let l = loom.clone();
         let c = cancel.clone();
-        let mut opts = RuntimeOptions::default();
-        opts.concurrency = 2;
-        opts.poll_interval = Duration::from_millis(20);
+        let opts = RuntimeOptions {
+            concurrency: 2,
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        };
         tokio::spawn(async move { l.start_with(opts, c).await })
     };
 
-    loom.enqueue("work", json!({})).unwrap().send().await.unwrap();
+    loom.enqueue("work", json!({}))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(processed.load(Ordering::Relaxed), 0);
 
     loom.upsert_config(
-        UpsertConfigRequest::new(
-            ConfigScopeType::Global,
-            "default",
-            json!({"max_pages": 12}),
-        )
-        .namespace("crawler"),
+        UpsertConfigRequest::new(ConfigScopeType::Global, "default", json!({"max_pages": 12}))
+            .namespace("crawler"),
     )
     .await
     .unwrap();
@@ -250,7 +266,7 @@ async fn c37_runtime_global_limit_and_draining_hot_reload() {
     .unwrap();
 
     for _ in 0..80 {
-        if processed.load(Ordering::Relaxed) >= 1 && cb_hits.load(Ordering::Relaxed) >= 1 {
+        if processed.load(Ordering::Relaxed) >= 1 && reloaded.load(Ordering::Relaxed) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -258,7 +274,25 @@ async fn c37_runtime_global_limit_and_draining_hot_reload() {
     cancel.cancel();
     runner.await.unwrap().unwrap();
     assert_eq!(processed.load(Ordering::Relaxed), 1);
-    assert!(cb_hits.load(Ordering::Relaxed) >= 1);
+    assert!(reloaded.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn conflicting_leader_ttl_is_reported_before_startup() {
+    let app = JobLoom::memory();
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let mut options = RuntimeOptions::for_backend(BackendMode::Sqlite);
+    options.leader_ttl = Duration::from_secs(3);
+    let err = app
+        .start_with(options.clone(), stop.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument");
+    assert!(err.to_string().contains("leader_ttl"));
+    assert!(err.to_string().contains("6s"));
+    options.scheduler_interval = Duration::from_secs(1);
+    app.start_with(options, stop).await.unwrap();
 }
 
 #[test]
@@ -337,4 +371,153 @@ async fn ops_config_http_routes_enforce_permissions_and_secret_guard() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(parsed["schemas"][0]["namespace"], "runtime");
+}
+
+#[tokio::test]
+async fn replaced_layer_resumes_workers_and_increases_real_capacity() {
+    let loom = JobLoom::memory()
+        .with_lease_duration(Duration::from_millis(450))
+        .unwrap();
+    let (tx, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    loom.on_config_change("runtime", move |cfg| {
+        let _ = tx.send(cfg);
+    })
+    .unwrap();
+    let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let gate = release.clone();
+    loom.register_job("held", move |_, _| {
+        let gate = gate.clone();
+        let _ = started.send(());
+        async move {
+            gate.cancelled().await;
+            ExecutionResult::completed(None)
+        }
+    })
+    .unwrap();
+    let config = |doc| UpsertConfigRequest::new(ConfigScopeType::Global, "default", doc);
+    loom.upsert_config(config(json!({"draining":true})))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        loom.enqueue("held", json!({}))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+    }
+    let stop = CancellationToken::new();
+    let runner = {
+        let app = loom.clone();
+        let cancel = stop.clone();
+        let options = RuntimeOptions {
+            poll_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        tokio::spawn(async move { app.start_with(options, cancel).await })
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(changes.recv().await.unwrap().revision, 1);
+        loom.delete_config(ConfigScopeType::Global, "default", "runtime")
+            .await
+            .unwrap();
+        let next = loom
+            .upsert_config(config(json!({"local_limit":2})))
+            .await
+            .unwrap();
+        assert_eq!(next.revision, 1);
+        entered.recv().await.unwrap();
+        entered.recv().await.unwrap();
+    })
+    .await;
+    release.cancel();
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+    result.expect("both worker slots should become available without waiting for the old poll");
+}
+
+#[tokio::test]
+async fn nested_schema_validation_and_sparse_overrides() {
+    let app = JobLoom::memory();
+    for invalid in [
+        json!({"properties":{"page":{"type":"integer","minimum":"1"}}}),
+        json!({"required":[1]}),
+        json!({"properties":{"nested":{"properties":{"cookie":{"type":"string"}}}}}),
+        json!({"properties":{"proxy":{"type":"string","default":"redis://:***@example.invalid"}}}),
+        json!({"properties":{"mode":{"enum":[]}}}),
+    ] {
+        assert_eq!(
+            app.register_config_schema("app", invalid, None)
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid_argument"
+        );
+    }
+    let nested =
+        json!({"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}});
+    app.register_config_schema("app", json!({"properties":{"nested":nested}}), None)
+        .await
+        .unwrap();
+    let input =
+        |scope| UpsertConfigRequest::new(scope, "default", json!({"nested":{}})).namespace("app");
+    assert_eq!(
+        app.upsert_config(input(ConfigScopeType::Global))
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_argument"
+    );
+    app.upsert_config(input(ConfigScopeType::Worker))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "http-service")]
+#[tokio::test]
+async fn config_actions_reject_ambiguous_targets_before_writes() {
+    use bytes::Bytes;
+    use http::{Request, StatusCode};
+    use http_body_util::Full;
+    use jobloom::{ConfigFilter, OpsService};
+
+    let app = JobLoom::memory();
+    let rw = OpsService::new(app.clone())
+        .with_writes()
+        .with_authorizer(|_, _| Ok(()));
+    let ok = json!({"scope_type":"global","scope_id":"default","config":{}});
+    for (uri, body) in [
+        ("/api/v1/configs?bad=1", ok.clone()),
+        (
+            "/api/v1/configs",
+            json!({"scope_type":"global","scope_id":"","config":{}}),
+        ),
+        (
+            "/api/v1/configs",
+            json!({"scope_type":"global","scope_id":"default","config":{},"expected_revision":null}),
+        ),
+        (
+            "/api/v1/configs",
+            json!({"scope_type":"global","scope_id":"default","config":{},"updated_by":"x".repeat(256)}),
+        ),
+        (
+            "/api/v1/configs/delete",
+            json!({"scope_type":"global","scope_id":"default","namespace":null}),
+        ),
+    ] {
+        let req = Request::post(uri)
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        assert_eq!(rw.handle(req).await.status(), StatusCode::BAD_REQUEST);
+    }
+    let req = Request::get("/api/v1/configs?&")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(rw.handle(req).await.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        app.list_configs(ConfigFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

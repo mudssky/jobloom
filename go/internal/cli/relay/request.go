@@ -27,25 +27,29 @@ type route struct {
 }
 
 var routes = map[string]route{
-	"health":                 {jl.OpsRead, 200, "health", "", false},
-	"queues/stats":           {jl.OpsRead, 200, "queue", "queues", false},
-	"schedules":              {jl.OpsRead, 200, "schedule", "schedules", false},
-	"workers":                {jl.OpsRead, 200, "worker", "workers", false},
-	"schedules/{id}/runs":    {jl.OpsRead, 200, "execution", "runs", true},
-	"runs":                   {jl.OpsRead, 200, "run", "runs", true},
-	"jobs":                   {jl.OpsRead, 200, "job", "jobs", true},
-	"jobs/{id}/attempts":     {jl.OpsRead, 200, "attempt", "attempts", true},
-	"schedules/{id}/run":     {jl.OpsControl, 202, "execution", "", false},
-	"schedules/{id}/pause":   {jl.OpsControl, 200, "schedule", "", false},
-	"schedules/{id}/resume":  {jl.OpsControl, 200, "schedule", "", false},
-	"runs/{id}/pause":        {jl.OpsControl, 200, "run", "", false},
-	"runs/{id}/resume":       {jl.OpsControl, 200, "run", "", false},
-	"runs/{id}/cancel":       {jl.OpsControl, 200, "run", "", false},
-	"runs/{id}/clone":        {jl.OpsReplay, 201, "run", "", false},
-	"runs/{id}/rerun-failed": {jl.OpsReplay, 201, "run", "", false},
-	"jobs/{id}/retry":        {jl.OpsReplay, 200, "job", "", false},
-	"jobs/{id}/cancel":       {jl.OpsControl, 200, "job", "", false},
-	"jobs/retry-batch":       {jl.OpsReplay, 200, "batch", "", false},
+	"GET configs":                 {jl.OpsRead, 200, "config", "configs", false},
+	"GET config-schemas":          {jl.OpsRead, 200, "configSchema", "schemas", false},
+	"POST configs":                {jl.OpsControl, 200, "config", "", false},
+	"POST configs/delete":         {jl.OpsControl, 200, "configDelete", "", false},
+	"GET health":                  {jl.OpsRead, 200, "health", "", false},
+	"GET queues/stats":            {jl.OpsRead, 200, "queue", "queues", false},
+	"GET schedules":               {jl.OpsRead, 200, "schedule", "schedules", false},
+	"GET workers":                 {jl.OpsRead, 200, "worker", "workers", false},
+	"GET schedules/{id}/runs":     {jl.OpsRead, 200, "execution", "runs", true},
+	"GET runs":                    {jl.OpsRead, 200, "run", "runs", true},
+	"GET jobs":                    {jl.OpsRead, 200, "job", "jobs", true},
+	"GET jobs/{id}/attempts":      {jl.OpsRead, 200, "attempt", "attempts", true},
+	"POST schedules/{id}/run":     {jl.OpsControl, 202, "execution", "", false},
+	"POST schedules/{id}/pause":   {jl.OpsControl, 200, "schedule", "", false},
+	"POST schedules/{id}/resume":  {jl.OpsControl, 200, "schedule", "", false},
+	"POST runs/{id}/pause":        {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/resume":       {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/cancel":       {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/clone":        {jl.OpsReplay, 201, "run", "", false},
+	"POST runs/{id}/rerun-failed": {jl.OpsReplay, 201, "run", "", false},
+	"POST jobs/{id}/retry":        {jl.OpsReplay, 200, "job", "", false},
+	"POST jobs/{id}/cancel":       {jl.OpsControl, 200, "job", "", false},
+	"POST jobs/retry-batch":       {jl.OpsReplay, 200, "batch", "", false},
 }
 
 type operation struct {
@@ -53,6 +57,8 @@ type operation struct {
 	key, path, id string
 	limit         int
 	ids           []string
+	config        *opswire.ConfigAction
+	filters       url.Values
 }
 
 func validID(s string) bool {
@@ -80,9 +86,8 @@ func lookup(method, path string) (operation, *jl.CodedError) {
 		key = parts[0] + "/{id}/" + parts[2]
 		path = apiPrefix + parts[0] + "/" + url.PathEscape(id) + "/" + parts[2]
 	}
-	r, ok := routes[key]
-	if !ok || (r.permission == jl.OpsRead && method != http.MethodGet) ||
-		(r.permission != jl.OpsRead && method != http.MethodPost) {
+	r, ok := routes[method+" "+key]
+	if !ok || (method != http.MethodGet && method != http.MethodPost) {
 		return op, jl.ErrNotFound
 	}
 	op.route, op.key, op.path = r, key, path
@@ -94,8 +99,11 @@ func (op *operation) query(values url.Values) bool {
 	if len(values) == 0 {
 		return true
 	}
-	if !op.paged && op.key != "workers" {
+	if !op.paged && op.list != "workers" && op.list != "configs" {
 		return false
+	}
+	if op.list == "configs" {
+		op.filters = values
 	}
 	for k, items := range values {
 		if len(items) != 1 || !opswire.ValidText(items[0]) {
@@ -103,6 +111,11 @@ func (op *operation) query(values url.Values) bool {
 		}
 		v := items[0]
 		switch k {
+		case "namespace", "scope_type", "scope_id":
+			if op.list != "configs" || k == "namespace" && !jl.ValidConfigNamespace(v) ||
+				k == "scope_type" && !jl.ValidConfigScopeType(jl.ConfigScopeType(v)) {
+				return false
+			}
 		case "cursor":
 			if !op.paged {
 				return false
@@ -141,14 +154,42 @@ func (op *operation) query(values url.Values) bool {
 	return len(op.path) <= maxURI
 }
 
-// Only retry-batch has a body. Decode the entire selection before sending
-// anything, then build a fresh request instead of forwarding arbitrary JSON.
+func (op operation) acceptsBody() bool {
+	return op.view == "batch" || op.permission == jl.OpsControl && (op.key == "configs" || op.key == "configs/delete")
+}
+
+// Rebuild a checked envelope; never forward an arbitrary browser body.
 func (op *operation) body(raw []byte) ([]byte, bool) {
-	if op.view != "batch" {
+	if !op.acceptsBody() {
 		return nil, len(raw) == 0
 	}
 	if len(raw) > maxBody {
 		return nil, false
+	}
+	if op.view != "batch" {
+		deleting := op.view == "configDelete"
+		action, ok := opswire.DecodeConfigAction(raw, deleting)
+		scope := jl.ConfigScopeType(action.ScopeType)
+		if !ok || !jl.ValidConfigScopeType(scope) || action.Namespace != "" && !jl.ValidConfigNamespace(action.Namespace) {
+			return nil, false
+		}
+		if action.Namespace == "" {
+			action.Namespace = jl.ConfigNamespaceRuntime
+		}
+		if !deleting {
+			request := jl.UpsertConfigRequest{
+				ScopeType: scope, ScopeID: action.ScopeID, Namespace: action.Namespace,
+				Config: action.Config, ExpectedRevision: action.ExpectedRevision, UpdatedBy: action.UpdatedBy,
+			}
+			normalized, err := request.Normalize()
+			if err != nil {
+				return nil, false
+			}
+			action.Config = normalized.Config
+		}
+		op.config = &action
+		body, err := json.Marshal(action)
+		return body, err == nil && len(body) <= maxBody
 	}
 	data, ok := parseObject(raw)
 	items, array := data["job_ids"].([]any)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,7 +136,7 @@ func TestC36DynamicConfigSchemaAndSecretGuard(t *testing.T) {
 		`{"cookie":"sid=xyz"}`,
 		`{"accessToken":"tok"}`,
 		`{"header":"Bearer secretvalue"}`,
-		`{"endpoint":"https://user:pass@example.com/hook"}`,
+		`{"endpoint":"https://example:***@example.invalid/hook"}`,
 	}
 	for _, raw := range secretPayloads {
 		if _, err := l.UpsertConfig(ctx, UpsertConfigRequest{
@@ -211,9 +212,9 @@ func TestC37RuntimeGlobalAndLocalLimitHotReload(t *testing.T) {
 	checked(t, err)
 
 	// 2. Live draining hot reload + OnConfigChange callback.
-	var callbackHits atomic.Int32
-	checked(t, l.OnConfigChange("crawler", func(_ context.Context, _ EffectiveConfig) {
-		callbackHits.Add(1)
+	var reloaded atomic.Bool
+	checked(t, l.OnConfigChange("crawler", func(_ context.Context, cfg EffectiveConfig) {
+		reloaded.Store(string(cfg.Config) == `{"max_pages":15}`)
 	}))
 	var processed atomic.Int32
 	checked(t, l.RegisterJob("work", func(_ context.Context, _ *Job) error {
@@ -251,7 +252,7 @@ func TestC37RuntimeGlobalAndLocalLimitHotReload(t *testing.T) {
 	checked(t, err)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (processed.Load() < 1 || callbackHits.Load() < 1) {
+	for time.Now().Before(deadline) && (processed.Load() < 1 || !reloaded.Load()) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	stop()
@@ -259,8 +260,8 @@ func TestC37RuntimeGlobalAndLocalLimitHotReload(t *testing.T) {
 	if processed.Load() != 1 {
 		t.Fatalf("expected job processed after draining=false, got %d", processed.Load())
 	}
-	if callbackHits.Load() < 1 {
-		t.Fatalf("expected OnConfigChange callback to fire, hits=%d", callbackHits.Load())
+	if !reloaded.Load() {
+		t.Fatal("expected OnConfigChange to deliver the updated crawler defaults")
 	}
 }
 
@@ -270,7 +271,7 @@ type modeStubBackend struct {
 	wakeups  chan struct{}
 }
 
-func (m *modeStubBackend) Mode() BackendMode      { return m.stubMode }
+func (m *modeStubBackend) Mode() BackendMode        { return m.stubMode }
 func (m *modeStubBackend) Wakeups() <-chan struct{} { return m.wakeups }
 
 func TestC38BackendAwareRuntimeDefaults(t *testing.T) {
@@ -298,6 +299,18 @@ func TestC38BackendAwareRuntimeDefaults(t *testing.T) {
 	if opts := New(WithBackend(redisStub)).RuntimeOptions(); opts.PollInterval != 500*time.Millisecond || opts.SchedulerInterval != 2*time.Second {
 		t.Fatalf("redis defaults mismatch: %+v", opts)
 	}
+
+	// Resolve the backend default before checking the caller's TTL.
+	shortTTL := RuntimeOptions{LeaderTTL: 3 * time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := New(WithBackend(sqliteStub), WithRuntime(shortTTL)).Start(ctx)
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "LeaderTTL") || !strings.Contains(err.Error(), "6s") {
+		t.Fatalf("expected an actionable leader TTL error before startup, got %v", err)
+	}
+	shortTTL.SchedulerInterval = time.Second
+	checked(t, shortTTL.defaultsFor(sqliteStub).validate())
+	checked(t, RuntimeOptions{LeaderTTL: 6 * time.Second}.defaultsFor(sqliteStub).validate())
 
 	// Explicit overrides always win.
 	explicit := New(WithBackend(pgNotify), WithRuntime(RuntimeOptions{
@@ -387,5 +400,119 @@ func TestOpsConfigHTTPAPI(t *testing.T) {
 	rw.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on delete config, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConfigReloadReplacedLayer(t *testing.T) {
+	l := New(WithRuntime(RuntimeOptions{Concurrency: 2, LeaseDuration: 450 * time.Millisecond, PollInterval: time.Minute}))
+	ctx, stop := context.WithCancel(t.Context())
+	seen := make(chan EffectiveConfig, 4)
+	checked(t, l.OnConfigChange("runtime", func(_ context.Context, cfg EffectiveConfig) {
+		seen <- cfg
+	}))
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	checked(t, l.RegisterJob("held", func(context.Context, *Job) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}))
+	req := UpsertConfigRequest{ScopeType: ConfigScopeGlobal, Config: json.RawMessage(`{"draining":true}`)}
+	_, err := l.UpsertConfig(ctx, req)
+	checked(t, err)
+	for range 2 {
+		_, err := l.Enqueue(ctx, "held", nil)
+		checked(t, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- l.Start(ctx) }()
+	defer func() {
+		close(release)
+		stop()
+		checked(t, <-done)
+	}()
+	select {
+	case initial := <-seen:
+		if initial.Revision != 1 {
+			t.Fatal("missing initial config")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial callback")
+	}
+	_, err = l.DeleteConfig(ctx, ConfigScopeGlobal, "default", "runtime")
+	checked(t, err)
+	req.Config = json.RawMessage(`{"draining":false}`)
+	_, err = l.UpsertConfig(ctx, req)
+	checked(t, err)
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a worker remained asleep after replacing the layer")
+		}
+	}
+}
+
+func TestNestedConfigValidation(t *testing.T) {
+	ctx := t.Context()
+	l := New()
+	for _, bad := range []string{
+		`{"properties":{"page":{"type":"integer","minimum":"1"}}}`,
+		`{"required":[1]}`,
+		`{"properties":{"network":{"properties":{"cookie":{"type":"string"}}}}}`,
+		`{"properties":{"proxy":{"type":"string","default":"redis://:***@example.invalid"}}}`,
+		`{"properties":{"mode":{"enum":[]}}}`,
+	} {
+		if _, err := l.RegisterConfigSchema(ctx, "app", json.RawMessage(bad), ""); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("malformed or sensitive schema accepted: %v", err)
+		}
+	}
+	_, err := l.RegisterConfigSchema(ctx, "app", json.RawMessage(`{
+		"properties":{"nested":{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}}
+	}`), "")
+	checked(t, err)
+	req := UpsertConfigRequest{Namespace: "app", ScopeType: ConfigScopeGlobal, Config: json.RawMessage(`{"nested":{}}`)}
+	if _, err := l.UpsertConfig(ctx, req); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatal("global nested required field not enforced")
+	}
+	req.ScopeType, req.ScopeID = ConfigScopeQueue, "fast"
+	_, err = l.UpsertConfig(ctx, req)
+	checked(t, err)
+	for _, data := range []string{`{"global_limit":1.0}`, `{"local_limit":1e0}`} {
+		_, err = l.UpsertConfig(ctx, UpsertConfigRequest{ScopeType: ConfigScopeGlobal, Config: json.RawMessage(data)})
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatal("accepted a number that the runtime cannot decode as int")
+		}
+	}
+}
+
+func TestConfigActionsRejectAmbiguousTargetsBeforeWrite(t *testing.T) {
+	l := New()
+	h := l.HTTPHandler(WithOpsWrites(), WithOpsAuthorizer(func(*http.Request, Permission) error { return nil }))
+	for _, body := range []string{
+		`{"scope_type":"global","config":{}}`,
+		`{"scope_type":"global","scope_id":"","config":{}}`,
+		`{"scope_type":"global","scope_id":"default","config":{},"namespace":""}`,
+		`{"scope_type":"global","scope_id":"default","config":{},"expected_revision":null}`,
+		`{"scope_type":"global","scope_id":"default","config":{},"expected_revision":1,"expected_revision":0}`,
+		`{"SCOPE_TYPE":"global","scope_id":"default","config":{}}`,
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/configs", bytes.NewBufferString(body)))
+		if rec.Code != 400 {
+			t.Errorf("ambiguous write returned %d", rec.Code)
+		}
+	}
+	for _, path := range []string{"/api/v1/configs/delete", "/api/v1/configs/delete?unknown=1"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", path, bytes.NewBufferString(`{"scope_type":"global"}`)))
+		if rec.Code != 400 {
+			t.Errorf("ambiguous delete returned %d", rec.Code)
+		}
+	}
+	entries, err := l.ListConfigs(t.Context(), ConfigFilter{})
+	checked(t, err)
+	if len(entries) != 0 {
+		t.Fatal("invalid action mutated the store")
 	}
 }

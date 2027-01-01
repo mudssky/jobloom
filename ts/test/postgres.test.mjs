@@ -10,6 +10,21 @@ if (postgresEnabled) {
   runConformance('postgres', pgFixture)
   runSqlChecks('postgres', pgFixture)
 
+  test('postgres config commits notify listeners even though the Node worker polls', async t => {
+    const { store, schema, pool } = await pgFixture(t)
+    const listener = await pool.connect()
+    const channel = 'jlq_' + createHash('sha256').update(schema + ':suite_').digest('hex').slice(0, 32)
+    let notifications = 0
+    listener.on('notification', msg => { if (msg.channel === channel) notifications++ })
+    try {
+      await listener.query('LISTEN ' + channel)
+      await store.upsertConfig({ scopeType: 'global', scopeId: 'default', config: { draining: true } })
+      await eventually(() => notifications === 1, 'missing upsert notification')
+      assert.equal(await store.deleteConfig('global', 'default'), true)
+      await eventually(() => notifications === 2, 'missing delete notification')
+    } finally { listener.release(true) }
+  })
+
   test('postgres C24 stale leader after disconnect cannot advance the shared cursor', { timeout: 12000 }, async t => {
     const { store: a, peer: b, open } = await pgFixture(t)
     const start = await a.now(), due = start + 2000
@@ -129,13 +144,12 @@ if (postgresEnabled) {
     const naming = { tablePrefix: 'concurrent_' }
     await Promise.all([open({ autoMigrate: true, naming }), open({ autoMigrate: true, naming })])
     const ledger = (await pool.query('SELECT version,checksum FROM ' + schema + '.concurrent_schema_migrations ORDER BY version')).rows
-    assert.equal(ledger.length, 2)
-    assert.equal(ledger[0].version, '0001')
-    assert.equal(ledger[1].version, '0002')
-    const canonical1 = readFileSync(new URL('../contracts/postgres.sql', import.meta.url))
-    const canonical2 = readFileSync(new URL('../contracts/postgres_0002.sql', import.meta.url))
-    assert.equal(ledger[0].checksum, createHash('sha256').update(canonical1).digest('hex'))
-    assert.equal(ledger[1].checksum, createHash('sha256').update(canonical2).digest('hex'))
+    const expected = ['0001', '0002', '0003'].map(version => {
+      const suffix = version === '0001' ? '' : '_' + version
+      const ddl = readFileSync(new URL('../contracts/postgres' + suffix + '.sql', import.meta.url))
+      return { version, checksum: createHash('sha256').update(ddl).digest('hex') }
+    })
+    assert.deepEqual(ledger, expected)
     const index = await pool.query('SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname=$1 AND indexname=$2',
       [schema, 'idx_concurrent_jobs_claim'])
     assert.equal(index.rows.length, 1)
@@ -145,9 +159,9 @@ if (postgresEnabled) {
     }
     await pool.query('CREATE TABLE ' + schema + '.old_jobs(id TEXT)')
     await assert.rejects(open({ autoMigrate: true, naming: { tablePrefix: 'old_' } }), { code: 'invalid_state_transition' })
-    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0003','future')")
+    await pool.query("INSERT INTO " + schema + ".concurrent_schema_migrations(version,checksum) VALUES ('0004','future')")
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })
-    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0003'")
+    await pool.query("DELETE FROM " + schema + ".concurrent_schema_migrations WHERE version='0004'")
     await pool.query("UPDATE " + schema + ".concurrent_schema_migrations SET checksum='drift' WHERE version='0002'")
     await assert.rejects(open({ readOnly: true, naming }), { code: 'invalid_state_transition' })
     await assert.rejects(open({ autoMigrate: true, naming }), { code: 'invalid_state_transition' })

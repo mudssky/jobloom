@@ -1,4 +1,4 @@
-# Polyglot Workers, Discovery and Shared Limits (v0.6 / rev 0002)
+# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0003)
 
 JobLoom revision `0002` adds three additive capabilities designed for services
 where a host scheduler/API process coordinates independent Workers written in
@@ -35,8 +35,8 @@ While `RateLimitPolicy` remains process-local, revision `0002` adds an optional
   `min_interval_ms` against the store clock (`next_allowed_at`), skipping
   saturated keys within a bounded scan window so unrelated keys are never
   starved.
-- PostgreSQL claims acquire locks in `ResourceLimit → Run → Job → Attempt`
-  order; completion, cancellation and expired lease rescue release slots
+- PostgreSQL claims lock applicable global and queue caps first, then
+  `ResourceLimit → Run → Job → Attempt`; completion, cancellation and expired lease rescue release slots
   automatically.
 
 ## 3. Handler phase updates and structured permanent errors
@@ -55,14 +55,35 @@ All four SDKs expose consistent handler ergonomics:
   The job transitions straight to `dead` without burning retry attempts and
   records the code in `last_error_code` and `attempt.error_code`.
 
-## 4. Upgrading from revision `0001` to `0002`
+## 4. Hot controls and business defaults (revision `0003`)
 
-Revision `0002` (`spec/v1/schema/{sqlite,postgres}_0002.sql`) is strictly
-additive and never modifies `0001` bytes or checksums:
+Use `runtime.global_limit` at `global/default` for the whole store namespace
+or at `queue/<name>` for one queue. Both ceilings apply at claim time, even
+when different SDKs compete. `local_limit` changes the number of slots per
+worker; shrinking it or setting `draining` does not cancel running attempts.
+Use separate namespaces for non-sensitive business defaults. See the
+[merge, schema and CAS rules](../spec/v1/README.md#17-dynamic-configuration-and-hot-runtime-controls-revision-0003).
 
-- Existing `0001` SQLite or PostgreSQL databases upgrade cleanly when opened
-  with `auto_migrate=true` (or via `jobloom db upgrade`), recording both `0001`
-  and `0002` SHA-256 checksums in `jobloom_schema_migrations`.
-- Read-only openings (`auto_migrate=false`) fail closed until upgraded.
-- Redis `dispatch.lua` remains backward-compatible with layout `0001` while
-  serving the new additive worker and resource-limit operations.
+PostgreSQL configuration changes notify listeners on commit. Go and Rust
+opt into LISTEN, Python enables it on writable connections by default,
+and TypeScript polls. Use the same schema and table prefix for all peers.
+Notifications are hints, not an acknowledgment that every worker has applied
+a change.
+
+The scheduler also renews leadership. At startup, `leader_ttl` must cover
+at least three scheduler intervals. The default TTL (15 s) supports both
+the 1 s memory interval and the 2 s durable-store interval. If you set
+a 3 s TTL, either explicitly set the scheduler interval to 1 s or raise
+the TTL to at least 6 s. Changing the job poll interval cannot fix this.
+A hot interval above a worker's TTL / 3 leaves it using its validated
+startup interval.
+
+## 5. Upgrading the shared store
+
+Coordinate the rollout: old SDKs can reject an unknown SQL revision or
+claim work without enforcing the new limits. Upgrade all claimers before
+relying on these ceilings. For SQLite or PostgreSQL, use `jobloom db upgrade`
+or opt into automatic migration on a writable handle. Revisions `0002`
+and `0003` are additive; the migration ledger retains earlier checksums.
+Read-only access never upgrades a database. Redis uses the packaged Lua
+dispatcher, not SQL migrations.

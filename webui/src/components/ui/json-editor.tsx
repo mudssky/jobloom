@@ -72,15 +72,15 @@ const consoleEditorTheme = EditorView.theme({
   },
 })
 
-function validateJsonObject(source: string): string | null {
+function parseObject(source: string): object | null {
   try {
-    const parsed: unknown = JSON.parse(source)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return 'object'
-    }
+    const parsed: unknown = JSON.parse(source, (_, v: unknown) => {
+      if (typeof v === 'number' && !Number.isFinite(v)) throw new RangeError()
+      return v
+    })
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
     return null
-  } catch (err) {
-    return err instanceof Error ? err.message : 'syntax'
   }
 }
 
@@ -126,7 +126,7 @@ export function JsonEditor({
           lintGutter(),
           linter(jsonParseLinter(), { delay: 200 }),
           keymap.of([...defaultKeymap, ...historyKeymap]),
-          readOnlyComp.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
+          readOnlyComp.current.of([]),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
               onChangeRef.current(update.state.doc.toString())
@@ -141,6 +141,17 @@ export function JsonEditor({
       view.destroy()
       viewRef.current = null
     }
+  }, [])
+
+  useEffect(() => {
+    // A rejected save toggles readOnly twice. Keep the same document,
+    // selection and undo history instead of remounting with the first draft.
+    viewRef.current?.dispatch({
+      effects: readOnlyComp.current.reconfigure([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
+    })
   }, [readOnly])
 
   useEffect(() => {
@@ -154,17 +165,11 @@ export function JsonEditor({
     }
   }, [value])
 
-  const syntaxIssue = validateJsonObject(value)
+  const parsed = parseObject(value)
+  const syntaxIssue = parsed === null
 
   function handleFormat() {
-    if (readOnly) return
-    try {
-      const parsed: unknown = JSON.parse(value)
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
-      onChange(JSON.stringify(parsed, null, 2))
-    } catch {
-      // Keep invalid text untouched so the user can fix it directly in the editor.
-    }
+    if (!readOnly && parsed) onChange(JSON.stringify(parsed, null, 2))
   }
 
   return (

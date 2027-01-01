@@ -181,3 +181,155 @@ it('renders read-only workers inventory and applies exact status/queue/job_type 
     expect(send.mock.calls.some(([url]) => String(url).includes('/workers?status=online'))).toBe(true),
   )
 })
+
+it('submits the revision that was opened, not the latest background snapshot', async () => {
+  let revision = 3
+  const target = { namespace: 'runtime', scope_type: 'queue', scope_id: 'default' }
+  const writes: unknown[] = []
+  const send = serve(
+    'single',
+    async (_, init) => {
+      writes.push(JSON.parse(String(init.body)))
+      return json({ code: 'invalid_state_transition', message: 'stale' }, 409)
+    },
+    (path) => {
+      if (path.endsWith('/config-schemas'))
+        return json({
+          schemas: [
+            {
+              namespace: 'runtime',
+              schema: {
+                properties: { local_limit: { type: 'integer', minimum: 1 } },
+              },
+              updated_at: health.timestamp,
+            },
+          ],
+        })
+      if (path.endsWith('/configs'))
+        return json({
+          configs: [
+            { ...target, revision, config: { local_limit: revision }, updated_at: health.timestamp },
+          ],
+        })
+    },
+  )
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Configs' }))
+  const refresh = await screen.findByRole('button', { name: 'Refresh' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  fireEvent.change(dialog.getByRole('spinbutton'), { target: { value: '7' } })
+  revision++
+  fireEvent.click(refresh)
+  await waitFor(() =>
+    expect(send.mock.calls.filter(([url]) => String(url).endsWith('/configs'))).toHaveLength(2),
+  )
+  await screen.findByText('r4')
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  await waitFor(() =>
+    expect(writes).toEqual([{ ...target, config: { local_limit: 7 }, expected_revision: 3 }]),
+  )
+})
+
+it('creates only if absent and rejects duplicate freeform keys without sending a write', async () => {
+  const writes: unknown[] = []
+  serve(
+    'single',
+    async (_, init) => {
+      writes.push(JSON.parse(String(init.body)))
+      return json({ code: 'invalid_state_transition', message: 'conflict' }, 409)
+    },
+    (path) => {
+      if (path.endsWith('/config-schemas')) return json({ schemas: [] })
+      if (path.endsWith('/configs')) return json({ configs: [] })
+    },
+  )
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Configs' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'New config' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  fireEvent.change(dialog.getByLabelText('Namespace'), { target: { value: 'app' } })
+  fireEvent.change(dialog.getByLabelText('Key'), { target: { value: 'field' } })
+  fireEvent.click(dialog.getByRole('button', { name: /Add field/ }))
+  const second = dialog.getAllByLabelText('Key')[1]
+  if (!second) throw new Error('missing second field')
+  fireEvent.change(second, { target: { value: 'field' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  expect(writes).toHaveLength(0)
+  fireEvent.change(second, { target: { value: '__proto__' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  await waitFor(() =>
+    expect(writes).toEqual([
+      {
+        namespace: 'app',
+        scope_type: 'queue',
+        scope_id: 'default',
+        expected_revision: 0,
+        config: { field: '', ['__proto__']: '' },
+      },
+    ]),
+  )
+})
+
+it('previews nested merge patches without saving inherited values into the edited layer', async () => {
+  const writes: unknown[] = []
+  const base = { namespace: 'crawler', updated_at: health.timestamp, revision: 1 }
+  const entry = { ...base, scope_type: 'queue', scope_id: 'queue-A', config: {} }
+  serve(
+    'single',
+    async (_, init) => {
+      writes.push(JSON.parse(String(init.body)))
+      return json({ ...entry, revision: 2 })
+    },
+    (path) => {
+      if (path.endsWith('/config-schemas'))
+        return json({
+          schemas: [
+            {
+              namespace: 'crawler',
+              schema: { properties: { nested: { type: 'object' } } },
+              updated_at: health.timestamp,
+            },
+          ],
+        })
+      if (path.endsWith('/configs'))
+        return json({
+          configs: [
+            {
+              ...base,
+              scope_type: 'global',
+              scope_id: 'default',
+              config: { nested: { keep: 1, drop: 2 } },
+            },
+            entry,
+            {
+              ...base,
+              scope_type: 'service',
+              scope_id: 'East',
+              config: { nested: { drop: null, add: [3] } },
+            },
+          ],
+        })
+    },
+  )
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Configs' }))
+  const edits = await screen.findAllByRole('button', { name: 'Edit' })
+  fireEvent.click(edits[1]!)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByLabelText('nested').getAttribute('placeholder')).toBe(
+    'Inherited from Service: {"keep":1,"add":[3]}',
+  )
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  await waitFor(() =>
+    expect(writes).toEqual([
+      {
+        namespace: 'crawler',
+        scope_type: 'queue',
+        scope_id: 'queue-A',
+        config: {},
+        expected_revision: 1,
+      },
+    ]),
+  )
+})

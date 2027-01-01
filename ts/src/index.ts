@@ -39,12 +39,29 @@ function search<T extends PageQuery>(query: T, filters: (keyof T & string)[] = [
   if (cursor !== undefined && !/^[A-Za-z0-9_-]{1,1024}$/.test(cursor)) {
     throw new TypeError('Invalid cursor')
   }
+  return queryString(query, [...filters, 'limit', 'cursor'])
+}
+
+function queryString<T>(query: T, keys: (keyof T & string)[]): string {
   const params = new URLSearchParams()
-  for (const key of [...filters, 'limit', 'cursor']) {
-    const value = query[key as keyof T]
+  for (const key of keys) {
+    const value = query[key]
     if (value !== undefined) params.set(key, String(value))
   }
   return params.size ? '?' + params.toString() : ''
+}
+
+// JSON.stringify would turn nonfinite numbers and array holes into null,
+// which means deletion in a merge patch. Top-level options may be omitted.
+function configBody(input: UpsertConfigRequest | DeleteConfigRequest): string {
+  const body = JSON.stringify(input, function (_, value: unknown) {
+    if (value === undefined && this === input) return undefined
+    if (value === undefined || typeof value === 'function' || typeof value === 'symbol' ||
+        (typeof value === 'number' && !Number.isFinite(value))) throw new TypeError('Expected JSON config')
+    return value
+  })
+  if (new TextEncoder().encode(body).length > 65536) throw new RangeError('Config body too large')
+  return body
 }
 
 function knownCode(value: unknown): value is ErrorCode {
@@ -106,7 +123,7 @@ export class JobLoomOpsClient {
     for (const row of rows) {
       if (!row || typeof row !== 'object') throw invalid()
       for (const [key, val] of Object.entries(row)) {
-        if (['payload_json', 'result_json', 'metadata_json', 'dedup_key', 'item_key',
+        if (['payload_json', 'result_json', 'metadata_json', 'config_json', 'schema_json', 'dedup_key', 'item_key',
           'active_attempt_id', 'last_error_message', 'error_message', 'last_error',
           'trace_parent', 'cache_key', 'submission_id', 'locked_by', 'locked_until'].includes(key)) throw invalid()
         if ((key === 'fencing_token' || key === 'attempt_no') && !isOrdinal(val)) throw invalid()
@@ -212,35 +229,22 @@ export class JobLoomOpsClient {
 
   /** List registered workers in ascending worker_id order. Expired online/draining rows project as offline. */
   listWorkers(query: WorkerQuery = {}): Promise<WorkerList> {
-    const params = new URLSearchParams()
-    for (const key of ['status', 'queue', 'job_type'] as const) {
-      const value = query[key]
-      if (value !== undefined) params.set(key, String(value))
-    }
-    return this.#request('/workers' + (params.size ? '?' + params.toString() : ''))
+    return this.#request('/workers' + queryString(query, ['status', 'queue', 'job_type']))
   }
 
   /** List dynamic config entries ordered by (namespace, scope_type, scope_id) ascending. */
   listConfigs(query: ConfigQuery = {}): Promise<ConfigList> {
-    const params = new URLSearchParams()
-    for (const key of ['namespace', 'scope_type', 'scope_id'] as const) {
-      const value = query[key]
-      if (value !== undefined) params.set(key, String(value))
-    }
-    return this.#request('/configs' + (params.size ? '?' + params.toString() : ''))
+    return this.#request('/configs' + queryString(query, ['namespace', 'scope_type', 'scope_id']))
   }
 
   /** Create or update a dynamic config entry (requires ops:control permission). */
   upsertConfig(req: UpsertConfigRequest): Promise<ConfigView> {
-    const body = JSON.stringify(req)
-    if (new TextEncoder().encode(body).length > 65536) throw new RangeError('Config body too large')
-    return this.#request('/configs', 'POST', body)
+    return this.#request('/configs', 'POST', configBody(req))
   }
 
   /** Delete a dynamic config entry (requires ops:control permission). */
   deleteConfig(req: DeleteConfigRequest): Promise<DeleteConfigResponse> {
-    const body = JSON.stringify(req)
-    return this.#request('/configs/delete', 'POST', body)
+    return this.#request('/configs/delete', 'POST', configBody(req))
   }
 
   /** List registered config schemas (including the built-in runtime schema). */

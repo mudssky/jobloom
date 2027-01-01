@@ -13,13 +13,21 @@ impl JobLoom {
     pub(super) async fn scheduler(&self, options: RuntimeOptions, stop: CancellationToken) {
         let mut guard = None;
         let mut executions = Executions::new();
-        let mut tick = interval(options.scheduler_interval);
+        let mut controls = self.runtime.controls.subscribe();
+        let mut tick = interval(controls.borrow_and_update().scheduler);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 Some(done) = executions.join_next(), if !executions.is_empty() => self.finished(done),
+                _ = controls.changed() => {
+                    let period = controls.borrow_and_update().scheduler;
+                    if period != tick.period() {
+                        tick = interval(period);
+                        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    }
+                }
                 _ = tick.tick() => {
                     let result = self.dispatch_due(&options, &stop, &mut guard, &mut executions).await;
                     if let Err(error) = result {

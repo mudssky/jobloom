@@ -101,6 +101,35 @@ async fn c24_leader_expiry_fences_previous_session_after_reconnect() {
 
 #[tokio::test]
 #[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn polling_config_writer_wakes_listening_peer() {
+    use std::time::Duration;
+
+    let mut cfg = config();
+    let writer = PostgresBackend::connect(cfg.clone()).await.unwrap();
+    assert!(!writer.listen_notify_enabled());
+    cfg.enable_listen_notify = true;
+    let listener = Arc::new(PostgresBackend::connect(cfg).await.unwrap());
+    let app = JobLoom::with_backend("worker", listener.clone());
+    assert_eq!(
+        app.default_runtime_options().poll_interval,
+        Duration::from_secs(2)
+    );
+    let wait = || listener.wait_for_work("default", Duration::from_secs(60));
+    let request = UpsertConfigRequest::new(
+        ConfigScopeType::Global,
+        "default",
+        serde_json::json!({"draining":true}),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (_, entry) = tokio::join!(biased; wait(), writer.upsert_config(request));
+        assert_eq!(entry.unwrap().revision, 1);
+        let (_, deleted) = tokio::join!(biased; wait(), writer.delete_config(ConfigScopeType::Global, "default", "runtime"));
+        assert!(deleted.unwrap());
+    }).await.expect("each committed mutation must wake the listener");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
 async fn pg_skip_locked_wakeup_and_transaction_admission() {
     use std::time::Duration;
     let mut cfg = config();

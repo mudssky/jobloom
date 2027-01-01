@@ -77,79 +77,59 @@ impl Session<'_> {
             .map(ConfigEntry::from))
     }
 
-    pub(super) async fn clamp_global_limit(&mut self, queue: &str, mut limit: usize) -> Result<usize> {
-        let jobs = self.table("jobs");
-        if let Some(q_cfg) = self
-            .get_config_entry(
-                ConfigScopeType::Queue,
-                queue,
-                crate::config::RUNTIME_NAMESPACE,
-            )
-            .await?
-            && let Some(cap) = crate::config::extract_runtime_global_limit(&q_cfg.config_json)
-        {
-            if self.layout.pg {
-                let lock_key = format!(
-                    "jobloom:glim:{}:{}:q:{queue}",
-                    self.layout.names.schema().unwrap_or_default(),
-                    self.layout.names.prefix()
-                );
-                self.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1,0))".into(),
-                    vec![lock_key.into()],
-                )
-                .await?;
-            }
-            let running = self
-                .query::<CountRow>(
-                    format!("SELECT count(*) AS n FROM {jobs} WHERE queue=$1 AND status='running'"),
-                    vec![queue.into()],
-                )
-                .await?
-                .pop()
-                .map(|r| r.n as usize)
-                .unwrap_or(0);
-            let rem = cap.saturating_sub(running);
-            if rem == 0 {
-                return Ok(0);
-            }
-            limit = limit.min(rem);
+    pub(super) async fn clamp_global_limit(
+        &mut self,
+        queue: &str,
+        mut limit: usize,
+    ) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Ceiling {
+            scope_type: ConfigScopeType,
+            config_json: Value,
         }
-        if let Some(g_cfg) = self
-            .get_config_entry(
-                ConfigScopeType::Global,
-                crate::config::GLOBAL_SCOPE_ID,
-                crate::config::RUNTIME_NAMESPACE,
+        // Serialize on the actual config rows, not a string derived from
+        // the caller's schema spelling. All SDKs lock global before queue.
+        let mut sql = format!(
+            "SELECT scope_type,config_json FROM {} WHERE namespace=$1 AND \
+             ((scope_type='global' AND scope_id=$2) OR (scope_type='queue' AND scope_id=$3))",
+            self.table("configs")
+        );
+        if self.layout.pg {
+            sql.push_str(r#" AND jsonb_typeof(config_json->'global_limit')='number' ORDER BY scope_type COLLATE "C" FOR UPDATE"#);
+        }
+        let caps = self
+            .query::<Ceiling>(
+                sql,
+                vec![
+                    crate::RUNTIME_NAMESPACE.into(),
+                    crate::GLOBAL_SCOPE_ID.into(),
+                    queue.into(),
+                ],
             )
-            .await?
-            && let Some(cap) = crate::config::extract_runtime_global_limit(&g_cfg.config_json)
-        {
-            if self.layout.pg {
-                let lock_key = format!(
-                    "jobloom:glim:{}:{}:global",
-                    self.layout.names.schema().unwrap_or_default(),
-                    self.layout.names.prefix()
-                );
-                self.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1,0))".into(),
-                    vec![lock_key.into()],
-                )
-                .await?;
+            .await?;
+        for row in caps {
+            let Some(cap) = crate::config::extract_runtime_global_limit(&row.config_json) else {
+                continue;
+            };
+            let mut count = format!(
+                "SELECT count(*) AS n FROM {} WHERE status='running'",
+                self.table("jobs")
+            );
+            let mut args = Vec::new();
+            if row.scope_type == ConfigScopeType::Queue {
+                count.push_str(" AND queue=$1");
+                args.push(queue.into());
             }
             let running = self
-                .query::<CountRow>(
-                    format!("SELECT count(*) AS n FROM {jobs} WHERE status='running'"),
-                    vec![],
-                )
+                .query::<CountRow>(count, args)
                 .await?
                 .pop()
-                .map(|r| r.n as usize)
-                .unwrap_or(0);
-            let rem = cap.saturating_sub(running);
-            if rem == 0 {
-                return Ok(0);
+                .ok_or_else(|| state("missing job count"))?
+                .n as usize;
+            limit = limit.min(cap.saturating_sub(running));
+            if limit == 0 {
+                break;
             }
-            limit = limit.min(rem);
         }
         Ok(limit)
     }
@@ -186,6 +166,14 @@ impl Session<'_> {
         Ok(rows.into_iter().map(ConfigEntry::from).collect())
     }
 
+    async fn config_schema(&mut self, namespace: &str) -> Result<Option<ConfigSchema>> {
+        let table = self.table("config_schemas");
+        Ok(self.query::<SchemaRow>(
+            format!("SELECT namespace,schema_json,description,updated_at FROM {table} WHERE namespace=$1"),
+            vec![namespace.into()],
+        ).await?.pop().map(ConfigSchema::from))
+    }
+
     pub(super) async fn list_config_schemas(&mut self) -> Result<Vec<ConfigSchema>> {
         let table = self.table("config_schemas");
         let sql = format!(
@@ -202,65 +190,51 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
     async fn upsert_config(&self, req: UpsertConfigRequest) -> Result<ConfigEntry> {
         let req = req.normalized()?;
         atomic!(self, s, {
+            if req.namespace != crate::RUNTIME_NAMESPACE
+                && let Some(schema) = s.config_schema(&req.namespace).await?
+            {
+                req.validate_against(&schema)?;
+            }
             let now = s.now().await?;
             let table = s.table("configs");
-            let lock = s.lock(false);
-            let prev = s
-                .query::<RevRow>(
+            // SELECT FOR UPDATE does not lock an absent row. The unique key
+            // arbitrates creates, and a failed comparison returns no revision.
+            let mut args = vec![
+                Arg::Json(Some(req.config_json.clone())),
+                Arg::Text(req.updated_by.clone()),
+                now.into(),
+                req.scope_type.as_str().into(),
+                req.scope_id.clone().into(),
+                req.namespace.clone().into(),
+            ];
+            let sql = match req.expected_revision {
+                Some(expected) if expected > 0 => {
+                    args.push(expected.into());
                     format!(
-                        "SELECT revision FROM {table} WHERE scope_type=$1 AND scope_id=$2 AND namespace=$3{lock}"
-                    ),
-                    vec![
-                        req.scope_type.as_str().into(),
-                        req.scope_id.clone().into(),
-                        req.namespace.clone().into(),
-                    ],
-                )
+                        "UPDATE {table} SET config_json=$1,updated_by=$2,updated_at=$3,revision=revision+1 \
+                         WHERE scope_type=$4 AND scope_id=$5 AND namespace=$6 AND revision=$7 RETURNING revision"
+                    )
+                }
+                expected => {
+                    let action = if expected.is_none() {
+                        "UPDATE SET config_json=excluded.config_json,updated_by=excluded.updated_by,\
+                         updated_at=excluded.updated_at,revision=c.revision+1"
+                    } else {
+                        "NOTHING"
+                    };
+                    format!(
+                        "INSERT INTO {table} AS c (config_json,updated_by,updated_at,scope_type,scope_id,namespace) \
+                         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(scope_type,scope_id,namespace) DO {action} RETURNING revision"
+                    )
+                }
+            };
+            let next_rev = s
+                .query::<RevRow>(sql, args)
                 .await?
-                .pop();
-            let cur = prev.as_ref().map(|r| r.revision).unwrap_or(0);
-            if let Some(exp) = req.expected_revision
-                && cur != exp
-            {
-                return Err(state("expected_revision mismatch"));
-            }
-            let next_rev = cur + 1;
-            if prev.is_some() {
-                s.execute(
-                    format!(
-                        "UPDATE {table} SET config_json=$1,revision=$2,updated_by=$3,updated_at=$4 \
-                         WHERE scope_type=$5 AND scope_id=$6 AND namespace=$7"
-                    ),
-                    vec![
-                        Arg::Json(Some(req.config_json.clone())),
-                        Arg::Number(Some(next_rev)),
-                        Arg::Text(req.updated_by.clone()),
-                        now.into(),
-                        req.scope_type.as_str().into(),
-                        req.scope_id.clone().into(),
-                        req.namespace.clone().into(),
-                    ],
-                )
-                .await?;
-            } else {
-                s.execute(
-                    format!(
-                        "INSERT INTO {table} (scope_type,scope_id,namespace,config_json,revision,updated_by,updated_at) \
-                         VALUES ($1,$2,$3,$4,$5,$6,$7)"
-                    ),
-                    vec![
-                        req.scope_type.as_str().into(),
-                        req.scope_id.clone().into(),
-                        req.namespace.clone().into(),
-                        Arg::Json(Some(req.config_json.clone())),
-                        Arg::Number(Some(next_rev)),
-                        Arg::Text(req.updated_by.clone()),
-                        now.into(),
-                    ],
-                )
-                .await?;
-            }
-            s.wake().await?;
+                .pop()
+                .ok_or_else(|| state("expected_revision mismatch"))?
+                .revision;
+            s.notify_commit().await?;
             Ok::<_, JobLoomError>(ConfigEntry {
                 scope_type: req.scope_type,
                 scope_id: req.scope_id,
@@ -291,7 +265,7 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
                 )
                 .await?;
             if n > 0 {
-                s.wake().await?;
+                s.notify_commit().await?;
             }
             Ok::<_, JobLoomError>(n > 0)
         })
@@ -303,7 +277,11 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
         scope_id: &str,
         namespace: &str,
     ) -> Result<Option<ConfigEntry>> {
-        read!(self, s, s.get_config_entry(scope_type, scope_id, namespace).await)
+        read!(
+            self,
+            s,
+            s.get_config_entry(scope_type, scope_id, namespace).await
+        )
     }
 
     async fn upsert_config_schema(
@@ -312,11 +290,7 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
         schema: Value,
         description: Option<String>,
     ) -> Result<ConfigSchema> {
-        crate::config::validate_config_namespace(namespace)?;
-        if let Some(ref desc) = description {
-            crate::config::validate_text(desc)?;
-        }
-        crate::config::validate_config_schema(&schema)?;
+        crate::config::validate_registration(namespace, &schema, description.as_deref())?;
         atomic!(self, s, {
             let now = s.now().await?;
             let table = s.table("config_schemas");
@@ -345,17 +319,6 @@ impl<D: Database> ConfigStore for SqlBackend<D> {
 
     async fn get_config_schema(&self, namespace: &str) -> Result<Option<ConfigSchema>> {
         crate::config::validate_config_namespace(namespace)?;
-        read!(self, s, {
-            let table = s.table("config_schemas");
-            Ok(s.query::<SchemaRow>(
-                format!(
-                    "SELECT namespace,schema_json,description,updated_at FROM {table} WHERE namespace=$1"
-                ),
-                vec![namespace.into()],
-            )
-            .await?
-            .pop()
-            .map(ConfigSchema::from))
-        })
+        read!(self, s, s.config_schema(namespace).await)
     }
 }

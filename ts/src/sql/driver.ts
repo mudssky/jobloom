@@ -87,6 +87,7 @@ export function marks(n: number) {
 }
 
 export class Session {
+  wakeAfterCommit = false
   readonly pg: boolean
   readonly t: Readonly<Tables>
   readonly collation: string

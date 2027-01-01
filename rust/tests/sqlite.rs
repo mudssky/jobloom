@@ -30,6 +30,21 @@ async fn store(dir: &tempfile::TempDir, prefix: &str, migrate: bool) -> SqliteBa
 }
 
 #[tokio::test]
+async fn managed_commit_wakes_an_idle_local_worker() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(&dir, "app_", true).await;
+    let wake = db.wait_for_work("default", Duration::from_secs(60));
+    let enqueue = db.enqueue(EnqueueRequest::new("wake", serde_json::json!({})));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (_, saved) = tokio::join!(biased; wake, enqueue);
+        assert!(db.get_job(&saved.unwrap().job.id).await.is_ok());
+    })
+    .await
+    .expect("local enqueue should not wait for a fallback poll");
+}
+
+#[tokio::test]
 async fn c27_obsolete_snapshot_is_returned_to_transaction_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = store(&dir, "app_", true).await;

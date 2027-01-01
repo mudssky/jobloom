@@ -175,7 +175,12 @@ impl OpsService {
         self.check(&parts, route.permission())?;
         if matches!(
             route,
-            Route::Health | Route::Stats | Route::Schedules | Route::ConfigSchemas
+            Route::Health
+                | Route::Stats
+                | Route::Schedules
+                | Route::ConfigSchemas
+                | Route::UpsertConfig
+                | Route::DeleteConfig
         ) && uri.query().is_some_and(|query| !query.is_empty())
         {
             return Err(invalid("unexpected query"));

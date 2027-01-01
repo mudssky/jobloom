@@ -320,6 +320,9 @@ impl ConfigStore for MemoryBackend {
         let req = req.normalized()?;
         let mut state = self.lock()?;
         let now = self.current_time();
+        if let Some(schema) = state.config_schemas.get(&req.namespace) {
+            req.validate_against(schema)?;
+        }
         let key = (req.namespace.clone(), req.scope_type, req.scope_id.clone());
         let cur = state.configs.get(&key).map(|e| e.revision).unwrap_or(0);
         if let Some(exp) = req.expected_revision
@@ -366,11 +369,7 @@ impl ConfigStore for MemoryBackend {
         schema: Value,
         description: Option<String>,
     ) -> Result<ConfigSchema> {
-        crate::config::validate_config_namespace(namespace)?;
-        if let Some(ref desc) = description {
-            crate::config::validate_text(desc)?;
-        }
-        crate::config::validate_config_schema(&schema)?;
+        crate::config::validate_registration(namespace, &schema, description.as_deref())?;
         let mut state = self.lock()?;
         let now = self.current_time();
         let entry = ConfigSchema {

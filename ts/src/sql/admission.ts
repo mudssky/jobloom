@@ -62,6 +62,7 @@ export async function insertJobs(q: Session, jobs: Job[], ignore = false, raw?: 
     check(ignore || affected === groups.length, 'invalid_state_transition')
     total += affected
   }
+  if (total > 0) q.wakeAfterCommit = true
   return total
 }
 

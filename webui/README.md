@@ -1,6 +1,6 @@
 # JobLoom 共享与联邦运维控制台
 
-正式应用位于 `src/`。React + TypeScript 只调用 [Ops v1](../spec/v1/ops.md) 的 18 个操作，不依赖业务 Web 框架、Worker 或 CDN。**界面不授予权限**：所有写操作都要由宿主或网关逐次鉴权。没有配置上游时不会自动加载演示数据。
+正式应用位于 `src/`。React + TypeScript 只调用 [Ops v1](../spec/v1/ops.md) 定义的操作，不依赖业务 Web 框架、Worker 或 CDN。**界面不授予权限**：所有写操作都要由宿主或网关逐次鉴权。没有配置上游时不会自动加载演示数据。
 
 ## 接入正式应用
 

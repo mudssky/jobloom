@@ -160,15 +160,19 @@ fn cursor(raw: &str) -> Result<Cursor> {
     })
 }
 
-fn query(uri: &Uri, allowed: &[&str]) -> Result<(Page, HashMap<String, String>)> {
+fn fields(uri: &Uri, allowed: &[&str], paged: bool) -> Result<HashMap<String, String>> {
     let raw = uri.query().unwrap_or_default();
     validate_escapes(raw)?;
-    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
+    if raw.contains(';')
+        || percent_decode_str(raw).decode_utf8().is_err()
+        || (!raw.is_empty() && raw.split('&').any(str::is_empty))
+    {
         return Err(invalid("invalid query"));
     }
     let mut fields = HashMap::new();
     for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
-        if !(matches!(name.as_ref(), "cursor" | "limit") || allowed.contains(&name.as_ref()))
+        let paging = paged && matches!(name.as_ref(), "cursor" | "limit");
+        if !(paging || allowed.contains(&name.as_ref()))
             || !valid_value(&value)
             || fields
                 .insert(name.into_owned(), value.into_owned())
@@ -177,6 +181,11 @@ fn query(uri: &Uri, allowed: &[&str]) -> Result<(Page, HashMap<String, String>)>
             return Err(invalid("invalid or duplicate query field"));
         }
     }
+    Ok(fields)
+}
+
+fn query(uri: &Uri, allowed: &[&str]) -> Result<(Page, HashMap<String, String>)> {
+    let mut fields = fields(uri, allowed, true)?;
     let limit = match fields.remove("limit") {
         None => 50,
         Some(raw) => raw
@@ -228,22 +237,7 @@ pub(super) fn history(uri: &Uri) -> Result<Page> {
 }
 
 pub(super) fn workers(uri: &Uri) -> Result<WorkerFilter> {
-    let raw = uri.query().unwrap_or_default();
-    validate_escapes(raw)?;
-    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
-        return Err(invalid("invalid query"));
-    }
-    let mut fields = HashMap::new();
-    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
-        if !matches!(name.as_ref(), "status" | "queue" | "job_type")
-            || !valid_value(&value)
-            || fields
-                .insert(name.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(invalid("invalid or duplicate query field"));
-        }
-    }
+    let mut fields = fields(uri, &["status", "queue", "job_type"], false)?;
     Ok(WorkerFilter {
         status: status(&mut fields)?,
         queue: fields.remove("queue"),
@@ -252,27 +246,12 @@ pub(super) fn workers(uri: &Uri) -> Result<WorkerFilter> {
 }
 
 pub(super) fn configs(uri: &Uri) -> Result<ConfigFilter> {
-    let raw = uri.query().unwrap_or_default();
-    validate_escapes(raw)?;
-    if raw.contains(';') || percent_decode_str(raw).decode_utf8().is_err() {
-        return Err(invalid("invalid query"));
-    }
-    let mut fields = HashMap::new();
-    for (name, value) in form_urlencoded::parse(raw.as_bytes()) {
-        if !matches!(name.as_ref(), "namespace" | "scope_type" | "scope_id")
-            || !valid_value(&value)
-            || fields
-                .insert(name.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(invalid("invalid or duplicate query field"));
-        }
-    }
+    let mut fields = fields(uri, &["namespace", "scope_type", "scope_id"], false)?;
     let scope_type = fields
         .remove("scope_type")
         .map(|v| ConfigScopeType::parse(&v))
         .transpose()?;
-    if let Some(ref ns) = fields.get("namespace") {
+    if let Some(ns) = fields.get("namespace") {
         crate::config::validate_config_namespace(ns)?;
     }
     Ok(ConfigFilter {
@@ -282,17 +261,37 @@ pub(super) fn configs(uri: &Uri) -> Result<ConfigFilter> {
     })
 }
 
+// Absent members default to None, but an explicit null must not
+// silently remove a comparison or choose the runtime namespace.
+fn present<'de, D, T>(decoder: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(decoder).map(Some)
+}
+
+fn config_target(id: &str, namespace: Option<&str>) -> Result<()> {
+    if !valid_value(id) || id.chars().count() > 255 {
+        return Err(invalid("invalid scope_id"));
+    }
+    if let Some(ns) = namespace {
+        crate::config::validate_config_namespace(ns)?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpsertConfigBody {
     scope_type: ConfigScopeType,
     scope_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     namespace: Option<String>,
     config: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     expected_revision: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     updated_by: Option<String>,
 }
 
@@ -301,6 +300,14 @@ pub(super) fn upsert_config(body: &[u8]) -> Result<UpsertConfigRequest> {
         return Err(invalid("expected a JSON object"));
     }
     let parsed: UpsertConfigBody = serde_json::from_slice(body)?;
+    config_target(&parsed.scope_id, parsed.namespace.as_deref())?;
+    if parsed
+        .updated_by
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > 255)
+    {
+        return Err(invalid("invalid updated_by"));
+    }
     Ok(UpsertConfigRequest {
         scope_type: parsed.scope_type,
         scope_id: parsed.scope_id,
@@ -318,7 +325,7 @@ pub(super) fn upsert_config(body: &[u8]) -> Result<UpsertConfigRequest> {
 pub(super) struct DeleteConfigBody {
     pub(super) scope_type: ConfigScopeType,
     pub(super) scope_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub(super) namespace: Option<String>,
 }
 
@@ -326,7 +333,9 @@ pub(super) fn delete_config(body: &[u8]) -> Result<DeleteConfigBody> {
     if body.trim_ascii_start().first() != Some(&b'{') {
         return Err(invalid("expected a JSON object"));
     }
-    serde_json::from_slice(body).map_err(Into::into)
+    let parsed: DeleteConfigBody = serde_json::from_slice(body)?;
+    config_target(&parsed.scope_id, parsed.namespace.as_deref())?;
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]

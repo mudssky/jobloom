@@ -116,11 +116,17 @@ defaults (explicit caller overrides always take precedence):
 - `memory`: `poll_interval = 250ms`, `scheduler_interval = 1s`.
 - `sqlite`: `poll_interval = 750ms` (with in-process wakeup on local enqueue),
   `scheduler_interval = 2s`.
-- `postgres` with `LISTEN/NOTIFY` enabled (default): `poll_interval = 2s`
+- `postgres` with `LISTEN/NOTIFY` enabled: `poll_interval = 2s`
   (fallback alongside real-time `NOTIFY`), `scheduler_interval = 2s`.
 - `postgres` without `LISTEN/NOTIFY`: `poll_interval = 1s`,
   `scheduler_interval = 2s`.
 - `redis`: `poll_interval = 500ms`, `scheduler_interval = 2s`.
+
+Validate the resolved scheduler interval before starting any work. Leader
+renewal runs on this cadence, so `leader_ttl >= 3 * scheduler_interval`
+is required even when the interval is implicit. Fail with `invalid_argument`
+on a conflict; do not silently adjust either setting. The independent job
+poll interval does not participate in this check.
 
 ### 1.4 Schedule and ScheduleRun
 
@@ -219,7 +225,9 @@ non-sensitive business default configuration across polyglot workers:
   using RFC 7396 JSON Merge Patch (nested objects merge recursively, arrays and
   scalars replace, `null` removes an inherited key). Each write increments
   `revision`; an optional `expected_revision` enforces optimistic CAS
-  (`invalid_state_transition` on mismatch).
+  (`invalid_state_transition` on mismatch). Zero means create only, including
+  when independent writers race to create the first revision. A revision is
+  local to one stored row; a sum across layers is not a change detector.
 - **Built-in `runtime` namespace (ceiling semantics)**: controls live worker
   behavior without restarting containers:
   - `global_limit` (int `1..100000`): cluster-wide concurrent running job cap
@@ -244,9 +252,13 @@ non-sensitive business default configuration across polyglot workers:
     `description`, `additionalProperties`) for write-time validation (sparse
     non-global layers validate supplied fields while global validates required
     fields) and automatic Ops UI form rendering.
-- **Hot reload**: PostgreSQL emits `NOTIFY` on the namespace channel on config
-  writes for sub-second propagation; SQLite, Redis and non-NOTIFY deployments
-  piggyback revision checks on the worker heartbeat/reconcile cadence.
+- **Hot reload**: PostgreSQL config writes and successful deletes emit a
+  transaction-scoped `NOTIFY` on the namespace channel even when the writer
+  is not listening. Python listens by default on writable handles; Go and
+  Rust opt in, and TypeScript polls. SQLite, Redis and non-listening workers
+  check for changes on a bounded heartbeat/reconcile cadence. Check both the
+  revision and the effective document: replacing a layer or deleting and
+  recreating a row can leave the aggregate revision unchanged.
 
 Cache is opt-in with an explicit, versioned cache_key (or registered key
 extractor) and TTL, keyed separately from dedup. Cache hits within TTL skip
@@ -298,7 +310,11 @@ SQLite: WAL for managed databases; set foreign_keys and bounded busy_timeout
 per connection. Short independent writes use BEGIN IMMEDIATE; bounded
 backoff for busy, restart the whole transaction on BUSY_SNAPSHOT. Never
 commit, roll back or replay a caller-owned enqueue_in_tx transaction.
-PostgreSQL: lock in consistent ResourceLimit → Run → Job → Attempt order, recheck eligibility
+PostgreSQL: when claiming, lock the applicable `runtime.global_limit`
+configuration rows (global before queue) before counting running jobs in
+a subsequent statement. The lock must cover the same physical namespace
+even when clients use different schema spellings or a search path.
+Then lock in consistent ResourceLimit → Run → Job → Attempt order, recheck eligibility
 under lock, FOR UPDATE SKIP LOCKED, atomic quota changes, never hold a
 transaction during a callback. A transaction's RETURNING order is not a
 claim-order guarantee. Do not report an ambiguous commit as a safe failure.
@@ -370,7 +386,7 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 The names apply to the corresponding capability, not to every custom
 adapter. In particular [retention and chunking](retention.md) do not add
 mutations to a reader, and [monitoring](observability.md) does not change
-the 19 core Ops operations.
+the core [Ops operations](openapi.yaml).
 
 ## 6. Zero Web-Framework Lock-In
 

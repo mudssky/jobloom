@@ -265,3 +265,38 @@ describe('OpenAPI projections and receipts', () => {
     expect(problem(new JobLoomApiError('fencing_mismatch', 409))).toBe('fencing_mismatch')
   })
 })
+
+it('checks config targets, CAS receipts, duplicate keys and list filters', async () => {
+  const send = vi.fn<typeof fetch>()
+  const service = await one(send)
+  const target = {
+    scope_type: 'queue',
+    scope_id: 'default',
+    namespace: 'app',
+    config: { count: 2 },
+  } as const
+  const row = { ...target, revision: 3, updated_at: health.timestamp }
+  const input = { ...target, expected_revision: 2 }
+  for (const wrong of [
+    { ...row, scope_id: 'other' },
+    { ...row, revision: 8 },
+  ]) {
+    send.mockResolvedValueOnce(json(wrong))
+    await expect(service.call(signal, 'upsertConfig', input)).rejects.toMatchObject({
+      code: 'outcome_unknown',
+    })
+  }
+  send.mockResolvedValueOnce(json(row))
+  await expect(service.call(signal, 'upsertConfig', input)).resolves.toEqual(row)
+  for (const configs of [[row, row], [{ ...row, scope_type: 'worker' }]]) {
+    send.mockResolvedValueOnce(json({ configs }))
+    await expect(service.call(signal, 'listConfigs', { scope_type: 'queue' })).rejects.toMatchObject({
+      code: 'invalid_response',
+    })
+  }
+  const schema = { namespace: 'app', schema: {}, updated_at: health.timestamp }
+  send.mockResolvedValueOnce(json({ schemas: [schema, schema] }))
+  await expect(service.call(signal, 'listConfigSchemas')).rejects.toMatchObject({
+    code: 'invalid_response',
+  })
+})

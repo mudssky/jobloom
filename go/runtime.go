@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -24,10 +25,6 @@ type RuntimeOptions struct {
 	LeaseDuration     time.Duration
 	ShutdownTimeout   time.Duration
 	WorkerMetadata    json.RawMessage
-}
-
-func (o RuntimeOptions) defaults() RuntimeOptions {
-	return o.defaultsFor(nil)
 }
 
 func (o RuntimeOptions) defaultsFor(b Backend) RuntimeOptions {
@@ -78,13 +75,17 @@ func (o RuntimeOptions) defaultsFor(b Backend) RuntimeOptions {
 }
 
 func (o RuntimeOptions) validate() error {
-	if !validName(o.Queue) || o.Concurrency < 1 || o.Concurrency > 4096 || o.LeaderTTL/3 < o.SchedulerInterval || o.LeaseDuration < 3*time.Millisecond {
+	if !validName(o.Queue) || o.Concurrency < 1 || o.Concurrency > 4096 || o.LeaseDuration < 3*time.Millisecond {
 		return ErrInvalidArgument
 	}
 	for _, d := range []time.Duration{o.PollInterval, o.SchedulerInterval, o.RescueInterval, o.LeaderTTL, o.LeaseDuration, o.ShutdownTimeout} {
 		if d < time.Millisecond || d > 24*time.Hour {
 			return ErrInvalidArgument
 		}
+	}
+	if o.LeaderTTL < 3*o.SchedulerInterval {
+		return fmt.Errorf("%w: LeaderTTL must be at least %s (3 × SchedulerInterval %s)",
+			ErrInvalidArgument, 3*o.SchedulerInterval, o.SchedulerInterval)
 	}
 	if len(o.WorkerMetadata) > 0 && !validJSON(o.WorkerMetadata) {
 		return ErrInvalidArgument
@@ -178,7 +179,17 @@ type runGroup struct {
 	work     context.Context
 	wg       sync.WaitGroup
 	stopping bool // under Loom.mu; serializes manual admission against Wait
-	spawned  int  // under Loom.mu; number of worker goroutines launched in this Start cycle
+
+	// A pool belongs to one Start cycle. A late handler from a timed-out
+	// shutdown must not release a slot in a subsequent pool. All fields
+	// below except the immutable wake channel are protected by Loom.mu.
+	workers                  bool
+	spawned, inFlight, limit int
+	draining                 bool
+	poll, schedule           time.Duration
+	changed, available       chan struct{}
+	scheduleChanged          chan struct{}
+	wake                     chan struct{}
 }
 
 func (g *runGroup) launch(f func()) {
@@ -199,14 +210,17 @@ func (l *Loom) Start(ctx context.Context) error {
 	}
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
-	g := &runGroup{admit: ctx, work: work}
+	g := &runGroup{
+		admit: ctx, work: work, limit: l.options.Concurrency, poll: l.options.PollInterval, schedule: l.options.SchedulerInterval,
+		changed: make(chan struct{}), scheduleChanged: make(chan struct{}, 1), wake: make(chan struct{}, 1),
+	}
 	l.mu.Lock()
 	if l.running != nil {
 		l.mu.Unlock()
 		return ErrAlreadyExists
 	}
 	l.running = g
-	workers := len(l.jobHandlers) > 0 && !l.options.SchedulerOnly
+	g.workers = len(l.jobHandlers) > 0 && !l.options.SchedulerOnly
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
@@ -214,28 +228,10 @@ func (l *Loom) Start(ctx context.Context) error {
 		l.leadership = LeadershipSingle
 		l.mu.Unlock()
 	}()
-	l.dynLocalLimit.Store(int64(l.options.Concurrency))
-	l.dynDraining.Store(false)
-	l.dynPollNanos.Store(l.options.PollInterval.Nanoseconds())
-	l.dynSchedNanos.Store(l.options.SchedulerInterval.Nanoseconds())
-	var configDone chan struct{}
-	if _, ok := l.backend.(ConfigReader); ok {
-		revs := map[string]int64{}
-		l.syncConfigsOnce(ctx, g, workers, revs)
-		configDone = make(chan struct{})
-		go func() {
-			defer close(configDone)
-			l.configWatcher(ctx, g, workers, revs)
-		}()
-	}
-	if workers {
-		l.mu.Lock()
-		target := max(int(l.dynLocalLimit.Load()), l.options.Concurrency)
-		for g.spawned < target {
-			g.spawned++
-			g.launch(func() { l.worker(g) })
-		}
-		l.mu.Unlock()
+	_, configs := l.backend.(ConfigReader)
+	previous := make(map[string]EffectiveConfig)
+	if configs {
+		l.syncConfigsOnce(g, previous)
 	}
 	var workerStore WorkerStore
 	var hbDone chan struct{}
@@ -244,7 +240,7 @@ func (l *Loom) Start(ctx context.Context) error {
 			workerStore = ws
 			registered := false
 			if ctx.Err() == nil {
-				if _, err := ws.UpsertWorker(ctx, l.workerRegistration()); err != nil {
+				if _, err := ws.UpsertWorker(ctx, l.workerRegistration(g)); err != nil {
 					if ctx.Err() == nil {
 						l.observeError(err)
 					}
@@ -255,9 +251,17 @@ func (l *Loom) Start(ctx context.Context) error {
 			hbDone = make(chan struct{})
 			go func() {
 				defer close(hbDone)
-				l.workerPresence(ctx, ws, registered)
+				l.workerPresence(g, ws, registered)
 			}()
 		}
+	}
+	l.mu.Lock()
+	l.ensureWorkers(g)
+	l.mu.Unlock()
+	// Consume each backend hint once. Workers must not steal a config
+	// notification from the watcher while waiting for new jobs.
+	if configs {
+		g.launch(func() { l.configWatcher(g, previous) })
 	}
 	g.launch(func() { l.scheduler(g) })
 	g.launch(func() { l.reconciler(g) })
@@ -265,9 +269,6 @@ func (l *Loom) Start(ctx context.Context) error {
 	l.mu.Lock()
 	g.stopping = true
 	l.mu.Unlock()
-	if configDone != nil {
-		<-configDone
-	}
 	if hbDone != nil {
 		<-hbDone
 	}
@@ -294,8 +295,9 @@ func (l *Loom) Start(ctx context.Context) error {
 	return shutdownErr
 }
 
-func (l *Loom) workerRegistration() WorkerRegistration {
+func (l *Loom) workerRegistration(g *runGroup) WorkerRegistration {
 	l.mu.RLock()
+	conc, draining := g.limit, g.draining
 	jobTypes := make([]string, 0, len(l.jobHandlers))
 	for typ := range l.jobHandlers {
 		jobTypes = append(jobTypes, typ)
@@ -309,12 +311,8 @@ func (l *Loom) workerRegistration() WorkerRegistration {
 		queues = []string{l.options.Queue}
 	}
 	status := WorkerStatusOnline
-	if l.dynDraining.Load() {
+	if draining {
 		status = WorkerStatusDraining
-	}
-	conc := int(l.dynLocalLimit.Load())
-	if conc < 1 {
-		conc = l.options.Concurrency
 	}
 	return WorkerRegistration{
 		WorkerID:    l.instanceID,
@@ -328,7 +326,8 @@ func (l *Loom) workerRegistration() WorkerRegistration {
 	}
 }
 
-func (l *Loom) workerPresence(ctx context.Context, ws WorkerStore, registered bool) {
+func (l *Loom) workerPresence(g *runGroup, ws WorkerStore, registered bool) {
+	ctx := g.admit
 	period := l.options.LeaseDuration / 3
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
@@ -338,7 +337,7 @@ func (l *Loom) workerPresence(ctx context.Context, ws WorkerStore, registered bo
 			return
 		case <-ticker.C:
 			beat, finish := context.WithTimeout(ctx, period)
-			reg := l.workerRegistration()
+			reg := l.workerRegistration(g)
 			var err error
 			if !registered {
 				_, err = ws.UpsertWorker(beat, reg)
@@ -359,52 +358,17 @@ func (l *Loom) workerPresence(ctx context.Context, ws WorkerStore, registered bo
 	}
 }
 
-func (l *Loom) effectivePollInterval() time.Duration {
-	if ns := l.dynPollNanos.Load(); ns >= int64(time.Millisecond) {
-		return time.Duration(ns)
-	}
-	return l.options.PollInterval
-}
-
-func (l *Loom) effectiveSchedulerInterval() time.Duration {
-	if ns := l.dynSchedNanos.Load(); ns >= int64(time.Millisecond) {
-		return time.Duration(ns)
-	}
-	return l.options.SchedulerInterval
-}
-
-func (l *Loom) notifyConfigWake() {
-	select {
-	case l.configWake <- struct{}{}:
-	default:
+// Called with Loom.mu held, before shutdown can begin waiting for workers.
+func (l *Loom) ensureWorkers(g *runGroup) {
+	for g.workers && !g.stopping && g.spawned < g.limit {
+		slot := g.spawned
+		g.spawned++
+		g.launch(func() { l.worker(g, slot) })
 	}
 }
 
-func (l *Loom) tryAcquireLocalSlot() bool {
-	for {
-		cur := l.dynInFlight.Load()
-		limit := l.dynLocalLimit.Load()
-		if limit < 1 {
-			limit = 1
-		}
-		if cur >= limit {
-			return false
-		}
-		if l.dynInFlight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-	}
-}
-
-func (l *Loom) releaseLocalSlot() {
-	l.dynInFlight.Add(-1)
-	select {
-	case l.slotSignal <- struct{}{}:
-	default:
-	}
-}
-
-func (l *Loom) syncConfigsOnce(ctx context.Context, g *runGroup, workers bool, revs map[string]int64) {
+func (l *Loom) syncConfigsOnce(g *runGroup, previous map[string]EffectiveConfig) {
+	ctx := g.admit
 	if ctx.Err() != nil {
 		return
 	}
@@ -420,31 +384,45 @@ func (l *Loom) syncConfigsOnce(ctx context.Context, g *runGroup, workers bool, r
 		if ctx.Err() != nil {
 			return
 		}
-		eff, err := l.GetEffectiveConfig(ctx, ns, l.serviceName, l.options.Queue, l.instanceID)
+		queue := l.options.Queue
+		if l.queues != nil {
+			queue = l.queues.names[0]
+		}
+		eff, err := l.GetEffectiveConfig(ctx, ns, l.serviceName, queue, l.instanceID)
 		if err != nil {
 			if ctx.Err() == nil {
 				l.observeError(err)
 			}
 			continue
 		}
-		prev, seen := revs[ns]
-		if seen && prev == eff.Revision {
+		prev, seen := previous[ns]
+		if seen && prev.Revision == eff.Revision && bytes.Equal(prev.Config, eff.Config) {
 			continue
 		}
-		revs[ns] = eff.Revision
+		previous[ns] = eff
 		if ns == ConfigNamespaceRuntime {
-			l.applyRuntimeConfig(g, workers, eff.Config)
+			l.applyRuntimeConfig(g, eff.Config)
 		}
 		l.mu.RLock()
 		handlers := slices.Clone(l.configSubscribers[ns])
 		l.mu.RUnlock()
 		for _, h := range handlers {
-			h(ctx, eff)
+			l.deliverConfig(ctx, h, eff)
 		}
 	}
 }
 
-func (l *Loom) applyRuntimeConfig(g *runGroup, workers bool, raw json.RawMessage) {
+func (l *Loom) deliverConfig(ctx context.Context, h ConfigChangeHandler, eff EffectiveConfig) {
+	defer func() {
+		if recover() != nil {
+			l.observeError(ErrInternal)
+		}
+	}()
+	eff.Config = bytes.Clone(eff.Config)
+	h(ctx, eff)
+}
+
+func (l *Loom) applyRuntimeConfig(g *runGroup, raw json.RawMessage) {
 	var cfg RuntimeDynamicConfig
 	if len(raw) > 0 && json.Unmarshal(raw, &cfg) != nil {
 		return
@@ -468,24 +446,27 @@ func (l *Loom) applyRuntimeConfig(g *runGroup, workers bool, raw json.RawMessage
 			sched = candidate
 		}
 	}
-	l.dynLocalLimit.Store(int64(localLimit))
-	l.dynDraining.Store(draining)
-	l.dynPollNanos.Store(poll.Nanoseconds())
-	l.dynSchedNanos.Store(sched.Nanoseconds())
-	if workers && g != nil {
-		l.mu.Lock()
-		if !g.stopping {
-			for g.spawned < localLimit {
-				g.spawned++
-				g.launch(func() { l.worker(g) })
-			}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if g.schedule != sched {
+		g.schedule = sched
+		select {
+		case g.scheduleChanged <- struct{}{}:
+		default:
 		}
-		l.mu.Unlock()
 	}
-	l.notifyConfigWake()
+	g.limit, g.draining, g.poll = localLimit, draining, poll
+	// Closing a generation broadcasts to every sleeper, even if a poll
+	// interval was set to hours. Active handlers keep their original leases.
+	close(g.changed)
+	g.changed = make(chan struct{})
+	if g.spawned > 0 {
+		l.ensureWorkers(g)
+	}
 }
 
-func (l *Loom) configWatcher(ctx context.Context, g *runGroup, workers bool, revs map[string]int64) {
+func (l *Loom) configWatcher(g *runGroup, previous map[string]EffectiveConfig) {
+	ctx := g.admit
 	period := min(l.options.LeaseDuration/3, 5*time.Second)
 	if period < 50*time.Millisecond {
 		period = 50 * time.Millisecond
@@ -505,45 +486,60 @@ func (l *Loom) configWatcher(ctx context.Context, g *runGroup, workers bool, rev
 				wake = nil
 				continue
 			}
-			l.syncConfigsOnce(ctx, g, workers, revs)
-			l.notifyConfigWake()
+			l.syncConfigsOnce(g, previous)
+			select {
+			case g.wake <- struct{}{}:
+			default:
+			}
 		case <-ticker.C:
-			l.syncConfigsOnce(ctx, g, workers, revs)
+			l.syncConfigsOnce(g, previous)
 		}
 	}
 }
 
-func (l *Loom) worker(g *runGroup) {
-	var wake <-chan struct{}
+func (l *Loom) worker(g *runGroup, slot int) {
 	queue := l.options.Queue
 	if l.queues != nil {
 		queue = ""
 	}
-	if source, ok := l.backend.(WakeupSource); ok {
-		wake = source.Wakeups()
+	var wake <-chan struct{} = g.wake
+	if _, watches := l.backend.(ConfigReader); !watches {
+		if src, ok := l.backend.(WakeupSource); ok {
+			wake = src.Wakeups()
+		}
 	}
 	for g.admit.Err() == nil {
-		if l.dynDraining.Load() {
+		l.mu.Lock()
+		poll, changed := g.poll, g.changed
+		if g.draining || slot >= g.limit || g.inFlight >= g.limit {
+			var available <-chan struct{}
+			if !g.draining && slot < g.limit {
+				// A higher-numbered slot is still finishing after a shrink.
+				if g.available == nil {
+					g.available = make(chan struct{})
+				}
+				available = g.available
+			}
+			l.mu.Unlock()
 			select {
 			case <-g.admit.Done():
 				return
-			case <-l.configWake:
-			case <-time.After(l.effectivePollInterval()):
+			case <-changed:
+			case <-available:
 			}
 			continue
 		}
-		if !l.tryAcquireLocalSlot() {
-			select {
-			case <-g.admit.Done():
-				return
-			case <-l.slotSignal:
-			case <-l.configWake:
-			case <-time.After(l.effectivePollInterval()):
-			}
-			continue
-		}
+		g.inFlight++
+		l.mu.Unlock()
+
 		n, err := l.runOnce(g.admit, g.work, queue, 1)
-		l.releaseLocalSlot()
+		l.mu.Lock()
+		g.inFlight--
+		if g.available != nil {
+			close(g.available)
+			g.available = nil
+		}
+		l.mu.Unlock()
 		if err != nil && (g.admit.Err() == nil || IsCode(err, ErrFencingMismatch.Code)) {
 			l.observeError(err)
 		}
@@ -553,12 +549,12 @@ func (l *Loom) worker(g *runGroup) {
 		select {
 		case <-g.admit.Done():
 			return
-		case <-l.configWake:
+		case <-changed:
 		case _, open := <-wake:
 			if !open {
 				wake = nil
 			}
-		case <-time.After(l.effectivePollInterval()):
+		case <-time.After(poll):
 		}
 	}
 }

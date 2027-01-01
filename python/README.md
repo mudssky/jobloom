@@ -204,7 +204,7 @@ or `bearer_auth(token, scopes)` to protect reads. Enabling mutations requires
 Accepted manual runs outlive the request; keep the loop alive and
 `await app.shutdown()` before closing the store.
 
-See the [v1 Ops contract](../spec/v1/ops.md) for the 18 routes, cursor
+See the [v1 Ops contract](../spec/v1/ops.md) for the routes, cursor
 semantics, public DTOs and error codes.
 
 ## Fair queues, streaming and retention

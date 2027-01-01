@@ -1,7 +1,7 @@
 /** JobLoom's standalone Redis 7+ backend. Requires the optional @redis/client peer. */
 import type { ConfigScopeType } from './types.js'
 import {
-  normalizeConfigObject, normalizeScope, validConfigNamespace, validScopeType, validateConfigSchema,
+  RUNTIME_NAMESPACE, normalizeConfigObject, normalizeScope, validConfigNamespace, validScopeType, validateConfigSchema, validateConfigWrite, rejectSensitiveConfig,
 } from './worker/config.js'
 import type {
   Backend, BatchEnqueuer, CacheStore, ClaimRequest, ConfigEntry, ConfigFilter, ConfigSchema, ConfigStore,
@@ -279,6 +279,8 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
     const s = normalizeScope(input.scopeType, input.scopeId, input.namespace)
     const updatedBy = optional(input.updatedBy)
     const canonical = normalizeConfigObject(input.config)
+    const schema = s.namespace === RUNTIME_NAMESPACE ? undefined : await this.getConfigSchema(s.namespace)
+    validateConfigWrite(s, canonical, schema, input.expectedRevision, input.updatedBy)
     const args: Record<string, unknown> = {
       scope_type: s.scopeType,
       scope_id: s.scopeId,
@@ -314,7 +316,8 @@ export class RedisBackend extends RedisSchedules implements Backend, BatchEnqueu
   }
 
   async upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
-    check(validConfigNamespace(namespace))
+    check(validConfigNamespace(namespace) && namespace !== RUNTIME_NAMESPACE)
+    rejectSensitiveConfig(description)
     const desc = optional(description)
     const canonical = validateConfigSchema(schema)
     const args: Record<string, unknown> = {

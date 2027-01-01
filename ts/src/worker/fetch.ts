@@ -1,13 +1,13 @@
 import { errorCodes } from '../types.js'
-import type { BatchRetryItem, ConfigScopeType, ErrorCode, HealthSnapshot } from '../types.js'
+import type { BatchRetryItem, ErrorCode, HealthSnapshot } from '../types.js'
 import {
-  builtinRuntimeConfigSchema, CONFIG_SCOPE_TYPES, RUNTIME_NAMESPACE, validConfigNamespace, validScopeType,
+  builtinRuntimeConfigSchema, configObject, RUNTIME_NAMESPACE, validConfigNamespace, validScopeType,
 } from './config.js'
 import { JobLoomError } from './domain.js'
-import type { ConfigStore, JsonObject, OpsReader, StorePage } from './domain.js'
+import type { ConfigStore, OpsReader, StorePage } from './domain.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
-import { check, instant, integer, jobStatuses, resource, runStatuses, text, workerStatuses } from './validation.js'
+import { check, compare, instant, integer, jobStatuses, resource, runStatuses, text, workerStatuses } from './validation.js'
 import {
   attemptView, configSchemaView, configView, executionView, healthView, jobView, runView, scheduleView,
   statsView, workerView,
@@ -124,6 +124,7 @@ function query(url: URL, filters: string[] = []) {
 
 function filterQuery(url: URL, allowed: string[]) {
   decode(url.search)
+  if (url.search) check(url.search.slice(1).split('&').every(Boolean))
   const args = url.searchParams, keys = new Set(allowed)
   for (const [key, value] of args) {
     check(keys.delete(key))
@@ -150,7 +151,8 @@ function projectPage<T extends {id: string}>(
   }
 }
 
-async function selection(request: Request): Promise<string[]> {
+async function jsonBody(request: Request) {
+  check(!request.headers.has('content-encoding'))
   const type = request.headers.get('content-type')
   check(!type || type.split(';')[0]!.trim().toLowerCase() === 'application/json')
   check(request.body && !request.bodyUsed)
@@ -169,26 +171,40 @@ async function selection(request: Request): Promise<string[]> {
       used += part.value.byteLength
     }
     const raw = decoder.decode(bytes.subarray(0, used))
-    const body: unknown = JSON.parse(raw)
-    check(body && typeof body === 'object' && Object.keys(body).length === 1 &&
-      Object.hasOwn(body, 'job_ids') && 'job_ids' in body && Array.isArray(body.job_ids))
-    // JSON.parse accepts duplicate object keys. A valid selection contains
-    // one property separator outside string literals, even with escaped keys.
+    // Each object member contributes one colon outside string literals.
+    // JSON.parse collapses duplicates, including escaped spellings of a key.
+    let fields = 0
+    const body: unknown = JSON.parse(raw, (_, value: unknown) => {
+      if (configObject(value)) fields += Object.keys(value).length
+      return value
+    })
     let quoted = false, separators = 0
     for (let i = 0; i < raw.length; i++) {
       if (quoted && raw[i] === '\\') i++
       else if (raw[i] === '"') quoted = !quoted
       else if (!quoted && raw[i] === ':') separators++
     }
-    const ids = body.job_ids
-    check(separators === 1 && ids.length && ids.length <= 100 && new Set(ids).size === ids.length)
-    for (const id of ids) check([...resource(id)].length <= 255)
-    return ids
+    check(configObject(body) && separators === fields)
+    return body
   } catch {
     throw new JobLoomError('invalid_argument')
   } finally {
     source.releaseLock()
   }
+}
+
+async function selection(request: Request): Promise<string[]> {
+  const body = await jsonBody(request)
+  const ids = body.job_ids
+  check(Object.keys(body).length === 1 && Array.isArray(ids) && ids.length > 0 && ids.length <= 100)
+  check(new Set(ids).size === ids.length && ids.every((id): id is string =>
+    typeof id === 'string' && [...resource(id)].length <= 255))
+  return ids
+}
+
+function configName(value: unknown): string {
+  check(typeof value === 'string' && [...text(value)].length <= 255)
+  return value
 }
 
 function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, options: FetchOptions,
@@ -252,10 +268,10 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
             const ns = args.get('namespace') ?? undefined
             if (ns !== undefined) check(validConfigNamespace(ns))
             const st = args.get('scope_type') ?? undefined
-            if (st !== undefined) check((CONFIG_SCOPE_TYPES as readonly string[]).includes(st))
-            const rows = await cfgReader.listConfigs!({
+            check(st === undefined || validScopeType(st))
+            const rows = await cfgReader.listConfigs({
               namespace: ns,
-              scopeType: st as ConfigScopeType | undefined,
+              scopeType: st,
               scopeId: args.get('scope_id') ?? undefined,
             })
             return respond({ configs: rows.map(configView) })
@@ -268,10 +284,10 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
         if (path === 'config-schemas') {
           const cfgReader = reader as Partial<ConfigStore>
           check(typeof cfgReader.listConfigSchemas === 'function', 'backend_unavailable')
-          const stored = await cfgReader.listConfigSchemas!()
+          const stored = await cfgReader.listConfigSchemas()
           const byNs = new Map(stored.map(s => [s.namespace, s]))
           byNs.set(RUNTIME_NAMESPACE, builtinRuntimeConfigSchema())
-          const schemas = [...byNs.values()].sort((a, b) => a.namespace.localeCompare(b.namespace))
+          const schemas = [...byNs.values()].sort((a, b) => compare(a.namespace, b.namespace))
           return respond({ schemas: schemas.map(configSchemaView) })
         }
         throw new JobLoomError('not_found')
@@ -281,37 +297,23 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
       check(!url.search)
       const store = app.backend
       if (path === 'configs' || path === 'configs/delete') {
-        const content = request.headers.get('content-type')
-        if (content) check(content.split(';', 1)[0]!.trim().toLowerCase() === 'application/json')
-        const bodyText = await request.text()
-        check(bodyText.length > 0 && new TextEncoder().encode(bodyText).length <= 65536)
-        let parsed: unknown
-        try { parsed = JSON.parse(bodyText) } catch { throw new JobLoomError('invalid_argument') }
-        check(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed))
-        const obj = parsed as Record<string, unknown>
-        if (path === 'configs') {
-          const allowed = new Set(['scope_type', 'scope_id', 'namespace', 'config', 'expected_revision', 'updated_by'])
-          for (const k of Object.keys(obj)) check(allowed.has(k))
-          check(validScopeType(obj.scope_type) && typeof obj.scope_id === 'string' && obj.config !== undefined)
-          const entry = await app.upsertConfig({
-            scopeType: obj.scope_type,
-            scopeId: obj.scope_id,
-            namespace: typeof obj.namespace === 'string' ? obj.namespace : undefined,
-            config: obj.config as JsonObject,
-            expectedRevision: typeof obj.expected_revision === 'number' ? obj.expected_revision : undefined,
-            updatedBy: typeof obj.updated_by === 'string' ? obj.updated_by : undefined,
-          })
-          return respond(configView(entry))
-        }
+        const obj = await jsonBody(request)
+        const { scope_type: scopeType, namespace, expected_revision: expectedRevision } = obj
+        const scopeId = configName(obj.scope_id)
+        check(validScopeType(scopeType) && (namespace === undefined || validConfigNamespace(namespace)))
         const allowed = new Set(['scope_type', 'scope_id', 'namespace'])
-        for (const k of Object.keys(obj)) check(allowed.has(k))
-        check(validScopeType(obj.scope_type) && typeof obj.scope_id === 'string')
-        const deleted = await app.deleteConfig(
-          obj.scope_type,
-          obj.scope_id,
-          typeof obj.namespace === 'string' ? obj.namespace : undefined,
-        )
-        return respond({ deleted })
+        if (path === 'configs/delete') {
+          check(Object.keys(obj).every(k => allowed.has(k)))
+          return respond({ deleted: await app.deleteConfig(scopeType, scopeId, namespace) })
+        }
+        allowed.add('config').add('expected_revision').add('updated_by')
+        check(Object.keys(obj).every(k => allowed.has(k)) && configObject(obj.config))
+        check(expectedRevision === undefined || typeof expectedRevision === 'number')
+        const entry = await app.upsertConfig({
+          scopeType, scopeId, namespace, config: obj.config, expectedRevision,
+          updatedBy: obj.updated_by === undefined ? undefined : configName(obj.updated_by),
+        })
+        return respond(configView(entry))
       }
       if (path === 'jobs/retry-batch') {
         const ids = await selection(request)

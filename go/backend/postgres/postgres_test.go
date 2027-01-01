@@ -133,6 +133,30 @@ func oneConnection(t *testing.T, dsn string) string {
 	return u.String()
 }
 
+func TestPollingConfigWriterNotifiesListeners(t *testing.T) {
+	cfg, _ := namespace(t)
+	writer := openTest(t, cfg)
+	cfg.EnableListenNotify = true
+	listener := openTest(t, cfg)
+	wait := func() {
+		t.Helper()
+		select {
+		case <-listener.Wakeups():
+		case <-time.After(2 * time.Second):
+			t.Fatal("configuration commit did not notify a listening peer")
+		}
+	}
+	req := jl.UpsertConfigRequest{ScopeType: jl.ConfigScopeGlobal, Config: json.RawMessage(`{"draining":true}`)}
+	if _, err := writer.UpsertConfig(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	wait()
+	if ok, err := writer.DeleteConfig(t.Context(), jl.ConfigScopeGlobal, "default", "runtime"); !ok || err != nil {
+		t.Fatalf("delete: %v, %v", ok, err)
+	}
+	wait()
+}
+
 func TestEnqueueInTxAndWakeups(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()

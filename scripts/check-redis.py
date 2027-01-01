@@ -117,6 +117,21 @@ class RedisFixture(unittest.TestCase):
 
 
 class RedisContract(RedisFixture):
+    def test_config_caps_count_all_running_jobs_and_release_on_terminal_transitions(self):
+        self.reject("invalid_argument", "upsert_config_schema", namespace="runtime", schema_json="{}")
+        self.call("upsert_config", scope_type="global", scope_id="default", config_json='{"global_limit":2}')
+        self.call("upsert_config", scope_type="queue", scope_id="a", config_json='{"global_limit":1}')
+        for queue in ("a", "b", "c"):
+            for n in range(2):
+                self.call("enqueue", id=f"{queue}{n}", queue=queue, job_type="fetch")
+        a, = self.call("claim", worker_id="w", queue="a", limit=2)
+        b, = self.call("claim", worker_id="w", queue="b")
+        self.assertEqual(self.call("claim", worker_id="w", queue="c"), [])
+        self.call("complete", **owner(b))
+        self.assertEqual(self.call("claim", worker_id="w", queue="a"), [])
+        self.call("cancel_job", job_id=a["job"]["id"])
+        self.assertEqual(len(self.call("claim", worker_id="w", queue="c", limit=2)), 2)
+
     def test_token_ceiling_cancels_standalone_and_entire_run(self):
         maximum = "9223372036854775807"
         # Only seed untouched, pending fixture rows. Redis creates the real

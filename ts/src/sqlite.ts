@@ -8,6 +8,7 @@ import { nativeConnection, sqliteError } from './sql/sqlite-native.js'
 import type { SQLiteTransaction } from './sql/sqlite-native.js'
 import type { EnqueueRequest } from './worker/domain.js'
 import { check, normalizeEnqueue } from './worker/validation.js'
+import { localWakeups } from './worker/wakeup.js'
 
 export type { DatabaseNamingConfig } from './sql/driver.js'
 export type { SQLiteOptions, SQLiteTransaction }
@@ -15,7 +16,10 @@ export { SQLiteBusyError } from './sql/sqlite-native.js'
 
 /** Managed statements use a single dedicated SQLite worker thread. */
 export class SQLiteBackend extends SqlBackend {
-  private constructor(driver: SQLiteDriver) { super(driver) }
+  private constructor(driver: SQLiteDriver) {
+    super(driver)
+    localWakeups.set(this, driver.wakeup)
+  }
 
   /** Verify an existing ledger or explicitly initialize an empty namespace. */
   static async open(options: SQLiteOptions) {

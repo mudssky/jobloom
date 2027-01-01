@@ -119,7 +119,7 @@ def check_vectors(doc):
         for code in strings(gate["cases"], f"{suite}.cases"):
             require(code not in required, f"{code}: assigned to multiple suites")
             required[code] = (suite, backends)
-    require(required.keys() == CASES, "coverage must contain C01–C30 exactly once")
+    require(required.keys() == CASES, f"coverage must contain {min(CASES)}–{max(CASES)} exactly once")
 
     ids = {}
     for case in doc["scenarios"]:

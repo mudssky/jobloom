@@ -507,10 +507,8 @@ local function clamp_global_limit(queue, limit)
     end
     local g_lim = runtime_global_limit('global', 'default')
     if g_lim then
-        local total = 0
-        for _, qname in ipairs(call('ZRANGE', p .. 'queues', 0, -1)) do
-            total = total + tonumber(call('HGET', qkey(qname) .. ':counts', 'running') or 0)
-        end
+        -- transition() already maintains this index for every queue.
+        local total = call('ZCARD', job_index(nil, nil, 'running'))
         local rem = g_lim - total
         if rem <= 0 then return 0 end
         if rem < limit then limit = rem end
@@ -1510,6 +1508,7 @@ end
 
 function handlers.upsert_config_schema()
     local ns = text(req.namespace)
+    check(ns ~= 'runtime')
     local schema_json = text(req.schema_json)
     local desc = optional(req.description)
     local entry = {

@@ -1,7 +1,7 @@
 import type { ConfigScopeType, JobStatus } from '../types.js'
 import {
   extractRuntimeGlobalLimit, GLOBAL_SCOPE_ID, normalizeConfigObject, normalizeScope,
-  RUNTIME_NAMESPACE, validConfigNamespace, validScopeType, validateConfigSchema,
+  RUNTIME_NAMESPACE, validConfigNamespace, validScopeType, validateConfigSchema, validateConfigWrite, rejectSensitiveConfig,
 } from './config.js'
 import type {
   Attempt, Backend, BatchEnqueuer, CacheStore, ClaimedJob, ClaimRequest, ConfigEntry, ConfigFilter,
@@ -540,8 +540,9 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   async upsertConfig(input: UpsertConfigInput): Promise<ConfigEntry> {
     const { scopeType, scopeId, namespace } = normalizeScope(input.scopeType, input.scopeId, input.namespace)
     const updatedBy = optional(input.updatedBy)
-    if (input.expectedRevision !== undefined) integer(input.expectedRevision, 0, Number.MAX_SAFE_INTEGER)
     const canonical = normalizeConfigObject(input.config)
+    const schema = this.#configSchemas.get(namespace)
+    validateConfigWrite({ scopeType, scopeId, namespace }, canonical, schema, input.expectedRevision, input.updatedBy)
     const key = this.#configKey(namespace, scopeType, scopeId)
     const prev = this.#configs.get(key)
     const cur = prev?.revision ?? 0
@@ -581,7 +582,8 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
   }
 
   async upsertConfigSchema(namespace: string, schema: JsonObject, description?: string): Promise<ConfigSchema> {
-    check(validConfigNamespace(namespace))
+    check(validConfigNamespace(namespace) && namespace !== RUNTIME_NAMESPACE)
+    rejectSensitiveConfig(description)
     const desc = optional(description)
     const canonical = validateConfigSchema(schema)
     const entry: ConfigSchema = { namespace, schema: canonical, description: desc, updatedAt: this.time() }

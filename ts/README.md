@@ -222,7 +222,7 @@ const handle = createFetchHandler(app, { mount: '/_jobloom' })
 const response = await handle(new Request('https://example.test/_jobloom/api/v1/health'))
 ```
 
-The handler serves all 18 Ops v1 routes relative to the mount. A trusted
+The handler serves the [Ops v1 routes](../spec/v1/ops.md) relative to the mount. A trusted
 local read mount needs no registered handlers. Use `createReadOnlyHandler(
 reader, health, options)` to give the adapter only the reader capability.
 For a remote mount, configure `authorize(request, permission)` or protect

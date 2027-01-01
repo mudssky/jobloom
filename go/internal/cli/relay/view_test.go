@@ -174,3 +174,21 @@ func TestCursorMustIdentifyLastReturnedRow(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigProjectionRejectsWrongReceiptsAndNestedCredentials(t *testing.T) {
+	const row = `{"namespace":"app","scope_type":"global","scope_id":"default","revision":1,"updated_at":"2026-01-01T00:00:00.000Z","config":`
+	op, _ := lookup("GET", apiPrefix+"configs")
+	for _, value := range []string{`{"x":[{"note":"upstream-test"}]}`, `{"nested":{"apiKey":"bad"}}`, `{"upstream-test":true}`} {
+		_, _, err := op.reply(200, []byte(`{"configs":[`+row+value+`}]}`), "upstream-test")
+		if err != jl.ErrBackendUnavailable {
+			t.Fatal("credential-like config escaped projection")
+		}
+	}
+	write, _ := lookup("POST", apiPrefix+"configs")
+	if _, ok := write.body([]byte(`{"scope_type":"global","scope_id":"default","namespace":"other","config":{}}`)); !ok {
+		t.Fatal("valid request rejected")
+	}
+	if _, _, err := write.reply(200, []byte(row+"{}}"), ""); err != jl.ErrOutcomeUnknown {
+		t.Fatal("confirmed a different config target")
+	}
+}

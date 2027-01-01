@@ -286,3 +286,59 @@ func TestInvalidConfiguration(t *testing.T) {
 		t.Fatal("missing reader accepted")
 	}
 }
+
+func TestConfigGatewayUsesExistingGrantsAndCAS(t *testing.T) {
+	app := jl.New()
+	var calls atomic.Int32
+	handler := app.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(r *http.Request, p jl.Permission) error {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer upstream-test" || r.Header.Get("Cookie") != "" {
+			return jl.ErrUnauthorized
+		}
+		return nil
+	}))
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	config := env{
+		"JOBLOOM_UI_TOKEN": "PRIVATE_UI", "JOBLOOM_UI_SCOPES": "ops:read,ops:control",
+		"JOBLOOM_UPSTREAM_A_TOKEN": "upstream-test", "JOBLOOM_UPSTREAM_A_SCOPES": "ops:read,ops:control",
+		"JOBLOOM_UPSTREAM_B_TOKEN": "upstream-test", "JOBLOOM_UPSTREAM_B_SCOPES": "ops:read",
+	}
+	gateway, err := NewFederation("a="+server.URL+",b="+server.URL, true, config.get)
+	must(t, err)
+	local, err := NewDirect(app.HTTPHandler(), config.get)
+	must(t, err)
+	const base = "/services/a/api/v1/configs"
+	const target = `{"namespace":"app","scope_type":"queue","scope_id":"a & b"`
+	const valid = target + `,"config":{"nested":{"a":1},"reset":null},"expected_revision":0}`
+	request(t, gateway, "POST", "/services/b/api/v1/configs", "PRIVATE_UI", valid, 403)
+	request(t, local, "POST", "/api/v1/configs", "PRIVATE_UI", valid, 403)
+	request(t, gateway, "POST", base, "", valid, 401)
+	for _, invalid := range []string{
+		target + `,"config":{"items":[{"password":"bad"}]}}`,
+		target + `,"config":{},"expected_revision":"1"}`,
+		target + `,"config":{},"scope_id":"other"}`,
+		target + `,"config":{},"updated_by":null}`,
+		`{"scope_type":"global","config":{}}`,
+	} {
+		request(t, gateway, "POST", base, "PRIVATE_UI", invalid, 400)
+	}
+	request(t, gateway, "POST", base+"?&", "PRIVATE_UI", valid, 400)
+	request(t, gateway, "GET", base+"?namespace=app&namespace=app", "PRIVATE_UI", "", 400)
+	if calls.Load() != 0 {
+		t.Fatal("invalid operation reached the upstream")
+	}
+	request(t, gateway, "POST", base, "PRIVATE_UI", valid, 200)
+	request(t, gateway, "POST", base, "PRIVATE_UI", valid, 409)
+	for prefix, h := range map[string]http.Handler{"": local, "/services/a": gateway} {
+		got := request(t, h, "GET", prefix+"/api/v1/configs?scope_type=queue&scope_id=a+%26+b&namespace=app", "PRIVATE_UI", "", 200)
+		if !strings.Contains(got, `"reset":null`) || !strings.Contains(got, `"revision":1`) {
+			t.Fatal("lost patch values")
+		}
+		request(t, h, "GET", prefix+"/api/v1/config-schemas", "PRIVATE_UI", "", 200)
+	}
+	request(t, gateway, "POST", base+"/delete", "PRIVATE_UI", target+"}", 200)
+	if calls.Load() != 5 {
+		t.Fatal("unexpected forwarding or write replay")
+	}
+}

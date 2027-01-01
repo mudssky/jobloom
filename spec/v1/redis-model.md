@@ -204,7 +204,9 @@ applying changes. Do not corrupt keys externally or partially grant writes.
   Each Run publishes at most one ready head when active and below its cap;
   claim merges eligible streams and can take more than one slot per Run.
 * Reverse lexical indexes support filtered cursor queries (Run membership
-  bounded by the batch cap), queue counters and catalog reads. No global
+  bounded by the batch cap), queue counters and catalog reads. For
+  `runtime.global_limit` use the running-status index cardinality for the
+  whole namespace and the running counter for a single queue. No global
   key scans or queue-wide eligibility scans. Leader leases and caches use
   Redis TTLs. A cached value is valid only while `expires_at > Redis TIME`
   or it has no expiry. At the exact deadline Redis can still return a key

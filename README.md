@@ -12,13 +12,14 @@ JobLoom is an MIT-licensed, embeddable job queue, batch `Run` engine, cron sched
 
 Capabilities that usually require paid Pro tiers or multiple standalone services come built in under MIT:
 
-- **Cross-language multi-process coordination**: Rust, Go, Python, and TypeScript SDKs share one canonical wire/storage specification (`spec/v1`), identical verbs, and cross-language PostgreSQL `LISTEN/NOTIFY` wakeups.
-- **Cluster-wide `global_limit` + per-worker `local_limit` hot controls**: Tune concurrency ceilings, `draining` mode, and poll/scheduler intervals live from the database or Ops WebUI without restarting containers (strict ceiling semantics — JobLoom never starts or stops your containers).
-- **Per-resource cross-process throttling**: Attach `concurrency_key` to jobs and enforce durable `max_concurrency` + `min_interval_ms` limits across all languages and hosts without starving unrelated queues.
+- **Cross-language coordination**: All four SDKs share `spec/v1`. For PostgreSQL, Go and Rust opt into `LISTEN`, Python listens by default on writable connections, and TypeScript polls. All four notify listeners when configuration writes commit.
+- **Worker discovery**: Inspect registered handlers, queues, slot counts and presence in the Workers view without exposing raw worker metadata.
+- **Cluster-wide `global_limit` + per-worker `local_limit` hot controls**: Tune concurrency ceilings, `draining` mode, and poll/scheduler intervals through the SDK or an authorized Ops WebUI without restarting containers (strict ceiling semantics — JobLoom never starts or stops your containers).
+- **Per-resource cross-process throttling**: Attach `concurrency_key` to jobs and enforce durable `max_concurrency` + `min_interval_ms` limits across all languages and hosts while allowing other resource keys to proceed.
 - **Zero-middleware dynamic config + JSON Schema guard**: Layered `global < service < queue < worker` (RFC 7396 merge) for non-sensitive runtime and business defaults, with write-time schema validation, automatic secret/password/cookie/token rejection, and schema-driven Ops UI forms.
 - **Backend-aware defaults out of the box**: PostgreSQL with `LISTEN/NOTIFY` uses a gentle `2s` fallback poll; SQLite uses in-process wakeups plus `750ms` fallback to avoid write-lock contention; explicit caller overrides always win.
 - **Batch `Run` engine & differentiated retention**: Group jobs into a `Run` with pause/resume/cancel, one-click `rerun_failed`, and `clone`. Opt-in bounded cleanup supports independent windows per class (e.g., keep completed jobs for 1 day, keep dead-letter failures for 7 days for debugging).
-- **Embedded & federated Ops WebUI**: Mount the zero-dependency React console inside your Go/Rust/Python/TS host or run the standalone Go CLI (`jobloom ui`) with strict `ops:read` / `ops:control` / `ops:replay` separation.
+- **Embedded & federated Ops WebUI**: Serve the prebuilt console from your host or run the standalone Go CLI (`jobloom ui`) with strict `ops:read` / `ops:control` / `ops:replay` separation.
 
 ## Honest Comparison
 
@@ -35,39 +36,57 @@ Capabilities that usually require paid Pro tiers or multiple standalone services
 
 ## Polyglot Architecture in Practice
 
-A Go control plane enqueues crawler/AI jobs into PostgreSQL and adjusts limits live; an external Python worker consumes the same queue with real-time `LISTEN/NOTIFY` wakeup:
+Go caps the `default` queue before submitting a job. A Python worker listens in the same PostgreSQL namespace. Set `global_limit` at `global/default` to cap the whole namespace or `queue/<name>` for a single queue. Both ceilings apply together.
 
-**Go control plane (enqueues work & hot-tunes concurrency)**
+This M7 example targets `v0.3.0`. It requires SDKs with dynamic config support and SQL revision `0003`. Follow the [upgrade guide](./docs/polyglot-workers.md) before running either side. The install commands below are for the introductory SQLite example only.
 
-```go
-// Enqueue work with a shared per-site concurrency_key
-_, _ = loom.Enqueue(ctx, "crawl.feed", map[string]any{"source_id": "news"},
-    jobloom.WithConcurrencyKey("site:news"),
-)
-
-// Hot-cap cluster concurrency for queue "default" without restarting workers
-_, _ = loom.UpsertConfig(ctx, jobloom.UpsertConfigRequest{
-    ScopeType: jobloom.ConfigScopeQueue,
-    ScopeID:   "default",
-    Namespace: jobloom.ConfigNamespaceRuntime,
-    Config:    json.RawMessage(`{"global_limit": 4, "local_limit": 2}`),
-})
+```text
+Go control plane ── config + job ──► PostgreSQL ◄── claim + heartbeat ── Python worker
+                                         └───── NOTIFY after commit ───► worker
 ```
 
-**Python worker (same Postgres DB, real-time `LISTEN/NOTIFY`, hot config callback)**
+**Go control plane** (`github.com/mudssky/jobloom/go` and its `backend/postgres` package)
+
+```go
+func submit(ctx context.Context, dsn string) error {
+    db, err := postgres.Open(ctx, postgres.Config{DSN: dsn, EnableListenNotify: true})
+    if err != nil {
+        return err
+    }
+    defer db.Close()
+    loom := jobloom.New(jobloom.WithBackend(db))
+    _, err = loom.UpsertConfig(ctx, jobloom.UpsertConfigRequest{
+        ScopeType: jobloom.ConfigScopeQueue,
+        ScopeID:   "default",
+        Namespace: jobloom.ConfigNamespaceRuntime,
+        Config:    json.RawMessage(`{"global_limit": 4, "local_limit": 2}`),
+    })
+    if err != nil {
+        return err
+    }
+    _, err = loom.Enqueue(ctx, "crawl.feed", map[string]any{"source_id": "news"},
+        jobloom.WithConcurrencyKey("site:news"))
+    return err
+}
+```
+
+**Python worker (same PostgreSQL namespace)**
 
 ```python
-backend = await PostgresBackend.open(dsn, auto_migrate=True)  # LISTEN/NOTIFY on by default
-app = JobLoom(backend, service_name="crawler-worker", concurrency=2)
+from jobloom import JobLoom, set_phase
+from jobloom.postgres import PostgresBackend
 
-@app.task("crawl.feed")
-async def crawl(payload):
-    await set_phase("fetching")
-    ...
-    return {"fetched": 42}
+async def work(dsn):
+    async with await PostgresBackend.open(dsn) as backend:
+        app = JobLoom(backend, service_name="crawler-worker", concurrency=2)
 
-app.on_config_change("crawler", lambda eff: print("hot defaults:", eff.config))
-await app.start()
+        @app.task("crawl.feed")
+        async def crawl(job):
+            await set_phase("fetching")
+            return {"source_id": job.payload_json["source_id"]}
+
+        app.on_config_change("runtime", lambda cfg: print("runtime revision:", cfg.revision))
+        await app.start()
 ```
 
 ## Install in your project
@@ -89,13 +108,13 @@ cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-mult
 **Go** (pure Go, zero CGO)
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
 ```
 
 ## Run your first SQLite job
@@ -120,12 +139,13 @@ try {
   })
 
   const { job } = await app.enqueue('article.reading_time', {
-    title: 'Seaside Walk',
-    body: 'Morning breeze across the pines toward a blue horizon.',
+    title: '海边散步',
+    body: '清晨的海风吹过松林，小路的尽头是一片蓝色的大海。',
   })
   await app.runOnce()
 
   const saved = await app.backend.getJob(job.id)
+  if (saved.status !== 'completed') throw new Error('Job did not complete')
   console.log(`${saved.status} | ${saved.result.title} | ${saved.result.seconds} s`)
 } finally {
   await backend.close()
@@ -141,7 +161,7 @@ go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 
-Or mount the same embedded [WebUI](webui/README.md) inside your application at `/_jobloom/?layout=embed&theme=auto&lang=en`. Default mounts are strictly **read-only** (`ops:read`); control mutations (`ops:control`, including dynamic config updates) and dead-letter replays (`ops:replay`) require explicit host opt-in and authorization.
+Or mount the same embedded [WebUI](webui/README.md) inside your application at `/_jobloom/?layout=embed&theme=auto&lang=en`. Direct CLI database connections are read-only. Default mounts are also **read-only** (`ops:read`); control mutations (`ops:control`, including dynamic config updates) and dead-letter replays (`ops:replay`) require explicit host opt-in and authorization.
 
 ## Storage Backends & Default Cadence
 

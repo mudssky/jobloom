@@ -202,6 +202,52 @@ fn c28_cron_dst_and_fixed_rate_coalescing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn scheduler_applies_live_intervals_and_respects_the_leader_ttl() {
+    let app = timed_loom();
+    let (fired, mut runs) = tokio::sync::mpsc::unbounded_channel();
+    app.register_schedule(ScheduleDef::every("s", 1), move || {
+        fired.send(()).unwrap();
+        async { Ok(None) }
+    })
+    .await
+    .unwrap();
+    let stop = CancellationToken::new();
+    let runner = {
+        let (app, stop) = (app.clone(), stop.clone());
+        let options = RuntimeOptions {
+            concurrency: 0,
+            scheduler_interval: Duration::from_secs(4),
+            leader_ttl: Duration::from_secs(12),
+            ..Default::default()
+        };
+        tokio::spawn(async move { app.start_with(options, stop).await })
+    };
+    let interval = |ms| {
+        UpsertConfigRequest::new(
+            ConfigScopeType::Global,
+            "default",
+            serde_json::json!({"scheduler_interval_ms":ms}),
+        )
+    };
+    sleep(Duration::from_millis(200)).await;
+    app.upsert_config(interval(50)).await.unwrap();
+    // A hot change interrupts the four-second wait; the first tick is due at 1s.
+    timeout(Duration::from_secs(1), runs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.upsert_config(interval(60000)).await.unwrap();
+    // Above TTL / 3 we fall back to the caller's four seconds, not 50ms or 60s.
+    assert!(timeout(Duration::from_secs(2), runs.recv()).await.is_err());
+    timeout(Duration::from_secs(3), runs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stop.cancel();
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn c28_two_schedulers_coalesce_once_and_release_leadership() {
     let base = Instant::now();
     let store = Arc::new(MemoryBackend::with_clock(move || {

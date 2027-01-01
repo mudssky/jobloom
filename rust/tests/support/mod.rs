@@ -1295,6 +1295,133 @@ pub async fn c34_handler_phase_and_custom_error_code(f: Fixture) {
     assert_eq!(attempts[0].error_code.as_deref(), Some("auth_required"));
 }
 
+pub async fn c35_dynamic_config_layered_merge(f: Fixture) {
+    use ConfigScopeType::*;
+    let app = JobLoom::with_backend("ingest", f.store);
+    for (scope, id, config) in [
+        (
+            Global,
+            "default",
+            json!({"max_pages":5,"timeout_ms":3000,"nested":{"a":1,"b":2}}),
+        ),
+        (Service, "ingest", json!({"max_pages":10,"nested":{"b":3}})),
+        (Worker, "w1", json!({"timeout_ms":null})),
+    ] {
+        let req = UpsertConfigRequest::new(scope, id, config).namespace("crawler");
+        assert_eq!(app.upsert_config(req).await.unwrap().revision, 1);
+    }
+    let stale = UpsertConfigRequest::new(Global, "default", json!({"max_pages":6}))
+        .namespace("crawler")
+        .expected_revision(99);
+    error(app.upsert_config(stale).await, "invalid_state_transition");
+    let eff = app
+        .get_effective_config("crawler", None, Some("default"), Some("w1"))
+        .await
+        .unwrap();
+    assert_eq!(eff.config, json!({"max_pages":10,"nested":{"a":1,"b":3}}));
+    assert!(app.delete_config(Worker, "w1", "crawler").await.unwrap());
+
+    let create = |app: JobLoom| async move {
+        app.upsert_config(UpsertConfigRequest::new(Queue, "new", json!({})).expected_revision(0))
+            .await
+    };
+    let (left, right) = race(create(app.clone()), create(app)).await;
+    let (ok, conflict) = if left.is_ok() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(ok.unwrap().revision, 1);
+    error(conflict, "invalid_state_transition");
+}
+
+pub async fn c36_dynamic_config_schema_and_secret_guard(f: Fixture) {
+    let app = JobLoom::with_backend("ingest", f.store);
+    let schema = json!({"type":"object","additionalProperties":false,
+        "properties":{"max_pages":{"type":"integer","minimum":1,"maximum":100}}});
+    app.register_config_schema("crawler", schema.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.list_config_schemas().await.unwrap()[0].schema_json,
+        schema
+    );
+    for (ns, config) in [
+        ("crawler", json!({"max_pages":200})),
+        ("crawler", json!({"api_key":"plain"})),
+        ("custom", json!({"items":[{"apiKey":"plain"}]})),
+        ("runtime", json!({"local_limit":0})),
+    ] {
+        let req =
+            UpsertConfigRequest::new(ConfigScopeType::Global, "default", config).namespace(ns);
+        error(app.upsert_config(req).await, "invalid_argument");
+    }
+    let valid =
+        UpsertConfigRequest::new(ConfigScopeType::Global, "default", json!({"max_pages":20}))
+            .namespace("crawler");
+    assert_eq!(app.upsert_config(valid).await.unwrap().revision, 1);
+    error(
+        app.backend()
+            .upsert_config_schema("runtime", json!({}), None)
+            .await,
+        "invalid_argument",
+    );
+    for ns in ["runtime", "crawler"] {
+        let input =
+            UpsertConfigRequest::new(ConfigScopeType::Global, "default", json!({"max_pages":101}))
+                .namespace(ns);
+        error(app.backend().upsert_config(input).await, "invalid_argument");
+    }
+}
+
+pub async fn c37_runtime_limits(f: Fixture) {
+    let app = JobLoom::with_backend("ingest", f.store.clone());
+    let cap = |scope| UpsertConfigRequest::new(scope, "default", json!({"global_limit":1}));
+    app.upsert_config(cap(ConfigScopeType::Queue))
+        .await
+        .unwrap();
+    let mut first = job();
+    first.priority = Priority::HIGH;
+    let j1 = f.store.enqueue(first).await.unwrap().job;
+    let j2 = f.store.enqueue(job()).await.unwrap().job;
+    let rows = f.store.claim(claim("a", 2)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].job.id, j1.id);
+    assert!(f.store.claim(claim("b", 1)).await.unwrap().is_empty());
+    f.store.complete(&rows[0].lease(), None).await.unwrap();
+    assert_eq!(f.store.claim(claim("b", 1)).await.unwrap()[0].job.id, j2.id);
+    app.upsert_config(cap(ConfigScopeType::Global))
+        .await
+        .unwrap();
+    f.store
+        .enqueue(EnqueueRequest {
+            queue: "other".into(),
+            ..job()
+        })
+        .await
+        .unwrap();
+    let other = ClaimRequest {
+        queue: "other".into(),
+        ..claim("a", 1)
+    };
+    assert!(f.store.claim(other).await.unwrap().is_empty());
+}
+
+pub async fn c38_backend_aware_runtime_defaults(f: Fixture) {
+    let (poll, tick) = match f.store.mode() {
+        BackendMode::Memory => (250, 1000),
+        BackendMode::Sqlite => (750, 2000),
+        // The PostgreSQL conformance fixture uses polling without LISTEN.
+        BackendMode::Postgres => (1000, 2000),
+        BackendMode::Redis => (500, 2000),
+        BackendMode::RedisMemoryFallback => panic!("tests require a live Redis store"),
+    };
+    let app = JobLoom::with_backend("ingest", f.store);
+    let opts = app.default_runtime_options();
+    assert_eq!(opts.poll_interval.as_millis(), poll);
+    assert_eq!(opts.scheduler_interval.as_millis(), tick);
+}
+
 macro_rules! conformance {
     ($factory:path $(, $reason:literal)?) => {
         macro_rules! check {
@@ -1333,6 +1460,10 @@ macro_rules! conformance {
         check!(c32_shared_concurrency_key_cap);
         check!(c33_shared_concurrency_min_interval);
         check!(c34_handler_phase_and_custom_error_code);
+        check!(c35_dynamic_config_layered_merge);
+        check!(c36_dynamic_config_schema_and_secret_guard);
+        check!(c37_runtime_limits);
+        check!(c38_backend_aware_runtime_defaults);
     };
 }
 pub(crate) use conformance;

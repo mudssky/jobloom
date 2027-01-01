@@ -59,12 +59,35 @@ function matchesRequest(operation: Operation, args: readonly unknown[], value: u
   const [first] = args
   const page = operation === 'listAttempts' || operation === 'listScheduleRuns' ? args[1] : first
   const filters = object(page) ? page : {}
+  if (operation === 'upsertConfig') {
+    return (
+      value.namespace === (filters.namespace ?? 'runtime') &&
+      value.scope_type === filters.scope_type &&
+      value.scope_id === filters.scope_id &&
+      Number.isSafeInteger(value.revision) &&
+      (filters.expected_revision === undefined ||
+        (typeof filters.expected_revision === 'number' && value.revision === filters.expected_revision + 1))
+    )
+  }
   const ids = new Set<string>()
-  for (const name of ['jobs', 'runs', 'attempts', 'schedules', 'queues', 'workers']) {
+  for (const name of ['jobs', 'runs', 'attempts', 'schedules', 'queues', 'workers', 'configs', 'schemas']) {
     const rows = value[name]
     if (!Array.isArray(rows)) continue
     if (typeof filters.limit === 'number' && rows.length > filters.limit) return false
     for (const row of rows) {
+      if (name === 'configs' || name === 'schemas') {
+        const key =
+          name === 'schemas' ? row.namespace : JSON.stringify([row.namespace, row.scope_type, row.scope_id])
+        if (!key || ids.has(key)) return false
+        ids.add(key)
+        if (name === 'configs') {
+          if (!Number.isSafeInteger(row.revision)) return false
+          for (const field of ['namespace', 'scope_type', 'scope_id']) {
+            if (filters[field] !== undefined && filters[field] !== row[field]) return false
+          }
+        }
+        continue
+      }
       const id = name === 'queues' ? row.queue : name === 'workers' ? row.worker_id : row.id
       if (!id || ids.has(id)) return false
       ids.add(id)

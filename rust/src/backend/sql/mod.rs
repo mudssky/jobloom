@@ -43,11 +43,14 @@ fn new_id() -> String {
 macro_rules! atomic {
     ($store:expr, $s:ident, $operation:expr) => {{
         let mut tx = $store.begin_write().await?;
-        let value = {
+        let (value, wake) = {
             let mut $s = $store.session(&mut tx);
-            $operation?
+            ($operation?, $s.wake_after_commit)
         };
         tx.commit().await.map_err(commit_failure)?;
+        if wake {
+            $store.wake.notify_waiters();
+        }
         Ok(value)
     }};
 }
@@ -74,12 +77,14 @@ struct Layout {
     names: DatabaseNames,
     pg: bool,
     channel: Option<String>,
+    listen: bool,
 }
 
 /// A typed pool wrapper. Use SqliteBackend or PostgresBackend to construct one.
 pub struct SqlBackend<D: Database> {
     pool: Pool<D>,
     layout: Layout,
+    wake: Arc<tokio::sync::Notify>,
     driver: for<'a> fn(&'a mut D::Connection) -> Driver<'a>,
     #[cfg(feature = "postgres")]
     listener: Option<Listener>,
@@ -87,7 +92,6 @@ pub struct SqlBackend<D: Database> {
 
 #[cfg(feature = "postgres")]
 struct Listener {
-    wake: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -121,6 +125,7 @@ impl<D: Database> SqlBackend<D> {
         Session {
             driver: (self.driver)(conn),
             layout: &self.layout,
+            wake_after_commit: false,
         }
     }
 
@@ -190,10 +195,12 @@ impl SqliteBackend {
             names: naming.sqlite()?,
             pg: false,
             channel: None,
+            listen: false,
         };
         let store = Self {
             pool,
             layout,
+            wake: Arc::default(),
             driver: |c| Driver::Sqlite(c),
             #[cfg(feature = "postgres")]
             listener: None,
@@ -221,34 +228,31 @@ impl PostgresBackend {
         listen: bool,
     ) -> Result<Self> {
         let names = naming.postgres()?;
-        let channel = if listen {
-            if pool.options().get_max_connections() < 2 {
-                return Err(invalid("LISTEN needs a second connection"));
-            }
-            let raw = format!("{}:{}", names.schema().unwrap_or_default(), names.prefix());
-            Some(format!("jlq_{:.32}", migrations::checksum(raw.as_bytes())))
-        } else {
-            None
-        };
+        if listen && pool.options().get_max_connections() < 2 {
+            return Err(invalid("LISTEN needs a second connection"));
+        }
+        let raw = format!("{}:{}", names.schema().unwrap_or_default(), names.prefix());
+        let channel = format!("jlq_{:.32}", migrations::checksum(raw.as_bytes()));
         let layout = Layout {
             names,
             pg: true,
-            channel,
+            channel: Some(channel.clone()),
+            listen,
         };
         let mut store = Self {
             pool,
             layout,
+            wake: Arc::default(),
             driver: |c| Driver::Pg(c),
             listener: None,
         };
         store.prepare(auto_migrate).await?;
-        if let Some(channel) = &store.layout.channel {
+        if listen {
             let mut pg = sqlx::postgres::PgListener::connect_with(&store.pool)
                 .await
                 .map_err(failure)?;
-            pg.listen(channel).await.map_err(failure)?;
-            let wake = Arc::new(tokio::sync::Notify::new());
-            let signal = wake.clone();
+            pg.listen(&channel).await.map_err(failure)?;
+            let signal = store.wake.clone();
             let task = tokio::spawn(async move {
                 loop {
                     match pg.recv().await {
@@ -258,7 +262,7 @@ impl PostgresBackend {
                     }
                 }
             });
-            store.listener = Some(Listener { wake, task });
+            store.listener = Some(Listener { task });
         }
         Ok(store)
     }
@@ -309,24 +313,32 @@ impl<D: Database> Backend for SqlBackend<D> {
     fn leader_lock(&self) -> Option<&dyn LeaderLock> {
         Some(self)
     }
+    fn listen_notify_enabled(&self) -> bool {
+        self.layout.listen
+    }
     async fn wait_for_work(&self, _queue: &str, limit: Duration) {
-        #[cfg(feature = "postgres")]
-        if let Some(listener) = &self.listener {
-            let _ = tokio::time::timeout(limit, listener.wake.notified()).await;
-            return;
-        }
-        tokio::time::sleep(limit).await;
+        let _ = tokio::time::timeout(limit, self.wake.notified()).await;
     }
 }
 
 impl Session<'_> {
     async fn wake(&mut self) -> Result<()> {
+        if self.layout.pg && !self.layout.listen {
+            return Ok(());
+        }
+        self.notify_commit().await
+    }
+
+    // Config changes notify listening peers even on a polling writer.
+    async fn notify_commit(&mut self) -> Result<()> {
         if let Some(channel) = &self.layout.channel {
             self.execute(
                 "SELECT pg_notify($1, '')".into(),
                 vec![channel.clone().into()],
             )
             .await?;
+        } else {
+            self.wake_after_commit = true;
         }
         Ok(())
     }

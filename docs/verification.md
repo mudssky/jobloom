@@ -49,7 +49,7 @@ python3 scripts/check-webui.py
 
 - 运行时只从包内读取资源。修改权威 SQL / Lua 后执行 `python3 scripts/sync-contracts.py --write`，与四份生成资源一起审查。发布过的迁移不可覆盖；新修订需追加迁移及升级测试。
 - 场景完整性、单个 SDK 使用场景的执行结果、跨语言互操作是三项独立证据。向量检查通过不代表 SDK 通过；发布时必须查看各目标实际测试结果，不能把缺少数据库环境导致的跳过当作成功。格式见[一致性说明](../spec/v1/conformance/README.md)。
-- `check-native.py` 读取四语言的实际执行结果，按 SDK 检查 C01–C29 的 102 个适用组合。Python 在干净环境安装本次 wheel 与驱动；Node 22.16+ 使用本地 TypeScript 编译器和 TAP。任一 SDK 改动都要跑 `check-interop.py`：每种持久存储 12 种不同 SDK 的生产/消费方向，共 36 组，另有 Go CLI 只读核对。支持 `--evidence-dir DIR` 输出逐套件证据。只想在本机验证 SQLite，可省略 Docker，执行 `python3 scripts/check-interop.py --backend sqlite`；仍需四种语言的工具链。
+- `check-native.py` 读取四语言的实际执行结果，每个 SDK 检查 C01–C29、C31–C38 共 24 个套件、134 个适用组合。Python 在干净环境安装本次 wheel 与驱动；Node 22.16+ 使用本地 TypeScript 编译器和 TAP。任一 SDK 改动都要跑单独的 C30 门禁 `check-interop.py`：每种持久存储 12 种不同 SDK 的生产/消费方向，共 36 组，另有 Go CLI 只读核对。支持 `--evidence-dir DIR` 输出逐套件证据。只想在本机验证 SQLite，可省略 Docker，执行 `python3 scripts/check-interop.py --backend sqlite`；仍需四种语言的工具链。
 - CI 使用固定版本与校验和的 Betterleaks 扫描提交范围，缺基线时扫描 HEAD。提交前也要检查未跟踪文件和生成资源；Git 历史扫描本身不覆盖工作区。
 - SDK 改动按目录触发，契约、公共脚本、WebUI 或 CI 改动运行全部语言门禁。零 CGO 构建和测试是产品要求；Go race 工具需要 CGO，单独验证。没有数据库环境的本地测试不能替代集成门禁。
 - 打包检查使用干净的发布工作树：Rust `cargo package --locked`、Go 在独立消费者模块中导入 `github.com/mudssky/jobloom/go`、Python 从 sdist 构建 wheel、TS 安装本地 tarball 并导入 ESM。确认 SQL / Lua 随包发布，凭据、原始业务载荷与测试数据不入包。

@@ -32,7 +32,7 @@ type scenario struct {
 	ctx context.Context
 }
 
-// RunBackendConformance runs the 19 backend cases in the v1 coverage matrix.
+// RunBackendConformance runs the shared storage cases in the v1 coverage matrix.
 func RunBackendConformance(t *testing.T, factory Factory) {
 	for _, tc := range []struct {
 		name string
@@ -45,6 +45,7 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		{"C23", scheduleRecovery},
 		{"C31", workerRegistryLifecycle}, {"C32", sharedConcurrencyKeyCap},
 		{"C33", sharedConcurrencyMinInterval}, {"C34", handlerPhaseAndCustomErrorCode},
+		{"C35", layeredConfig}, {"C36", configSchema}, {"C37", runtimeLimit}, {"C38", runtimeDefaults},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := factory(t)

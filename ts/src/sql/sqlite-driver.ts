@@ -4,6 +4,7 @@ import type { ErrorCode } from '../types.js'
 import { JobLoomError } from '../worker/domain.js'
 import { check, integer, text } from '../worker/validation.js'
 import { wait } from '../worker/policy.js'
+import { Wakeup } from '../worker/wakeup.js'
 import { Driver, Layout, Session } from './driver.js'
 import type { Connection, Row, SqlOptions, Transaction, Value } from './driver.js'
 import { SQLiteBusyError, sqliteError } from './sqlite-native.js'
@@ -65,6 +66,7 @@ class Thread implements Connection {
 }
 
 export class SQLiteDriver extends Driver {
+  readonly wakeup = new Wakeup()
   readonly #connection = new Thread()
   #tail = Promise.resolve()
   #closing?: Promise<void>
@@ -101,9 +103,9 @@ export class SQLiteDriver extends Driver {
     this.assertOpen(write)
     return this.#serialize(async () => {
       this.assertOpen(write)
-      const q = new Session(this.layout, this.#connection)
       const start = performance.now()
       for (let attempt = 0; ; attempt++) {
+        const q = new Session(this.layout, this.#connection)
         let active = false, committing = false
         try {
           if (write) {
@@ -114,6 +116,7 @@ export class SQLiteDriver extends Driver {
           if (write) {
             committing = true
             await q.exec('COMMIT')
+            if (q.wakeAfterCommit) this.wakeup.notify()
           }
           return result
         } catch (error) {

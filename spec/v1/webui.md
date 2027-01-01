@@ -82,6 +82,10 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
   error or ambiguous acknowledgement. Show the stable error code and a safe
   explanation. For Run Now distinguish HTTP 202 from completion and inspect
   the execution history. For batch retry handle every item in input order.
+- Config edits target a single layer. Show inherited values as hints without
+  copying them into the draft. Send `expected_revision: 0` for a new layer
+  and the revision seen when editing began for an update. A background
+  refresh must not replace the draft or silently rebase it. Confirm deletes
+  separately: the delete operation has no revision precondition.
 - Do not automatically subscribe to optional telemetry routes or expose a
-  proxy to arbitrary paths. The 18 core Ops operations remain the only
-  management operations needed by the console.
+  proxy to arbitrary paths. Use only the [core Ops operations](openapi.yaml).

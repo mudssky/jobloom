@@ -120,9 +120,9 @@ class Session:
         self.notify = False
         self.woke = False
 
-    async def wake(self) -> None:
+    async def wake(self, *, config: bool = False) -> None:
         self.woke = True
-        if self.pg and self.notify:
+        if self.pg and (self.notify or config):
             await self.execute("SELECT pg_notify(?,'')", self.channel)
 
     def lock(self, skip: bool = False) -> str:

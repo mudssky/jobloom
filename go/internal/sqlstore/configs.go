@@ -60,59 +60,56 @@ func (q session) getConfig(scopeType jl.ConfigScopeType, scopeID, namespace stri
 	return &entry, nil
 }
 
-// clampGlobalLimit enforces cluster-wide runtime.global_limit caps (queue and global)
-// atomically before locking any Job row. When no global_limit is configured, it incurs
-// only two primary-key point lookups and acquires zero advisory locks.
+// Lock the actual cap rows in a stable order before counting. Explicit
+// schema names and search_path may refer to the same PostgreSQL tables.
+// SQLite already holds the writer reservation from BEGIN IMMEDIATE.
 func (q session) clampGlobalLimit(queue string, limit int) (int, error) {
-	qCfg, err := q.getConfig(jl.ConfigScopeQueue, queue, jl.ConfigNamespaceRuntime)
+	stmt := "SELECT scope_type,config_json FROM " + q.configs +
+		" WHERE namespace=$1 AND ((scope_type='global' AND scope_id=$2) OR (scope_type='queue' AND scope_id=$3))"
+	if q.pg {
+		stmt += ` AND jsonb_typeof(config_json->'global_limit')='number' ORDER BY scope_type COLLATE "C" FOR UPDATE`
+	}
+	type ceiling struct {
+		scope, config string
+	}
+	caps, err := query(q, func(r Row) (ceiling, error) {
+		var c ceiling
+		err := r.Scan(&c.scope, &c.config)
+		return c, err
+	}, stmt, jl.ConfigNamespaceRuntime, jl.ConfigGlobalScopeID, queue)
 	if err != nil {
 		return 0, err
 	}
-	if qCfg != nil {
-		if capLimit, ok := jl.ExtractRuntimeGlobalLimit(qCfg.Config); ok {
-			if q.pg {
-				if _, err := q.exec("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "jobloom:glim:"+q.Namespace()+":q:"+queue); err != nil {
-					return 0, err
-				}
-			}
-			var running int
-			if err := q.row("SELECT count(*) FROM "+q.jobs+" WHERE queue=$1 AND status='running'", queue).Scan(&running); err != nil {
-				return 0, dbError(err)
-			}
-			rem := capLimit - running
-			if rem <= 0 {
-				return 0, nil
-			}
-			if rem < limit {
-				limit = rem
-			}
+	for _, c := range caps {
+		maxRunning, ok := jl.ExtractRuntimeGlobalLimit(json.RawMessage(c.config))
+		if !ok {
+			continue
 		}
-	}
-	gCfg, err := q.getConfig(jl.ConfigScopeGlobal, jl.ConfigGlobalScopeID, jl.ConfigNamespaceRuntime)
-	if err != nil {
-		return 0, err
-	}
-	if gCfg != nil {
-		if capLimit, ok := jl.ExtractRuntimeGlobalLimit(gCfg.Config); ok {
-			if q.pg {
-				if _, err := q.exec("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "jobloom:glim:"+q.Namespace()+":global"); err != nil {
-					return 0, err
-				}
-			}
-			var running int
-			if err := q.row("SELECT count(*) FROM "+q.jobs+" WHERE status='running'").Scan(&running); err != nil {
-				return 0, dbError(err)
-			}
-			rem := capLimit - running
-			if rem <= 0 {
-				return 0, nil
-			}
-			if rem < limit {
-				limit = rem
-			}
+		count := "SELECT count(*) FROM " + q.jobs + " WHERE status='running'"
+		var args []any
+		if c.scope == "queue" {
+			count += " AND queue=$1"
+			args = append(args, queue)
 		}
+		var running int
+		if err := q.row(count, args...).Scan(&running); err != nil {
+			return 0, dbError(err)
+		}
+		if running >= maxRunning {
+			return 0, nil
+		}
+		limit = min(limit, maxRunning-running)
 	}
 	return limit, nil
+}
+
+// A polling writer can share this namespace with listening workers.
+func (q session) wakeConfig() error {
+	if !q.pg {
+		return q.wake()
+	}
+	_, err := q.exec("SELECT pg_notify($1,'')", q.channel)
+	return err
 }
 
 // UpsertConfig creates or updates a dynamic config entry with optional optimistic CAS revision checking.
@@ -126,47 +123,43 @@ func (s *Store) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) (j
 		if err != nil {
 			return jl.ConfigEntry{}, err
 		}
-		var prevRev int64
-		var exists bool
-		err = q.row(
-			"SELECT revision FROM "+q.configs+" WHERE scope_type=$1 AND scope_id=$2 AND namespace=$3"+q.lock(false),
-			string(req.ScopeType), req.ScopeID, req.Namespace,
-		).Scan(&prevRev)
-		if err == nil {
-			exists = true
-		} else if !errors.Is(dbError(err), jl.ErrNotFound) {
-			return jl.ConfigEntry{}, dbError(err)
-		}
-		if req.ExpectedRevision != nil {
-			cur := int64(0)
-			if exists {
-				cur = prevRev
-			}
-			if cur != *req.ExpectedRevision {
-				return jl.ConfigEntry{}, jl.ErrInvalidTransition
-			}
-		}
-		nextRev := int64(1)
-		if exists {
-			nextRev = prevRev + 1
-			if err := q.change(
-				jl.ErrInvalidTransition,
-				"UPDATE "+q.configs+" SET config_json=$1,revision=$2,updated_by=$3,updated_at=$4 WHERE scope_type=$5 AND scope_id=$6 AND namespace=$7",
-				string(req.Config), nextRev, optional(req.UpdatedBy), q.stamp(now),
-				string(req.ScopeType), req.ScopeID, req.Namespace,
-			); err != nil {
+		if req.Namespace != jl.ConfigNamespaceRuntime {
+			schema, err := q.getConfigSchema(req.Namespace)
+			if err != nil {
 				return jl.ConfigEntry{}, err
 			}
+			if schema != nil {
+				if err := jl.ValidateConfigAgainstSchema(req.Config, schema.Schema, req.ScopeType == jl.ConfigScopeGlobal); err != nil {
+					return jl.ConfigEntry{}, err
+				}
+			}
+		}
+		// An absent row cannot be locked with SELECT FOR UPDATE. Let the
+		// unique key arbitrate creates; a failed CAS returns no revision.
+		args := []any{string(req.Config), optional(req.UpdatedBy), q.stamp(now), string(req.ScopeType), req.ScopeID, req.Namespace}
+		var stmt string
+		if req.ExpectedRevision != nil && *req.ExpectedRevision > 0 {
+			stmt = "UPDATE " + q.configs + " SET config_json=$1,updated_by=$2,updated_at=$3,revision=revision+1" +
+				" WHERE scope_type=$4 AND scope_id=$5 AND namespace=$6 AND revision=$7"
+			args = append(args, *req.ExpectedRevision)
 		} else {
-			if err := q.change(
-				jl.ErrAlreadyExists,
-				"INSERT INTO "+q.configs+" (scope_type,scope_id,namespace,config_json,revision,updated_by,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-				string(req.ScopeType), req.ScopeID, req.Namespace, string(req.Config), nextRev, optional(req.UpdatedBy), q.stamp(now),
-			); err != nil {
-				return jl.ConfigEntry{}, err
+			stmt = "INSERT INTO " + q.configs + " AS c (config_json,updated_by,updated_at,scope_type,scope_id,namespace)" +
+				" VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(scope_type,scope_id,namespace) DO "
+			if req.ExpectedRevision == nil {
+				stmt += "UPDATE SET config_json=excluded.config_json,updated_by=excluded.updated_by,updated_at=excluded.updated_at,revision=c.revision+1"
+			} else {
+				stmt += "NOTHING"
 			}
 		}
-		if err := q.wake(); err != nil {
+		var nextRev int64
+		err = dbError(q.row(stmt+" RETURNING revision", args...).Scan(&nextRev))
+		if errors.Is(err, jl.ErrNotFound) {
+			return jl.ConfigEntry{}, jl.ErrInvalidTransition
+		}
+		if err != nil {
+			return jl.ConfigEntry{}, err
+		}
+		if err := q.wakeConfig(); err != nil {
 			return jl.ConfigEntry{}, err
 		}
 		return jl.ConfigEntry{
@@ -207,7 +200,7 @@ func (s *Store) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, 
 			return false, err
 		}
 		if n > 0 {
-			if err := q.wake(); err != nil {
+			if err := q.wakeConfig(); err != nil {
 				return false, err
 			}
 		}
@@ -267,7 +260,7 @@ func (s *Store) ListConfigs(ctx context.Context, filter jl.ConfigFilter) ([]jl.C
 
 // UpsertConfigSchema creates or updates a custom config schema record.
 func (s *Store) UpsertConfigSchema(ctx context.Context, namespace string, schema json.RawMessage, description string) (jl.ConfigSchema, error) {
-	if !jl.ValidConfigNamespace(namespace) {
+	if !jl.ValidConfigNamespace(namespace) || namespace == jl.ConfigNamespaceRuntime || jl.RejectSensitiveConfig(description) != nil {
 		return jl.ConfigSchema{}, jl.ErrInvalidArgument
 	}
 	canonical, err := jl.ValidateConfigSchema(schema)
@@ -301,7 +294,10 @@ func (s *Store) GetConfigSchema(ctx context.Context, namespace string) (*jl.Conf
 	if !jl.ValidConfigNamespace(namespace) {
 		return nil, jl.ErrInvalidArgument
 	}
-	q := s.read(ctx)
+	return s.read(ctx).getConfigSchema(namespace)
+}
+
+func (q session) getConfigSchema(namespace string) (*jl.ConfigSchema, error) {
 	schemaCol := "schema_json"
 	if q.pg {
 		schemaCol = "schema_json::text"

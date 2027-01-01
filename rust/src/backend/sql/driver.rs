@@ -15,6 +15,7 @@ pub(super) enum Driver<'a> {
 pub(super) struct Session<'a> {
     pub driver: Driver<'a>,
     pub layout: &'a Layout,
+    pub wake_after_commit: bool,
 }
 
 pub(super) fn failure(err: sqlx::Error) -> JobLoomError {

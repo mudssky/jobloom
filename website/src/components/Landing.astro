@@ -15,14 +15,18 @@ const description = zh?
   '零额外部署，共享一张现有数据库（PostgreSQL / SQLite / Redis），即可驱动 Rust、Go、Python、TypeScript 四语言多进程协同、全局并发热控与动态配置。':
   'Zero extra broker. Share your existing PostgreSQL, SQLite, or Redis to coordinate Rust, Go, Python, and TypeScript workers with cluster-wide hot concurrency limits and schema-validated dynamic config.'
 const advantages = zh ? [
-  ['跨语言多进程协同', '四语言统一协议与动词，Go 与 Python 共享 PostgreSQL LISTEN/NOTIFY 毫秒级实时唤醒。'],
+  ['跨语言多进程协同', '四端共享 PostgreSQL 队列。Go、Rust 可开启 LISTEN，Python 可写连接默认监听，TypeScript 轮询。'],
+  ['Worker 自动发现', '在 Workers 视图查看各进程的队列、任务类型、槽位和在线状态。'],
   ['全局 / 本地并发双上限热控', '在线调整 global_limit、local_limit、draining 与轮询间隔，不重启容器、不越权启停。'],
   ['DB 驱动动态配置 + Schema 表单', '四层继承（global < service < queue < worker），强制拦截敏感凭据，Ops UI 自动生成表单。'],
+  ['内嵌与联邦控制台', '同一控制台查看多个服务。默认只读，修改配置需要宿主明确授权。'],
   ['差异化留存与批次控制', '支持 Run 暂停/取消/一键仅重跑失败项，并可按成功与死信独立窗口自动清理防表膨胀。'],
 ] : [
-  ['Polyglot multi-process queues', 'Four SDKs share one spec, identical verbs, and cross-language PostgreSQL LISTEN/NOTIFY wakeups.'],
+  ['Polyglot multi-process queues', 'All four SDKs share PostgreSQL queues. Go and Rust opt into LISTEN, Python listens by default on writable connections, and TypeScript polls.'],
+  ['Worker discovery', 'See queues, registered job types, slots, and online status for each process.'],
   ['Hot global & local concurrency caps', 'Tune global_limit, local_limit, draining, and poll cadence live without restarting containers.'],
   ['DB-backed config + schema UI', 'Layered inheritance with write-time schema validation, mandatory secret-key rejection, and auto UI forms.'],
+  ['Embedded and federated console', 'Inspect multiple services in one read-only console. Changing config requires an explicit host grant.'],
   ['Batch runs & differentiated retention', 'Pause, cancel, or rerun_failed on batches, and prune completed jobs separately from dead-letter failures.'],
 ]
 const comparison = zh ? [
@@ -44,13 +48,13 @@ const choices = zh ? [
   ['试用与测试','Memory','250ms / 1s 默认，进程退出即清空'],
   ['单机持久化','SQLite','同进程提交即唤醒 + 750ms 兜底轮询'],
   ['随业务事务入队','SQLite / PostgreSQL','同库、同事务原子入队'],
-  ['跨语言多实例协作','PostgreSQL','LISTEN/NOTIFY 实时唤醒 + 2s 兜底轮询'],
+  ['跨语言多实例协作','PostgreSQL','LISTEN/NOTIFY + 2s 兜底轮询，未监听时 1s 轮询'],
   ['低延迟队列','Redis','500ms 默认，单机 Lua 原子调度'],
 ] : [
   ['Testing','Memory','250ms / 1s defaults, volatile'],
   ['One host','SQLite','In-process commit wakeup + 750ms fallback'],
   ['Transactional enqueue','SQLite / PostgreSQL','Atomic with host transaction'],
-  ['Polyglot replicas','PostgreSQL','LISTEN/NOTIFY wakeup + 2s fallback poll'],
+  ['Polyglot replicas','PostgreSQL','LISTEN/NOTIFY + 2s fallback, or 1s polling without LISTEN'],
   ['Low latency','Redis','500ms default, atomic Lua dispatch'],
 ]
 ---

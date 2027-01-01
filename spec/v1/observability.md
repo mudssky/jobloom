@@ -1,7 +1,7 @@
 # Optional v1 operations extensions
 
 [ops-extensions.yaml](ops-extensions.yaml) is a separate OpenAPI 3.1 document.
-The 18 core [Ops operations](openapi.yaml) and ordinary clients do not change.
+The core [Ops operations](openapi.yaml) and ordinary clients do not change.
 Do not infer extension support from `spec_version`, start a listener, or enable
 outbound HTTP on import. Hosts may mount a separate adapter, e.g. on an
 internal listener. Do not automatically forward extensions through federation.

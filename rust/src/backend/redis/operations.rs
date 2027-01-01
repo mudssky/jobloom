@@ -460,6 +460,11 @@ impl LeaderLock for RedisBackend {
 impl crate::ConfigStore for RedisBackend {
     async fn upsert_config(&self, req: crate::UpsertConfigRequest) -> Result<crate::ConfigEntry> {
         let req = req.normalized()?;
+        if req.namespace != crate::RUNTIME_NAMESPACE
+            && let Some(schema) = self.get_config_schema(&req.namespace).await?
+        {
+            req.validate_against(&schema)?;
+        }
         let mut args = json!({
             "scope_type": req.scope_type.as_str(),
             "scope_id": req.scope_id,
@@ -511,11 +516,7 @@ impl crate::ConfigStore for RedisBackend {
         schema: Value,
         description: Option<String>,
     ) -> Result<crate::ConfigSchema> {
-        crate::config::validate_config_namespace(namespace)?;
-        if let Some(ref desc) = description {
-            crate::config::validate_text(desc)?;
-        }
-        crate::config::validate_config_schema(&schema)?;
+        crate::config::validate_registration(namespace, &schema, description.as_deref())?;
         self.remote
             .write(
                 "upsert_config_schema",
