@@ -7,10 +7,11 @@ A process may die between a side effect and its acknowledgement. Handlers must
 use an idempotent business key, an outbox, or a downstream conditional write;
 per-job fencing is not a global lock on an external resource.
 
-**Review boundary:** [M8 governance](#18-claim-protection-and-recovery-m8)
-targets SQL revision `0004` and Redis layout `0002`. It is a contract for
-implementers, not a capability of a v1 endpoint or a released SDK. The
-[rollout barrier](#governance-cutover) applies before any shared use.
+**Compatibility boundary:** [M8 governance](#18-claim-protection-and-recovery-m8)
+in this source tree requires SQL revision `0004` or Redis layout `0002`.
+Apply the [rollout barrier](#governance-cutover) before sharing a store.
+Neither the `v1` protocol label nor an older published package implies
+support for these operations.
 
 ## 1. Domain and atomic transitions
 
@@ -29,10 +30,12 @@ same task_type and queue. Control is independent of lifecycle.
 | clone | nonempty | child Run with all original inputs and rerun_kind=clone |
 
 Preserve task, queue, metadata_json, item/dedup keys, trace context, priority,
-retry budget and run_concurrency in children. Generate fresh identities and
+retry budget, execution_timeout_ms, expires_at and run_concurrency in children.
+Reject expired inputs rather than extending their lifetime. Generate fresh identities and
 clear execution state and submission receipts. Do not share membership across
-Runs. A batch, replay, or child with conflicting active keys fails atomically
-with already_exists; do not silently shrink the batch. Empty sets are
+Runs. A batch admission or child with conflicting active keys fails atomically
+with already_exists; do not silently shrink the batch. Guarded replay of
+standalone deaths instead returns one result per Job. Empty sets are
 invalid_argument. Reject unknown parent IDs. An existing Run is not an append
 target; no implicit attachment to a closed or unrelated Run.
 
@@ -64,7 +67,7 @@ primitive, not the default runtime behavior.
 * A nonempty (queue, dedup_key) is unique among pending, retry_wait and
   running jobs. A single enqueue for an existing key returns the existing
   job (deduplicated=true); never overwrite its payload or membership.
-  Running jobs remain untouched. Only a strictly higher priority bumps
+  Running jobs and jobs past start expiry remain untouched. Only a strictly higher priority bumps
   pending/retry_wait jobs in place (priority_bumped=true); bring pending
   run_at forward to min(old,new), never bypass a retry delay. Do not
   conflate a dead item with an active one.
@@ -84,20 +87,22 @@ primitive, not the default runtime behavior.
 | From | Operation | To and side effects |
 |---|---|---|
 | pending / retry_wait | eligible claim, run_at <= now | running; create one running Attempt, increment attempts **once** and fencing_token, retain active_attempt_id, owner and deadline |
-| running | heartbeat | renew both lease and attempt phase; deadline = max(old, now + lease) |
+| running | heartbeat | renew the lease, optionally update phase; locked_until = min(execution_deadline or infinity, max(old, now + lease)) |
 | running | complete | completed, Attempt completed |
-| running | retryable failure with budget left | retry_wait at retry_at, Attempt retry |
+| running | retryable failure with budget left | retry_wait at retry_at, Attempt retry; if start expiry elapsed, cancel the Job and record a failed Attempt |
 | running | permanent failure or no budget | dead, Attempt failed |
-| running | rescue when locked_until <= now | Attempt lost, retry_wait now or dead; no extra budget consumption |
+| running | rescue when locked_until <= now | Attempt lost; dead if exhausted, otherwise retry_wait now or cancelled if expired; no extra budget consumption |
+| pending / retry_wait | expiry pass at or after expires_at | cancelled without another Attempt, even in a paused Run |
 | pending / retry_wait / running | cancel | cancelled, invalidate token, active Attempt lost |
-| dead | manual retry | pending now, reset budget count only, clear terminal data, respect parent and active dedup rules |
+| dead | manual retry | pending now, reset budget count only, clear terminal data, respect parent, start expiry and active dedup rules |
 
 Every heartbeat, complete, fail or worker retry is a **single conditional
 transition** on running status, job_id, active_attempt_id, fencing_token and
 locked_until > backend_now. Otherwise fencing_mismatch and no changes, even
 before rescue. A missing ID is not_found. Clear owner, active attempt and
-deadline atomically on exit from running. Attempt records include worker,
-phase, started_at, finished_at, error_code, error_message and result_json.
+lease expiry atomically on exit from running. Attempt records include worker,
+phase, started_at, finished_at, immutable execution_deadline when configured,
+error_code, error_message and result_json. See [the three clocks](#three-independent-clocks).
 Attempt number is a lifetime ordinal (the claim token may be used); neither
 it nor the signed 64-bit token resets on DLQ replay. Never wrap a token.
 If any selected Job already has token **9223372036854775807**, reject the
@@ -184,8 +189,9 @@ jitter_ms 250. Explicit enqueue override > registered policy > defaults;
 persist the effective budget. Clamp policy backoff (fixed or base times
 2^(attempts-1), overflow safe) plus uniform jitter to the maximum. Explicit
 RetryAfter overrides both and adds no jitter. Permanent failures skip retries.
-Reject invalid negative/out-of-range options. A Go zero-valued optional field
-means omitted, not an explicit zero duration. Duplicate job registration is
+Reject invalid negative/out-of-range options. Go's zero-valued retry policy
+fields select defaults. This does not extend to an explicit zero execution
+timeout, which is invalid. Duplicate job registration is
 already_exists, not silent replacement.
 
 RateLimitPolicy is process/runtime-scoped in v1: per-resource concurrency
@@ -196,9 +202,10 @@ nonempty `concurrency_key` on Jobs (preserved across `submit_run`, `clone` and
 (`resource_key`, optional positive `max_concurrency`, optional nonnegative
 `min_interval_ms`, at least one set, plus `next_allowed_at`). Claims must
 atomically enforce both caps against the store clock and live `running` rows
-(never relying on leaked counters); skipped saturated keys must not starve
-unrelated keys within a bounded scan window. Jobs without `concurrency_key`
-or with no configured limit incur no throttling overhead.
+(never relying on leaked counters). Also enforce [explicit cooldowns and
+bounded progress](#eligibility-and-ordering) beyond the first scan window.
+Jobs without `concurrency_key` or with no configured limit have no resource
+gate. A missing limit must still be distinguished from a locked row.
 
 ### 1.6 Worker registry and handler ergonomics (revision 0002)
 
@@ -222,7 +229,7 @@ label rule to the public allowlist, never publishing unreviewed values.
 Identical updates may be coalesced independently of lease renewal.
 Handlers may signal permanent failure with a custom low-cardinality ASCII machine
 code matching `^[a-z][a-z0-9_.-]{0,63}$` (persisted to `last_error_code` and
-`attempt.error_code` without consuming retry budget), alongside explicit
+`attempt.error_code` without scheduling a retry), alongside explicit
 `RetryAfter` delays.
 
 ### 1.7 Dynamic configuration and hot runtime controls (revision 0003)
@@ -267,8 +274,8 @@ non-sensitive business default configuration across polyglot workers:
     fields) and automatic Ops UI form rendering.
 - **Hot reload**: PostgreSQL config writes and successful deletes emit a
   transaction-scoped `NOTIFY` on the namespace channel even when the writer
-  is not listening. Python listens by default on writable handles; Go and
-  Rust opt in, and TypeScript polls. SQLite, Redis and non-listening workers
+  is not listening. Python listens by default on writable handles; Go,
+  Rust and TypeScript opt in. SQLite, Redis and non-listening workers
   check for changes on a bounded heartbeat/reconcile cadence. Check both the
   revision and the effective document: replacing a layer or deleting and
   recreating a row can leave the aggregate revision unchanged.
@@ -445,9 +452,10 @@ PostgreSQL: when claiming, lock the applicable `runtime.global_limit`
 configuration rows (global before queue) before counting running jobs in
 a subsequent statement. The lock must cover the same physical namespace
 even when clients use different schema spellings or a search path.
-Then lock in consistent ResourceLimit → Run → Job → Attempt order, recheck eligibility
-under lock, FOR UPDATE SKIP LOCKED, atomic quota changes, never hold a
-transaction during a callback. A transaction's RETURNING order is not a
+Then follow the [shared lock order](schema/README.md#claim-and-locking):
+queue pause → resource limits → Run → Job → Attempt. Recheck eligibility
+under lock, skip locked candidates and reserve capacity atomically. Never hold
+a transaction during a callback. A transaction's RETURNING order is not a
 claim-order guarantee. Do not report an ambiguous commit as a safe failure.
 
 Delete only terminal records, preserving a Run and its members as a group
@@ -546,7 +554,7 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | List config schemas | `list_config_schemas` | `ListConfigSchemas` | `list_config_schemas` | `listConfigSchemas` |
 | Subscribe config changes | `on_config_change` | `OnConfigChange` | `on_config_change` | `onConfigChange` |
 
-M8 review targets (see [SDK boundaries](sdk.md#governance-capabilities-m8)):
+Governance capabilities (see [SDK boundaries](sdk.md#governance-capabilities-m8)):
 
 | Operation | Rust | Go | Python | TypeScript |
 | --- | --- | --- | --- | --- |

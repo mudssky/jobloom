@@ -1,4 +1,4 @@
-# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0003)
+# Polyglot Workers, Discovery and Shared Limits (revisions 0002–0004)
 
 JobLoom revision `0002` adds three additive capabilities designed for services
 where a host scheduler/API process coordinates independent Workers written in
@@ -32,12 +32,21 @@ While `RateLimitPolicy` remains process-local, revision `0002` adds an optional
   `max_concurrency` (positive integer) and/or `min_interval_ms` (nonnegative
   milliseconds) per `resource_key`.
 - Claims enforce `max_concurrency` against live `running` rows and
-  `min_interval_ms` against the store clock (`next_allowed_at`), skipping
-  saturated keys within a bounded scan window. A large blocked backlog can
-  hide later work outside the window. Use separate queues when isolation
-  is required; an empty claim is not proof that a queue is empty.
+  `min_interval_ms` against the store clock (`next_allowed_at`). An empty
+  claim is not proof of an empty queue. With one stable blocked key ahead
+  of B, a single-slot claimant reaches B in at most `ceil((N+1)/64)` calls
+  on the same handle, queue and type filter. This includes members of a
+  Run with a free slot, not arbitrary workloads under continuous contention.
+- On upstream 429, request `cooldown_resource(key, delay_ms)` explicitly.
+  Configure the resource first. The shared deadline only moves later;
+  a Job's `RetryAfter` does not set it. Replacing the policy with a positive
+  interval keeps the previous start gate; omitting the interval or setting
+  it to zero clears that gate immediately, **not** a live cooldown. Deleting
+  a resource during a live cooldown is rejected.
 - PostgreSQL claims lock applicable global and queue caps first, then
-  `ResourceLimit → Run → Job → Attempt`; completion, cancellation and expired lease rescue release slots
+  `queue pause → resource limits → Run → Job → Attempt` in the
+  [same physical lock order](../spec/v1/schema/README.md#claim-and-locking).
+  Completion, cancellation and expired lease rescue release slots
   automatically.
 
 ## 3. Handler phase updates and structured permanent errors
@@ -67,11 +76,14 @@ worker; shrinking it or setting `draining` does not cancel running attempts.
 Use separate namespaces for non-sensitive business defaults. See the
 [merge, schema and CAS rules](../spec/v1/README.md#17-dynamic-configuration-and-hot-runtime-controls-revision-0003).
 
-PostgreSQL configuration changes notify listeners on commit. Go and Rust
-opt into LISTEN, Python enables it on writable connections by default,
-and TypeScript polls. Use the same schema and table prefix for all peers.
-Notifications are hints, not an acknowledgment that every worker has applied
-a change.
+PostgreSQL enqueue, cancellation and config changes notify listeners on
+commit, including from polling-only writers. Python listens by default on
+writable handles; opt in with Go `EnableListenNotify`, Rust
+`enable_listen_notify` or TypeScript `listen: true`. Compatible handles
+in the same runtime share a dedicated listener for the physical namespace
+and connection identity. Use session-affine connections or turn LISTEN off.
+Keep polling: a hint is not an acknowledgment that every worker has
+applied a change. The default fallback poll is 2 s with LISTEN, 1 s without.
 
 For different sets of local schedule callbacks in one namespace, use the
 default CAS mode. The single `scheduler` lease does not route work: only
@@ -87,10 +99,69 @@ startup interval.
 
 ## 5. Upgrading the shared store
 
-Coordinate the rollout: old SDKs can reject an unknown SQL revision or
-claim work without enforcing the new limits. Upgrade all claimers before
-relying on these ceilings. For SQLite or PostgreSQL, use `jobloom db upgrade`
-or opt into automatic migration on a writable handle. Revisions `0002`
-and `0003` are additive; the migration ledger retains earlier checksums.
-Read-only access never upgrades a database. Redis uses the packaged Lua
-dispatcher, not SQL migrations.
+This checkout implements M8. Check the actual SDK and CLI artifacts:
+the protocol label `v1` is not a storage version or a release guarantee.
+Use one **offline cutover per namespace**:
+
+1. Stop producers, schedule dispatch, new claims, controllers and background
+   maintenance. Drain active handlers and reconcile ambiguous replies on the
+   original authority. Stop or fence **all** old processes and connections,
+   including standby replicas. A new connection rejects an unsupported
+   revision; an already open old SQL writer is not automatically evicted.
+   Snapshot the database and exercise restore before changing the ledger.
+2. For SQLite/PostgreSQL, run the matching CLI's `jobloom db upgrade` with
+   the correct prefix/schema or one authorized auto-migrating writer. Check
+   the full ledger through `0004`; older checksums stay unchanged. The
+   migration adds indexes and repairs stale pacing. Allow time, locks and
+   space for index builds. A read-only handle cannot initialize or migrate.
+3. For an existing Redis `0001` prefix, choose **one** operator below.
+   Each call advances a single page of at most 16 entries in these examples.
+   Keep all clients stopped until completion and verify marker `0002`.
+   A zero count is not completion. If a reply is lost, reconcile the original
+   marker and cursor before continuing the [offline upgrade](../spec/v1/redis-model.md#governance-layout-0002-m8).
+   Do not reset the cursor or edit the version. For a fresh prefix initialize
+   with a controlled write. Use FailClosed for every governed client; isolate
+   disposable fallback traffic on a different prefix.
+4. Check retained IDs, receipts and Attempt history. In a disposable rehearsal
+   confirm a fresh legacy writer rejects the upgrade. Bring back only matched
+   clients, verify a paused queue does not consume a retry and that an
+   independent queue progresses, then resume admission and dispatch.
+
+| Operator | One Redis page | Completion |
+| --- | --- | --- |
+| Go | `redis.UpgradeStorage(ctx, cfg, 16)` | `Done`, `Version == "0002"` |
+| Rust | `RedisBackend::upgrade_storage(&cfg, 16).await?` | `done`, `version == "0002"` |
+| Python | `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)` | `True` |
+| TypeScript | `await RedisBackend.upgradeStorage(options, 16)` | `done`, `version === '0002'` |
+
+**Rollback:** stop writes again. Prefer fixing forward on the same revision.
+For a downgrade restore the matched pre-cutover backup and clients together,
+after accounting for later submissions, execution receipts and external
+effects. Never truncate the ledger, remove a Redis marker, or point an old
+consumer at new work. A separate prefix allows coexistence but moves no data.
+
+## 6. Operating governed queues
+
+- A queue pause and a queue-local type pause are independent. Resume only
+  the intended scope. Neither operation changes Worker draining, Run state,
+  shared limits, admission or in-flight attempts. Inspect all pause pages,
+  then check Worker capabilities and available slots before diagnosing lag.
+- `execution_timeout_ms` limits **each Attempt**, starting at reservation.
+  `expires_at` is the exclusive cutoff for **new starts**. A waiting expired
+  Job cannot start, but its dedup key is released only on settlement. Run
+  bounded expiry passes even when every queue is paused. Cancellation is
+  cooperative and cannot undo an external write.
+- [Replay](../spec/v1/ops.md#governance-operations-m8) only confirmed
+  standalone deaths. Keep the original decimal tokens, never rerun the
+  filter. A changed death or a reassigned key is a per-item conflict.
+  Verify uncertain acknowledgments at the original service. Inspect Run
+  failures separately. Don't expose a raw dedup key in requests or logs.
+- Automatic deletion is off by default. Use a separate `maintenance`
+  term and a positive per-class retention window. Start with a small bounded
+  pass, monitor backlog, and increase cadence only after measuring load.
+  Manual cleanup without a guard requires that no maintenance term is live.
+  Worker expiry is not Job ownership loss. Read-only hosts run no sweeper.
+- For PostgreSQL monitor dead tuples, last autovacuum/analyze and long
+  transactions, especially on Jobs, Attempts and Workers. Tune per-table
+  thresholds against observed update volume and available I/O, not queue
+  depth alone. See the [operator checklist](best-practices.md#6-启用队列治理与回滚).

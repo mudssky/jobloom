@@ -152,7 +152,8 @@ including cursors. Example: `{"jobs_ms":86400000,"limit":2}` might return
 `{"data":{"jobs":5,"runs":1,"schedule_runs":0,"workers":0}}` for two standalone Jobs
 and a three-member Run. Do not retry an unconfirmed pass automatically.
 
-- Sample Redis TIME once. An enabled window expires at
+- Sample Redis TIME once. For Workers use `expires_at <= now - workers_ms`
+  when enabled. For finished records an enabled window expires at
   `finished_at <= now - window`; require a finish time. Completed and
   cancelled Jobs use jobs_ms, dead Jobs use dead_ms. A nonempty receipt
   additionally requires receipts_ms. Delete the Job, its Attempts and
@@ -291,7 +292,8 @@ use flat UTC ms fields and string ordinals, including expected tokens.
   Use a bounded Worker expiry index. An automatic pass carries flat
   `lock_name: "maintenance"`, `holder_id`, `generation` fields; validate its live lease in the
   deletion script. Recheck Worker identity and last heartbeat under that
-  guard. The scheduler guard is never a substitute. On heartbeat, encode
+  guard. Reject manual cleanup without a guard while the term is live.
+  The scheduler guard is never a substitute. On heartbeat, encode
   explicit metadata clearing as the JSON **text** `"null"`; a missing
   field is unchanged.
 

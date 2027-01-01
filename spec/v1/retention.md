@@ -1,9 +1,10 @@
 # Opt-in retention and throughput policies
 
-These are separate capabilities, **off by default**. They do not weaken
-[ownership, atomic admission or priority](README.md). Read-only access never
-starts maintenance. The existing explicit cleanup pass does not require
-the proposed [M8 maintenance capability](#expiry-and-maintenance-m8).
+Automatic **deletion** is off by default; recovery of expired work is not
+deletion. Neither weakens [ownership, atomic admission or priority](README.md).
+Read-only access never starts maintenance. An explicit cleanup can operate
+without a guard only when there is no active maintainer.
+See [expiry and maintenance](#expiry-and-maintenance-m8).
 
 ## Bounded terminal cleanup
 
@@ -20,10 +21,12 @@ fractional and out-of-range values before changing storage.
 | dead_ms | Dead Jobs; separate from ordinary terminal retention |
 | receipts_ms | Additional protection for Jobs with a nonempty submission_id |
 | schedule_runs_ms | Finished ScheduleRuns, independently of Job retention |
-| limit | 1–64, default 16, per class of deletion: standalone Jobs, whole Runs, ScheduleRuns |
+| workers_ms | Offline Worker registrations, from recorded expiry |
+| limit | 1–64, default 16, per class of deletion: standalone Jobs, whole Runs, ScheduleRuns, Workers |
 
-Use the authority clock under the write guard. A window is elapsed only when
-enabled, finished_at is present, and `finished_at <= now - window`. For
+Use the authority clock under the write guard. For Jobs, Runs and ScheduleRuns
+a window is elapsed only when enabled, finished_at is present, and
+`finished_at <= now - window`. For Workers use the recorded expiry instead. For
 receipt-bearing Jobs require **both** the appropriate Job and receipt windows
 to have elapsed. Removing the receipt ends submission idempotency. Choose a
 window longer than the longest retry/reconciliation horizon. Example: with
@@ -48,7 +51,7 @@ and cancelled work can expire; dead Jobs are retained.
   PostgreSQL follows Run → Job order with SKIP LOCKED for candidates.
   Concurrent retry, rescue, clone and cleanup serialize or skip; never leave
   half a group. An ambiguous reply is not a confirmed removal. Report counts
-  `jobs` (including members), `runs` and `schedule_runs` for confirmed removals,
+  `jobs` (including members), `runs`, `schedule_runs` and `workers` for confirmed removals,
   not for inspected candidates. Operations may remove less than a full page.
 - Redis uses the shared script and a bounded rolling scan of its own indexes.
   No global key scan, cross-authority replay or transfer of local work.

@@ -1,8 +1,8 @@
 # Governance storage, revision 0004
 
 Follow the [cutover and ledger rules](../README.md#governance-cutover).
-Append the pair to the migration catalog. Add `queue_pauses` to the fixed
-table allowlist. Derive all eight index names from the same prefix.
+The fourth migration pair adds `queue_pauses` to the fixed table
+allowlist. Derive all eight index names from the same prefix.
 Apply the statements, including the pacing repair, **inside** the ledger
 transaction. As for 0001–0003, remove ` IF NOT EXISTS ` from rendered DDL:
 a pre-existing object must abort the upgrade, not be adopted.
@@ -41,15 +41,23 @@ global then queue cap, pause, resources, Runs, Jobs, Attempts. Use one
 transaction-scoped advisory lock per queue for **both** pause scopes,
 shared for claim and exclusive for pause/resume. A row lock alone cannot
 serialize the first pause. Use the same convention for absent resource
-and maintenance rows (exclusive for changes). The lock key is
-`hashtextextended(value, to_regclass(quoted_table)::oid::bigint)`:
-respectively queue and the pauses table, key and the resource limits
-table, or 'maintenance' and the leases table. The physical table OID
-resolves schema aliases; bind the value and rendered name as parameters.
+and maintenance rows (exclusive for changes). Use the lock key
+`hashtextextended(value, to_regclass(quoted_table)::oid::bigint)`.
+The physical table OID resolves schema aliases; bind the value and rendered
+name as parameters. Always resolve the actual prefix and schema.
+
+| Scope, in blocking order | Value | Logical table |
+| --- | --- | --- |
+| Runtime caps, global then queue | `global:default`, then `queue:<name>` | `configs` |
+| Both pause scopes | queue name | `queue_pauses` |
+| Resources | each distinct resource key | `resource_limits` |
+| Independent maintenance path, before cleanup | `maintenance` | `leader_leases` |
 
 Discover candidates without owning them. Take **all** needed resource
-locks in UTF-8 byte order before any Run or Job lock, regardless of the
-order discovered. Lock rows in stable order within each class, or skip
+advisory locks in UTF-8 byte order, then the resource rows in that order,
+before any Run or Job lock, regardless of the order discovered. Count
+running Jobs in a new statement under READ COMMITTED, not in the same
+snapshot that waited for the lock. Lock rows in stable order within each class, or skip
 contended work without waiting. Never treat a skipped row as absent.
 Re-read gates, counts and store time in subsequent statements under the
 locks. Include earlier reservations in the same batch. Do not hold a

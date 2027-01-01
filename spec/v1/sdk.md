@@ -23,8 +23,8 @@ The CLI is a separate Go executable, not a dependency of any SDK.
 
 All serve `/api/v1/...` relative to that base. Preserve raw path segmentation
 where provided; never reinterpret an encoded slash as a resource separator.
-Return a safe error rather than a stack trace. Apply independent read, control
-and replay grants **before** storage access. A host can protect the entire
+Return a safe error rather than a stack trace. Apply independent read, control,
+replay and maintenance grants **before** storage access. A host can protect the entire
 mount with its middleware. Cookie-authenticated writes require host CSRF
 protection. Neither UI assets nor the CLI's service inventory are prerequisites
 for a single-service API.
@@ -59,8 +59,8 @@ for a single-service API.
 ## Governance capabilities (M8)
 
 The [M8 verbs](README.md#5-polyglot-api-vocabulary-mandatory-verb-parity)
-are review targets, not requirements on an existing reader or third-party
-adapter. Preserve the old interfaces. A missing capability cannot be
+are available on the built-in governed stores, not requirements on an
+existing reader or third-party adapter. A missing capability cannot be
 emulated by a client-side read, sleep and unconditional write.
 
 - Use explicit nonempty queue and, for type controls, job type. Return the
@@ -101,7 +101,11 @@ the session. Enqueue, cancellation and config changes signal only on commit;
 rollback sends nothing. A lost socket or dropped notification never disables
 polling/heartbeat checks. After reconnect, resubscribe then reconcile the
 store before relying on hints. Never put keys, credentials or payloads into
-channel names, notification bodies or diagnostics.
+channel names, notification bodies or diagnostics. Resolve the physical schema
+on the connection, including when using `search_path`. Send an empty payload
+on `jlq_` followed by the first 32 lowercase hex digits of SHA-256 over the
+UTF-8 string `physical_schema:table_prefix`. A subscriber need not own a
+scheduler or maintenance lease.
 
 ## Packaged data and evidence
 
@@ -119,7 +123,7 @@ structured permanent error codes matching `^[a-z][a-z0-9_.-]{0,63}$` alongside
 explicit `RetryAfter` overrides. Workers automatically register presence and
 capabilities when configured, apply backend-aware default poll/scheduler
 intervals unless overridden, hot-reload `runtime` and subscribed dynamic
-configs via PostgreSQL `LISTEN/NOTIFY` (channel `jlq_<sha256(namespace)[:32]>`)
+configs via PostgreSQL `LISTEN/NOTIFY`
 or heartbeat revision checks, and deregister on graceful shutdown.
 
 Use pytest for Python, and the Node test runner after TypeScript compilation.
@@ -129,4 +133,6 @@ over actual adapters, not a Memory emulation of a durable store. Test-only
 process drivers for C30 implement `produce`, `consume` and `inspect` using
 the same isolated environment and JSON protocol as the Go fixture in
 `scripts/interop-go.go`. The external harness alone may seed a token.
+The separate [governance exchanges](conformance/README.md#governance-exchanges)
+use ordinary SDK operations, including actual claims and a guarded replay.
 No skipped test or source-only inventory counts as execution evidence.

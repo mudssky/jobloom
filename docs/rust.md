@@ -5,8 +5,8 @@
 ## 存储与迁移
 
 - **自管单机文件**：启用 `sqlite`，使用 `JobLoom::sqlite("queue.db").await?` 创建文件和基线。宿主已有数据库应显式传入 `SqliteBackend::from_pool`，由宿主逐连接配置外键、忙超时和 WAL。
-- **PostgreSQL**：启用 `postgres`，通过 `PostgresConfig` 指定 DSN、命名空间及是否迁移。只有首次初始化时启用 `auto_migrate`，之后只读核对版本。启用 `enable_listen_notify` 需至少两个池连接，其中一个供监听；通知丢失时按轮询周期继续检查。领导权采用有期限的代次租约，无需把业务执行绑在数据库连接上。
-- **独立 Redis**：启用 `redis`，通过 `RedisConfig` 配置 URL 与键前缀。禁用键淘汰，按业务要求决定持久化。默认 `FailClosed`。只有启用了 `FallbackMemory`、明确标记 `.disposable(true)`、没有提交回执且尚未发送的新独立任务可降级。失联时已发请求可能返回 `outcome_unknown`，必须核对原服务。
+- **PostgreSQL**：启用 `postgres`，通过 `PostgresConfig` 指定 DSN、命名空间及是否迁移。仅在受控初始化或升级时启用 `auto_migrate`。启用 `enable_listen_notify` 后，同一 Tokio 运行时内匹配数据库、身份、安全设置和物理命名空间的句柄复用专用监听连接；通知丢失时仍按轮询周期检查。领导权采用有期限的代次租约。
+- **独立 Redis**：启用 `redis`，通过 `RedisConfig` 配置 URL 与键前缀。禁用键淘汰，按业务要求决定持久化。治理前缀必须使用默认 `FailClosed`。仅在独立的非治理前缀上显式启用 `FallbackMemory` 时，明确标记 `.disposable(true)`、没有提交回执且尚未发送的新独立任务可降级。失联时已发请求可能返回 `outcome_unknown`，必须核对原服务。
 - **命名**：SQL 名称从 `DatabaseNamingConfig` 生成，未指定前缀默认为 `jobloom_`。更换后端或前缀不是迁移；已有旧表但没有受支持的迁移记录时拒绝写入。
 
 事务入队示例（启用 sqlite，已有相同数据库的 `store`）。业务更新和入队共用 `tx`，提交责任在调用方。
@@ -23,6 +23,8 @@ tx.commit().await?;
 
 ## 运行与运维
 
+- 当前源码要求 SQL 0004 / Redis 0002。[先排空旧版本再升级](best-practices.md#6-启用队列治理与回滚)。旧 Redis 前缀使用 `RedisBackend::upgrade_storage(&config, 16).await?` 逐页升级，直至 `done` 且版本为 0002。
+- 队列与类型暂停只影响新领取，执行超时从预占开始，过期时间只禁止新开始。独立死信用 `ReplayTarget` 保留原 ID 与令牌。自动清理通过 `RuntimeOptions::maintenance` 单独配置，依赖独立维护租约。示例与 API 见 [Rust SDK](../rust/README.md)。
 - `register_job_with_options` 的资源门限由同一个 JobLoom 的处理器共享，不是集群总额度。启用结果缓存时传正 TTL 和入队 `cache_key`；只有完成写入已确认才填充缓存。
 - `register_schedule` 支持五字段和六字段 Cron，默认 UTC。手动执行用 `trigger_schedule_now` 等结果，或 `accept_schedule_now` 只等待受理；后者依赖宿主 Tokio 运行时继续存活。
 - `observe()` 提供有界、无原始载荷的状态事件，消费落后需要重新查询快照。失去租约时终止等待并通知 `JobContext.cancellation`；宿主创建的派生任务应主动响应该信号。
