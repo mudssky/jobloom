@@ -37,14 +37,20 @@ const choices = zh ? [
   'An expired worker cannot overwrite a new attempt, but a sent email or a saved file cannot be undone. Design for at-least-once delivery within the retry budget. Protect external effects with a business idempotency key.'}</p>
 <p>{zh?'收到 outcome_unknown 时先核对原后端的提交回执，不要切换后端补投。删除回执后，相同的 submission_id 不再保证复用原任务。':
   'If you receive outcome_unknown, reconcile the submission on its original store before retrying. Never switch stores to resubmit it. A deleted receipt can no longer prevent a duplicate admission.'}</p>
+<h2>{zh?'重试时跳过已完成的步骤':'Skip completed work on retry'}</h2>
+<p>{zh?'解析文章很耗时，写索引却可能失败。用 step 和 parse@v1 这样的版本键保存小型 JSON 摘要。另一种语言接管同一任务时可以直接复用已提交的摘要。输入含义或结果格式变化就换键。提交前进程退出，解析仍可能重做。':
+  'Parsing an article may be expensive even when indexing it fails. Use step with a versioned key like parse@v1 to save a small JSON summary. A worker in another language can reuse that committed summary on the same job. Change the key when the input meaning or result format changes. A crash before commit can still repeat the work.'}</p>
+<p>{zh?'每个任务最多保存 32 步，单步 4096 字节、合计 16384 字节。存档随任务清理，复制任务不会带上存档。不要保存凭据或大文件。启用了 Redis 本机回退的连接不能使用步骤。':
+  'Keep at most 32 steps per job, 4,096 bytes each and 16,384 bytes total. Checkpoints are deleted with the job and never copied to clones. Keep credentials and large files out. Redis handles configured for local fallback cannot use steps.'}</p>
+<a href={repository + '/blob/main/docs/polyglot-workers.md#8-resume-a-job-with-steps'}>{zh?'四种语言的步骤示例':'Step examples for all four languages'} ↗</a>
 <h2>{zh?'让另一个服务执行定时任务':'Run scheduled work in another service'}</h2>
 <p>{zh?'如果定时回调只负责入队，可以改用不同 ID 的入队计划。先暂停原计划、停掉手动入口并等在途回调结束，再授权新的队列和任务类型。入队计划不依赖本地业务处理器。切回前先核对已入队任务；注销不会自动取消它们。':
   'If a callback only submits a job, use an Enqueue schedule with a different ID. Pause the old schedule, stop manual triggers and drain callbacks before authorizing the new target. No local business handler is required. Reconcile admitted jobs before switching back; retirement does not cancel them.'}</p>
 <p>{zh?'多队列 Worker 可选严格优先、轮转或加权。两条队列都持续可领时，3:1 控制的是本进程的领取次数，不是整个集群的耗时比。严格优先可能让低优队列一直等待。':
   'A worker can use strict priority, round-robin or weighted selection. With both queues eligible, 3:1 controls local starts, not cluster-wide time shares. Strict priority can starve lower queues.'}</p>
 <h2>{zh?'迁移前的检查':'Before migrating'}</h2>
-<p>{zh?'本页描述当前源码，不能从已安装包的 v1 标识推断已支持治理或派发。SQL 0005 和 Redis 0003 要求整个命名空间一起切换。停写、排空、隔离旧进程并做好备份后再升级。旧 Redis 前缀必须显式逐页升级。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
-  'This guide describes the source tree. A v1 label alone does not imply governance or dispatch support. SQL 0005 and Redis 0003 require a namespace-wide cutover: stop writes, drain, fence legacy processes and back up. Upgrade an old Redis prefix explicitly in bounded pages. Keep all governed clients on FailClosed; use another prefix for disposable fallback traffic.'}</p>
+<p>{zh?'当前源码只支持 SQL 0006 或 Redis 0004。核对实际存储布局，不按包版本号或 v1 标识推断兼容性。整个命名空间一起切换：停写、排空、隔离旧进程并备份。旧 Redis 前缀需要显式逐页升级到当前布局。治理前缀统一使用 FailClosed，本机回退流量使用独立前缀。':
+  'This source tree requires SQL 0006 or Redis 0004. Check the storage layout, not the package version or v1 label. Switch the whole namespace together: stop writes, drain, fence legacy processes and back up. Explicitly upgrade old Redis prefixes to the current layout in bounded pages. Use FailClosed for governed clients and a separate prefix for disposable fallback traffic.'}</p>
 <p>{zh?'先停止旧库的生产者和自动调度，排空或显式迁移待处理任务，核对延迟重试、死信、回执和调度游标，再启用新库。改连接字符串不会自动搬迁数据。':
   'Stop admission and automatic scheduling on the old store. Drain or explicitly migrate work, reconcile delayed retries, dead letters, receipts and schedule cursors, then start the new store. Changing a connection string moves no data.'}</p>
 <a href={repository + '/blob/main/docs/polyglot-workers.md#5-upgrading-the-shared-store'}>{zh?'升级与回滚步骤':'Cutover and rollback'} ↗</a>

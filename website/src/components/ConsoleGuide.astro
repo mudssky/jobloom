@@ -17,6 +17,7 @@ const descriptions: Record<string,string> = {
   listRuns: '按生命周期查询批次', pauseRun: '暂停批次的新领取', resumeRun: '恢复批次领取',
   cancelRun: '取消批次并撤销在途尝试', rerunFailed: '仅复制失败项到新批次', cloneRun: '复制全部条目到新批次',
   listJobs: '按多个条件筛选任务', listAttempts: '查看任务尝试历史', retryJob: '重试单个死信任务',
+  listJobSteps: '查看任务步骤的提交与复用记录',
   retryJobs: '按输入顺序逐项重试死信', cancelJob: '取消单个任务', queueStats: '汇总各队列当前留存计数',
   listWorkers: '列出已注册的工作节点及能力状态',
   listConfigs: '列出分层动态配置条目',
@@ -60,8 +61,8 @@ const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme
 <p>{zh?'在同一目录另开终端，执行下一条命令后刷新控制台。相同的任务 ID 应变为已完成。按 Ctrl+C 停止控制台。连接已有队列时，请在环境中设置 JOBLOOM_DSN，不要把敏感连接串写入命令历史。':
   'Open another terminal in the same folder, run the worker below, then refresh. The same job ID should be completed. Stop the console with Ctrl+C. For an existing store, supply JOBLOOM_DSN through the environment, not shell history.'}</p>
 <Snippet locale={locale} title="Worker" text="go run ./examples/index_article"/>
-<p>{zh?'多服务联邦模式通过 --endpoints 指定允许访问的服务，每个上游用独立凭据。网关不会把上游凭据发给浏览器。':
-  'For federation, configure a fixed list of service mounts with --endpoints and separate credentials for each upstream. The gateway never sends upstream credentials to the browser.'}</p>
+<p>{zh?'多服务联邦模式通过 --endpoints 指定允许访问的服务，每个上游用独立凭据。控制台从 GET /services 读取当前身份可用的服务及权限。网关不会把上游凭据发给浏览器。':
+  'For federation, configure a fixed list of service mounts with --endpoints and separate credentials for each upstream. The console reads the current caller’s services and permissions from GET /services. The gateway never sends upstream credentials to the browser.'}</p>
 <h2>{zh?'嵌入已有后台':'Use an existing sidebar'}</h2>
 <p>{zh?'先在宿主的 /_jobloom/ 下挂载静态资源与同源 Ops 接口。保留末尾的斜杠。嵌入布局改用顶部页签，不会再显示第二个侧栏。':
   'Mount the static assets and same-origin Ops adapter under /_jobloom/ first. Keep the trailing slash. Embedded mode replaces the second sidebar with horizontal tabs.'}</p>
@@ -80,6 +81,9 @@ const embed = `<iframe title="JobLoom"\n  src="/_jobloom/?layout=embed&amp;theme
   'Schedules distinguishes callbacks from direct enqueue. A receipt confirms admission or a deduplication hit; the target can still retry or die. Check attempts by service and job ID. A reopened batch has a new generation when it reaches a terminal state again.'}</p>
 <p>{zh?'入队计划需要独立的 ops:dispatch 权限及宿主对目标的批准。替换时重新提供非敏感输入；注销不取消已派发的任务。重建前先查原 ID，确认注销版本。':
   'Enqueue writes require ops:dispatch and host approval for the target. Supply fresh non-sensitive input on replacement. Retiring a schedule does not cancel its jobs. Look up the original ID and confirm its retired revision before recreating it.'}</p>
+<h2>{zh?'确认哪一步被复用':'Check which step was reused'}</h2>
+<p>{zh?'在 Go 示例的任务列表中打开 batch 队列里已完成的 digest.build。第一次尝试保存了第一步，第二次尝试复用它，再提交第二步。时间线需要 ops:read，不公开步骤键或结果。没有存档、任务已不存在和服务不可用是三种不同情况。':
+  'In the Go demo, find the completed digest.build job on the batch queue. Its first attempt saved step one. The second attempt reused it and committed step two. The timeline requires ops:read and omits step keys and results. A job with no steps, a missing job and an unavailable service are distinct outcomes.'}</p>
 <h2 id="api">{zh?'接口与授权':'Operations and access'}</h2>
 <p>{zh?`以下 ${operations.length} 个操作相对于宿主挂载点解析。读取、控制、重放、维护和派发分别授权。维护仅允许单次作废过期任务，不开放清理历史。收到 202 只表示受理，请继续查询执行历史。`:
   `These ${operations.length} operations resolve beneath your mount. Grant read, control, replay, maintenance and dispatch separately. Maintenance allows one expiry pass, never physical deletion. HTTP 202 confirms acceptance only; check execution history for the outcome.`}</p>
