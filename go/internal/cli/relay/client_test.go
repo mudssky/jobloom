@@ -62,7 +62,7 @@ func TestEndpointValidation(t *testing.T) {
 // opaque path IDs, filtered queries, a mixed retry selection and a manual run.
 func TestClientAgainstMountedSDK(t *testing.T) {
 	ctx := t.Context()
-	l := jl.New(jl.WithServiceName("test"))
+	l := jl.New(jl.WithServiceName("test"), jl.WithDispatchPolicy("test", func(context.Context, jl.DispatchAuthorization) error { return nil }))
 	b := l.Backend()
 	schedule := "抓 取&%2F?#"
 	_, err := l.RegisterSchedule(ctx, jl.Every(schedule, time.Minute), func(context.Context) (string, error) {
@@ -173,7 +173,14 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	do("GET configs", "", url.Values{"namespace": {"runtime"}, "scope_type": {"queue"}, "scope_id": {"a & b"}}, "")
 	do("GET config-schemas", "", nil, "")
 	do("POST configs/delete", "", nil, `{"scope_type":"queue","scope_id":"a & b"}`)
-	if len(seen) != 29 || len(routes) != 29 {
+	do("POST schedules/declare", "", nil, `{"id":"dep","expected_revision":0,"queue":"side","job_type":"send","input":{"v":"PRIVATE_BLOB"},"interval_seconds":60}`)
+	do("GET schedules/definitions", "", url.Values{"id": {"dep"}}, "")
+	do("POST schedules/set-paused", "", nil, `{"id":"dep","expected_revision":1,"paused":true}`)
+	do("POST schedules/dispatch", "", nil, `{"id":"dep","expected_revision":2,"request_id":"00000000000000000000000000000000"}`)
+	do("POST schedules/unregister", "", nil, `{"id":"dep","expected_revision":2}`)
+	do("GET schedules/{id}/deliveries", "dep", nil, "")
+	do("GET runs/{id}/finishes", failed.ID, nil, "")
+	if len(seen) != 36 || len(routes) != 36 {
 		t.Fatal("missing v1 route")
 	}
 }

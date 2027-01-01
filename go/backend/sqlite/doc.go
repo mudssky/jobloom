@@ -13,10 +13,12 @@ import (
 // (mode and cache options only), or :memory:. ReadOnly never creates a file,
 // upgrades its schema or changes its journal mode.
 type Config struct {
-	DSN         string `json:"-"`
-	Naming      jl.DatabaseNamingConfig
-	AutoMigrate bool
-	ReadOnly    bool
+	// HistoryLimit keeps 1–1000 finished executions per schedule (default 100).
+	HistoryLimit int
+	DSN          string `json:"-"`
+	Naming       jl.DatabaseNamingConfig
+	AutoMigrate  bool
+	ReadOnly     bool
 	// PreserveJournalMode opts out of changing a host-owned database to WAL.
 	PreserveJournalMode bool
 	// BusyTimeout defaults to five seconds per connection.

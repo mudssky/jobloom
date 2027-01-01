@@ -6,11 +6,21 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 )
 
 // UpsertSchedule updates the definition and preserves the automatic cursor
 // when registration is idempotent.
 func (b *Backend) UpsertSchedule(ctx context.Context, def jl.ScheduleDef, initialNext *time.Time) (jl.ScheduleState, error) {
+	return b.writeSchedule(ctx, def, initialNext, nil, nil)
+}
+
+// UpsertScheduleAtRevision conditionally publishes the callback definition.
+func (b *Backend) UpsertScheduleAtRevision(ctx context.Context, def jl.ScheduleDef, next *time.Time, revision int64) (jl.ScheduleState, error) {
+	return b.writeSchedule(ctx, def, next, &revision, nil)
+}
+
+func (b *Backend) writeSchedule(ctx context.Context, def jl.ScheduleDef, initialNext *time.Time, revision *int64, target *jl.DispatchTarget) (jl.ScheduleState, error) {
 	def, err := def.Normalize()
 	if err != nil {
 		return jl.ScheduleState{}, err
@@ -25,7 +35,15 @@ func (b *Backend) UpsertSchedule(ctx context.Context, def jl.ScheduleDef, initia
 	if err := p.putTime("initial_next_run_at", initialNext); err != nil {
 		return jl.ScheduleState{}, err
 	}
-	return one[jl.ScheduleState](ctx, b, "upsert_schedule", p)
+	if revision != nil {
+		p["expected_revision"] = *revision
+	}
+	op := "upsert_schedule"
+	if target != nil {
+		op = "declare_schedule"
+		p["target"] = dispatchwire.Encode(*target, nil)
+	}
+	return one[jl.ScheduleState](ctx, b, op, p)
 }
 
 // PauseSchedule suppresses automatic dispatch.
@@ -70,6 +88,9 @@ func (b *Backend) ClaimScheduleRun(ctx context.Context, req jl.ScheduleClaim) (j
 			p["generation"] = strconv.FormatInt(g.Generation, 10)
 		}
 	case jl.TriggerManual, jl.TriggerEvent:
+		if req.ExpectedRevision != 0 {
+			p["expected_revision"] = req.ExpectedRevision
+		}
 		if req.ScheduledFor != nil || req.NextRunAt != nil {
 			return jl.ScheduleRun{}, jl.ErrInvalidArgument
 		}

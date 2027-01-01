@@ -48,23 +48,30 @@ type MemoryBackend struct {
 	runs                         map[string]*Run
 	members                      map[string][]*Job
 
-	schedules       map[string]*ScheduleState
-	history         map[string]map[string]*ScheduleRun
-	live            map[string]*ScheduleRun
-	occurrences     map[string]map[int64]bool
-	leaders         map[string]*memoryLeader
-	cache           map[string]cacheEntry
-	workers         map[string]*Worker
-	resourceLimits  map[string]*ResourceLimit
-	configs         map[configKey]*ConfigEntry
-	configSchemas   map[string]*ConfigSchema
-	standaloneSweep sweep[Job]
-	runSweep        sweep[Run]
-	historySweep    sweep[ScheduleRun]
+	schedules         map[string]*ScheduleState
+	history           map[string]map[string]*ScheduleRun
+	live              map[string]*ScheduleRun
+	occurrences       map[string]map[int64]bool
+	leaders           map[string]*memoryLeader
+	cache             map[string]cacheEntry
+	workers           map[string]*Worker
+	resourceLimits    map[string]*ResourceLimit
+	configs           map[configKey]*ConfigEntry
+	configSchemas     map[string]*ConfigSchema
+	standaloneSweep   sweep[Job]
+	runSweep          sweep[Run]
+	historyLimit      int
+	dueSchedules      []PageCursor
+	scheduleRecords   map[string]*ScheduleRun
+	finishedSchedules dueIndex
+	finishPolicies    map[string]RunFinishPolicy
+	finishHistory     map[string][]RunFinish
 }
 
 var (
 	_ Backend            = (*MemoryBackend)(nil)
+	_ DispatchStore      = (*MemoryBackend)(nil)
+	_ RunFinishStore     = (*MemoryBackend)(nil)
 	_ GovernanceStore    = (*MemoryBackend)(nil)
 	_ MaintenanceStore   = (*MemoryBackend)(nil)
 	_ LeaderLock         = (*MemoryBackend)(nil)
@@ -79,17 +86,31 @@ var (
 // NewMemoryBackend creates an isolated empty store with the host UTC clock.
 func NewMemoryBackend() *MemoryBackend { return NewMemoryBackendWithClock(time.Now) }
 
+// NewMemoryBackendWithHistoryLimit sets a per-schedule cap of 1–1000
+// finished executions. Zero selects the default (100); live leases never count.
+func NewMemoryBackendWithHistoryLimit(limit int) (*MemoryBackend, error) {
+	if limit < 0 || limit > 1000 {
+		return nil, ErrInvalidArgument
+	}
+	m := NewMemoryBackend()
+	if limit > 0 {
+		m.historyLimit = limit
+	}
+	return m, nil
+}
+
 // NewMemoryBackendWithClock lets deterministic tests control the authority's
 // clock. The function must be concurrency-safe and must not call the store.
 func NewMemoryBackendWithClock(clock func() time.Time) *MemoryBackend {
 	return &MemoryBackend{
-		clock: clock, mode: BackendModeMemory,
+		clock: clock, mode: BackendModeMemory, historyLimit: 100,
 		jobs: make(map[string]*Job), attempts: make(map[string][]*Attempt),
 		active: make(map[queueKey]*Job), receipts: make(map[queueKey]*Job),
 		queues: make(map[string]*memoryQueue), pauses: make(map[queueKey]*QueuePause),
 		runningByKey: make(map[string]int), runningByQueue: make(map[string]int), running: make(map[string]*Job),
 		runs: make(map[string]*Run), members: make(map[string][]*Job),
 		schedules: make(map[string]*ScheduleState), history: make(map[string]map[string]*ScheduleRun),
+		scheduleRecords: make(map[string]*ScheduleRun), finishPolicies: make(map[string]RunFinishPolicy), finishHistory: make(map[string][]RunFinish),
 		live: make(map[string]*ScheduleRun), occurrences: make(map[string]map[int64]bool),
 		leaders: make(map[string]*memoryLeader), cache: make(map[string]cacheEntry),
 		workers: make(map[string]*Worker), resourceLimits: make(map[string]*ResourceLimit),
@@ -456,7 +477,7 @@ func (m *MemoryBackend) retryDead(ctx context.Context, id string, token *int64) 
 			return Job{}, ErrNotFound
 		}
 		if j.Status != JobStatusDead || j.Expired(now) ||
-			token != nil && (j.RunID != "" || *token != j.FencingToken) || j.RunID != "" && m.runs[j.RunID].ControlStatus == RunControlCancelled {
+			token != nil && (j.RunID != "" || *token != j.FencingToken) || j.RunID != "" && (m.runs[j.RunID].ControlStatus == RunControlCancelled || m.runs[j.RunID].TerminalGeneration == math.MaxInt64) {
 			return Job{}, ErrInvalidTransition
 		}
 		if j.DedupKey != "" {

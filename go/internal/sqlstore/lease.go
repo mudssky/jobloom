@@ -213,7 +213,7 @@ func (s *Store) retryDead(ctx context.Context, id string, token *int64) (jl.Job,
 		if err != nil {
 			return jl.Job{}, err
 		}
-		if j.Status != jl.JobStatusDead || token != nil && (r != nil || j.FencingToken != *token) || r != nil && r.ControlStatus == jl.RunControlCancelled {
+		if j.Status != jl.JobStatusDead || token != nil && (r != nil || j.FencingToken != *token) || r != nil && (r.ControlStatus == jl.RunControlCancelled || r.TerminalGeneration == math.MaxInt64) {
 			return jl.Job{}, jl.ErrInvalidTransition
 		}
 		now, err := q.now()

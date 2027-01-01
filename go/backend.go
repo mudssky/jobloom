@@ -93,6 +93,7 @@ type SubmitRunItem struct {
 
 // SubmitRunRequest describes a nonempty batch with a single queue and type.
 type SubmitRunRequest struct {
+	OnFinish       *RunFinishPolicy
 	TaskType       string
 	Queue          string
 	RunConcurrency int

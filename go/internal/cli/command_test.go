@@ -65,7 +65,7 @@ func TestEveryOpsCommand(t *testing.T) {
 	for _, machine := range []bool{false, true} {
 		t.Run(fmt.Sprintf("json=%t", machine), func(t *testing.T) {
 			ctx := t.Context()
-			app := jl.New()
+			app := jl.New(jl.WithDispatchPolicy("test", func(context.Context, jl.DispatchAuthorization) error { return nil }))
 			token := rand.Text()
 			schedule := "daily 采集"
 			_, err := app.RegisterSchedule(ctx, jl.Every(schedule, time.Hour), func(context.Context) (string, error) { return "SECRET_SENTINEL", nil })
@@ -125,6 +125,13 @@ func TestEveryOpsCommand(t *testing.T) {
 				{[]string{"job", "replay"}, "results"},
 				{[]string{"worker", "list", "--status", "online", "--queue", "default"}, "workers"},
 				{[]string{"schedule", "list"}, "schedules"},
+				{[]string{"schedule", "declare"}, "revision"},
+				{[]string{"schedule", "definitions", "--id", "dep"}, "definitions"},
+				{[]string{"schedule", "set-paused"}, "revision"},
+				{[]string{"schedule", "dispatch"}, "outcome"},
+				{[]string{"schedule", "unregister"}, "deleted"},
+				{[]string{"schedule", "deliveries", "dep"}, "deliveries"},
+				{[]string{"run", "finishes", failed.ID}, "finishes"},
 				{[]string{"schedule", "pause", "--id", schedule}, "paused"},
 				{[]string{"schedule", "run", schedule}, "trigger_source"},
 				{[]string{"schedule", "runs", schedule, "--limit", "2"}, "runs"},
@@ -150,6 +157,18 @@ func TestEveryOpsCommand(t *testing.T) {
 					args = append(args, "--json")
 				}
 				input := ""
+				if tc.args[0] == "schedule" {
+					switch tc.args[1] {
+					case "declare":
+						input = `{"id":"dep","expected_revision":0,"queue":"side","job_type":"send","input":{"v":"INPUT_SENTINEL"},"interval_seconds":60}`
+					case "set-paused":
+						input = `{"id":"dep","expected_revision":1,"paused":true}`
+					case "dispatch":
+						input = `{"id":"dep","expected_revision":2,"request_id":"00000000000000000000000000000000"}`
+					case "unregister":
+						input = `{"id":"dep","expected_revision":2}`
+					}
+				}
 				if tc.args[0] == "job" && tc.args[1] == "replay" {
 					input = `{"targets":[{"id":"` + third + `","fencing_token":"1"},{"id":"missing","fencing_token":"2"}],"max_per_second":100}`
 				}
@@ -189,7 +208,7 @@ func TestMigrationAndDirectCommands(t *testing.T) {
 		raw := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix, "--json")
 		var v map[string]string
 		check(t, json.Unmarshal([]byte(raw), &v))
-		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0004" ||
+		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0005" ||
 			!strings.Contains(out, "VALUES ('"+v["version"]+"',") {
 			t.Fatal("inconsistent SQL modes")
 		}

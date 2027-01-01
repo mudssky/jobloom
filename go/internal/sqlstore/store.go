@@ -20,14 +20,14 @@ import (
 // Store shares a SQL protocol across native pgx and database/sql SQLite.
 // Local cursors are bounded discovery hints, never authority for a claim.
 type Store struct {
-	scans                                          claimScans
-	db                                             DB
-	cfg                                            Config
-	pg                                             bool
-	jobs, runs, attempts, schedules, executions    string
-	leaders, cache, migrations, workers            string
-	resourceLimits, configs, configSchemas, pauses string
-	collation, channel                             string
+	scans                                                    claimScans
+	db                                                       DB
+	cfg                                                      Config
+	pg                                                       bool
+	jobs, runs, attempts, schedules, executions              string
+	leaders, cache, migrations, workers                      string
+	resourceLimits, configs, configSchemas, pauses, finishes string
+	collation, channel                                       string
 }
 
 var (
@@ -38,6 +38,8 @@ var (
 	_ jl.WorkerStore        = (*Store)(nil)
 	_ jl.ResourceLimitStore = (*Store)(nil)
 	_ jl.ConfigStore        = (*Store)(nil)
+	_ jl.DispatchStore      = (*Store)(nil)
+	_ jl.RunFinishStore     = (*Store)(nil)
 	_ jl.GovernanceStore    = (*Store)(nil)
 	_ jl.MaintenanceStore   = (*Store)(nil)
 
@@ -52,13 +54,19 @@ func layout(cfg Config) (*Store, error) {
 	if err != nil || cfg.ReadOnly && (cfg.AutoMigrate || cfg.Notify) {
 		return nil, jl.ErrInvalidArgument
 	}
+	if cfg.HistoryLimit == 0 {
+		cfg.HistoryLimit = 100
+	}
+	if cfg.HistoryLimit < 1 || cfg.HistoryLimit > 1000 {
+		return nil, jl.ErrInvalidArgument
+	}
 	cfg.Naming = names
 	s := &Store{cfg: cfg, pg: cfg.Mode == jl.BackendModePostgres}
 	for logical, dest := range map[string]*string{
 		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
 		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
 		"workers": &s.workers, "resource_limits": &s.resourceLimits,
-		"configs": &s.configs, "config_schemas": &s.configSchemas, "queue_pauses": &s.pauses,
+		"configs": &s.configs, "config_schemas": &s.configSchemas, "queue_pauses": &s.pauses, "run_finishes": &s.finishes,
 	} {
 		*dest, err = names.Table(cfg.Mode, logical)
 		if err != nil {
@@ -229,7 +237,7 @@ func dbError(err error) error {
 		switch pg.SQLState() {
 		case "23505":
 			return jl.ErrAlreadyExists
-		case "22003", "23514", "23502", "23503", "22021", "22P02":
+		case "22003", "23514", "23502", "23503", "22021", "22P02", "22P05":
 			return jl.ErrInvalidArgument
 		case "25006", "42501":
 			return jl.ErrForbidden

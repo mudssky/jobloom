@@ -60,7 +60,20 @@ func TestC27BusySnapshot(t *testing.T) {
 	cfg := config(t)
 	cfg.BusyTimeout = 20 * time.Millisecond
 	a := open(t, cfg)
+	// The first handle already enabled WAL. Re-running journal setup under
+	// the 20ms contention budget can time out while a race-instrumented
+	// driver parses the migrated schema, before we exercise the snapshot.
+	cfg.PreserveJournalMode = true
 	b := open(t, cfg)
+	for _, store := range []*sqlite.Backend{a, b} {
+		var mode string
+		var budget int
+		must(t, store.DB().QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode))
+		must(t, store.DB().QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&budget))
+		if mode != "wal" || budget != 20 {
+			t.Fatal("snapshot fixture requires WAL and a 20ms connection timeout")
+		}
+	}
 	reader := raw(t, "file:"+cfg.DSN+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(20)")
 	old := start(t, reader) // deferred, not a managed immediate writer
 	var count int
@@ -242,7 +255,7 @@ func TestConcurrentFirstWALStartup(t *testing.T) {
 	b := open(t, cfg)
 	var entries int
 	must(t, b.DB().QueryRow("SELECT count(*) FROM jobloom_schema_migrations").Scan(&entries))
-	if entries != 4 {
+	if entries != 5 {
 		t.Fatalf("concurrent initialization migration count: got %d, want 4", entries)
 	}
 }
@@ -288,7 +301,10 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0002'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0003'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0004'",
-		"INSERT INTO custom_schema_migrations VALUES ('0005','unknown',0)",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0005'",
+		"INSERT INTO custom_schema_migrations VALUES ('0006','unknown',0)",
+		"DROP TABLE custom_run_finishes",
+		"DELETE FROM custom_schema_migrations WHERE version='0005'",
 		"DROP TABLE custom_queue_pauses",
 		"DELETE FROM custom_schema_migrations WHERE version='0004'",
 		"DROP TABLE custom_schedule_runs",
@@ -330,7 +346,7 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	}
 }
 
-func TestUpgradeFrom0001To0004(t *testing.T) {
+func TestUpgradeFrom0001To0005(t *testing.T) {
 	ctx := t.Context()
 	cfg := config(t)
 	db := raw(t, cfg.DSN)
@@ -346,13 +362,13 @@ func TestUpgradeFrom0001To0004(t *testing.T) {
 		t.Fatalf("expected ErrInvalidTransition on 0001 DB without AutoMigrate, got %v", err)
 	}
 
-	// Opening with AutoMigrate must cleanly apply through 0004 while preserving 0001 data and checksum.
+	// Opening with AutoMigrate must cleanly apply through 0005 while preserving 0001 data and checksum.
 	cfg.AutoMigrate = true
 	upgraded := open(t, cfg)
 	var count int
 	must(t, upgraded.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
-	if count != 4 {
-		t.Fatalf("expected 4 migration rows after 0001->0004 upgrade, got %d", count)
+	if count != 5 {
+		t.Fatalf("expected 5 migration rows after 0001->0005 upgrade, got %d", count)
 	}
 	legacy, err := upgraded.GetJob(ctx, "job_legacy")
 	must(t, err)
@@ -509,7 +525,7 @@ func TestC56SQLiteGovernanceCutover(t *testing.T) {
 		t.Cleanup(func() { _ = b.Close() })
 		var latest string
 		must(t, b.DB().QueryRow("SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest))
-		if latest != "0004" {
+		if latest != "0005" {
 			t.Fatal("missing governance revision")
 		}
 		return b, nil

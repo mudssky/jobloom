@@ -6,6 +6,7 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 	"github.com/mudssky/jobloom/go/internal/runstate"
 )
 
@@ -34,9 +35,16 @@ func (q session) createRun(req jl.SubmitRunRequest, parent, kind, reason string)
 	r := jl.Run{ID: newID("run"), TaskType: req.TaskType, Queue: req.Queue, Status: jl.RunStatusPending, ControlStatus: jl.RunControlActive,
 		RunConcurrency: req.RunConcurrency, TotalItems: int64(len(req.Items)), Metadata: bytes.Clone(req.Metadata),
 		ParentRunID: parent, RerunKind: kind, RerunReason: reason, CreatedAt: now, UpdatedAt: now}
+	var finish any
+	if p := req.OnFinish; p != nil {
+		if err := q.validateTarget(&p.Target); err != nil {
+			return jl.Run{}, err
+		}
+		finish = dispatchwire.Encode(p.Target, p.When).Text()
+	}
 	err = q.change(jl.ErrInvalidTransition, "INSERT INTO "+q.runs+` (id,task_type,queue,parent_run_id,rerun_kind,
-      rerun_reason,run_concurrency,total_items,metadata_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)`,
-		r.ID, r.TaskType, r.Queue, optional(parent), optional(kind), optional(reason), r.RunConcurrency, r.TotalItems, document(r.Metadata), q.stamp(now))
+      rerun_reason,run_concurrency,total_items,metadata_json,created_at,updated_at,on_finish_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11)`,
+		r.ID, r.TaskType, r.Queue, optional(parent), optional(kind), optional(reason), r.RunConcurrency, r.TotalItems, document(r.Metadata), q.stamp(now), finish)
 	if err != nil {
 		return jl.Run{}, err
 	}
@@ -158,10 +166,15 @@ func (s *Store) control(ctx context.Context, id string, target jl.RunControlStat
 }
 
 func (q session) saveRun(r *jl.Run) error {
+	if r.FinishedAt != nil {
+		if err := q.sealRun(r); err != nil {
+			return err
+		}
+	}
 	return q.change(jl.ErrInvalidTransition, "UPDATE "+q.runs+` SET status=$1,control_status=$2,running_items=$3,
-       completed_items=$4,failed_items=$5,cancelled_items=$6,started_at=$7,finished_at=$8,updated_at=$9 WHERE id=$10`,
+       completed_items=$4,failed_items=$5,cancelled_items=$6,started_at=$7,finished_at=$8,updated_at=$9,terminal_generation=$10 WHERE id=$11`,
 		r.Status, r.ControlStatus, r.RunningItems, r.CompletedItems, r.FailedItems, r.CancelledItems,
-		q.optionalStamp(r.StartedAt), q.optionalStamp(r.FinishedAt), q.stamp(r.UpdatedAt), r.ID)
+		q.optionalStamp(r.StartedAt), q.optionalStamp(r.FinishedAt), q.stamp(r.UpdatedAt), r.TerminalGeneration, r.ID)
 }
 
 // transition is called exactly once in the transaction changing a member.

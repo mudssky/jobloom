@@ -2,6 +2,7 @@ package jobloom
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -12,7 +13,13 @@ func (l *Loom) scheduleAvailable() bool {
 	return l.backend.Mode() != BackendModeRedisMemoryFallback
 }
 
-func (l *Loom) scheduleHandler(id string) ScheduleHandler {
+type scheduleBinding struct {
+	handler  ScheduleHandler
+	revision int64
+	mode     ScheduleMode
+}
+
+func (l *Loom) scheduleHandler(id string) scheduleBinding {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.scheduleHandlers[id]
@@ -22,16 +29,21 @@ func (l *Loom) claimManual(ctx context.Context, id string) (ScheduleRun, Schedul
 	if err := l.options.validate(); err != nil {
 		return ScheduleRun{}, nil, err
 	}
-	fn := l.scheduleHandler(id)
-	if fn == nil {
+	binding := l.scheduleHandler(id)
+	if binding.handler == nil {
+		if _, ok := l.backend.(DispatchStore); ok {
+			if s, err := l.backend.GetSchedule(ctx, id); err == nil && s.Kind == ScheduleEnqueue {
+				return ScheduleRun{}, nil, ErrInvalidTransition
+			}
+		}
 		return ScheduleRun{}, nil, ErrRegistryNotConfigured
 	}
 	if !l.scheduleAvailable() {
 		return ScheduleRun{}, nil, ErrBackendUnavailable
 	}
 	r, err := l.backend.ClaimScheduleRun(ctx, ScheduleClaim{ScheduleID: id, TriggerSource: TriggerManual,
-		InstanceID: l.instanceID, LeaseDuration: l.options.LeaseDuration})
-	return r, fn, err
+		InstanceID: l.instanceID, LeaseDuration: l.options.LeaseDuration, ExpectedRevision: binding.revision})
+	return r, binding.handler, err
 }
 
 func callSchedule(ctx context.Context, fn ScheduleHandler) (summary string, err error) {
@@ -122,11 +134,15 @@ func (l *Loom) setLeadership(g *runGroup, role LeadershipState) {
 
 type scheduler struct {
 	*Loom
-	group     *runGroup
-	authority LeaderLock
-	guard     *LeaderGuard
+	group      *runGroup
+	authority  LeaderLock
+	guard      *LeaderGuard
+	generation atomic.Int64
 }
 
+// The election loop owns the guard. A single independent page task owns
+// the sweep continuation, so a slow policy or a busy page never delays
+// renewal, and missed ticks cannot queue an unbounded number of pages.
 func (l *Loom) scheduler(g *runGroup) {
 	authority, _ := l.backend.(LeaderLock)
 	s := scheduler{Loom: l, group: g, authority: authority}
@@ -136,10 +152,35 @@ func (l *Loom) scheduler(g *runGroup) {
 	l.mu.RUnlock()
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
+	var sweep DueScheduleFilter
+	var pending <-chan error
+	var pageGeneration int64
+	tick := true
 	for g.admit.Err() == nil {
-		if err := s.tick(); err != nil && g.admit.Err() == nil {
-			l.observeError(err)
-			l.setLeadership(g, LeadershipUnavailable)
+		if tick {
+			tick = false
+			registered, leader := l.schedulerRoles()
+			switch {
+			case !registered:
+				s.release()
+				s.setLeadership(g, LeadershipSingle)
+			case !l.scheduleAvailable():
+				s.drop()
+			default:
+				if leader {
+					s.elect()
+				} else {
+					s.release()
+					s.setLeadership(g, LeadershipSingle)
+				}
+				if pending == nil && g.admit.Err() == nil {
+					done := make(chan error, 1)
+					pending = done
+					proof := clonePtr(s.guard)
+					pageGeneration = s.generation.Load()
+					g.launch(func() { done <- s.tick(&sweep, proof) })
+				}
+			}
 		}
 		var lost <-chan struct{}
 		if s.guard != nil {
@@ -152,25 +193,63 @@ func (l *Loom) scheduler(g *runGroup) {
 			l.mu.RLock()
 			ticker.Reset(g.schedule)
 			l.mu.RUnlock()
+		case <-g.rolesChanged:
+			// A retiring callback must not hold leadership until the next
+			// page, or reset another contender's renewal cadence.
+			if _, leader := l.schedulerRoles(); !leader {
+				s.release()
+				s.setLeadership(g, LeadershipSingle)
+			}
 		case <-lost:
 			s.drop()
-			// Do not spin on an already-closed Lost channel.
-			select {
-			case <-g.admit.Done():
-				return
-			case <-ticker.C:
+		case err := <-pending:
+			pending = nil
+			if err != nil && g.admit.Err() == nil {
+				if IsCode(err, ErrFencingMismatch.Code) && pageGeneration == s.generation.Load() {
+					s.drop()
+				}
+				l.observeError(err)
 			}
 		case <-ticker.C:
+			tick = true
 		}
 	}
 }
 
+// Called with Loom.mu held. Coalesce removals; election always consults the
+// current bindings rather than an old role carried by a notification.
+func (l *Loom) leaderBindingRemoved() {
+	if g := l.running; g != nil {
+		select {
+		case g.rolesChanged <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (l *Loom) schedulerRoles() (registered, leader bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	registered = len(l.scheduleHandlers) > 0 || l.dispatchPolicy != nil
+	if l.dispatchLeader {
+		return registered, true
+	}
+	for _, b := range l.scheduleHandlers {
+		if b.mode == ScheduleModeLeader {
+			return registered, true
+		}
+	}
+	return registered, false
+}
+
 func (s *scheduler) drop() {
+	s.generation.Store(0)
 	s.guard = nil
 	s.setLeadership(s.group, LeadershipUnavailable)
 }
 
 func (s *scheduler) release() {
+	s.generation.Store(0)
 	if s.guard == nil {
 		return
 	}
@@ -228,94 +307,147 @@ func (s *scheduler) elect() {
 	}
 	s.guard = proof
 	if s.guard == nil {
+		s.generation.Store(0)
 		s.setLeadership(s.group, LeadershipStandby)
 	} else if s.ready() {
+		s.generation.Store(proof.Generation)
 		s.setLeadership(s.group, LeadershipLeader)
 	}
 }
 
-func (s *scheduler) tick() error {
-	ctx := s.group.admit
+func (s *scheduler) active(proof *LeaderGuard) bool {
+	if proof == nil || proof.Generation != s.generation.Load() {
+		return false
+	}
+	select {
+	case <-proof.Lost():
+		return false
+	default:
+	}
 	s.mu.RLock()
-	registered := len(s.scheduleHandlers) > 0
-	s.mu.RUnlock()
-	if !registered {
-		return nil
+	defer s.mu.RUnlock()
+	return s.running == s.group && s.leadership == LeadershipLeader
+}
+
+func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
+	ctx := s.group.admit
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if !s.scheduleAvailable() {
-		// The in-process fallback is not a schedule or leader authority.
-		s.drop()
-		return nil
+	if sweep.Cutoff.IsZero() {
+		now, err := s.backend.Now(ctx)
+		if err != nil {
+			return err
+		}
+		*sweep = DueScheduleFilter{Cutoff: now, Limit: 64}
 	}
-	schedules, err := s.backend.ListSchedules(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var rows []ScheduleState
+	var err error
+	store, bounded := s.backend.(DueScheduleStore)
+	if bounded {
+		rows, err = store.ListDueSchedules(ctx, *sweep)
+	} else {
+		// Only legacy callback-only stores lack the optional seek interface.
+		rows, err = s.backend.ListSchedules(ctx)
+	}
 	if err != nil {
 		return err
 	}
-	needsGuard := false
-	for _, state := range schedules {
-		if state.Mode == ScheduleModeLeader && s.scheduleHandler(state.ID) != nil {
-			needsGuard = true
-			break
+	for _, state := range rows {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !s.scheduleAvailable() {
+			return ErrBackendUnavailable
+		}
+		if !state.Enabled || state.Deleted || state.Paused || state.NextRunAt == nil || state.NextRunAt.After(sweep.Cutoff) {
+			continue
+		}
+		sweep.After = &PageCursor{ID: state.ID, Time: *state.NextRunAt}
+		if state.Mode == ScheduleModeLeader && !s.active(proof) {
+			continue
+		}
+		err = s.inspect(ctx, state, proof)
+		if err != nil && !IsCode(err, ErrInvalidTransition.Code) && !IsCode(err, ErrScheduleAlreadyRunning.Code) && !IsCode(err, ErrNotFound.Code) {
+			return err
 		}
 	}
-	if needsGuard {
-		s.elect()
+	if !bounded || len(rows) < sweep.Limit {
+		*sweep = DueScheduleFilter{}
+	}
+	return nil
+}
+
+func (s *scheduler) inspect(ctx context.Context, state ScheduleState, proof *LeaderGuard) error {
+	var fn ScheduleHandler
+	if state.Kind == ScheduleEnqueue {
+		if s.dispatchPolicy == nil || state.Mode == ScheduleModeLeader && !s.dispatchLeader {
+			return nil
+		}
+		if err := s.authorizeCurrent(ctx, DispatchAutomatic, state); err != nil {
+			if IsCode(err, ErrForbidden.Code) {
+				return nil
+			}
+			return err
+		}
 	} else {
-		s.release()
-		s.setLeadership(s.group, LeadershipSingle)
+		b := s.scheduleHandler(state.ID)
+		if b.handler == nil || b.revision != state.Revision || !state.AllowConcurrent && state.RunningRunID != "" {
+			return nil
+		}
+		fn = b.handler
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	now, err := s.backend.Now(ctx)
 	if err != nil {
 		return err
 	}
-	for _, state := range schedules {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !s.scheduleAvailable() {
-			s.drop()
+	next, err := state.ScheduleDef.NextAfter(*state.NextRunAt, now)
+	if err != nil {
+		s.observeError(err)
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if state.Mode == ScheduleModeLeader {
+		if !s.active(proof) {
 			return nil
 		}
-		if !state.Enabled || state.Paused || state.NextRunAt == nil || state.NextRunAt.After(now) {
-			continue
-		}
-		fn := s.scheduleHandler(state.ID)
-		if fn == nil {
-			continue
-		}
-		if state.Mode == ScheduleModeLeader && !s.ready() {
-			continue
-		}
-		next, err := state.ScheduleDef.NextAfter(*state.NextRunAt, now)
-		if err != nil {
-			s.observeError(err)
-			continue
-		}
-		req := ScheduleClaim{ScheduleID: state.ID, TriggerSource: TriggerSchedule, InstanceID: s.instanceID,
-			ExpectedRevision: state.Revision, ScheduledFor: state.NextRunAt, NextRunAt: &next, LeaseDuration: s.options.LeaseDuration}
-		if state.Mode == ScheduleModeLeader {
-			if !s.ready() {
-				continue
-			}
-			req.Leader = s.guard
-		}
-		// Health and Lost are only hints. The backend still verifies the
-		// current generation together with the observed occurrence CAS.
-		run, err := s.backend.ClaimScheduleRun(ctx, req)
-		if err != nil {
-			if IsCode(err, "invalid_state_transition") || IsCode(err, "schedule_already_running") {
-				continue
-			}
-			if state.Mode == ScheduleModeLeader && IsCode(err, "fencing_mismatch") {
-				s.drop()
-			}
-			s.observeError(err)
-			continue
-		}
-		s.group.launch(func() {
-			_, err := s.executeSchedule(s.group.work, run, fn)
-			s.observeError(err)
-		})
+	} else {
+		proof = nil
 	}
+	if !s.scheduleAvailable() {
+		return ErrBackendUnavailable
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if state.Kind == ScheduleEnqueue {
+		store, ok := s.backend.(DispatchStore)
+		if !ok {
+			return ErrBackendUnavailable
+		}
+		receipt, err := store.DispatchSchedule(ctx, ScheduleDispatch{ScheduleID: state.ID, InstanceID: s.instanceID,
+			TriggerSource: TriggerSchedule, ExpectedRevision: state.Revision, ScheduledFor: state.NextRunAt, NextRunAt: &next, Leader: proof})
+		if err == nil && (!validDelivery(receipt, state.ID) || receipt.Revision != state.Revision || receipt.TriggerSource != TriggerSchedule || !receipt.ScheduledFor.Equal(*state.NextRunAt)) {
+			return ErrOutcomeUnknown
+		}
+		if err == nil {
+			s.emit(Observation{Kind: ObservedSchedule, ScheduleStatus: ScheduleRunCompleted})
+		}
+		return err
+	}
+	run, err := s.backend.ClaimScheduleRun(ctx, ScheduleClaim{ScheduleID: state.ID, InstanceID: s.instanceID, TriggerSource: TriggerSchedule,
+		ExpectedRevision: state.Revision, ScheduledFor: state.NextRunAt, NextRunAt: &next, LeaseDuration: s.options.LeaseDuration, Leader: proof})
+	if err != nil {
+		return err
+	}
+	s.group.launch(func() { _, err := s.executeSchedule(s.group.work, run, fn); s.observeError(err) })
 	return nil
 }

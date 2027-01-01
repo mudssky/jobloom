@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/claimstats"
 	"github.com/mudssky/jobloom/go/internal/conformance"
 )
 
@@ -84,7 +85,58 @@ func fixture(t *testing.T) conformance.Fixture {
 	cfg, c := namespace(t)
 	a := openTest(t, cfg)
 	cfg.AutoMigrate = false
-	return conformance.Fixture{Store: a, Peer: openTest(t, cfg), SeedToken: func(id string, token int64) {
+	seed := conformance.SQLDispatchSeed(cfg.Naming, jl.BackendModePostgres, func(stmt string, args ...any) {
+		if _, err := c.Exec(t.Context(), stmt, args...); err != nil {
+			t.Fatal("cannot seed dispatch case", err)
+		}
+	}, func(d claimstats.Due) {
+		name, _ := cfg.Naming.Table(jl.BackendModePostgres, "schedules")
+		explain := func(args []any) string {
+			t.Helper()
+			if _, err := c.Exec(t.Context(), "ANALYZE "+name); err != nil {
+				t.Fatal("cannot analyze test inventory")
+			}
+			rows, err := c.Query(t.Context(), "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "+d.Statement, args...)
+			if err != nil {
+				t.Fatal("cannot explain due query", err)
+			}
+			defer rows.Close()
+			var plan string
+			for rows.Next() {
+				var line string
+				if err := rows.Scan(&line); err != nil {
+					t.Fatal(err)
+				}
+				plan += line
+			}
+			if rows.Err() != nil || !strings.Contains(plan, "Index Scan") || !strings.Contains(plan, "schedules_seek") || !strings.Contains(plan, "ROW(") {
+				t.Fatal("sequential due scan", plan)
+			}
+			return plan
+		}
+		sparse := explain(d.Args)
+		if !strings.Contains(sparse, "actual rows=2 loops=1") {
+			t.Fatal("wrong sparse page", sparse)
+		}
+		t.Log("sparse due plan:", sparse)
+		// On a sparse page the planner may prefer a smaller time-only
+		// index. Also verify a deep seek over one large tied backlog.
+		if _, err := c.Exec(t.Context(), "BEGIN"); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Exec(t.Context(), "ROLLBACK")
+		if _, err := c.Exec(t.Context(), "UPDATE "+name+" SET next_run_at=$1", d.Args[1]); err != nil {
+			t.Fatal(err)
+		}
+		deep := append([]any(nil), d.Args...)
+		deep[2] = "s0062"
+		plan := explain(deep)
+		if !strings.Contains(plan, "actual rows=3 loops=1") || strings.Contains(plan, "Sort ") {
+			t.Fatal("missing PostgreSQL ordered due seek", plan)
+		}
+		t.Log("tied backlog deep plan:", plan)
+	})
+	return conformance.Fixture{Store: a, Peer: openTest(t, cfg), DispatchSeed: seed, SeedToken: func(id string, token int64) {
 		jobs, _ := cfg.Naming.Table(jl.BackendModePostgres, "jobs")
 		tag, err := c.Exec(t.Context(), "UPDATE "+jobs+" SET fencing_token=$1 WHERE status='pending' AND id=$2", token, id)
 		if err != nil || tag.RowsAffected() != 1 {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 )
 
 // Keep explicit projection lists next to the scan destinations: an additive
@@ -17,14 +18,16 @@ const jobFields = `id,coalesce(run_id,''),queue,job_type,coalesce(item_key,''),c
     created_at,started_at,finished_at,updated_at,execution_timeout_ms,expires_at`
 const runFields = `id,task_type,queue,status,control_status,coalesce(parent_run_id,''),coalesce(rerun_kind,''),
     coalesce(rerun_reason,''),run_concurrency,running_items,total_items,completed_items,failed_items,
-    cancelled_items,metadata_json,created_at,started_at,finished_at,updated_at`
+    cancelled_items,metadata_json,created_at,started_at,finished_at,updated_at,terminal_generation`
 const attemptFields = `id,job_id,attempt_no,fencing_token,worker_id,status,coalesce(phase,''),
     coalesce(error_code,''),coalesce(error_message,''),result_json,started_at,finished_at,execution_deadline`
 const scheduleFields = `id,name,coalesce(description,''),coalesce(cron_expr,''),coalesce(interval_seconds,0),
     timezone,mode,allow_concurrent,enabled,paused,revision,coalesce(running_run_id,''),next_run_at,last_run_at,
-    coalesce(last_status,''),last_duration_ms,coalesce(last_summary,''),coalesce(last_error,''),consecutive_failures,updated_at`
+    coalesce(last_status,''),last_duration_ms,coalesce(last_summary,''),coalesce(last_error,''),consecutive_failures,updated_at,
+    target_kind,coalesce(target_json,''),retired_once,last_scheduled_for,deleted`
 const executionFields = `id,schedule_id,scheduled_for,locked_until,trigger_source,instance_id,status,coalesce(summary,''),
-    coalesce(error_message,''),started_at,finished_at,duration_ms`
+    coalesce(error_message,''),started_at,finished_at,duration_ms,
+    coalesce(schedule_revision,0),coalesce(delivery_outcome,''),coalesce(job_id,'')`
 const workerFields = `worker_id,service_name,queues_json,job_types_json,concurrency,metadata_json,
     status,started_at,last_heartbeat_at,expires_at,updated_at`
 const resourceLimitFields = `resource_key,max_concurrency,min_interval_ms,next_allowed_at,updated_at,cooldown_until`
@@ -83,7 +86,7 @@ func scanRun(row Row) (jl.Run, error) {
 	var r jl.Run
 	err := row.Scan(&r.ID, &r.TaskType, &r.Queue, &r.Status, &r.ControlStatus, &r.ParentRunID, &r.RerunKind, &r.RerunReason,
 		&r.RunConcurrency, &r.RunningItems, &r.TotalItems, &r.CompletedItems, &r.FailedItems, &r.CancelledItems,
-		(*[]byte)(&r.Metadata), required(&r.CreatedAt), nullable(&r.StartedAt), nullable(&r.FinishedAt), required(&r.UpdatedAt))
+		(*[]byte)(&r.Metadata), required(&r.CreatedAt), nullable(&r.StartedAt), nullable(&r.FinishedAt), required(&r.UpdatedAt), &r.TerminalGeneration)
 	return r, dbError(err)
 }
 func scanAttempt(row Row) (jl.Attempt, error) {
@@ -94,15 +97,23 @@ func scanAttempt(row Row) (jl.Attempt, error) {
 }
 func scanSchedule(row Row) (jl.ScheduleState, error) {
 	var s jl.ScheduleState
+	var target string
 	err := row.Scan(&s.ID, &s.Name, &s.Description, &s.CronExpr, &s.IntervalSeconds, &s.Timezone, &s.Mode, &s.AllowConcurrent,
 		&s.Enabled, &s.Paused, &s.Revision, &s.RunningRunID, nullable(&s.NextRunAt), nullable(&s.LastRunAt),
-		&s.LastStatus, &s.LastDurationMs, &s.LastSummary, &s.LastError, &s.ConsecutiveFailures, required(&s.UpdatedAt))
+		&s.LastStatus, &s.LastDurationMs, &s.LastSummary, &s.LastError, &s.ConsecutiveFailures, required(&s.UpdatedAt), &s.Kind, &target, &s.RetiredOnce, nullable(&s.LastScheduledFor), &s.Deleted)
+	if err == nil && target != "" {
+		p, e := dispatchwire.Decode([]byte(target), false)
+		if e != nil {
+			return jl.ScheduleState{}, e
+		}
+		s.Target = &p.Target
+	}
 	return s, dbError(err)
 }
 func scanExecution(row Row) (jl.ScheduleRun, error) {
 	var r jl.ScheduleRun
 	err := row.Scan(&r.ID, &r.ScheduleID, nullable(&r.ScheduledFor), nullable(&r.LockedUntil), &r.TriggerSource,
-		&r.InstanceID, &r.Status, &r.Summary, &r.ErrorMessage, required(&r.StartedAt), nullable(&r.FinishedAt), &r.DurationMs)
+		&r.InstanceID, &r.Status, &r.Summary, &r.ErrorMessage, required(&r.StartedAt), nullable(&r.FinishedAt), &r.DurationMs, &r.ScheduleRevision, &r.DeliveryOutcome, &r.JobID)
 	return r, dbError(err)
 }
 func scanWorker(row Row) (jl.Worker, error) {

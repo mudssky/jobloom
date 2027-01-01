@@ -34,7 +34,7 @@ type console struct {
 // requests or enable writes on the underlying Ops handler.
 func Handler(ops http.Handler, hints ...jl.Permission) http.Handler {
 	permissions := []jl.Permission{jl.OpsRead}
-	for _, p := range []jl.Permission{jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance} {
+	for _, p := range []jl.Permission{jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance, jl.OpsDispatch} {
 		if slices.Contains(hints, p) {
 			permissions = append(permissions, p)
 		}

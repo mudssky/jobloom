@@ -331,6 +331,9 @@ func (op operation) batch(src object) (object, bool) {
 }
 
 func (op operation) project(data object, token string) (object, bool) {
+	if op.view == "definition" || op.view == "delivery" || op.view == "finish" {
+		return op.projectDispatch(data, token)
+	}
 	if op.view == "batch" {
 		return op.batch(data)
 	}

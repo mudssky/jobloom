@@ -19,6 +19,7 @@ import (
 // connection to the same authority. AdvanceTo is for deterministic clocks only;
 // live tests wait on the server clock, never a client-supplied write timestamp.
 type Fixture struct {
+	DispatchSeed
 	Store        jl.Backend
 	Peer         jl.Backend
 	AdvanceTo    func(time.Time)
@@ -62,6 +63,22 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		{"C50_confirmed_dead_replay", confirmedReplay},
 		{"C51_governance_permissions", governancePermissions},
 		{"C52_offline_worker_retention", workerRetention},
+		{"C57_enqueue_schedule_competition", enqueueCompetition},
+		{"C58_idle_leader_and_expired_dispatch", idleLeader},
+		{"C59_manual_delivery_identity", manualIdentity},
+		{"C60_delivery_dedup_binding", deliveryDedup},
+		{"C61_retire_recreate_and_stale_tick", retireRace},
+		{"C62_callback_retirement_fence", retireCallback},
+		{"C63_due_cursor_ties_and_ineligible_page", dueCursor},
+		{"C64_heterogeneous_callbacks_and_target_policy", mixedDispatch},
+		{"C65_two_last_members_one_finish", finishRace},
+		{"C66_reopened_run_new_generation", reopenedFinish},
+		{"C67_cancel_versus_last_completion", cancelFinish},
+		{"C68_expiry_rescue_and_member_cancel", maintenanceFinish},
+		{"C69_finish_retention_and_large_generation", generationRetention},
+		{"C72_shared_queue_tickets", sharedQueueTickets},
+		{"C73_dispatch_permissions_and_revisions", dispatchPermissions},
+		{"C74_delivery_and_finish_views", deliveryViews},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := factory(t)
@@ -72,6 +89,9 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		})
 	}
 	t.Run("C42_bounded_key_progress", func(t *testing.T) { claimWindows(t, factory) })
+	t.Run("C70_queue_priority_and_distribution", func(t *testing.T) { queueDistribution(t, factory) })
+	t.Run("C71_queue_holes_and_faults", func(t *testing.T) { queueHoles(t, factory) })
+
 }
 
 func (s *scenario) check(err error) {

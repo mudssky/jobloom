@@ -8,6 +8,7 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 )
 
 // GetJob looks up an exact ID at its authority. Never report an unavailable
@@ -135,7 +136,11 @@ func (b *Backend) GetSchedule(ctx context.Context, id string) (jl.ScheduleState,
 
 // ListSchedules reads the shared inventory independently of registered handlers.
 func (b *Backend) ListSchedules(ctx context.Context) ([]jl.ScheduleState, error) {
-	return many[jl.ScheduleState](ctx, b, "list_schedules", args{})
+	rows, err := many[jl.ScheduleState](ctx, b, "list_schedules", args{})
+	for i := range rows {
+		rows[i].Target = nil
+	}
+	return rows, err
 }
 
 // ListScheduleRuns returns active and retained terminal executions for one schedule.
@@ -166,10 +171,17 @@ func (b *Backend) SubmitRun(ctx context.Context, req jl.SubmitRunRequest) (jl.Ru
 		}
 		items[i].bounds(item.ExecutionTimeout, item.ExpiresAt)
 	}
-	return one[jl.Run](ctx, b, "submit_run", args{
+	p := args{
 		"id": newID("run"), "task_type": req.TaskType, "queue": req.Queue, "max_attempts": req.MaxAttempts,
 		"run_concurrency": req.RunConcurrency, "metadata_json": string(req.Metadata), "items": items,
-	})
+	}
+	if f := req.OnFinish; f != nil {
+		if b.local != nil {
+			return jl.Run{}, jl.ErrInvalidTransition
+		}
+		p["on_finish"] = dispatchwire.Encode(f.Target, f.When)
+	}
+	return one[jl.Run](ctx, b, "submit_run", p)
 }
 
 // PauseRun prevents new claims but leaves active leases untouched.

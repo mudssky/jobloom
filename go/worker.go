@@ -10,16 +10,17 @@ import (
 // RunOnce executes at most limit jobs, claiming only when its single execution
 // slot is free. It reports acknowledged transitions (including retries), never
 // a success count for lost or uncertain writes. It does not start a worker loop.
-// An empty queue uses WithFairQueues if configured, otherwise "default".
+// An empty queue uses the configured queue policy, legacy rotation, or
+// RuntimeOptions.Queue (default "default"). An explicit queue uses no ticket.
 func (l *Loom) RunOnce(ctx context.Context, queue string, limit int) (int, error) {
 	// Start calls runOnce directly and reports its own errors. Observe each
 	// rejected one-shot settlement once without double-counting that loop.
-	n, err := l.runOnce(ctx, ctx, queue, limit)
+	n, err := l.runOnce(ctx, ctx, queue, limit, -1)
 	l.observeError(err)
 	return n, err
 }
 
-func (l *Loom) runOnce(admit, work context.Context, queue string, limit int) (int, error) {
+func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot int) (int, error) {
 	if limit < 1 || l.options.validate() != nil || !l.queues.valid() {
 		return 0, ErrInvalidArgument
 	}
@@ -38,7 +39,7 @@ func (l *Loom) runOnce(admit, work context.Context, queue string, limit int) (in
 		if err := admit.Err(); err != nil {
 			return n, err
 		}
-		claims, err := l.claimSlot(admit, req)
+		claims, err := l.claimSlot(admit, req, slot)
 		if err != nil || len(claims) == 0 {
 			return n, err
 		}

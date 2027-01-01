@@ -24,6 +24,7 @@ const (
 	OpsControl     Permission = "ops:control"
 	OpsReplay      Permission = "ops:replay"
 	OpsMaintenance Permission = "ops:maintenance"
+	OpsDispatch    Permission = "ops:dispatch"
 )
 
 // HTTPOption configures one mount independently of other handlers.
@@ -127,6 +128,11 @@ func (o *ops) allowed(r *http.Request, p Permission) error {
 	if p != OpsRead && (!o.writes || o.control == nil || o.authorize == nil) {
 		return ErrForbidden
 	}
+	if p == OpsDispatch {
+		if backend, ok := o.reader.(interface{ ReadOnly() bool }); ok && backend.ReadOnly() {
+			return ErrForbidden
+		}
+	}
 	if o.authorize != nil {
 		if err := o.authorize(r, p); err != nil {
 			if IsCode(err, ErrUnauthorized.Code) {
@@ -142,7 +148,8 @@ type action func(*http.Request) (any, error)
 
 func allowsJSON(pattern string) bool {
 	switch pattern {
-	case "POST /api/v1/jobs/retry-batch", "POST /api/v1/configs", "POST /api/v1/configs/delete",
+	case "POST /api/v1/schedules/declare", "POST /api/v1/schedules/set-paused", "POST /api/v1/schedules/unregister", "POST /api/v1/schedules/dispatch",
+		"POST /api/v1/jobs/retry-batch", "POST /api/v1/configs", "POST /api/v1/configs/delete",
 		"POST /api/v1/queues/pause", "POST /api/v1/queues/resume", "POST /api/v1/jobs/replay", "POST /api/v1/maintenance/expire":
 		return true
 	}
@@ -212,6 +219,12 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 		return map[string]any{"schedules": project(items, scheduleDTO)}, err
 	})
 	mount("GET /api/v1/schedules/{id}/runs", OpsRead, 200, o.listExecutions)
+	mount("GET /api/v1/schedules/definitions", OpsRead, 200, o.listDefinitions)
+	mount("GET /api/v1/schedules/{id}/deliveries", OpsRead, 200, o.listDeliveries)
+	snapshot("GET /api/v1/runs/{id}/finishes", o.listFinishes)
+	for _, op := range []string{"declare", "set-paused", "unregister", "dispatch"} {
+		mount("POST /api/v1/schedules/"+op, OpsDispatch, 200, o.dispatchAction(op))
+	}
 	mount("GET /api/v1/queues/pauses", OpsRead, 200, o.listQueuePauses)
 	mount("GET /api/v1/jobs/dead", OpsRead, 200, o.previewDeadJobs)
 	mount("GET /api/v1/jobs", OpsRead, 200, o.listJobs)

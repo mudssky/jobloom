@@ -67,7 +67,10 @@ type Loom struct {
 	leadership        LeadershipState
 	running           *runGroup
 	jobHandlers       map[string]registeredJob
-	scheduleHandlers  map[string]ScheduleHandler
+	scheduleHandlers  map[string]scheduleBinding
+	dispatchNamespace string
+	dispatchPolicy    DispatchPolicy
+	dispatchLeader    bool
 	configSubscribers map[string][]ConfigChangeHandler
 	registerSchedule  sync.Mutex
 }
@@ -75,12 +78,15 @@ type Loom struct {
 // New constructs an instance. It starts no workers or network listeners.
 func New(opts ...Option) *Loom {
 	l := &Loom{serviceName: "default", instanceID: newID("inst"), leadership: LeadershipSingle, events: make(chan Observation, 256),
-		jobHandlers: make(map[string]registeredJob), scheduleHandlers: make(map[string]ScheduleHandler)}
+		jobHandlers: make(map[string]registeredJob), scheduleHandlers: make(map[string]scheduleBinding)}
 	for _, opt := range opts {
 		opt(l)
 	}
 	if l.backend == nil {
 		l.backend = NewMemoryBackend()
+	}
+	if l.queues != nil && l.queues.strategy != "" && l.options.Queue != "" {
+		l.queues.invalid = true
 	}
 	l.options = l.options.defaultsFor(l.backend)
 	return l
@@ -116,7 +122,7 @@ func (l *Loom) Health() HealthSnapshot {
 
 // RegisterJob registers a unique handler. Duplicate registration returns ErrAlreadyExists.
 func (l *Loom) RegisterJob(jobType string, fn JobHandler, opts ...JobOption) error {
-	if !validName(jobType) || fn == nil {
+	if !l.queues.valid() || !validName(jobType) || fn == nil {
 		return ErrInvalidArgument
 	}
 	var cfg jobOptions
@@ -158,6 +164,16 @@ func (l *Loom) RegisterJob(jobType string, fn JobHandler, opts ...JobOption) err
 // RegisterSchedule publishes a definition and binds its local callback.
 // A failed upsert must not replace an already-working handler.
 func (l *Loom) RegisterSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler) (ScheduleState, error) {
+	return l.bindSchedule(ctx, def, fn, nil)
+}
+
+// RegisterScheduleAtRevision binds a callback only at the specified revision.
+// After retirement, every writer must present the live or tombstone revision.
+func (l *Loom) RegisterScheduleAtRevision(ctx context.Context, def ScheduleDef, fn ScheduleHandler, expectedRevision int64) (ScheduleState, error) {
+	return l.bindSchedule(ctx, def, fn, &expectedRevision)
+}
+
+func (l *Loom) bindSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHandler, expected *int64) (ScheduleState, error) {
 	def, err := def.Normalize()
 	if err != nil || fn == nil {
 		return ScheduleState{}, ErrInvalidArgument
@@ -172,12 +188,25 @@ func (l *Loom) RegisterSchedule(ctx context.Context, def ScheduleDef, fn Schedul
 	if err != nil {
 		return ScheduleState{}, err
 	}
-	s, err := l.backend.UpsertSchedule(ctx, def, &next)
+	var s ScheduleState
+	if expected != nil {
+		store, ok := l.backend.(DispatchStore)
+		if !ok {
+			return ScheduleState{}, ErrBackendUnavailable
+		}
+		s, err = store.UpsertScheduleAtRevision(ctx, def, &next, *expected)
+	} else {
+		s, err = l.backend.UpsertSchedule(ctx, def, &next)
+	}
 	if err != nil {
 		return ScheduleState{}, err
 	}
 	l.mu.Lock()
-	l.scheduleHandlers[def.ID] = fn
+	old := l.scheduleHandlers[def.ID]
+	l.scheduleHandlers[def.ID] = scheduleBinding{handler: fn, revision: s.Revision, mode: s.Mode}
+	if old.mode == ScheduleModeLeader && s.Mode != ScheduleModeLeader {
+		l.leaderBindingRemoved()
+	}
 	l.mu.Unlock()
 	return s, nil
 }
@@ -264,6 +293,21 @@ func (l *Loom) Enqueue(ctx context.Context, jobType string, payload any, opts ..
 // SubmitRun atomically creates a nonempty batch.
 func (l *Loom) SubmitRun(ctx context.Context, req SubmitRunRequest) (Run, error) {
 	req.MaxAttempts = l.budget(req.TaskType, req.MaxAttempts)
+	if req.OnFinish != nil {
+		store, ok := l.backend.(RunFinishStore)
+		if !ok {
+			return Run{}, ErrBackendUnavailable
+		}
+		prepared, err := req.Normalize()
+		if err != nil {
+			return Run{}, err
+		}
+		if err = l.authorizeDispatch(ctx, DispatchAuthorization{Action: DispatchRunFinish, RunType: prepared.TaskType, RunQueue: prepared.Queue,
+			Target: prepared.OnFinish.Target, When: prepared.OnFinish.When}); err != nil {
+			return Run{}, err
+		}
+		return store.SubmitRunWithFinish(ctx, prepared)
+	}
 	return l.backend.SubmitRun(ctx, req)
 }
 

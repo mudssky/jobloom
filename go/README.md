@@ -67,13 +67,13 @@ and [Ops contract](../spec/v1/ops.md).
 The APIs below are in this checkout, **not** in the v0.1.0 installation
 example. Upgrade a quiescent namespace, not one live writer at a time.
 Stop admission and old processes, drain or fence in-flight work, reconcile
-uncertain acknowledgements and take a backup. Upgrade SQL to **0004**
+uncertain acknowledgements and take a backup. Upgrade SQL to **0005**
 with `db upgrade` or an explicitly auto-migrating writer. For a legacy
-Redis **0001** prefix, call `redis.UpgradeStorage(ctx, cfg, 16)` once per
-confirmed page until `Done` is true and `Version` is **0002**. An empty
-page is not completion. Never repeat a page after a lost response without
+Redis **0001** or **0002** prefix, call `redis.UpgradeStorage(ctx, cfg, 16)` once per
+confirmed page until `Done` is true and `Version` is **0003**. The 0002
+boundary reports `Done=false`; an empty page is not completion. Never repeat a page after a lost response without
 checking the original authority. Readers never migrate. Follow the
-[cutover and rollback rules](../spec/v1/README.md#governance-cutover).
+[cutover and rollback rules](../spec/v1/README.md#dispatch-cutover-m9-review).
 
 - `loom.PauseQueue(ctx, "bulk")` and
   `loom.PauseJobType(ctx, "bulk", "fetch")` block future claims, not
@@ -119,6 +119,97 @@ code filters must be reviewed by the service via `WithPublicLabels`.
 Inspect every result: requeued does not mean completed. See
 [governance Ops](../spec/v1/ops.md#governance-operations-m8).
 
+## Declarative delivery and Run finishes (checkout)
+
+A callback runs local code; an Enqueue schedule admits an independent Job.
+These are permanent, distinct kinds, including after unregister. The default
+host policy denies Enqueue and configured Run finishes. Install a policy on
+the Loom that will declare or dispatch, not a business handler. For example,
+with an opened `store` and `ctx`, the following grants only declaration and
+automatic delivery of one CAS definition:
+
+```go
+calendar := jl.Every("articles.scan", time.Minute)
+target := jl.DispatchTarget{
+    Queue: "bulk", JobType: "scan", Payload: json.RawMessage(`{"page":1}`),
+}
+policy := func(_ context.Context, a jl.DispatchAuthorization) error {
+    if a.Namespace != "articles" || a.Definition != calendar ||
+        (a.Action != jl.DispatchDeclare && a.Action != jl.DispatchAutomatic) ||
+        a.Target.Queue != target.Queue || a.Target.JobType != target.JobType ||
+        a.Target.DedupKey != "" || a.Target.ConcurrencyKey != "" ||
+        !bytes.Equal(a.Target.Payload, target.Payload) {
+        return jl.ErrForbidden
+    }
+    return nil
+}
+app := jl.New(jl.WithBackend(store), jl.WithDispatchPolicy("articles", policy),
+    jl.WithRuntime(jl.RuntimeOptions{SchedulerOnly: true}))
+
+// Run once during provisioning, not unconditionally at every startup.
+created, err := app.DeclareSchedule(ctx, jl.ScheduleDeclaration{
+    Definition: calendar, Target: target, ExpectedRevision: 0,
+})
+if err != nil { return err }
+_ = created.Revision // retain for the next confirmed change
+return app.Start(ctx)
+```
+
+- Declarations replace the **whole** definition. Authorize both the observed
+  and proposed targets. Pass the current revision to `SetSchedulePaused`,
+  `DispatchScheduleNow` and `UnregisterSchedule`; the example policy **does
+  not** grant these actions. Automatic ticks coalesce missed occurrences.
+  Manual delivery can bypass a schedule pause, not a queue pause on claims.
+  Supply a fresh 32-character lowercase hex intent. Reconcile unknown results
+  via `ListScheduleDeliveries` on the original authority, never by blindly
+  submitting another intent. A receipt confirms admission, not Job success.
+- A live callback keeps `RegisterSchedule` and `TriggerScheduleNow`. Drain
+  before unregister; use `RegisterScheduleAtRevision` after retirement.
+  To migrate a callback to Enqueue, disable and drain it first and use a
+  **new ID**. To reverse, stop new deliveries, reconcile already admitted
+  Jobs and restore the callback under its own ID and observed revision.
+- Built-in schedulers read one indexed page of at most 64 due definitions
+  per tick, even if a whole page is busy or unauthorized. CAS supports
+  heterogeneous hosts. For leader-mode Enqueue add `WithDispatchLeadership()`
+  on every contender, with matching permissions and callback registrations.
+  Renewal is independent of page work. The registry and the host policy grant
+  different capabilities. Never expose a raw backend as an authorization layer.
+- A configured `SubmitRunRequest.OnFinish` is a `*jl.RunFinishPolicy` with
+  a standalone `Target` and optional `When: []jl.RunStatus{jl.RunStatusFailed}`.
+  Explicitly authorize `jl.DispatchRunFinish`, including `RunType`, `RunQueue`,
+  selected states and the exact input, **at submission**. Nil `When` selects
+  all terminal states. The store seals each terminal generation with the
+  final member, including cancellation or rescue. A match admits a Job with
+  `{"input": <private input>, "run": <frozen snapshot>}`. Reopening a dead
+  member can create a new generation. Children do not inherit this policy.
+  `ListRunFinishes` returns the latest 16 decisions, newest first, with
+  decimal generations on JSON boundaries. Target retention is independent.
+- Both targets use up to 16 KiB of original UTF-8 JSON (default `{}`),
+  priority 0 and three attempts. SDK-only `ConcurrencyKey` is optional;
+  only schedules support `DedupKey`. Set `HistoryLimit` on a durable backend
+  or use `NewMemoryBackendWithHistoryLimit` (1–1000 finished entries per
+  schedule, default 100). Manual IDs suppress duplicates only while retained.
+  Unregister preserves the revision, automatic high-water mark and history.
+
+For a read-only inspection use `schedule definitions [--id ID]`,
+`schedule deliveries ID [--limit N --cursor CURSOR]` and `run finishes ID`.
+The four Enqueue mutations accept **only** a reviewed JSON body on stdin via
+`--endpoint` and `JOBLOOM_TOKEN`. The mount must enable writes, authorize
+`jl.OpsDispatch` (`ops:dispatch`) at both federation hops and separately
+approve the action and target in the host policy. Do not put private input
+or credentials in CLI arguments. See the [closed request bodies](../spec/v1/ops.md#dispatch-operations-m9-review).
+
+```sh
+jobloom schedule definitions --id articles.scan --endpoint "$OPS_BASE" --json
+jobloom schedule declare --endpoint "$OPS_BASE" --json < declaration.json
+jobloom schedule set-paused --endpoint "$OPS_BASE" --json < confirmed-pause.json
+jobloom schedule dispatch --endpoint "$OPS_BASE" --json < approved-intent.json
+jobloom schedule unregister --endpoint "$OPS_BASE" --json < confirmed-removal.json
+```
+
+A conflict needs a new read and confirmation. No Ops action installs a
+finish policy or replaces private SDK keys.
+
 ## Bounded work and maintenance
 
 All four stores support optional retention. **Nothing is deleted by default.**
@@ -148,6 +239,16 @@ removed per pass. Larger Runs require offline maintenance. Revisit periodically,
 not in a tight loop: a bounded scan may return zero before reaching an eligible
 record. A Redis sweep never touches a disposable fallback generation.
 
+- For explicit local selection use `jl.WithQueuePolicy(jl.QueuePolicy{
+  Strategy: jl.QueueWeighted, Queues: []string{"interactive", "bulk"},
+  Weights: []int{3, 1}})`. Choose 1–64 distinct queues. `QueueStrict` always
+  starts at the first (later work may starve); `QueueRoundRobin` rotates;
+  `QueueWeighted` requires one integer weight (1–64) per queue. Omit weights
+  for the first two. Tickets are shared by local slots, not a cluster quota.
+  Probe each queue at most once; stop on any error or admission stop. The
+  ratio is for continuously eligible claims, not latency or completion time.
+  Do not combine a policy with `RuntimeOptions.Queue` or legacy rotation.
+  Producer routing and explicit one-shot claims remain independent.
 - Pass `jl.WithFairQueues("interactive", "bulk")` to `jl.New` to rotate the
   first queue across local worker slots. `RunOnce(ctx, "", n)` uses the
   rotation too; an explicit queue still targets just that queue. Normal

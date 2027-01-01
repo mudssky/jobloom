@@ -101,7 +101,7 @@ func (q session) finishExecution(r jl.ScheduleRun, now time.Time, status jl.Sche
 	}
 	r.Status, r.Summary, r.ErrorMessage = status, summary, message
 	r.FinishedAt, r.DurationMs, r.LockedUntil = &now, &duration, nil
-	return r, nil
+	return r, q.trimSchedule(r.ScheduleID)
 }
 
 // RescueScheduleLeases fails abandoned executions without repeating their scheduled tick.

@@ -35,9 +35,15 @@ func (m *MemoryBackend) transition(j *Job, status JobStatus, now time.Time) {
 	r.FailedItems, r.CancelledItems = p.Failed, p.Cancelled
 	r.Status, r.UpdatedAt = p.Status, now
 	r.StartedAt, r.FinishedAt = p.StartedAt, p.FinishedAt
+	if p.FinishedAt != nil {
+		m.sealRun(r, now)
+	}
 }
 
 func (m *MemoryBackend) SubmitRun(ctx context.Context, req SubmitRunRequest) (Run, error) {
+	if req.OnFinish != nil && m.mode == BackendModeRedisMemoryFallback {
+		return Run{}, ErrInvalidTransition
+	}
 	req, err := req.Normalize()
 	if err != nil {
 		return Run{}, err
@@ -70,6 +76,9 @@ func (m *MemoryBackend) insertRun(req SubmitRunRequest, parent, kind, reason str
 		RunConcurrency: req.RunConcurrency, TotalItems: int64(len(req.Items)), CreatedAt: now, UpdatedAt: now,
 	}
 	m.runs[r.ID] = r
+	if req.OnFinish != nil {
+		m.finishPolicies[r.ID] = *req.OnFinish
+	}
 	m.runSweep.add(r)
 	for _, item := range req.Items {
 		m.insert(item.Request(req), r.ID, now)

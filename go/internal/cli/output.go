@@ -44,10 +44,23 @@ func (a application) printJSON(raw []byte) error {
 		}
 	}
 	table := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	for _, list := range []string{"jobs", "runs", "attempts", "schedules", "queues", "pauses", "workers", "results"} {
+	for _, list := range []string{"definitions", "deliveries", "finishes", "jobs", "runs", "attempts", "schedules", "queues", "pauses", "workers", "results"} {
 		if rows, ok := view[list].([]any); ok {
+			if list == "definitions" {
+				for _, item := range rows {
+					row, _ := item.(map[string]any)
+					if detail, ok := row["schedule"].(map[string]any); ok {
+						for _, k := range []string{"name", "mode", "paused", "enabled", "next_run_at"} {
+							row[k] = detail[k]
+						}
+					}
+				}
+			}
 			if err := printTable(table, rows); err != nil {
 				return err
+			}
+			if view["truncated"] == true {
+				fmt.Fprintln(table, "truncated: true")
 			}
 			if cursor, ok := view["next_cursor"].(string); ok {
 				fmt.Fprintln(table, "next_cursor:", field(cursor))
@@ -66,7 +79,12 @@ func field(v any) string {
 		return "-"
 	}
 	if problem, ok := v.(map[string]any); ok {
-		v = problem["code"]
+		if code, ok := problem["code"]; ok {
+			v = code
+		} else {
+			raw, _ := json.Marshal(problem)
+			v = string(raw)
+		}
 	}
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
@@ -92,7 +110,7 @@ func printTable(w io.Writer, rows []any) error {
 		}
 	}
 	fields := []string{}
-	for _, k := range []string{"id", "worker_id", "service_name", "name", "queue", "job_type", "task_type", "status", "control_status", "enabled", "paused", "concurrency", "next_run_at",
+	for _, k := range []string{"id", "schedule_id", "revision", "kind", "deleted", "mode", "run_id", "terminal_generation", "outcome", "job_id", "job_status", "scheduled_for", "cancelled_items", "worker_id", "service_name", "name", "queue", "job_type", "task_type", "status", "control_status", "enabled", "paused", "concurrency", "next_run_at",
 		"attempts", "attempt_no", "fencing_token", "priority", "phase", "trigger_source", "paused_at", "finished_at", "last_error_code", "started_at", "last_heartbeat_at", "expires_at", "total_items", "completed_items", "failed_items",
 		"running_items", "pending", "running", "retry_wait", "dead", "completed", "cancelled", "ok", "error"} {
 		if present[k] {

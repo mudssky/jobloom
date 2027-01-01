@@ -49,7 +49,7 @@ func TestMigrationAndNamespace(t *testing.T) {
 	}
 }
 
-func TestUpgradeFrom0001To0004(t *testing.T) {
+func TestUpgradeFrom0001To0005(t *testing.T) {
 	cfg, c := namespace(t)
 	cfg.Naming.TablePrefix = "jobloom_"
 	ctx := t.Context()

@@ -18,6 +18,7 @@ func readOperation(op string) bool {
 	switch op {
 	case "time", "get_job", "list_jobs", "list_attempts", "queue_stats", "get_run", "list_runs",
 		"get_schedule", "list_schedules", "list_schedule_runs", "cache_get",
+		"list_schedule_definitions", "list_schedule_deliveries", "list_run_finishes", "list_due_schedules",
 		"list_workers", "get_resource_limit", "list_resource_limits",
 		"list_configs", "get_config", "get_config_schema", "list_config_schemas",
 		"get_job_by_dedup_key", "list_queue_pauses", "preview_dead_jobs":

@@ -10,49 +10,154 @@ import (
 	"sync/atomic"
 )
 
-type queueRotation struct {
-	names []string
-	next  atomic.Uint64
+// QueueStrategy selects only the starting queue for a free local slot.
+type QueueStrategy string
+
+const (
+	QueueStrict     QueueStrategy = "strict"
+	QueueRoundRobin QueueStrategy = "round_robin"
+	QueueWeighted   QueueStrategy = "weighted"
+)
+
+// QueuePolicy uses declaration order. Only weighted selection accepts
+// Weights; each weight is an integer in [1,64]. No producer is rerouted.
+type QueuePolicy struct {
+	Strategy QueueStrategy `json:"strategy"`
+	Queues   []string      `json:"queues"`
+	Weights  []int         `json:"weights,omitempty"`
 }
 
-// WithFairQueues configures one through 64 distinct queues for Start and
-// RunOnce with an empty queue. This overrides RuntimeOptions.Queue but does
-// not change the default destination for producers. The cursor is shared by
-// this Loom's slots, not by other processes. Invalid lists fail on execution.
-func WithFairQueues(names ...string) Option {
-	if len(names) > 64 {
-		names = nil
+type queueRotation struct {
+	names    []string
+	starts   []uint64
+	total    uint64
+	strategy QueueStrategy
+	invalid  bool
+	next     atomic.Uint64
+}
+
+func validQueueNames(names []string) bool {
+	if len(names) == 0 || len(names) > 64 {
+		return false
 	}
-	names = slices.Clone(names)
 	seen := make(map[string]bool, len(names))
 	for _, name := range names {
 		if !validName(name) || seen[name] {
-			names = nil
-			break
+			return false
 		}
 		seen[name] = true
 	}
-	return func(l *Loom) { l.queues = &queueRotation{names: names} }
+	return true
 }
 
-func (q *queueRotation) valid() bool {
-	return q == nil || len(q.names) > 0 && len(q.names) <= 64
+// Validate rejects duplicate queues, partial weights and unknown strategies.
+func (p QueuePolicy) Validate() error {
+	if !validQueueNames(p.Queues) {
+		return ErrInvalidArgument
+	}
+	switch p.Strategy {
+	case QueueStrict, QueueRoundRobin:
+		if p.Weights != nil {
+			return ErrInvalidArgument
+		}
+	case QueueWeighted:
+		if len(p.Weights) != len(p.Queues) {
+			return ErrInvalidArgument
+		}
+		for _, n := range p.Weights {
+			if n < 1 || n > 64 {
+				return ErrInvalidArgument
+			}
+		}
+	default:
+		return ErrInvalidArgument
+	}
+	return nil
 }
 
-func (l *Loom) claimSlot(ctx context.Context, req ClaimRequest) ([]ClaimedJob, error) {
+// WithQueuePolicy uses an immutable local selection policy. Do not combine
+// it with WithFairQueues, another policy or an explicit RuntimeOptions.Queue.
+func WithQueuePolicy(p QueuePolicy) Option {
+	invalid := p.Validate() != nil
+	names := slices.Clone(p.Queues)
+	var starts []uint64
+	var total uint64
+	if !invalid {
+		for i := range names {
+			starts = append(starts, total)
+			n := 1
+			if p.Strategy == QueueWeighted {
+				n = p.Weights[i]
+			}
+			total += uint64(n)
+		}
+	}
+	return func(l *Loom) {
+		l.queues = &queueRotation{names: names, starts: starts, total: total, strategy: p.Strategy, invalid: invalid || l.queues != nil}
+	}
+}
+
+// WithFairQueues preserves the original one-ticket-per-turn rotation,
+// including its behavior across empty queues.
+func WithFairQueues(names ...string) Option {
+	names = slices.Clone(names)
+	return func(l *Loom) {
+		conflict := l.queues != nil && (l.queues.invalid || l.queues.strategy != "")
+		l.queues = &queueRotation{names: names, invalid: conflict || !validQueueNames(names)}
+	}
+}
+
+func (q *queueRotation) valid() bool { return q == nil || !q.invalid }
+
+// Reserve an absolute ticket before I/O. A conditional adjustment can skip
+// holes only while that ticket is newest, even after a whole cycle wraps.
+func (q *queueRotation) reserve() (int, uint64) {
+	if q.strategy == QueueStrict {
+		return 0, 0
+	}
+	ticket := q.next.Add(1) - 1
+	if q.strategy == "" {
+		return int(ticket % uint64(len(q.names))), ticket
+	}
+	index, exact := slices.BinarySearch(q.starts, ticket%q.total)
+	if !exact {
+		index--
+	}
+	return index, ticket
+}
+
+func (l *Loom) claimSlot(ctx context.Context, req ClaimRequest, slot int) ([]ClaimedJob, error) {
 	q := l.queues
 	if q == nil || req.Queue != "" {
+		if req.Queue == "" {
+			req.Queue = l.options.Queue
+		}
 		return l.backend.Claim(ctx, req)
 	}
-	start := int((q.next.Add(1) - 1) % uint64(len(q.names)))
+	start, ticket := q.reserve()
 	for i := range q.names {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req.Queue = q.names[(start+i)%len(q.names)]
+		l.mu.RLock()
+		g := l.running
+		stop := g != nil && (g.stopping || g.draining || g.inFlight > g.limit || slot >= g.limit)
+		l.mu.RUnlock()
+		if stop {
+			return nil, nil
+		}
+		index := (start + i) % len(q.names)
+		req.Queue = q.names[index]
 		claims, err := l.backend.Claim(ctx, req)
-		if err != nil || len(claims) > 0 {
-			return claims, err
+		if err != nil {
+			return nil, err
+		}
+		if len(claims) > 0 {
+			if i > 0 && (q.strategy == QueueRoundRobin || q.strategy == QueueWeighted) {
+				skipped := (q.starts[index] + q.total - ticket%q.total) % q.total
+				q.next.CompareAndSwap(ticket+1, ticket+skipped+1)
+			}
+			return claims, nil
 		}
 	}
 	return nil, nil

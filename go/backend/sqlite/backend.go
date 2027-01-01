@@ -88,7 +88,7 @@ func Open(ctx context.Context, cfg Config) (*Backend, error) {
 		}
 	}
 	store, err := sqlstore.Open(ctx, p, sqlstore.Config{Mode: jl.BackendModeSQLite, Naming: cfg.Naming,
-		AutoMigrate: cfg.AutoMigrate, ReadOnly: cfg.ReadOnly, OnWake: onWake})
+		AutoMigrate: cfg.AutoMigrate, ReadOnly: cfg.ReadOnly, OnWake: onWake, HistoryLimit: cfg.HistoryLimit})
 	if err != nil {
 		return nil, err
 	}

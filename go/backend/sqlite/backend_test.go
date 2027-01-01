@@ -2,6 +2,9 @@ package sqlite_test
 
 import (
 	"path/filepath"
+	"strings"
+
+	"github.com/mudssky/jobloom/go/internal/claimstats"
 	"testing"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -28,7 +31,26 @@ func fixture(t *testing.T) conformance.Fixture {
 	cfg := sqlite.Config{DSN: filepath.Join(t.TempDir(), "queue.db"), Naming: jl.DatabaseNamingConfig{TablePrefix: "tenant_"}, AutoMigrate: true}
 	a := open(t, cfg)
 	cfg.AutoMigrate = false
-	return conformance.Fixture{Store: a, Peer: open(t, cfg), SeedToken: func(id string, token int64) {
+	seed := conformance.SQLDispatchSeed(cfg.Naming, jl.BackendModeSQLite, func(stmt string, args ...any) {
+		execute(t, a.DB(), stmt, args...)
+	}, func(d claimstats.Due) {
+		rows, err := a.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+d.Statement, d.Args...)
+		must(t, err)
+		defer rows.Close()
+		var plan string
+		for rows.Next() {
+			var i, j, k int
+			var line string
+			must(t, rows.Scan(&i, &j, &k, &line))
+			plan += line
+		}
+		must(t, rows.Err())
+		if !strings.Contains(plan, "schedules_seek") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatal("missing SQLite due index", plan)
+		}
+		t.Log("due plan:", plan)
+	})
+	return conformance.Fixture{Store: a, Peer: open(t, cfg), DispatchSeed: seed, SeedToken: func(id string, token int64) {
 		execute(t, a.DB(), "UPDATE tenant_jobs SET fencing_token=? WHERE status='pending' AND id=?", token, id)
 	}}
 }

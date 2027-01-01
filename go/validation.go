@@ -103,6 +103,13 @@ func (r SubmitRunRequest) Normalize() (SubmitRunRequest, error) {
 		len(r.Metadata) > 0 && !validJSON(r.Metadata) {
 		return SubmitRunRequest{}, ErrInvalidArgument
 	}
+	if r.OnFinish != nil {
+		p, err := r.OnFinish.Normalize()
+		if err != nil {
+			return SubmitRunRequest{}, err
+		}
+		r.OnFinish = &p
+	}
 	items := make([]SubmitRunItem, len(r.Items))
 	keys := make(map[string]bool)
 	for i, item := range r.Items {

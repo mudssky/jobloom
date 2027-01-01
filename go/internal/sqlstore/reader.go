@@ -72,7 +72,11 @@ func (s *Store) ListRuns(ctx context.Context, f jl.RunFilter) ([]jl.Run, error) 
 
 // ListSchedules lists registered definitions in bytewise ID order.
 func (s *Store) ListSchedules(ctx context.Context) ([]jl.ScheduleState, error) {
-	return query(s.read(ctx), scanSchedule, "SELECT "+scheduleFields+" FROM "+s.schedules+" ORDER BY id"+s.collation)
+	rows, err := query(s.read(ctx), scanSchedule, "SELECT "+scheduleFields+" FROM "+s.schedules+" WHERE NOT deleted ORDER BY id"+s.collation)
+	for i := range rows {
+		rows[i].Target = nil
+	}
+	return rows, err
 }
 func (q session) exists(table, id string) error {
 	var n int

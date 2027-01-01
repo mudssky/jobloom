@@ -1,6 +1,7 @@
 package jobloom
 
 import (
+	"bytes"
 	"context"
 	"maps"
 	"math"
@@ -10,6 +11,11 @@ import (
 )
 
 func (s ScheduleState) snapshot() ScheduleState {
+	s.LastScheduledFor = clonePtr(s.LastScheduledFor)
+	if s.Target != nil {
+		s.Target = clonePtr(s.Target)
+		s.Target.Payload = bytes.Clone(s.Target.Payload)
+	}
 	s.NextRunAt = clonePtr(s.NextRunAt)
 	s.LastRunAt = clonePtr(s.LastRunAt)
 	s.LastDurationMs = clonePtr(s.LastDurationMs)
@@ -25,6 +31,18 @@ func (s ScheduleRun) snapshot() ScheduleRun {
 }
 
 func (m *MemoryBackend) UpsertSchedule(ctx context.Context, def ScheduleDef, initialNext *time.Time) (ScheduleState, error) {
+	return m.upsertCallback(ctx, def, initialNext, nil)
+}
+
+// UpsertScheduleAtRevision conditionally binds a callback after retirement.
+func (m *MemoryBackend) UpsertScheduleAtRevision(ctx context.Context, def ScheduleDef, next *time.Time, expected int64) (ScheduleState, error) {
+	return m.upsertCallback(ctx, def, next, &expected)
+}
+
+func (m *MemoryBackend) upsertCallback(ctx context.Context, def ScheduleDef, initialNext *time.Time, expected *int64) (ScheduleState, error) {
+	if expected != nil && (*expected < 0 || *expected > math.MaxInt32) {
+		return ScheduleState{}, ErrInvalidArgument
+	}
 	if initialNext != nil && !ValidInstant(*initialNext) {
 		return ScheduleState{}, ErrInvalidArgument
 	}
@@ -34,15 +52,23 @@ func (m *MemoryBackend) UpsertSchedule(ctx context.Context, def ScheduleDef, ini
 	}
 	return locked(m, ctx, func(now time.Time) (ScheduleState, error) {
 		s := m.schedules[def.ID]
+		if s != nil && (s.Kind != ScheduleCallback || s.RetiredOnce && expected == nil) ||
+			expected != nil && (s == nil && *expected != 0 || s != nil && s.Revision != *expected) {
+			return ScheduleState{}, ErrInvalidTransition
+		}
 		if s == nil {
-			s = &ScheduleState{Enabled: true}
+			s = &ScheduleState{Enabled: true, Kind: ScheduleCallback}
 			m.schedules[def.ID] = s
 			m.occurrences[def.ID] = make(map[int64]bool)
-		} else if s.ScheduleDef == def {
+		} else if !s.Deleted && s.ScheduleDef == def {
 			return s.snapshot(), nil
 		}
 		if s.Revision == math.MaxInt32 {
 			return ScheduleState{}, ErrInvalidTransition
+		}
+		m.removeDue(s)
+		if s.Deleted {
+			s.Deleted, s.Enabled, s.Paused = false, true, false
 		}
 		s.ScheduleDef = def
 		s.Revision++
@@ -52,6 +78,7 @@ func (m *MemoryBackend) UpsertSchedule(ctx context.Context, def ScheduleDef, ini
 			s.NextRunAt = &t
 		}
 		s.UpdatedAt = now
+		m.addDue(s)
 		return s.snapshot(), nil
 	})
 }
@@ -70,7 +97,11 @@ func (m *MemoryBackend) ListSchedules(ctx context.Context) ([]ScheduleState, err
 	return locked(m, ctx, func(time.Time) ([]ScheduleState, error) {
 		rows := make([]ScheduleState, 0, len(m.schedules))
 		for _, s := range m.schedules {
-			rows = append(rows, s.snapshot())
+			if !s.Deleted {
+				row := s.snapshot()
+				row.Target = nil
+				rows = append(rows, row)
+			}
 		}
 		slices.SortFunc(rows, func(a, b ScheduleState) int { return strings.Compare(a.ID, b.ID) })
 		return rows, nil
@@ -91,7 +122,12 @@ func (m *MemoryBackend) pauseSchedule(ctx context.Context, id string, paused boo
 		if s == nil {
 			return ScheduleState{}, ErrNotFound
 		}
+		if s.Deleted || s.Kind != ScheduleCallback {
+			return ScheduleState{}, ErrInvalidTransition
+		}
+		m.removeDue(s)
 		s.Paused, s.UpdatedAt = paused, now
+		m.addDue(s)
 		return s.snapshot(), nil
 	})
 }
@@ -106,7 +142,7 @@ func (m *MemoryBackend) ClaimScheduleRun(ctx context.Context, req ScheduleClaim)
 		if s == nil {
 			return ScheduleRun{}, ErrNotFound
 		}
-		if !s.Enabled {
+		if !s.Enabled || s.Deleted || s.Kind != ScheduleCallback || (s.RetiredOnce || req.ExpectedRevision != 0) && s.Revision != req.ExpectedRevision {
 			return ScheduleRun{}, ErrInvalidTransition
 		}
 		var tick *time.Time
@@ -150,8 +186,10 @@ func (m *MemoryBackend) ClaimScheduleRun(ctx context.Context, req ScheduleClaim)
 			Status: ScheduleRunRunning, StartedAt: now, LockedUntil: &until, ScheduledFor: tick}
 		if tick != nil {
 			m.occurrences[s.ID][tick.UnixMilli()] = true
+			m.removeDue(s)
 			next := instant(*req.NextRunAt)
 			s.NextRunAt = &next
+			m.addDue(s)
 		}
 		if !s.AllowConcurrent {
 			s.RunningRunID = r.ID
@@ -161,6 +199,7 @@ func (m *MemoryBackend) ClaimScheduleRun(ctx context.Context, req ScheduleClaim)
 			m.history[s.ID] = make(map[string]*ScheduleRun)
 		}
 		m.history[s.ID][r.ID] = r
+		m.scheduleRecords[r.ID] = r
 		s.UpdatedAt = now
 		return r.snapshot(), nil
 	})
@@ -199,7 +238,7 @@ func (m *MemoryBackend) HeartbeatScheduleRun(ctx context.Context, owner Schedule
 
 func (m *MemoryBackend) finishExecution(r *ScheduleRun, status ScheduleRunStatus, summary, message string, now time.Time) {
 	delete(m.live, r.ID)
-	m.historySweep.add(r)
+	m.finishedSchedules.set(r.ID, now)
 	dur := max(int64(0), now.Sub(r.StartedAt).Milliseconds())
 	r.Status, r.Summary, r.ErrorMessage = status, summary, message
 	r.LockedUntil, r.FinishedAt, r.DurationMs = nil, &now, &dur
@@ -215,6 +254,7 @@ func (m *MemoryBackend) finishExecution(r *ScheduleRun, status ScheduleRunStatus
 	case ScheduleRunCompleted:
 		s.ConsecutiveFailures = 0
 	}
+	m.trimSchedule(s.ID)
 }
 
 func (m *MemoryBackend) FinishScheduleRun(ctx context.Context, owner ScheduleOwner, status ScheduleRunStatus, summary, message string) (ScheduleRun, error) {

@@ -18,6 +18,24 @@ func (m *MemoryBackend) SeedTestToken(id string, token int64) {
 	m.jobs[id].FencingToken = token
 }
 
+// SeedTestSchedule moves an existing definition while preserving its index.
+func (m *MemoryBackend) SeedTestSchedule(id string, due time.Time, revision int64, paused bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.schedules[id]
+	m.removeDue(s)
+	s.NextRunAt, s.Revision, s.Paused = &due, revision, paused
+	m.addDue(s)
+}
+
+// SeedTestGeneration installs the immediately preceding retained generations.
+func (m *MemoryBackend) SeedTestGeneration(id string, generation int64, history []RunFinish) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.runs[id].TerminalGeneration = generation
+	m.finishHistory[id] = history
+}
+
 func TestMemorySnapshots(t *testing.T) {
 	ctx := t.Context()
 	m := NewMemoryBackend()

@@ -180,19 +180,26 @@ func (m *MemoryBackend) cleanup(ctx context.Context, p RetentionPolicy, guard *L
 				}
 				delete(m.members, r.ID)
 				delete(m.runs, r.ID)
+				delete(m.finishPolicies, r.ID)
+				delete(m.finishHistory, r.ID)
 				report.Jobs += count
 				return remove
 			})
 		}
 		if p.ScheduleRuns > 0 {
-			report.ScheduleRuns = m.historySweep.pass(p.Limit, func(r *ScheduleRun) disposition {
-				if r.Status == ScheduleRunRunning || m.live[r.ID] != nil || r.LockedUntil != nil ||
-					m.schedules[r.ScheduleID].RunningRunID == r.ID || !elapsed(r.FinishedAt, now, p.ScheduleRuns) {
-					return keep
+			cutoff := now.Add(-p.ScheduleRuns)
+			for range p.Limit {
+				id := m.finishedSchedules.due(cutoff)
+				if id == "" {
+					break
 				}
-				delete(m.history[r.ScheduleID], r.ID)
-				return remove
-			})
+				r := m.scheduleRecords[id]
+				if r == nil || r.Status == ScheduleRunRunning || !elapsed(r.FinishedAt, now, p.ScheduleRuns) {
+					break
+				}
+				m.forgetScheduleRun(r)
+				report.ScheduleRuns++
+			}
 		}
 		return report, nil
 	})

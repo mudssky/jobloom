@@ -165,25 +165,26 @@ func IsCode(err error, code string) bool {
 
 // Run is a batch snapshot with disjoint terminal counters.
 type Run struct {
-	ID             string           `json:"id"`
-	TaskType       string           `json:"task_type"`
-	Queue          string           `json:"queue"`
-	Status         RunStatus        `json:"status"`
-	ControlStatus  RunControlStatus `json:"control_status"`
-	ParentRunID    string           `json:"parent_run_id,omitempty"`
-	RerunKind      string           `json:"rerun_kind,omitempty"`
-	RerunReason    string           `json:"rerun_reason,omitempty"`
-	RunningItems   int64            `json:"running_items"`
-	Metadata       json.RawMessage  `json:"metadata_json,omitempty"`
-	RunConcurrency int              `json:"run_concurrency"`
-	TotalItems     int64            `json:"total_items"`
-	CompletedItems int64            `json:"completed_items"`
-	FailedItems    int64            `json:"failed_items"`
-	CancelledItems int64            `json:"cancelled_items"`
-	CreatedAt      time.Time        `json:"created_at"`
-	StartedAt      *time.Time       `json:"started_at,omitempty"`
-	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
-	UpdatedAt      time.Time        `json:"updated_at"`
+	TerminalGeneration int64            `json:"terminal_generation,string,omitempty"`
+	ID                 string           `json:"id"`
+	TaskType           string           `json:"task_type"`
+	Queue              string           `json:"queue"`
+	Status             RunStatus        `json:"status"`
+	ControlStatus      RunControlStatus `json:"control_status"`
+	ParentRunID        string           `json:"parent_run_id,omitempty"`
+	RerunKind          string           `json:"rerun_kind,omitempty"`
+	RerunReason        string           `json:"rerun_reason,omitempty"`
+	RunningItems       int64            `json:"running_items"`
+	Metadata           json.RawMessage  `json:"metadata_json,omitempty"`
+	RunConcurrency     int              `json:"run_concurrency"`
+	TotalItems         int64            `json:"total_items"`
+	CompletedItems     int64            `json:"completed_items"`
+	FailedItems        int64            `json:"failed_items"`
+	CancelledItems     int64            `json:"cancelled_items"`
+	CreatedAt          time.Time        `json:"created_at"`
+	StartedAt          *time.Time       `json:"started_at,omitempty"`
+	FinishedAt         *time.Time       `json:"finished_at,omitempty"`
+	UpdatedAt          time.Time        `json:"updated_at"`
 }
 
 // Job is a private worker record; never serialize it as a public Ops view.
@@ -278,6 +279,11 @@ func Cron(id, expr string) ScheduleDef {
 // ScheduleState contains the persisted definition, cursor and last outcome.
 type ScheduleState struct {
 	ScheduleDef
+	Kind                ScheduleKind      `json:"target_kind,omitempty"`
+	Target              *DispatchTarget   `json:"-"`
+	Deleted             bool              `json:"deleted,omitempty"`
+	RetiredOnce         bool              `json:"retired_once,omitempty"`
+	LastScheduledFor    *time.Time        `json:"last_scheduled_for,omitempty"`
 	Revision            int64             `json:"revision"`
 	Enabled             bool              `json:"enabled"`
 	Paused              bool              `json:"paused"`
@@ -294,18 +300,21 @@ type ScheduleState struct {
 
 // ScheduleRun records one leased schedule execution.
 type ScheduleRun struct {
-	ScheduledFor  *time.Time        `json:"scheduled_for,omitempty"`
-	LockedUntil   *time.Time        `json:"locked_until,omitempty"`
-	ID            string            `json:"id"`
-	ScheduleID    string            `json:"schedule_id"`
-	TriggerSource TriggerSource     `json:"trigger_source"`
-	InstanceID    string            `json:"instance_id"`
-	Status        ScheduleRunStatus `json:"status"`
-	Summary       string            `json:"summary,omitempty"`
-	ErrorMessage  string            `json:"error_message,omitempty"`
-	StartedAt     time.Time         `json:"started_at"`
-	FinishedAt    *time.Time        `json:"finished_at,omitempty"`
-	DurationMs    *int64            `json:"duration_ms,omitempty"`
+	ScheduleRevision int64             `json:"schedule_revision,omitempty"`
+	DeliveryOutcome  DispatchOutcome   `json:"delivery_outcome,omitempty"`
+	JobID            string            `json:"job_id,omitempty"`
+	ScheduledFor     *time.Time        `json:"scheduled_for,omitempty"`
+	LockedUntil      *time.Time        `json:"locked_until,omitempty"`
+	ID               string            `json:"id"`
+	ScheduleID       string            `json:"schedule_id"`
+	TriggerSource    TriggerSource     `json:"trigger_source"`
+	InstanceID       string            `json:"instance_id"`
+	Status           ScheduleRunStatus `json:"status"`
+	Summary          string            `json:"summary,omitempty"`
+	ErrorMessage     string            `json:"error_message,omitempty"`
+	StartedAt        time.Time         `json:"started_at"`
+	FinishedAt       *time.Time        `json:"finished_at,omitempty"`
+	DurationMs       *int64            `json:"duration_ms,omitempty"`
 }
 
 // HealthSnapshot describes one instance and its storage mode.

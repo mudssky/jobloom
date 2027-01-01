@@ -16,6 +16,10 @@ import (
 // Count commands only on the dedicated ephemeral server, never retain,
 // print or return raw monitor traffic. ECHO marks the end of one claim.
 func observeClaim(t *testing.T, b *Backend) func() func() claimstats.Counts {
+	return observeLookup(t, b, false)
+}
+
+func observeLookup(t *testing.T, b *Backend, due bool) func() func() claimstats.Counts {
 	return func() func() claimstats.Counts {
 		if os.Getenv("JOBLOOM_TEST_EPHEMERAL") != "1" {
 			t.Fatal("C42 requires scripts/test-services.sh")
@@ -67,6 +71,15 @@ func observeClaim(t *testing.T, b *Backend) func() func() claimstats.Counts {
 					return counts
 				}
 				if !strings.Contains(line, " lua]") || !strings.Contains(line, b.prefix+":v1/") {
+					continue
+				}
+				if due {
+					if strings.Contains(line, `"HGET" "`+b.prefix+`:v1/schedules"`) {
+						counts.Candidates++
+					}
+					if strings.Contains(line, `"ZRANGEBYLEX" "`+b.prefix+`:v1/schedules:due"`) && strings.Contains(line, `"LIMIT" "0" "64"`) {
+						counts.Lookups++
+					}
 					continue
 				}
 				if strings.Contains(line, `"HGET" "`+b.prefix+`:v1/jobs"`) {

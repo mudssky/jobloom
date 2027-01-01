@@ -10,6 +10,8 @@ import jobloom "github.com/mudssky/jobloom/go"
 // Compatible handles share a dedicated listener outside their query pools.
 // Each active leadership term also owns an independent session.
 type Config struct {
+	// HistoryLimit keeps 1–1000 finished executions per schedule (default 100).
+	HistoryLimit       int
 	DSN                string `json:"-"`
 	Naming             jobloom.DatabaseNamingConfig
 	AutoMigrate        bool

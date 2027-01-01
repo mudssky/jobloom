@@ -27,35 +27,42 @@ type route struct {
 }
 
 var routes = map[string]route{
-	"GET queues/pauses":           {jl.OpsRead, 200, "pause", "pauses", true},
-	"POST queues/pause":           {jl.OpsControl, 200, "pauseState", "", false},
-	"POST queues/resume":          {jl.OpsControl, 200, "pauseState", "", false},
-	"GET jobs/dead":               {jl.OpsRead, 200, "death", "jobs", true},
-	"POST jobs/replay":            {jl.OpsReplay, 200, "batch", "", false},
-	"POST maintenance/expire":     {jl.OpsMaintenance, 200, "expiry", "", false},
-	"GET configs":                 {jl.OpsRead, 200, "config", "configs", false},
-	"GET config-schemas":          {jl.OpsRead, 200, "configSchema", "schemas", false},
-	"POST configs":                {jl.OpsControl, 200, "config", "", false},
-	"POST configs/delete":         {jl.OpsControl, 200, "configDelete", "", false},
-	"GET health":                  {jl.OpsRead, 200, "health", "", false},
-	"GET queues/stats":            {jl.OpsRead, 200, "queue", "queues", false},
-	"GET schedules":               {jl.OpsRead, 200, "schedule", "schedules", false},
-	"GET workers":                 {jl.OpsRead, 200, "worker", "workers", false},
-	"GET schedules/{id}/runs":     {jl.OpsRead, 200, "execution", "runs", true},
-	"GET runs":                    {jl.OpsRead, 200, "run", "runs", true},
-	"GET jobs":                    {jl.OpsRead, 200, "job", "jobs", true},
-	"GET jobs/{id}/attempts":      {jl.OpsRead, 200, "attempt", "attempts", true},
-	"POST schedules/{id}/run":     {jl.OpsControl, 202, "execution", "", false},
-	"POST schedules/{id}/pause":   {jl.OpsControl, 200, "schedule", "", false},
-	"POST schedules/{id}/resume":  {jl.OpsControl, 200, "schedule", "", false},
-	"POST runs/{id}/pause":        {jl.OpsControl, 200, "run", "", false},
-	"POST runs/{id}/resume":       {jl.OpsControl, 200, "run", "", false},
-	"POST runs/{id}/cancel":       {jl.OpsControl, 200, "run", "", false},
-	"POST runs/{id}/clone":        {jl.OpsReplay, 201, "run", "", false},
-	"POST runs/{id}/rerun-failed": {jl.OpsReplay, 201, "run", "", false},
-	"POST jobs/{id}/retry":        {jl.OpsReplay, 200, "job", "", false},
-	"POST jobs/{id}/cancel":       {jl.OpsControl, 200, "job", "", false},
-	"POST jobs/retry-batch":       {jl.OpsReplay, 200, "batch", "", false},
+	"GET schedules/definitions":     {jl.OpsRead, 200, "definition", "definitions", false},
+	"GET schedules/{id}/deliveries": {jl.OpsRead, 200, "delivery", "deliveries", true},
+	"GET runs/{id}/finishes":        {jl.OpsRead, 200, "finish", "finishes", false},
+	"POST schedules/declare":        {jl.OpsDispatch, 200, "definition", "", false},
+	"POST schedules/set-paused":     {jl.OpsDispatch, 200, "definition", "", false},
+	"POST schedules/unregister":     {jl.OpsDispatch, 200, "definition", "", false},
+	"POST schedules/dispatch":       {jl.OpsDispatch, 200, "delivery", "", false},
+	"GET queues/pauses":             {jl.OpsRead, 200, "pause", "pauses", true},
+	"POST queues/pause":             {jl.OpsControl, 200, "pauseState", "", false},
+	"POST queues/resume":            {jl.OpsControl, 200, "pauseState", "", false},
+	"GET jobs/dead":                 {jl.OpsRead, 200, "death", "jobs", true},
+	"POST jobs/replay":              {jl.OpsReplay, 200, "batch", "", false},
+	"POST maintenance/expire":       {jl.OpsMaintenance, 200, "expiry", "", false},
+	"GET configs":                   {jl.OpsRead, 200, "config", "configs", false},
+	"GET config-schemas":            {jl.OpsRead, 200, "configSchema", "schemas", false},
+	"POST configs":                  {jl.OpsControl, 200, "config", "", false},
+	"POST configs/delete":           {jl.OpsControl, 200, "configDelete", "", false},
+	"GET health":                    {jl.OpsRead, 200, "health", "", false},
+	"GET queues/stats":              {jl.OpsRead, 200, "queue", "queues", false},
+	"GET schedules":                 {jl.OpsRead, 200, "schedule", "schedules", false},
+	"GET workers":                   {jl.OpsRead, 200, "worker", "workers", false},
+	"GET schedules/{id}/runs":       {jl.OpsRead, 200, "execution", "runs", true},
+	"GET runs":                      {jl.OpsRead, 200, "run", "runs", true},
+	"GET jobs":                      {jl.OpsRead, 200, "job", "jobs", true},
+	"GET jobs/{id}/attempts":        {jl.OpsRead, 200, "attempt", "attempts", true},
+	"POST schedules/{id}/run":       {jl.OpsControl, 202, "execution", "", false},
+	"POST schedules/{id}/pause":     {jl.OpsControl, 200, "schedule", "", false},
+	"POST schedules/{id}/resume":    {jl.OpsControl, 200, "schedule", "", false},
+	"POST runs/{id}/pause":          {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/resume":         {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/cancel":         {jl.OpsControl, 200, "run", "", false},
+	"POST runs/{id}/clone":          {jl.OpsReplay, 201, "run", "", false},
+	"POST runs/{id}/rerun-failed":   {jl.OpsReplay, 201, "run", "", false},
+	"POST jobs/{id}/retry":          {jl.OpsReplay, 200, "job", "", false},
+	"POST jobs/{id}/cancel":         {jl.OpsControl, 200, "job", "", false},
+	"POST jobs/retry-batch":         {jl.OpsReplay, 200, "batch", "", false},
 }
 
 type operation struct {
@@ -64,6 +71,7 @@ type operation struct {
 	limit         int
 	ids           []string
 	config        *opswire.ConfigAction
+	dispatch      *opswire.DispatchAction
 	pause         *opswire.PauseTarget
 	expiryLimit   int
 	filters       url.Values
@@ -107,7 +115,7 @@ func (op *operation) query(values url.Values) bool {
 	if len(values) == 0 {
 		return true
 	}
-	if !op.paged && op.list != "workers" && op.list != "configs" {
+	if !op.paged && op.list != "workers" && op.list != "configs" && op.list != "definitions" {
 		return false
 	}
 	if op.view == "death" {
@@ -115,7 +123,7 @@ func (op *operation) query(values url.Values) bool {
 			return false
 		}
 	}
-	if op.list == "configs" || op.view == "death" || op.view == "pause" {
+	if op.list == "definitions" || op.list == "deliveries" || op.list == "configs" || op.view == "death" || op.view == "pause" {
 		op.filters = values
 	}
 	for k, items := range values {
@@ -124,6 +132,10 @@ func (op *operation) query(values url.Values) bool {
 		}
 		v := items[0]
 		switch k {
+		case "id":
+			if op.list != "definitions" || !validID(v) {
+				return false
+			}
 		case "namespace", "scope_type", "scope_id":
 			if op.list != "configs" || k == "namespace" && !jl.ValidConfigNamespace(v) ||
 				k == "scope_type" && !jl.ValidConfigScopeType(jl.ConfigScopeType(v)) {
@@ -175,7 +187,7 @@ func (op *operation) query(values url.Values) bool {
 }
 
 func (op operation) acceptsBody() bool {
-	return op.view == "pauseState" || op.view == "expiry" || op.view == "batch" || op.permission == jl.OpsControl && (op.key == "configs" || op.key == "configs/delete")
+	return op.permission == jl.OpsDispatch || op.view == "pauseState" || op.view == "expiry" || op.view == "batch" || op.permission == jl.OpsControl && (op.key == "configs" || op.key == "configs/delete")
 }
 
 // Rebuild a checked envelope; never forward an arbitrary browser body.
@@ -185,6 +197,23 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 	}
 	if len(raw) > maxBody {
 		return nil, false
+	}
+	if op.permission == jl.OpsDispatch {
+		action, ok := opswire.DecodeDispatchAction(strings.TrimPrefix(op.key, "schedules/"), raw, jl.RejectSensitiveConfig)
+		if !ok {
+			return nil, false
+		}
+		if op.key == "schedules/declare" {
+			_, err := (jl.ScheduleDef{ID: action.ID, Name: action.Name, Timezone: action.Timezone, Mode: jl.ScheduleMode(action.Mode), CronExpr: action.Cron, IntervalSeconds: action.Interval}).Normalize()
+			if err != nil {
+				return nil, false
+			}
+		}
+		op.dispatch = &action
+		op.id = action.ID
+		// The closed envelope has already been inspected, including duplicate
+		// keys. Re-encoding it would silently change the authorized input.
+		return raw, true
 	}
 	switch op.key {
 	case "queues/pause", "queues/resume":

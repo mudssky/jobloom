@@ -65,7 +65,7 @@ func Open(ctx context.Context, cfg Config) (*Backend, error) {
 	}
 	store, err := sqlstore.Open(ctx, database{conn{pool}, pool}, sqlstore.Config{
 		Mode: jl.BackendModePostgres, Naming: cfg.Naming, AutoMigrate: cfg.AutoMigrate,
-		ReadOnly: cfg.ReadOnly, Notify: cfg.EnableListenNotify,
+		ReadOnly: cfg.ReadOnly, Notify: cfg.EnableListenNotify, HistoryLimit: cfg.HistoryLimit,
 	})
 	if err != nil {
 		pool.Close()

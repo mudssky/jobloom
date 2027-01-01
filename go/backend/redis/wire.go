@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 )
 
 func newID(kind string) string {
@@ -161,9 +162,11 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 	case *jl.ScheduleState:
 		v := struct {
 			*jl.ScheduleState
-			Updated stamp  `json:"updated_at"`
-			Next    *stamp `json:"next_run_at"`
-			Last    *stamp `json:"last_run_at"`
+			Updated   stamp           `json:"updated_at"`
+			Next      *stamp          `json:"next_run_at"`
+			Last      *stamp          `json:"last_run_at"`
+			Scheduled *stamp          `json:"last_scheduled_for"`
+			Target    json.RawMessage `json:"target"`
 		}{ScheduleState: dst}
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return err
@@ -172,6 +175,20 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			return jl.ErrInternal
 		}
 		dst.UpdatedAt, dst.NextRunAt, dst.LastRunAt = v.Updated.Time, v.Next.ptr(), v.Last.ptr()
+		dst.LastScheduledFor = v.Scheduled.ptr()
+		if len(v.Target) > 0 {
+			p, err := dispatchwire.Decode(v.Target, false)
+			if err != nil {
+				return err
+			}
+			dst.Target = &p.Target
+		}
+	case *jl.ScheduleDefinition:
+		return decodeDefinition(raw, dst)
+	case *jl.ScheduleDelivery:
+		return decodeDelivery(raw, dst)
+	case *jl.RunFinish:
+		return decodeFinish(raw, dst)
 	case *jl.ScheduleRun:
 		v := struct {
 			*jl.ScheduleRun

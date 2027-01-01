@@ -189,6 +189,7 @@ type runGroup struct {
 	poll, schedule           time.Duration
 	changed, available       chan struct{}
 	scheduleChanged          chan struct{}
+	rolesChanged             chan struct{}
 	wake                     chan struct{}
 }
 
@@ -205,6 +206,19 @@ func (l *Loom) Start(ctx context.Context) error {
 	if reader, ok := l.backend.(interface{ ReadOnly() bool }); ok && reader.ReadOnly() {
 		return ErrForbidden
 	}
+	if l.dispatchLeader && l.dispatchPolicy == nil {
+		return ErrForbidden
+	}
+	if l.dispatchPolicy != nil {
+		if _, err := l.dispatchStore(); err != nil {
+			return err
+		}
+		if l.dispatchLeader {
+			if _, ok := l.backend.(LeaderLock); !ok {
+				return ErrBackendUnavailable
+			}
+		}
+	}
 	if !l.queues.valid() {
 		return ErrInvalidArgument
 	}
@@ -220,7 +234,7 @@ func (l *Loom) Start(ctx context.Context) error {
 	defer cancel()
 	g := &runGroup{
 		admit: ctx, work: work, limit: l.options.Concurrency, poll: l.options.PollInterval, schedule: l.options.SchedulerInterval,
-		changed: make(chan struct{}), scheduleChanged: make(chan struct{}, 1), wake: make(chan struct{}, 1),
+		changed: make(chan struct{}), scheduleChanged: make(chan struct{}, 1), rolesChanged: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 	}
 	l.mu.Lock()
 	if l.running != nil {
@@ -547,7 +561,7 @@ func (l *Loom) worker(g *runGroup, slot int) {
 		g.inFlight++
 		l.mu.Unlock()
 
-		n, err := l.runOnce(g.admit, g.work, queue, 1)
+		n, err := l.runOnce(g.admit, g.work, queue, 1, slot)
 		l.mu.Lock()
 		g.inFlight--
 		if g.available != nil {

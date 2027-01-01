@@ -26,7 +26,7 @@ func permissions(raw string) (grants, bool) {
 	g := make(grants)
 	for _, s := range strings.Split(raw, ",") {
 		p := jl.Permission(strings.TrimSpace(s))
-		if g[p] || p != jl.OpsRead && p != jl.OpsControl && p != jl.OpsReplay && p != jl.OpsMaintenance {
+		if g[p] || p != jl.OpsRead && p != jl.OpsControl && p != jl.OpsReplay && p != jl.OpsMaintenance && p != jl.OpsDispatch {
 			return nil, false
 		}
 		g[p] = true
@@ -137,7 +137,7 @@ func (g *gateway) inventory() []byte {
 	rows := make([]entry, 0, len(g.services))
 	for _, s := range g.services {
 		hints := []jl.Permission{}
-		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance} {
+		for _, p := range []jl.Permission{jl.OpsRead, jl.OpsControl, jl.OpsReplay, jl.OpsMaintenance, jl.OpsDispatch} {
 			if g.allowsCaller(p) && (g.reader != nil && p == jl.OpsRead || g.targets[s.ID].allows(p)) {
 				hints = append(hints, p)
 			}
@@ -227,7 +227,7 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 	// Reject raw separators before ParseQuery drops them. Config writes
 	// never take a target or a revision from the query string.
 	if r.URL.RawQuery != "" {
-		if !op.paged && op.list != "workers" && op.list != "configs" {
+		if !op.paged && op.list != "workers" && op.list != "configs" && op.list != "definitions" {
 			return failure(jl.ErrInvalidArgument)
 		}
 		for _, seg := range strings.Split(r.URL.RawQuery, "&") {

@@ -25,13 +25,15 @@ type faultProxy struct {
 	online  bool
 	clients map[net.Conn]struct{}
 
-	drop            atomic.Bool
-	admissions      atomic.Int64
-	dropCleanup     atomic.Bool
-	cleanups        atomic.Int64
-	cooldownAfter   atomic.Int64
-	cooldowns       atomic.Int64
-	appliedCooldown atomic.Int64
+	dropDispatch, dropSettlement atomic.Bool
+	dispatches, settlements      atomic.Int64
+	drop                         atomic.Bool
+	admissions                   atomic.Int64
+	dropCleanup                  atomic.Bool
+	cleanups                     atomic.Int64
+	cooldownAfter                atomic.Int64
+	cooldowns                    atomic.Int64
+	appliedCooldown              atomic.Int64
 }
 
 func proxied(t *testing.T, cfg Config, online bool) (*faultProxy, Config) {
@@ -156,10 +158,27 @@ func (p *faultProxy) replies(src *bufio.Reader, dst io.Writer) {
 				var reply struct {
 					Data struct {
 						Deduplicated *bool
-						ScheduleRuns *int `json:"schedule_runs"`
+						JobID        string `json:"job_id"`
+						Outcome      string `json:"outcome"`
+						ID           string `json:"id"`
+						RunID        string `json:"run_id"`
+						Status       string `json:"status"`
+						ScheduleRuns *int   `json:"schedule_runs"`
 					}
 				}
 				if json.Unmarshal(payload[:n], &reply) == nil {
+					if reply.Data.Outcome == "enqueued" && reply.Data.JobID != "" && reply.Data.ID != "" {
+						p.dispatches.Add(1)
+						if p.dropDispatch.Swap(false) {
+							return
+						}
+					}
+					if reply.Data.Status == "completed" && reply.Data.RunID != "" && reply.Data.ID != "" {
+						p.settlements.Add(1)
+						if p.dropSettlement.Swap(false) {
+							return
+						}
+					}
 					if reply.Data.Deduplicated != nil {
 						p.admissions.Add(1)
 						if p.drop.Swap(false) {

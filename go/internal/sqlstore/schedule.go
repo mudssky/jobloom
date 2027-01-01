@@ -7,6 +7,7 @@ import (
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
+	"github.com/mudssky/jobloom/go/internal/dispatchwire"
 )
 
 func (q session) schedule(id string) (jl.ScheduleState, error) {
@@ -15,43 +16,91 @@ func (q session) schedule(id string) (jl.ScheduleState, error) {
 
 // UpsertSchedule revises a changed definition while preserving controls and ownership.
 func (s *Store) UpsertSchedule(ctx context.Context, d jl.ScheduleDef, next *time.Time) (jl.ScheduleState, error) {
-	d, err := d.Normalize()
-	if err != nil || next != nil && !jl.ValidInstant(*next) {
+	return s.writeSchedule(ctx, d, next, nil, nil)
+}
+
+// UpsertScheduleAtRevision binds a callback only to an observed revision.
+func (s *Store) UpsertScheduleAtRevision(ctx context.Context, d jl.ScheduleDef, next *time.Time, expected int64) (jl.ScheduleState, error) {
+	return s.writeSchedule(ctx, d, next, nil, &expected)
+}
+
+// DeclareSchedule atomically installs a complete Enqueue definition.
+func (s *Store) DeclareSchedule(ctx context.Context, req jl.ScheduleDeclaration, next time.Time) (jl.ScheduleState, error) {
+	req, err := req.Normalize()
+	if err != nil || next.Nanosecond()%int(time.Millisecond) != 0 {
 		return jl.ScheduleState{}, jl.ErrInvalidArgument
+	}
+	return s.writeSchedule(ctx, req.Definition, &next, &req.Target, &req.ExpectedRevision)
+}
+
+func (s *Store) writeSchedule(ctx context.Context, d jl.ScheduleDef, next *time.Time, target *jl.DispatchTarget, expected *int64) (jl.ScheduleState, error) {
+	d, err := d.Normalize()
+	if err != nil || next != nil && !jl.ValidInstant(*next) || expected != nil && (*expected < 0 || *expected > math.MaxInt32) {
+		return jl.ScheduleState{}, jl.ErrInvalidArgument
+	}
+	kind := jl.ScheduleCallback
+	var private, interval any
+	if target != nil {
+		kind = jl.ScheduleEnqueue
+		private = dispatchwire.Encode(*target, nil).Text()
+	}
+	if d.IntervalSeconds > 0 {
+		interval = d.IntervalSeconds
 	}
 	return atomic(ctx, s, func(q session) (jl.ScheduleState, error) {
 		var zero jl.ScheduleState
+		if err := q.validateTarget(target); err != nil {
+			return zero, err
+		}
 		now, err := q.now()
 		if err != nil {
 			return zero, err
 		}
-		var interval any
-		if d.IntervalSeconds > 0 {
-			interval = d.IntervalSeconds
+		args := params{d.ID, d.Name, optional(d.Description), optional(d.CronExpr), interval, d.Timezone, d.Mode, d.AllowConcurrent, q.optionalStamp(next), q.stamp(now), kind, private}
+		var inserted int64
+		if expected == nil || *expected == 0 {
+			// A missing row cannot be locked. The primary key serializes
+			// first declaration, including across schema aliases.
+			inserted, err = q.exec("INSERT INTO "+q.schedules+`(id,name,description,cron_expr,interval_seconds,timezone,mode,
+				allow_concurrent,next_run_at,updated_at,target_kind,target_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+				ON CONFLICT(id) DO NOTHING`, args...)
+			if err != nil {
+				return zero, err
+			}
+			if inserted == 0 && expected != nil {
+				return zero, jl.ErrInvalidTransition
+			}
 		}
-		args := []any{d.ID, d.Name, optional(d.Description), optional(d.CronExpr), interval, d.Timezone, d.Mode, d.AllowConcurrent, q.optionalStamp(next), q.stamp(now)}
-		n, err := q.exec("INSERT INTO "+q.schedules+` (id,name,description,cron_expr,interval_seconds,timezone,
-          mode,allow_concurrent,next_run_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-          ON CONFLICT(id) DO NOTHING`, args...)
+		state, err := q.schedule(d.ID)
+		if errors.Is(err, jl.ErrNotFound) {
+			return zero, jl.ErrInvalidTransition
+		}
 		if err != nil {
 			return zero, err
 		}
-		state, err := q.schedule(d.ID)
-		if err != nil || n == 1 || state.ScheduleDef == d {
-			return state, err
-		}
-		if state.Revision >= math.MaxInt32 {
+		if state.Kind != kind || expected == nil && state.RetiredOnce || inserted == 0 && expected != nil && *expected != state.Revision {
 			return zero, jl.ErrInvalidTransition
 		}
 		now, err = q.now()
 		if err != nil {
 			return zero, err
 		}
+		if target != nil && (!next.After(now) || state.LastScheduledFor != nil && !next.After(*state.LastScheduledFor)) {
+			return zero, jl.ErrInvalidTransition
+		}
+		if inserted == 1 || target == nil && !state.Deleted && state.ScheduleDef == d {
+			return state, nil
+		}
+		if state.Revision >= math.MaxInt32 {
+			return zero, jl.ErrInvalidTransition
+		}
 		args[9] = q.stamp(now)
-		// Definition changes must not resume, enable or abandon an active run.
-		err = q.change(jl.ErrInvalidTransition, "UPDATE "+q.schedules+` SET name=$2,description=$3,cron_expr=$4,
-            interval_seconds=$5,timezone=$6,mode=$7,allow_concurrent=$8,next_run_at=$9,updated_at=$10,
-            revision=revision+1 WHERE id=$1`, args...)
+		// A replacement retains controls and live ownership. Only a
+		// matching tombstone gets fresh enabled/unpaused controls.
+		err = q.change(jl.ErrInvalidTransition, "UPDATE "+q.schedules+` SET name=$2,description=$3,cron_expr=$4,interval_seconds=$5,
+			timezone=$6,mode=$7,allow_concurrent=$8,next_run_at=$9,updated_at=$10,target_kind=$11,target_json=$12,
+			enabled=CASE WHEN deleted THEN TRUE ELSE enabled END,paused=CASE WHEN deleted THEN FALSE ELSE paused END,
+			deleted=FALSE,revision=revision+1 WHERE id=$1`, args...)
 		if err != nil {
 			return zero, err
 		}
@@ -73,6 +122,9 @@ func (s *Store) pauseSchedule(ctx context.Context, id string, paused bool) (jl.S
 		state, err := q.schedule(id)
 		if err != nil {
 			return jl.ScheduleState{}, err
+		}
+		if state.Deleted || state.Kind != jl.ScheduleCallback {
+			return jl.ScheduleState{}, jl.ErrInvalidTransition
 		}
 		state.UpdatedAt, err = q.now()
 		if err != nil {
@@ -110,7 +162,7 @@ func (s *Store) ClaimScheduleRun(ctx context.Context, req jl.ScheduleClaim) (jl.
 		if err != nil {
 			return zero, err
 		}
-		if !def.Enabled {
+		if !def.Enabled || def.Deleted || def.Kind != jl.ScheduleCallback || (def.RetiredOnce || req.ExpectedRevision != 0) && def.Revision != req.ExpectedRevision {
 			return zero, jl.ErrInvalidTransition
 		}
 		guarded := automatic && def.Mode == jl.ScheduleModeLeader

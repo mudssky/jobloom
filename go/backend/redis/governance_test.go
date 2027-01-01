@@ -147,15 +147,18 @@ func TestC56RedisGovernanceCutover(t *testing.T) {
 	_, err = UpgradeStorage(ctx, reader, 1)
 	code(t, err, jl.ErrForbidden)
 	check(t, legacyGuard())
-	var done bool
-	for range 8 {
+	var done, via0002 bool
+	for range 16 {
 		progress, err := UpgradeStorage(ctx, cfg, 1)
 		check(t, err)
 		if progress.Inspected > 1 {
 			t.Fatal("upgrade exceeded page size")
 		}
+		if !progress.Done && progress.Version == "0002" {
+			via0002 = true
+		}
 		if progress.Done {
-			done = progress.Version == "0002"
+			done = via0002 && progress.Version == "0003"
 			break
 		}
 		if b, err := Open(ctx, cfg); b != nil || !jl.IsCode(err, "invalid_state_transition") {

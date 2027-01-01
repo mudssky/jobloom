@@ -40,10 +40,11 @@ type DB interface {
 
 // Config scopes all SQL objects, clocks and synchronization to one namespace.
 type Config struct {
-	Mode        jl.BackendMode
-	Naming      jl.DatabaseNamingConfig
-	AutoMigrate bool
-	ReadOnly    bool
-	Notify      bool
-	OnWake      func()
+	HistoryLimit int
+	Mode         jl.BackendMode
+	Naming       jl.DatabaseNamingConfig
+	AutoMigrate  bool
+	ReadOnly     bool
+	Notify       bool
+	OnWake       func()
 }

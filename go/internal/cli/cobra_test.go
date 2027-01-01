@@ -26,7 +26,7 @@ func TestCobraCommandTree(t *testing.T) {
 				t.Fatalf("%s: missing local flag %s", name, key)
 			}
 		}
-		if (cmd.LocalFlags().Lookup("id") != nil) != strings.Contains(r.path, "{id}") ||
+		if (cmd.LocalFlags().Lookup("id") != nil) != (strings.Contains(r.path, "{id}") || name == "schedule definitions") ||
 			cmd.LocalFlags().Lookup("allow-writes") != nil || cmd.InheritedFlags().Lookup("json") == nil {
 			t.Fatalf("incorrect flag scope: %s", name)
 		}

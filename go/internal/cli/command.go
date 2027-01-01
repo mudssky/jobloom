@@ -42,30 +42,37 @@ type route struct {
 }
 
 var routes = map[string]route{
-	"queue pauses":     {"GET", "queues/pauses", "limit cursor queue", "List active queue and type pauses"},
-	"queue pause":      {"POST", "queues/pause", "queue job-type", "Pause new starts on --queue, optionally scoped to --job-type"},
-	"queue resume":     {"POST", "queues/resume", "queue job-type", "Remove only the selected --queue or --job-type pause"},
-	"job dead":         {"GET", "jobs/dead", "limit cursor queue job-type error-code finished-from finished-before", "Preview standalone deaths for guarded replay (limit 1–100)"},
-	"job replay":       {"POST", "jobs/replay", "", "Replay a reviewed JSON selection from stdin with targets of id and decimal fencing_token, and optional max_per_second"},
-	"health":           {"GET", "health", "", "Show service, leadership and backend health"},
-	"queue stats":      {"GET", "queues/stats", "", "Count retained jobs by queue and status"},
-	"worker list":      {"GET", "workers", "status queue job-type", "List registered workers"},
-	"schedule list":    {"GET", "schedules", "", "List registered schedules"},
-	"schedule runs":    {"GET", "schedules/{id}/runs", "limit cursor", "List a schedule’s execution history"},
-	"schedule run":     {"POST", "schedules/{id}/run", "", "Request a manual execution; acceptance is not completion"},
-	"schedule pause":   {"POST", "schedules/{id}/pause", "", "Pause automatic execution"},
-	"schedule resume":  {"POST", "schedules/{id}/resume", "", "Resume automatic execution"},
-	"run list":         {"GET", "runs", "limit cursor status", "List batch runs"},
-	"run pause":        {"POST", "runs/{id}/pause", "", "Pause new claims without interrupting running attempts"},
-	"run resume":       {"POST", "runs/{id}/resume", "", "Resume a paused batch"},
-	"run cancel":       {"POST", "runs/{id}/cancel", "", "Cancel unfinished batch members"},
-	"run rerun-failed": {"POST", "runs/{id}/rerun-failed", "", "Create a child batch from dead jobs"},
-	"run clone":        {"POST", "runs/{id}/clone", "", "Create a child batch from every original input"},
-	"job list":         {"GET", "jobs", "limit cursor status queue job-type run-id", "List jobs matching all supplied filters"},
-	"job attempts":     {"GET", "jobs/{id}/attempts", "limit cursor", "List execution attempts for a job"},
-	"job retry":        {"POST", "jobs/{id}/retry", "", "Requeue one dead job with a fresh retry budget"},
-	"job retry-batch":  {"POST", "jobs/retry-batch", "", "Requeue 1–100 distinct dead jobs; inspect each result"},
-	"job cancel":       {"POST", "jobs/{id}/cancel", "", "Cancel a pending, delayed or running job"},
+	"schedule definitions": {"GET", "schedules/definitions", "id", "List live definitions or look up a tombstone by --id"},
+	"schedule deliveries":  {"GET", "schedules/{id}/deliveries", "limit cursor", "List retained delivery receipts and target Job status"},
+	"run finishes":         {"GET", "runs/{id}/finishes", "", "List the latest terminal generations and independent Jobs"},
+	"schedule declare":     {"POST", "schedules/declare", "", "Create or replace an Enqueue definition from JSON on stdin"},
+	"schedule set-paused":  {"POST", "schedules/set-paused", "", "Set Enqueue pause at the revision supplied as JSON on stdin"},
+	"schedule unregister":  {"POST", "schedules/unregister", "", "Retire the Enqueue revision supplied as JSON on stdin"},
+	"schedule dispatch":    {"POST", "schedules/dispatch", "", "Request a manual delivery with the revision and request_id supplied as JSON on stdin"},
+	"queue pauses":         {"GET", "queues/pauses", "limit cursor queue", "List active queue and type pauses"},
+	"queue pause":          {"POST", "queues/pause", "queue job-type", "Pause new starts on --queue, optionally scoped to --job-type"},
+	"queue resume":         {"POST", "queues/resume", "queue job-type", "Remove only the selected --queue or --job-type pause"},
+	"job dead":             {"GET", "jobs/dead", "limit cursor queue job-type error-code finished-from finished-before", "Preview standalone deaths for guarded replay (limit 1–100)"},
+	"job replay":           {"POST", "jobs/replay", "", "Replay a reviewed JSON selection from stdin with targets of id and decimal fencing_token, and optional max_per_second"},
+	"health":               {"GET", "health", "", "Show service, leadership and backend health"},
+	"queue stats":          {"GET", "queues/stats", "", "Count retained jobs by queue and status"},
+	"worker list":          {"GET", "workers", "status queue job-type", "List registered workers"},
+	"schedule list":        {"GET", "schedules", "", "List registered schedules"},
+	"schedule runs":        {"GET", "schedules/{id}/runs", "limit cursor", "List a schedule’s execution history"},
+	"schedule run":         {"POST", "schedules/{id}/run", "", "Request a manual execution; acceptance is not completion"},
+	"schedule pause":       {"POST", "schedules/{id}/pause", "", "Pause automatic execution"},
+	"schedule resume":      {"POST", "schedules/{id}/resume", "", "Resume automatic execution"},
+	"run list":             {"GET", "runs", "limit cursor status", "List batch runs"},
+	"run pause":            {"POST", "runs/{id}/pause", "", "Pause new claims without interrupting running attempts"},
+	"run resume":           {"POST", "runs/{id}/resume", "", "Resume a paused batch"},
+	"run cancel":           {"POST", "runs/{id}/cancel", "", "Cancel unfinished batch members"},
+	"run rerun-failed":     {"POST", "runs/{id}/rerun-failed", "", "Create a child batch from dead jobs"},
+	"run clone":            {"POST", "runs/{id}/clone", "", "Create a child batch from every original input"},
+	"job list":             {"GET", "jobs", "limit cursor status queue job-type run-id", "List jobs matching all supplied filters"},
+	"job attempts":         {"GET", "jobs/{id}/attempts", "limit cursor", "List execution attempts for a job"},
+	"job retry":            {"POST", "jobs/{id}/retry", "", "Requeue one dead job with a fresh retry budget"},
+	"job retry-batch":      {"POST", "jobs/retry-batch", "", "Requeue 1–100 distinct dead jobs; inspect each result"},
+	"job cancel":           {"POST", "jobs/{id}/cancel", "", "Cancel a pending, delayed or running job"},
 }
 
 type command struct {
@@ -87,8 +94,8 @@ func Run(ctx context.Context, argv []string, getenv func(string) string, out, st
 	return RunWithInput(ctx, argv, getenv, nil, out, stderr)
 }
 
-// RunWithInput also accepts the reviewed JSON selection for job replay.
-// No other operation consumes input, including every direct database read.
+// RunWithInput accepts reviewed JSON on stdin for job replay and declarative
+// schedule changes. Direct database reads never consume stdin.
 func RunWithInput(ctx context.Context, argv []string, getenv func(string) string, in io.Reader, out, stderr io.Writer) int {
 	// Even errors before the JSON flag (e.g. an unknown command) must use
 	// the requested wire format. Cobra still validates the flag itself.
@@ -154,7 +161,7 @@ func (a application) execute(ctx context.Context, c command) error {
 		if err != nil {
 			return err
 		}
-		if c.name == "job replay" {
+		if c.name == "job replay" || r.method == http.MethodPost && strings.HasPrefix(r.path, "schedules/") && !strings.Contains(r.path, "{id}") {
 			if a.getenv("JOBLOOM_TOKEN") == "" {
 				return jl.ErrUnauthorized
 			}

@@ -240,7 +240,7 @@ func (a application) leaf(name string, r route) *cobra.Command {
 	c := command{name: name, flags: make(map[string]string)}
 	cmd.Args = func(cmd *cobra.Command, args []string) error {
 		cmd.Flags().Visit(func(f *pflag.Flag) { c.flags[f.Name] = f.Value.String() })
-		if id := c.flags["id"]; id != "" {
+		if id := c.flags["id"]; single && id != "" {
 			args = append(args, id)
 		}
 		if err := validate(cmd, args); err != nil {
@@ -302,6 +302,7 @@ func registerOptions(cmd *cobra.Command, name string, r route, single bool) {
 }
 
 var filterHelp = map[string]string{
+	"id":              "Exact Schedule ID (including a tombstone)",
 	"error-code":      "Reviewed error code",
 	"finished-from":   "Inclusive finished time (UTC, millisecond precision)",
 	"finished-before": "Exclusive finished time (UTC, millisecond precision)",
@@ -314,6 +315,9 @@ var filterHelp = map[string]string{
 }
 
 func (c command) validateFilters() error {
+	if id := c.flags["id"]; id != "" && !opswire.ValidID(id) {
+		return jl.ErrInvalidArgument
+	}
 	if (c.name == "queue pause" || c.name == "queue resume") && !opswire.ValidText(c.flags["queue"]) {
 		return jl.ErrInvalidArgument
 	}
