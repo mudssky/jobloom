@@ -8,6 +8,7 @@ import json
 import secrets
 import time
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
@@ -458,6 +459,31 @@ async def test_C34_handler_phase_and_custom_error_code(case: Case):
     assert r_saved.last_error_code == "upstream.rate_limited"
     assert r_saved.run_at >= before_ms + 2500
     assert r_att.status == "retry" and r_att.error_code == "upstream.rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_C39_handler_phase_boundaries(case: Case):
+    path = Path(__file__).resolve().parents[2] / "spec/v1/conformance/phase-labels.json"
+    labels = json.loads(path.read_text(encoding="utf-8"))
+    app = JobLoom(case.store)
+
+    @app.task("phase_probe")
+    async def probe(job):
+        for label in labels["valid"]:
+            await set_phase(label)
+        for label in labels["invalid"]:
+            with pytest.raises(JobLoomError, match="invalid_argument"):
+                await set_phase(label)
+
+    job = await case.enqueue("phase_probe")
+    assert await app.run_once() == 1
+    saved = await case.peer.get_job(job.id)
+    (attempt,) = await case.peer.list_attempts(job.id)
+    assert (saved.status, saved.attempts) == ("completed", 1)
+    assert saved.phase == attempt.phase == labels["valid"][-1]
+    for reviewed, expected in (([], None), (labels["valid"], saved.phase)):
+        status, page, _ = await http(app.asgi(public_labels=reviewed), "/api/v1/jobs")
+        assert status == 200 and page["jobs"][0].get("phase") == expected
 
 
 @pytest.mark.asyncio

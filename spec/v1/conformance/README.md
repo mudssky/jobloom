@@ -6,6 +6,13 @@ that any SDK passed. Reference cases by their unique three-character ID
 vector into one or more tests. Every step, postcondition and race outcome
 belongs to the case; testing only the happy path is incomplete.
 
+For new shared rules, put boundary inputs and expected outcomes here before
+changing an SDK. For example, C39 runs the **same** [phase corpus](phase-labels.json)
+in real handlers on every SDK/backend. Apply `valid` in order, reject each
+`invalid` with `invalid_argument`, then verify the exact final valid value
+on both Job and Attempt. A language-native test may additionally exercise
+malformed strings that cannot be represented portably in JSON.
+
 ## Driver conventions
 
 - Start each case with an isolated namespace. Seed the named Job, Run and
@@ -61,7 +68,7 @@ The first two commands check the vectors and inventory only. `--evidence`
 is repeatable. Each JSON file covers one SDK/backend/suite and contains
 `spec_version` (`v1`), `sdk` (`rust`, `go`, `python`, `ts`), `backend`, `suite`,
 `peer_sdk` (interop only), and `results`: one object per required case
-with `id` (C01–C38), `test` (actual test name) and `status` (only `passed`
+with `id` (C01–C39), `test` (actual test name) and `status` (only `passed`
 counts). The native runner must aggregate all subtests and preserve failures
 and skips. The checker validates supplied reports only; it does not execute
 tests, infer results from source names, or certify unreported targets.
@@ -82,7 +89,8 @@ The producer initializes storage and exits. Only the harness seeds the
 untouched pending fixture's token, never an SDK or CLI endpoint. A second
 SDK rejects an early claim, waits for the backend clock, claims, renews and
 completes the job. The original SDK then reopens the same storage, checks
-the retained receipt and attempt, and reads the sanitized HTTP view. A
+the retained receipt, exact Unicode phase (C39's last valid label) and
+attempt, and reads the sanitized HTTP view without that private label. A
 third process runs a CLI read without a handler. Live test timestamps are
 rebased with enough headroom for process startup.
 
@@ -108,12 +116,12 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable C01–C29 or C31–C38 item is missing for its backend,
+It fails if any applicable C01–C29 or C31–C39 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 134 applicable case/backend pairs across 24 suites.
+pass all 138 applicable case/backend pairs across 24 suites.
 The Rust runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
@@ -126,4 +134,4 @@ directory. Go also checks contention on every backend; set
 `scripts/test-services.sh python3 scripts/check-chaos.py` with the installed
 Python SDK to kill a worker after automatic renewal, race recovery on
 all three durable stores and reject stale writes. These probes supplement,
-rather than increase, the 38 numbered scenarios.
+rather than increase, the 39 numbered scenarios.

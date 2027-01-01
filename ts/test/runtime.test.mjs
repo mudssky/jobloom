@@ -392,6 +392,7 @@ test('handler setPhase (context & AsyncLocalStorage) and structured PermanentErr
     await ctx.setPhase('fetch_page_1')
     await setPhase('page_3_of_10')
     await assert.rejects(setPhase('x'.repeat(65)), { code: 'invalid_argument' })
+    await assert.rejects(setPhase('\ud800'), { code: 'invalid_argument' })
     throw new PermanentError('credentials expired', { code: 'auth_required' })
   })
   app.registerJob('retry_once', async job => {

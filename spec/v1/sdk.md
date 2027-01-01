@@ -68,7 +68,7 @@ must not access the repository, current working directory or network to find
 them. Do not use a package's rendered SQL for migration checksums.
 
 Handlers receive a cancellation-aware execution boundary that supports fenced
-`set_phase` progress labels (`<= 64` safe ASCII/UTF-8 label characters) and
+`set_phase` progress labels ([1–64 Unicode scalar values](README.md#16-worker-registry-and-handler-ergonomics-revision-0002)) and
 structured permanent error codes matching `^[a-z][a-z0-9_.-]{0,63}$` alongside
 explicit `RetryAfter` overrides. Workers automatically register presence and
 capabilities when configured, apply backend-aware default poll/scheduler

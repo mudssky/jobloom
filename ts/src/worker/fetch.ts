@@ -7,7 +7,7 @@ import { JobLoomError } from './domain.js'
 import type { ConfigStore, OpsReader, StorePage } from './domain.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom } from './runtime.js'
-import { check, compare, instant, integer, jobStatuses, resource, runStatuses, text, workerStatuses } from './validation.js'
+import { check, compare, instant, integer, jobStatuses, phaseLabel, resource, runStatuses, text, workerStatuses } from './validation.js'
 import {
   attemptView, configSchemaView, configView, executionView, healthView, jobView, runView, scheduleView,
   statsView, workerView,
@@ -212,10 +212,7 @@ function mount(reader: OpsReader, health: () => Awaitable<HealthSnapshot>, optio
   const { authorize } = options
   const writes = options.writes === true
   const prefix = opsPrefix(options.mount)
-  const labels = new Set(options.publicLabels?.map(label => {
-    check([...text(label)].length <= 64)
-    return label
-  }))
+  const labels = new Set(options.publicLabels?.map(phaseLabel))
 
   return async request => {
     try {

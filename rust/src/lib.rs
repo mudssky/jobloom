@@ -88,8 +88,14 @@ pub struct JobContext {
 }
 
 impl JobContext {
-    /// Renew the original lease and report an observable phase.
+    /// Renew the original lease and report a safe phase without coalescing repeats.
     pub async fn report_phase(&self, phase: impl Into<String>) -> Result<()> {
+        let phase = phase.into();
+        crate::types::validate_phase(&phase)?;
+        self.write_phase(phase).await
+    }
+
+    async fn write_phase(&self, phase: String) -> Result<()> {
         self.backend
             .heartbeat(
                 &JobLease {
@@ -98,7 +104,7 @@ impl JobContext {
                     fencing_token: self.fencing_token,
                 },
                 self.lease_duration_ms,
-                Some(phase.into()),
+                Some(phase),
             )
             .await
             .inspect_err(|e| self.runtime.emit(Observation::Error { code: e.code() }))
@@ -119,7 +125,7 @@ impl JobContext {
             }
             *guard = Some((phase.clone(), now));
         }
-        self.report_phase(phase).await
+        self.write_phase(phase).await
     }
 }
 

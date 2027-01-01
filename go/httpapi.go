@@ -45,7 +45,7 @@ func WithOpsAuthorizer(fn func(*http.Request, Permission) error) HTTPOption {
 func WithPublicLabels(labels ...string) HTTPOption {
 	return func(o *ops) {
 		for _, v := range labels {
-			if len(v) <= 64 && validName(v) {
+			if validPhase(v) {
 				o.labels[v] = true
 			}
 		}

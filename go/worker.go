@@ -128,10 +128,10 @@ type phaseUpdaterKey struct{}
 type phaseUpdater func(ctx context.Context, phase string) error
 
 // SetPhase updates the active attempt's phase from inside a JobHandler using a
-// fenced backend heartbeat. Phase must be a valid non-empty UTF-8 label of at
-// most 64 bytes without control characters.
+// fenced heartbeat. Use 1–64 Unicode scalar values without controls or
+// surrounding whitespace.
 func SetPhase(ctx context.Context, phase string) error {
-	if ctx == nil || len(phase) > 64 || !validName(phase) {
+	if ctx == nil || !validPhase(phase) {
 		return ErrInvalidArgument
 	}
 	update, ok := ctx.Value(phaseUpdaterKey{}).(phaseUpdater)

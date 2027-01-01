@@ -607,9 +607,29 @@ async function phaseAndErrorCode(s) {
   assert.equal(att.errorCode, 'auth_required')
 }
 
+async function phaseBoundaries(s) {
+  const path = new URL('../../spec/v1/conformance/phase-labels.json', import.meta.url)
+  const { valid, invalid } = JSON.parse(readFileSync(path, 'utf8'))
+  const app = new JobLoom({ backend: s.store })
+  app.registerJob('phase_probe', async (_, ctx) => {
+    for (const label of valid) await ctx.setPhase(label)
+    for (const label of invalid) {
+      await assert.rejects(ctx.setPhase(label), { code: 'invalid_argument' })
+      await assert.rejects(ctx.heartbeat(label), { code: 'invalid_argument' })
+    }
+  })
+  const { job } = await app.enqueue('phase_probe')
+  assert.equal(await app.runOnce(), 1)
+  const saved = await s.peer.getJob(job.id)
+  const attempts = await s.peer.listAttempts(job.id)
+  assert.deepEqual([saved.status, saved.attempts, saved.phase], ['completed', 1, valid.at(-1)])
+  assert.deepEqual(attempts.map(a => a.phase), [valid.at(-1)])
+}
+
 const custom = {
   C06: retryAfter, C15: rateAndCache, C22: typedWorker, C28: misfire, C29: readOnly,
   C31: workerRegistry, C32: concurrencyCap, C33: concurrencyInterval, C34: phaseAndErrorCode,
+  C39: phaseBoundaries,
 }
 
 /** Each factory creates a fresh namespace. Only Memory may inject advanceTo. */

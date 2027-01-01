@@ -117,9 +117,7 @@ impl OpsService {
             labels
                 .into_iter()
                 .map(Into::into)
-                .filter(|s| {
-                    !s.trim().is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
-                })
+                .filter(|s| crate::types::validate_phase(s).is_ok())
                 .collect(),
         );
         self

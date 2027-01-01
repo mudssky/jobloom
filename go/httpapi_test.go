@@ -236,16 +236,17 @@ func TestOpsPaginationAndPrecision(t *testing.T) {
 	if err != nil || len(claims) != 1 {
 		t.Fatal(err)
 	}
-	if err = m.Heartbeat(ctx, out.Job.ID, claims[0].Attempt.ID, claims[0].Job.FencingToken, time.Second, "reading"); err != nil {
+	phase := strings.Repeat("读", 64)
+	if err = m.Heartbeat(ctx, out.Job.ID, claims[0].Attempt.ID, claims[0].Job.FencingToken, time.Second, phase); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"jobs?job_type=private", "jobs/" + out.Job.ID + "/attempts"} {
 		body := string(opsRequest(t, h, "GET", path, "", 200))
-		if !strings.Contains(body, `"fencing_token":"9007199254740993"`) || strings.Contains(body, "reading") {
+		if !strings.Contains(body, `"fencing_token":"9007199254740993"`) || strings.Contains(body, phase) {
 			t.Fatal("unsafe projection")
 		}
-		body = string(opsRequest(t, l.HTTPHandler(WithPublicLabels("reading")), "GET", path, "", 200))
-		if !strings.Contains(body, `"phase":"reading"`) {
+		body = string(opsRequest(t, l.HTTPHandler(WithPublicLabels(phase)), "GET", path, "", 200))
+		if !strings.Contains(body, `"phase":"`+phase+`"`) {
 			t.Fatal("opted-in phase missing")
 		}
 	}

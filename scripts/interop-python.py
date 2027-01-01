@@ -79,6 +79,7 @@ def verify(job, identity, at, status):
     else:
         check(job.attempts == 1 and job.fencing_token == TOKEN)
     if status == "completed":
+        check(job.phase == os.environ["JOBLOOM_C30_LABEL"])
         check(job.result_json == RESULT and job.result_json["accepted"] is True)
         check(job.active_attempt_id is None and job.locked_by is None and job.locked_until is None)
 
@@ -95,7 +96,7 @@ async def consume(store, identity, at):
     verify(item.job, identity, at, "running")
     check(item.attempt.job_id == identity and item.job.active_attempt_id == item.attempt.id)
     check(item.attempt.attempt_no == item.attempt.fencing_token == TOKEN)
-    await store.heartbeat(*item.owner, lease_ms=30_000, phase="reading")
+    await store.heartbeat(*item.owner, lease_ms=30_000, phase=os.environ["JOBLOOM_C30_LABEL"])
     done = await store.complete(*item.owner, result_json=RESULT)
     verify(done, identity, at, "completed")
 
@@ -149,7 +150,7 @@ async def inspect(store, identity, at):
     (attempt,) = await store.list_attempts(identity)
     check(attempt.attempt_no == attempt.fencing_token == TOKEN)
     check(attempt.job_id == identity and attempt.worker_id == "interop-worker")
-    check(attempt.phase == "reading" and attempt.status == "completed")
+    check(attempt.phase == os.environ["JOBLOOM_C30_LABEL"] and attempt.status == "completed")
     check(attempt.result_json == RESULT and attempt.result_json["accepted"] is True)
 
     handler = JobLoom(store).asgi()

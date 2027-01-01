@@ -1,8 +1,11 @@
 package conformance
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -310,4 +313,41 @@ func handlerPhaseAndCustomErrorCode(s *scenario) {
 	s.want(len(attempts) == 1 && attempts[0].Status == jl.AttemptStatusFailed &&
 		attempts[0].Phase == "page_3_of_10" && attempts[0].ErrorCode == "auth_required",
 		"attempt must persist phase and custom error_code")
+}
+
+// C39 exercises the handler, not the lower-level storage heartbeat.
+func handlerPhaseBoundaries(s *scenario) {
+	// go test runs in go/ or go/backend/<driver>/, even with -trimpath.
+	root := ".."
+	if _, err := os.Stat("go.mod"); os.IsNotExist(err) {
+		root = "../../.."
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "spec/v1/conformance/phase-labels.json"))
+	s.check(err)
+	var labels struct{ Valid, Invalid []string }
+	s.check(json.Unmarshal(raw, &labels))
+	s.want(len(labels.Valid) > 0 && len(labels.Invalid) > 0, "empty phase corpus")
+	app := jl.New(jl.WithBackend(s.Store))
+	s.check(app.RegisterJob("phase_probe", func(ctx context.Context, _ *jl.Job) error {
+		for _, label := range labels.Valid {
+			if err := jl.SetPhase(ctx, label); err != nil {
+				return err
+			}
+		}
+		for _, label := range labels.Invalid {
+			if !jl.IsCode(jl.SetPhase(ctx, label), "invalid_argument") {
+				return jl.ErrInvalidTransition
+			}
+		}
+		return nil
+	}))
+	id := s.enqueue(jl.EnqueueRequest{JobType: "phase_probe"}).Job.ID
+	n, err := app.RunOnce(s.ctx, "default", 1)
+	s.check(err)
+	job, err := s.Peer.GetJob(s.ctx, id)
+	s.check(err)
+	attempts := s.attempts(id)
+	want := labels.Valid[len(labels.Valid)-1]
+	s.want(n == 1 && job.Status == jl.JobStatusCompleted && job.Attempts == 1 && job.Phase == want &&
+		len(attempts) == 1 && attempts[0].Phase == want, "phase validation or round trip failed")
 }

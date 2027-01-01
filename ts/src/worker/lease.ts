@@ -84,7 +84,11 @@ export async function leased<T>(
   // a timer behind that keeps an otherwise drained Node/Bun process alive.
   const stop = () => clearInterval(interval)
   signal.addEventListener('abort', stop, { once: true })
-  const context: JobContext = { signal, heartbeat, setPhase: updatePhase }
+  const context: JobContext = {
+    signal,
+    heartbeat: async phase => heartbeat(phase === undefined ? undefined : phaseLabel(phase)),
+    setPhase: updatePhase,
+  }
   try {
     signal.throwIfAborted()
     return await activeContext.run(context, () => work(context))

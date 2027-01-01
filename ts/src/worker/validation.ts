@@ -54,8 +54,9 @@ export function customErrorCode(value: string): string {
 }
 
 export function phaseLabel(value: string): string {
-  text(value)
-  check([...value].length <= 64)
+  // Unicode White_Space is not the same set as JavaScript trim().
+  check(typeof value === 'string' && value.length > 0 && value.length <= 128 &&
+    !/^[\p{White_Space}]|[\p{White_Space}]$|[\p{Cc}\p{Cs}]/u.test(value) && [...value].length <= 64)
   return value
 }
 

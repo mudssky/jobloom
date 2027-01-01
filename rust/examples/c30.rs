@@ -96,6 +96,7 @@ async fn execute() -> TestResult<Value> {
         return Ok(json!({"id":out.job.id,"at":at.timestamp_millis()}));
     }
     let id = env::var("JOBLOOM_C30_ID")?;
+    let label = env::var("JOBLOOM_C30_LABEL")?;
     let at = DateTime::from_timestamp_millis(env::var("JOBLOOM_C30_AT")?.parse()?)
         .ok_or("invalid instant")?;
     match stage.as_str() {
@@ -115,8 +116,7 @@ async fn execute() -> TestResult<Value> {
             verify(&claim.job, &id, at, JobStatus::Running);
             assert_eq!(claim.attempt.attempt_no, TOKEN);
             assert_eq!(claim.attempt.fencing_token, TOKEN);
-            db.heartbeat(&claim.lease(), 30_000, Some("reading".into()))
-                .await?;
+            db.heartbeat(&claim.lease(), 30_000, Some(label)).await?;
             let done = db
                 .complete(&claim.lease(), Some(json!({"accepted":true})))
                 .await?;
@@ -132,7 +132,8 @@ async fn execute() -> TestResult<Value> {
             assert_eq!(history.len(), 1);
             assert_eq!(history[0].status, AttemptStatus::Completed);
             assert_eq!(history[0].attempt_no, TOKEN);
-            assert_eq!(history[0].phase.as_deref(), Some("reading"));
+            assert_eq!(history[0].phase, Some(label));
+            assert_eq!(job.phase, history[0].phase);
             assert_eq!(history[0].result_json, job.result_json);
             let ops = OpsService::new(JobLoom::with_backend("interop", db));
             let request = Request::get("/api/v1/jobs").body(Empty::<Bytes>::new())?;
@@ -144,6 +145,7 @@ async fn execute() -> TestResult<Value> {
             let row = &page["jobs"][0];
             assert_eq!(row["id"], id);
             assert_eq!(row["fencing_token"], TOKEN.to_string());
+            assert!(row["phase"].is_null());
             for key in [
                 "trace_parent",
                 "submission_id",

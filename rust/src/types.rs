@@ -292,7 +292,10 @@ pub(crate) fn validate_error_code(code: &str) -> Result<()> {
 
 /// Validate an observable attempt phase label (nonempty safe label <= 64 chars).
 pub(crate) fn validate_phase(phase: &str) -> Result<()> {
-    if phase.trim().is_empty() || phase.chars().count() > 64 || phase.chars().any(char::is_control)
+    if phase.is_empty()
+        || phase.trim() != phase
+        || phase.chars().count() > 64
+        || phase.chars().any(char::is_control)
     {
         return Err(JobLoomError::InvalidArgument("invalid phase label".into()));
     }

@@ -205,9 +205,14 @@ project any `online` or `draining` row with `expires_at <= store_now` as
 records without raw `metadata_json`; host applications inspect `metadata_json`
 directly via backend/SDK reads.
 
-Handlers may update the active attempt `phase` during execution through a
-fenced heartbeat helper (throttled and validated as a safe label <= 64 chars)
-and may signal permanent failure with a custom low-cardinality ASCII machine
+Handlers may update the active attempt `phase` through a fenced heartbeat
+helper. A safe label is **1–64 Unicode scalar values**, not UTF-8 bytes or
+UTF-16 code units. Reject control characters (Cc), unpaired surrogates and
+leading or trailing Unicode White_Space with `invalid_argument` before the
+write. Do not trim or normalize; interior spaces are allowed. Apply the same
+label rule to the public allowlist, never publishing unreviewed values.
+Identical updates may be coalesced independently of lease renewal.
+Handlers may signal permanent failure with a custom low-cardinality ASCII machine
 code matching `^[a-z][a-z0-9_.-]{0,63}$` (persisted to `last_error_code` and
 `attempt.error_code` without consuming retry budget), alongside explicit
 `RetryAfter` delays.

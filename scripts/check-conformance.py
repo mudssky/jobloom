@@ -4,13 +4,15 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
 import yaml
 
-SCENARIOS = Path(__file__).resolve().parents[1] / "spec/v1/conformance/scenarios.yaml"
-CASES = {f"C{n:02}" for n in range(1, 39)}
+SPEC = Path(__file__).resolve().parents[1] / "spec/v1"
+SCENARIOS = SPEC / "conformance/scenarios.yaml"
+CASES = {f"C{n:02}" for n in range(1, 40)}
 BACKENDS = {"memory", "sqlite", "postgres", "redis"}
 SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop", "worker_limits", "dynamic_config"}
 SDKS = {"rust", "go", "python", "ts"}
@@ -106,7 +108,27 @@ def check_steps(case, code, actors):
                 f"{code}: {name} needs contiguous simultaneous steps by distinct actors")
 
 
-def check_vectors(doc):
+def check_phase_fixture(path):
+    """C39 is one shared corpus, not four language-specific copies of the expectations."""
+    labels = json.loads(path.read_text(encoding="utf-8"))
+    api = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
+    label = api["components"]["schemas"]["PublicLabel"]
+    require((label["minLength"], label["maxLength"]) == (1, 64), "C39: PublicLabel length drift")
+    for group in ("valid", "invalid"):
+        values = labels[group]
+        require(isinstance(values, list) and values, f"C39: empty {group} corpus")
+        for value in values:
+            require(isinstance(value, str), "C39: expected a string")
+            safe = (1 <= len(value) <= 64 and value == value.strip()
+                    and not any(unicodedata.category(c) in {"Cc", "Cs"} for c in value))
+            require(safe == (group == "valid"), f"C39: misclassified {group} label")
+    edge = labels["valid"][-1]
+    require(len(edge) == 64 and any(ord(c) > 0xFFFF for c in edge)
+            and any(len(v) == 65 and v.startswith(edge) for v in labels["invalid"]),
+            "C39: missing 64/65 non-BMP boundary")
+
+
+def check_vectors(doc, scenarios=SCENARIOS):
     require(doc["spec_version"] == "v1", "wrong spec_version")
     require(strings(doc["defaults"]["backends"], "defaults.backends") == BACKENDS,
             "incomplete backend inventory")
@@ -139,7 +161,11 @@ def check_vectors(doc):
         if case["suite"] in ("fallback", "leader", "sqlite"):
             require(case.get("fault_injection"), f"{code}: missing fault injection")
         check_steps(case, code, strings(case["actors"], f"{code}.actors"))
+        if code in {"C30", "C39"}:
+            require(any(step.get("fixture") == "phase-labels.json" for step in case["steps"]),
+                    f"{code}: missing shared phase fixture")
     require(ids.keys() == CASES, f"missing vectors: {sorted(CASES - ids.keys())}")
+    check_phase_fixture(scenarios.with_name("phase-labels.json"))
     return ids
 
 
@@ -179,7 +205,7 @@ def main():
     args = parser.parse_args()
     try:
         doc = yaml.safe_load(args.scenarios.read_text(encoding="utf-8"))
-        ids = check_vectors(doc)
+        ids = check_vectors(doc, args.scenarios)
         checked = []
         for path in args.evidence:
             report = json.loads(path.read_text(encoding="utf-8"))

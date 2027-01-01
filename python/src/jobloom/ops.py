@@ -17,7 +17,7 @@ from .config import (
     builtin_runtime_config_schema,
     valid_config_namespace,
 )
-from .errors import JobLoomError, fail, require
+from .errors import JobLoomError, fail, require, safe_label
 from .models import JOB_STATES, RUN_STATES, WORKER_STATUSES, valid_id, valid_text
 from .store import OpsReader
 
@@ -298,9 +298,7 @@ class ASGIApp:
         self.reader, self.controller = reader, controller
         self.health = health
         self.authorize, self.writes = authorize, writes
-        self.labels = frozenset(
-            v for v in public_labels if valid_text(v) and len(v) <= 64
-        )
+        self.labels = frozenset(v for v in public_labels if safe_label(v))
 
     async def _allow(self, scope: Scope, permission: str) -> None:
         if permission != READ:

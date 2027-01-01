@@ -146,6 +146,7 @@ def verify_cli(commands, env, backend, fixture, name):
             and job["fencing_token"] == attempt["fencing_token"] == attempt["attempt_no"] == EXACT,
             f"{name}: timestamp, identity, status or ordinal mismatch")
     require(not (PRIVATE & (job.keys() | attempt.keys())), f"{name}: unsafe CLI projection")
+    require(job.get("phase") is None and attempt.get("phase") is None, f"{name}: unreviewed phase exposed")
 
 
 def fixture_env(tmp, base, backend):
@@ -233,6 +234,8 @@ def main():
     endpoints = {b: isolated_service(b) if b in SERVICES else {} for b in backends}
     base = {k: v for k, v in os.environ.items() if not k.startswith("JOBLOOM_")}
     base["CGO_ENABLED"] = "0"
+    labels = json.loads((ROOT / "spec/v1/conformance/phase-labels.json").read_text(encoding="utf-8"))
+    base["JOBLOOM_C30_LABEL"] = labels["valid"][-1]
     cases = [
         (backend, producer, consumer)
         for backend in backends

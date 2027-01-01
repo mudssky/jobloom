@@ -54,6 +54,7 @@ function verify(job, id, at, status) {
   assert.equal(job.attempts, status === 'pending' ? 0 : 1)
   assert.equal(job.fencingToken, status === 'pending' ? '0' : token)
   if (status === 'completed') {
+    assert.equal(job.phase, process.env.JOBLOOM_C30_LABEL)
     assert.deepEqual(job.result, result)
     assert.equal(job.activeAttemptId, undefined)
     assert.equal(job.lockedBy, undefined)
@@ -74,7 +75,7 @@ async function consume(store, id, at) {
   assert.equal(item.attempt.id, item.job.activeAttemptId)
   assert.equal(item.attempt.attemptNo, token)
   assert.equal(item.attempt.fencingToken, token)
-  await store.heartbeat(item.owner, 30000, 'reading')
+  await store.heartbeat(item.owner, 30000, process.env.JOBLOOM_C30_LABEL)
   verify(await store.complete(item.owner, result), id, at, 'completed')
 }
 
@@ -110,7 +111,7 @@ async function inspect(store, id, at) {
   assert.equal(attempt.status, 'completed')
   assert.equal(attempt.attemptNo, token)
   assert.equal(attempt.fencingToken, token)
-  assert.equal(attempt.phase, 'reading')
+  assert.equal(attempt.phase, process.env.JOBLOOM_C30_LABEL)
   assert.deepEqual(attempt.result, result)
 
   const handler = createFetchHandler(new JobLoom({ backend: store }), { mount })

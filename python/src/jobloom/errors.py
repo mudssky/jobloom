@@ -49,15 +49,18 @@ def validate_error_code(code: str) -> str:
     return code
 
 
-def validate_phase(phase: str) -> str:
-    """Validate a safe attempt phase label (nonempty, <= 64 chars, no control chars)."""
-    require(
+def safe_label(phase: str) -> bool:
+    """Handler phases and reviewed Ops labels share one Unicode boundary."""
+    return (
         isinstance(phase, str)
-        and bool(phase)
-        and len(phase) <= 64
+        and 1 <= len(phase) <= 64
         and phase == phase.strip()
         and not any(unicodedata.category(c) in ("Cc", "Cs") for c in phase)
     )
+
+
+def validate_phase(phase: str) -> str:
+    require(safe_label(phase))
     return phase
 
 

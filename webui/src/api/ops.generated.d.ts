@@ -417,7 +417,7 @@ export interface components {
          * @example 9007199254740993
          */
         Ordinal: string;
-        /** @description Public phase or error code from a reviewed label vocabulary, not a message. */
+        /** @description Reviewed phase or error code (1–64 Unicode scalar values, no controls or surrounding whitespace), not a message. */
         PublicLabel: string | null;
         /** @enum {string} */
         JobStatus: "pending" | "running" | "retry_wait" | "completed" | "dead" | "cancelled";

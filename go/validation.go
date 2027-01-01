@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +32,10 @@ func validJSON(raw json.RawMessage) bool {
 
 func validName(v string) bool {
 	return opswire.ValidText(v)
+}
+
+func validPhase(label string) bool {
+	return validName(label) && strings.TrimSpace(label) == label && utf8.RuneCountInString(label) <= 64
 }
 
 func validID(v string) bool {

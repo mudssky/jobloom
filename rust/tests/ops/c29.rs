@@ -85,8 +85,9 @@ pub async fn check(loom: JobLoom) {
         .unwrap()
         .pop()
         .unwrap();
+    let phase = "📚".repeat(64);
     loom.backend()
-        .heartbeat(&claim.lease(), 30_000, Some("reading".into()))
+        .heartbeat(&claim.lease(), 30_000, Some(phase.clone()))
         .await
         .unwrap();
     loom.backend()
@@ -125,10 +126,10 @@ pub async fn check(loom: JobLoom) {
         loom.backend().get_job(&job.id).await.unwrap().status,
         JobStatus::Completed
     );
-    let labels = service.with_public_labels(["reading"]);
+    let labels = service.with_public_labels([&phase]);
     assert_eq!(
         get(&labels, &history, 200).await["attempts"][0]["phase"],
-        "reading"
+        phase
     );
     assert_eq!(
         get(&labels, "queues/stats", 200).await["queues"][0]["completed"],

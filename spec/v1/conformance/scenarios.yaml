@@ -36,7 +36,7 @@ coverage:
     cases: [C30]
   worker_limits:
     backends: *all
-    cases: [C31, C32, C33, C34]
+    cases: [C31, C32, C33, C34, C39]
   dynamic_config:
     backends: *all
     cases: [C35, C36, C37, C38]
@@ -655,7 +655,7 @@ scenarios:
     category: interop
     suite: interop
     applies_to: *shared
-    summary: Independent SDKs share a millisecond timestamp, nullable keys, Unicode JSON, trace context and an exact int64 token.
+    summary: Independent SDKs share a millisecond timestamp, nullable keys, Unicode JSON and phase, trace context and an exact int64 token.
     clock: *t0
     actors: [producer, consumer]
     initial_state: {}
@@ -671,11 +671,13 @@ scenarios:
       - {at_ms: 0, actor: producer, op: seed_token, job: j, fencing_token: "9007199254740992"}
       - {at_ms: 0, actor: consumer, op: claim, expect: {jobs: []}}
       - {at_ms: 1, actor: consumer, op: claim, as: first, expect: {jobs: [j], payload_json: *input, trace_parent: *trace, dedup_key: null, fencing_token: "9007199254740993"}}
+      - {at_ms: 1, actor: consumer, op: heartbeat, attempt: first, phase: last_valid_label, fixture: phase-labels.json}
       - {at_ms: 2, actor: consumer, op: complete, attempt: first, result_json: {accepted: true}}
       - {at_ms: 3, actor: producer, op: inspect, expect: {jobs: {j: {status: completed, result_json: {accepted: true}}}}}
     expected:
       jobs: {j: {run_at_ms: 1, payload_json: *input, trace_parent: *trace, dedup_key: null, fencing_token: "9007199254740993"}}
       http_job: {fencing_token: "9007199254740993"}
+      attempts: {first: {phase: last_valid_label}}
 
   - id: C31_worker_registry_lifecycle
     category: workers
@@ -832,5 +834,20 @@ scenarios:
       - {at_ms: 0, actor: w1, op: inspect, expect: {defaults_backend_aware: true}}
     expected:
       defaults_backend_aware: true
+
+  - id: C39_handler_phase_boundaries
+    category: runtime
+    suite: worker_limits
+    applies_to: *all
+    summary: A live handler accepts the exact safe labels and rejects invalid labels without replacing the last valid phase.
+    clock: *t0
+    actors: [client, worker]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: client, op: enqueue, as: j, job_type: phase_probe}
+      - {at_ms: 1, actor: worker, op: run_once, fixture: phase-labels.json, expect: {invalid: invalid_argument}}
+    expected:
+      jobs: {j: {status: completed, attempts: 1}}
+      job_and_attempt_phase: last_valid_label
 
 

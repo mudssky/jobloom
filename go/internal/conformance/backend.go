@@ -46,6 +46,7 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		{"C31", workerRegistryLifecycle}, {"C32", sharedConcurrencyKeyCap},
 		{"C33", sharedConcurrencyMinInterval}, {"C34", handlerPhaseAndCustomErrorCode},
 		{"C35", layeredConfig}, {"C36", configSchema}, {"C37", runtimeLimit}, {"C38", runtimeDefaults},
+		{"C39", handlerPhaseBoundaries},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := factory(t)

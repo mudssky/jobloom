@@ -1295,6 +1295,46 @@ pub async fn c34_handler_phase_and_custom_error_code(f: Fixture) {
     assert_eq!(attempts[0].error_code.as_deref(), Some("auth_required"));
 }
 
+pub async fn c39_handler_phase_boundaries(f: Fixture) {
+    #[derive(serde::Deserialize)]
+    struct Labels {
+        valid: Vec<String>,
+        invalid: Vec<String>,
+    }
+    let raw = std::fs::read("../spec/v1/conformance/phase-labels.json").unwrap();
+    let labels: Arc<Labels> = Arc::new(serde_json::from_slice(&raw).unwrap());
+    let expected = labels.valid.last().unwrap().clone();
+    let loom = JobLoom::with_backend("suite", f.store.clone());
+    loom.register_job("phase_probe", move |ctx, _| {
+        let labels = labels.clone();
+        async move {
+            for label in &labels.valid {
+                ctx.set_phase(label).await.unwrap();
+            }
+            for label in &labels.invalid {
+                error(ctx.set_phase(label).await, "invalid_argument");
+                error(ctx.report_phase(label).await, "invalid_argument");
+            }
+            ExecutionResult::completed(None)
+        }
+    })
+    .unwrap();
+    let job = loom
+        .enqueue("phase_probe", ())
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .job;
+    assert_eq!(loom.run_once("default", 1).await.unwrap(), 1);
+    let saved = f.store.get_job(&job.id).await.unwrap();
+    assert_eq!((saved.status, saved.attempts), (JobStatus::Completed, 1));
+    let attempts = history(&f.store, &job.id).await;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(saved.phase, Some(expected));
+    assert_eq!(attempts[0].phase, saved.phase);
+}
+
 pub async fn c35_dynamic_config_layered_merge(f: Fixture) {
     use ConfigScopeType::*;
     let app = JobLoom::with_backend("ingest", f.store);
@@ -1464,6 +1504,7 @@ macro_rules! conformance {
         check!(c36_dynamic_config_schema_and_secret_guard);
         check!(c37_runtime_limits);
         check!(c38_backend_aware_runtime_defaults);
+        check!(c39_handler_phase_boundaries);
     };
 }
 pub(crate) use conformance;

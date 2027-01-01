@@ -52,8 +52,8 @@ storage objects. No payload, result, metadata, dedup/item/cache keys,
 submission receipt, trace context, lease details, handler text or backend
 diagnostics appear in the public views. Register only public service,
 instance, queue and task names. Phase and application error labels are
-optional: expose only reviewed public labels, otherwise omit or return
-null. A degradation reason is a fixed public explanation, not the original
+optional: expose only reviewed [safe labels](README.md#16-worker-registry-and-handler-ergonomics-revision-0002),
+otherwise omit or return null. A degradation reason is a fixed public explanation, not the original
 error. Do the same for logs, UI notifications and batch results.
 
 Return JSON for all defined responses. Empty collections are `[]`, not

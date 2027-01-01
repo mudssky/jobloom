@@ -136,7 +136,7 @@ func consume(ctx context.Context, db store, id string, at time.Time) {
 	claim := rows[0]
 	verify(claim.Job, id, at, jl.JobStatusRunning)
 	check(claim.Attempt.AttemptNo == token && claim.Attempt.FencingToken == token)
-	must(db.Heartbeat(ctx, id, claim.Attempt.ID, token, 30*time.Second, "reading"))
+	must(db.Heartbeat(ctx, id, claim.Attempt.ID, token, 30*time.Second, os.Getenv("JOBLOOM_C30_LABEL")))
 	job, err := db.Complete(ctx, id, claim.Attempt.ID, token, json.RawMessage(result))
 	must(err)
 	verify(job, id, at, jl.JobStatusCompleted)
@@ -152,7 +152,8 @@ func inspect(ctx context.Context, db store, id string, at time.Time) {
 	check(repeated.Deduplicated && repeated.Job.ID == id)
 	list, err := db.ListAttempts(ctx, id, jl.Page{})
 	must(err)
-	check(len(list) == 1 && list[0].AttemptNo == token && list[0].Status == jl.AttemptStatusCompleted && list[0].Phase == "reading" && equals(list[0].Result, result))
+	check(len(list) == 1 && list[0].AttemptNo == token && list[0].Status == jl.AttemptStatusCompleted && equals(list[0].Result, result))
+	check(list[0].Phase == os.Getenv("JOBLOOM_C30_LABEL") && j.Phase == list[0].Phase)
 	response := httptest.NewRecorder()
 	jl.New(jl.WithBackend(db)).HTTPHandler().ServeHTTP(response, httptest.NewRequestWithContext(ctx, "GET", "/api/v1/jobs", nil))
 	check(response.Code == 200)
@@ -161,6 +162,7 @@ func inspect(ctx context.Context, db store, id string, at time.Time) {
 	}
 	must(json.Unmarshal(response.Body.Bytes(), &page))
 	check(len(page.Jobs) == 1 && page.Jobs[0]["id"] == id && page.Jobs[0]["fencing_token"] == strconv.FormatInt(token, 10))
+	check(page.Jobs[0]["phase"] == nil)
 	for _, k := range []string{"trace_parent", "submission_id", "payload_json", "result_json"} {
 		_, present := page.Jobs[0][k]
 		check(!present)

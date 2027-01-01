@@ -246,15 +246,16 @@ test('Fetch: explicit public labels, wide tokens and safe errors even for an ins
   const id = await dead(b, 'reader')
   const [attempt] = await b.listAttempts(id)
   const large = '9007199254740993'
+  const phase = '📚'.repeat(64)
   const reader = {
-    listAttempts: async () => [{ ...attempt, attemptNo: large, fencingToken: large, phase: 'reviewed' }],
+    listAttempts: async () => [{ ...attempt, attemptNo: large, fencingToken: large, phase }],
     queueStats: async () => { throw new Error('PRIVATE_DRIVER') },
     listJobs: async () => { throw new JobLoomError('backend_unavailable') },
   }
   const serve = createReadOnlyHandler(reader, () => ({
     ...app.health(), backend_mode: 'redis_memory_fallback', degraded: false,
     degraded_reason: 'PRIVATE_REASON', extra: 'PRIVATE_EXTRA',
-  }), { mount, publicLabels: ['reviewed'] })
+  }), { mount, publicLabels: [phase] })
   for (const [path, code] of [['health', 200], ['jobs/' + id + '/attempts', 200], ['queues/stats', 500], ['jobs', 503]]) {
     const response = await serve(new Request(api + path))
     assert.equal(response.status, code)
@@ -265,7 +266,7 @@ test('Fetch: explicit public labels, wide tokens and safe errors even for an ins
       const [row] = JSON.parse(raw).attempts
       assert.equal(row.attempt_no, large)
       assert.equal(row.fencing_token, large)
-      assert.equal(row.phase, 'reviewed')
+      assert.equal(row.phase, phase)
     }
   }
 })

@@ -244,6 +244,9 @@ func TestHandlerSetPhaseAndPermanentWithCode(t *testing.T) {
 	if err := SetPhase(ctx, "bad\nphase"); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("control char phase: got %v", err)
 	}
+	if err := SetPhase(ctx, "\xff"); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid UTF-8 phase: got %v", err)
+	}
 	if err := SetPhase(ctx, "valid_phase"); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("outside handler phase: got %v", err)
 	}
