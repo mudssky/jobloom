@@ -1,4 +1,4 @@
-"""C30, M8 and M9: exchange SDK roles and verify durable state on real stores."""
+"""C30 and M8–M10: exchange SDK roles and verify durable state on real stores."""
 
 import argparse
 import hashlib
@@ -110,7 +110,9 @@ def build(tmp, env):
 
 
 def invoke(commands, env, sdk, *args):
-    suite = "M9" if "JOBLOOM_M9" in env else "M8" if "JOBLOOM_M8_LANE" in env else "C30"
+    # CLI reads use the same namespace as the SDK but no phase prefix.
+    markers = {"JOBLOOM_M10": "M10", "JOBLOOM_M9": "M9", "JOBLOOM_M8_LANE": "M8"}
+    suite = next((name for key, name in markers.items() if key in env), "C30")
     phase = f"{suite} {env['JOBLOOM_C30_BACKEND']}/{sdk}/{args[0]}"
     if sdk == "python":
         env = dict(env, PYTHONPATH=str(ROOT / "python/src"))
@@ -217,6 +219,8 @@ def verify_upgrades(tmp, commands, base, backend):
                 require(rows == ledger, f"{name}: unexpected migration ledger")
                 require(db.execute("SELECT id FROM wire_jobs WHERE id='prior'").fetchone() == ("prior",),
                         f"{name}: preexisting job lost")
+                require(db.execute("SELECT count(*) FROM wire_job_steps").fetchone() == (0,),
+                        f"{name}: invented a checkpoint")
         except database_error:
             raise SystemExit(f"{name}: SQL fixture failed") from None
     print(f"{backend}: {len(SDKS) * (len(ledger) - 1)} historical SDK upgrades passed", flush=True)
@@ -421,19 +425,19 @@ def verify_dispatch_cli(read, name, fixture, member, result):
                 not by_id[i].get("run_id") for i in result["finishes"]), f"{name}: orphan or duplicate Job")
 
 
-def dispatch_browser(serve, tmp, commands, env, backend, fixture, result):
+def verify_browser(serve, tmp, commands, env, backend, **identities):
     """Exercise the same Go-produced, Python-consumed IDs through a real viewer."""
     cli_env, flags = cli_source(env, backend)
     command = [*commands["cli"], "ui", "--addr", "127.0.0.1:0", *flags]
     allowed = {"PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "JOBLOOM_CHROME"}
     browser = {key: value for key, value in os.environ.items() if key in allowed}
     with serve(command, tmp, cli_env, gateway=True) as url:
-        request = {"url": url, "out": str(tmp), "backend": backend, **fixture, **result}
+        request = {"url": url, "out": str(tmp), "backend": backend, **identities}
         response = subprocess.run(
             ["node", ROOT / "scripts/interop-webui.mjs"], input=json.dumps(request), text=True,
             env=browser, capture_output=True, timeout=60,
         )
-        require(response.returncode == 0, f"M9 {backend}: WebUI verification failed; check Chromium and webui dependencies")
+        require(response.returncode == 0, f"{backend}: WebUI verification failed; check Chromium and webui dependencies")
 
 
 def dispatch_exchange(tmp, commands, base, backend, scheduler, worker, *, serve=None):
@@ -451,7 +455,7 @@ def dispatch_exchange(tmp, commands, base, backend, scheduler, worker, *, serve=
     require(result == invoke(commands, env, worker, "m9-observe"), f"{name}: peer readback mismatch")
     verify_dispatch_cli(cli_reader(commands, env, backend), name, fixture, failed["member"], result)
     if serve and (scheduler, worker) == ("go", "python"):
-        dispatch_browser(serve, tmp, commands, env, backend, fixture, result)
+        verify_browser(serve, tmp, commands, env, backend, **fixture, **result)
         result["webui"] = "passed"
     with PRINT_LOCK:
         print(f"{name}: delivery -> retry, retry, dead; failed -> running -> completed; two finishes", flush=True)
@@ -472,6 +476,54 @@ def dispatch_barriers(tmp, commands, base, backend):
     return {"backend": backend, **proof}
 
 
+def step_exchange(tmp, commands, base, backend, writer, successor, *, serve=None):
+    """The first handler exits without settlement. The other SDK waits for
+    its lease to expire, rescues the Job and must not call the first closure.
+    """
+    name = f"M10 {backend} {writer} -> {successor}"
+    handoff = json.loads((ROOT / "spec/v1/conformance/steps.json").read_text(encoding="utf-8"))["handoff"]
+    env = dict(fixture_env(tmp, base, backend), JOBLOOM_M10=json.dumps(handoff))
+    read = cli_reader(commands, env, backend)
+    first = invoke(commands, env, writer, "m10-save")
+    job = first["id"]
+    require(isinstance(job, str) and re.fullmatch("[a-zA-Z0-9_-]{1,255}", job)
+            and first == {"id": job, "calls": [1]}, f"{name}: expected one call before exit")
+    size = len(json.dumps(handoff["value"], separators=(",", ":"), ensure_ascii=False).encode())
+    before = read("job", "steps", job)
+    (saved,) = before["steps"]
+    expected = dict(ordinal=1, label=None, size_bytes=size, committed_attempt="1",
+                    committed_at=saved["committed_at"], reused_attempt=None, reused_at=None)
+    require(before == dict(job_id=job, present=True, steps=[expected]), f"{name}: unsafe first receipt")
+    env["JOBLOOM_M10_ID"] = job
+    second = invoke(commands, env, successor, "m10-resume")
+    require(second == {"id": job, "calls": [2]}, f"{name}: callback repeated or skipped")
+    after = read("job", "steps", job)
+    one, two = after["steps"]
+    final = dict(ordinal=2, label=None, size_bytes=4, committed_attempt="2",
+                 committed_at=two["committed_at"], reused_attempt=None, reused_at=None)
+    reused = dict(expected, reused_attempt="2", reused_at=one["reused_at"])
+    require(after == dict(job_id=job, present=True, steps=[reused, final]) and
+            all(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", t)
+                for t in (one["committed_at"], one["reused_at"], two["committed_at"])),
+            f"{name}: invalid reuse, capacity or metadata disclosure")
+    attempts = read("job", "attempts", job)["attempts"]
+    (row,) = read("job", "list")["jobs"]
+    states = sorted((a["attempt_no"], a["status"]) for a in attempts)
+    require(row["status"] == "completed" and row["id"] == job and row["attempts"] == 2 and
+            states == [("1", "lost"), ("2", "completed")] and
+            all(a["job_id"] == job and a["fencing_token"] == a["attempt_no"] for a in attempts) and
+            not any(PRIVATE.intersection(r) or "step_key" in r for r in [*attempts, row]),
+            f"{name}: unexpected Job or Attempt history")
+    result = {"backend": backend, "writer": writer, "successor": successor, "status": "passed",
+              "job": job, "attempts": states, "calls": [first["calls"], second["calls"]], "steps": after["steps"]}
+    if serve and (writer, successor) == ("go", "python"):
+        verify_browser(serve, tmp, commands, env, backend, checkpoint=job)
+        result["webui"] = "passed"
+    with PRINT_LOCK:
+        print(f"{name}: saved -> exited -> rescued -> reused -> completed", flush=True)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS, help="one store only; sqlite needs no external services")
@@ -481,7 +533,7 @@ def main():
         "--jobs",
         type=int,
         default=min(8, max(2, os.cpu_count() or 4)),
-        help="concurrent isolated cases (one C30/M9 direction or both M8 directions per SDK pair)",
+        help="concurrent isolated cases (one C30/M9/M10 direction or both M8 directions per SDK pair)",
     )
     options = parser.parse_args()
     require(options.jobs >= 1, "Interop: --jobs must be >= 1")
@@ -508,10 +560,11 @@ def main():
             if backend != "redis":
                 verify_upgrades(tmp, commands, {**base, **endpoints[backend]}, backend)
 
-        # C30 and M9 use fresh namespaces per direction. M8 swaps roles
+        # C30, M9 and M10 use fresh namespaces per direction. M8 swaps roles
         # on the same authority. Load the viewer once, outside worker threads.
         serve = runpy.run_path(str(ROOT / "scripts/check-webui.py"))["serve"] if options.webui else None
         run_dispatch = partial(dispatch_exchange, serve=serve)
+        run_steps = partial(step_exchange, serve=serve)
 
         def execute(fn, case):
             backend, a, b = case
@@ -522,7 +575,10 @@ def main():
             reports = list(pool.map(lambda case: execute(run_case, case), cases))
             exchanges = list(pool.map(lambda pair: execute(run_pair, pair), pairs))
             dispatch = list(pool.map(lambda case: execute(run_dispatch, case), cases))
+            steps = list(pool.map(lambda case: execute(run_steps, case), cases))
             barriers = list(pool.map(lambda b: dispatch_barriers(tmp, commands, {**base, **endpoints[b]}, b), backends))
+        coverage = {(r["backend"], r["writer"], r["successor"]) for r in steps}
+        require(len(steps) == len(cases) and coverage == set(cases), "M10: missing SDK direction")
         coverage = {(r["backend"], r["scheduler"], r["worker"]) for r in dispatch}
         require(len(dispatch) == len(cases) and coverage == set(cases), "M9: missing SDK direction")
         governance = list(itertools.chain.from_iterable(exchanges))
@@ -534,6 +590,11 @@ def main():
                     "M9: missing browser interchange")
             images = {f.name: f.read_bytes() for f in tmp.glob("m9-*.png")}
             require(len(images) == 3 * len(backends), "M9: incomplete browser captures")
+            require({row["backend"] for row in steps if row.get("webui") == "passed"} == set(backends),
+                    "M10: missing browser interchange")
+            for backend in backends:
+                path = tmp / f"m10-{backend}-steps.png"
+                images[path.name] = path.read_bytes()
     if options.evidence_dir:
         options.evidence_dir.mkdir(parents=True, exist_ok=True)
         for r in reports:
@@ -542,8 +603,10 @@ def main():
         (options.evidence_dir / "m8.json").write_text(json.dumps(governance, indent=2) + "\n", encoding="utf-8")
         (options.evidence_dir / "m9.json").write_text(json.dumps(dispatch, indent=2) + "\n", encoding="utf-8")
         (options.evidence_dir / "m9-barriers.json").write_text(json.dumps(barriers, indent=2) + "\n", encoding="utf-8")
+        (options.evidence_dir / "m10.json").write_text(json.dumps(steps, indent=2) + "\n", encoding="utf-8")
         for name, content in images.items():
             (options.evidence_dir / name).write_bytes(content)
+    print(f"M10: passed {len(steps)} directed step handoffs.")
     print(f"M9: passed {len(dispatch)} directed dispatch exchanges.")
     print(f"M8: passed {len(governance)} directed governance exchanges.")
     print(f"C30: passed {len(reports)} directed SDK/store combinations.")

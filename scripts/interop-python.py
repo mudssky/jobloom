@@ -1,4 +1,4 @@
-"""C30, M8 and M9 Python driver. Only the external C30 seed may edit a token."""
+"""C30 and M8–M10 Python driver. Only the external C30 seed may edit a token."""
 
 import asyncio
 import json
@@ -456,14 +456,56 @@ async def dispatch(store, phase):
     return {"delivery": receipt.id, "job": receipt.job_id, "finishes": [row.job_id for row in rows]}
 
 
+async def checkpoints(store, phase):
+    """Exit inside the first real handler, before Job settlement or graceful shutdown."""
+    from jobloom import JobLoom, current_context
+
+    fixture = json.loads(os.environ["JOBLOOM_M10"])
+    app = JobLoom(store, lease_ms=1000)
+    calls = []
+
+    @app.task("checkpoint")
+    async def process(job):
+        async def parse():
+            calls.append(1)
+            return fixture["value"]
+
+        async def save():
+            calls.append(2)
+            return True
+
+        ctx = current_context()
+        check(await ctx.step(fixture["first_key"], parse, label="parse") == fixture["value"])
+        if phase == "m10-save":
+            print(json.dumps({"id": job.id, "calls": calls}), flush=True)
+            os._exit(0)
+        check(await ctx.step(fixture["second_key"], save, label="save") is True)
+
+    key = os.environ.get("JOBLOOM_M10_ID")
+    if phase == "m10-save":
+        await app.enqueue("checkpoint")
+    else:
+        check(phase == "m10-resume" and key)
+        old = await store.get_job(key)
+        check(old.status == "running")
+        while await store.now() < old.locked_until:
+            await asyncio.sleep(0.025)
+        check(await store.rescue_expired_leases() == [key])
+    check(await app.run_once() == 1 and phase == "m10-resume")
+    check((await store.get_job(key)).status == "completed")
+    return {"id": key, "calls": calls}
+
+
 async def run():
     check(os.environ.get("JOBLOOM_TEST_EPHEMERAL") == "1" and len(sys.argv) == 2)
     phase = sys.argv[1]
-    check(phase in ("produce", "consume", "inspect") or phase.startswith(("m8-", "m9-")))
+    check(phase in ("produce", "consume", "inspect") or phase.startswith(("m8-", "m9-", "m10-")))
     ns = os.environ["JOBLOOM_C30_NS"]
     check(re.fullmatch(r"c30_[a-f0-9]{16}", ns))
-    store = await open_store(ns, phase in ("produce", "m8-prepare", "m9-produce"))
+    store = await open_store(ns, phase in ("produce", "m8-prepare", "m9-produce", "m10-save"))
     try:
+        if phase.startswith("m10-"):
+            return await checkpoints(store, phase)
         if phase == "m9-probe":
             from interop_dispatch import exercise
 

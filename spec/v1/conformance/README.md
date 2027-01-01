@@ -263,13 +263,24 @@ happy path is evidence of a cross-language transfer.
   Redis pass only a page limit; earlier markers are inputs, not targets. A
   failed upgrade is not a reason to use an old namespace without fencing.
 
-**Integration acceptance.** For each of 12 ordered SDK pairs on each
-durable store, hand off the *same* Job after the first checkpoint. Use
-the shared `handoff` result. The successor's first closure must not run;
-commit its second step and verify both attempts and a safe timeline.
-Distinguish a crash before saving, lost reply after saving and a fenced
-late writer. Report these directions separately from C30, M8 and M9.
-Compare measured unstepped vs stepped storage access and elapsed time.
+### Step integration acceptance
+
+For each of 12 ordered SDK pairs on each durable store, hand off the
+*same* Job after the first checkpoint. In `scripts/check-interop.py` the
+first process exits inside its handler after committing the shared
+`handoff` value. A different SDK waits for lease expiry on the store
+clock, rescues the Job and decodes that value without calling its first
+closure. It commits the second step and settles the Job. Independently
+check the CLI timeline before and after takeover and the `lost → completed`
+attempts. Keep `m10.json` separate from native, C30, M8 and M9 evidence.
+With `--webui` inspect the same Go → Python Job in Chromium and save
+`m10-{backend}-steps.png` for each store.
+
+`scripts/check-chaos.py` kills a process between a real commit and the
+handler seeing its reply. Compare external effects before and after
+rescue for both saved and unsaved work; reject a late write by the old
+owner. Compare checkpoint calls and elapsed execution time for successful
+plain and stepped Jobs separately. No machine-specific latency threshold.
 
 ## Driver conventions
 

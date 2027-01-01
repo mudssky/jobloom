@@ -1,4 +1,4 @@
-//! Rust driver for C30, M8 and M9. Run via scripts/check-interop.py.
+//! Rust driver for C30 and M8–M10. Run via scripts/check-interop.py.
 //! Each phase gets a new process so success cannot depend on SDK memory.
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -369,12 +369,81 @@ async fn dispatch(db: Arc<dyn Backend>, stage: &str) -> TestResult<Value> {
     Ok(json!({"delivery":receipt.id, "job":receipt.job_id, "finishes":ids}))
 }
 
+async fn checkpoints(db: Arc<dyn Backend>, phase: &str) -> TestResult<Value> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let saving = phase == "m10-save";
+    let fixture: Value = serde_json::from_str(&env::var("JOBLOOM_M10")?)?;
+    let app = JobLoom::with_backend("rust", db.clone())
+        .with_lease_duration(std::time::Duration::from_secs(1))?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    app.register_job("checkpoint", move |ctx, job| {
+        let count = counter.clone();
+        let fixture = fixture.clone();
+        async move {
+            let first = fixture["first_key"].as_str().unwrap();
+            let saved = ctx
+                .step_with_label(first, "parse", || async {
+                    assert!(saving);
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(fixture["value"].clone())
+                })
+                .await
+                .unwrap();
+            assert_eq!(saved, fixture["value"]);
+            if saving {
+                // Leave a running Job and a confirmed, visible step in this test process.
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+                println!("{}", json!({"id":job.id, "calls":[1]}));
+                std::process::exit(0);
+            }
+            let second = fixture["second_key"].as_str().unwrap();
+            assert!(
+                ctx.step_with_label(second, "save", || async {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                })
+                .await
+                .unwrap()
+            );
+            jobloom::ExecutionResult::completed(None)
+        }
+    })?;
+    if saving {
+        db.enqueue(EnqueueRequest::new("checkpoint", Value::Null))
+            .await?;
+        app.run_once("default", 1).await?;
+        return Err("expected process exit after commit".into());
+    }
+    assert_eq!(phase, "m10-resume");
+    let id = env::var("JOBLOOM_M10_ID")?;
+    let old = db.get_job(&id).await?;
+    assert_eq!(old.status, JobStatus::Running);
+    let expiry = old.locked_until.ok_or("missing lease")?;
+    while db.now().await? < expiry {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(db.rescue_expired_leases().await?, [id.as_str()]);
+    assert_eq!(app.run_once("default", 1).await?, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(db.get_job(&id).await?.status, JobStatus::Completed);
+    Ok(json!({"id":id, "calls":[2]}))
+}
+
 async fn execute() -> TestResult<Value> {
     if env::var("JOBLOOM_TEST_EPHEMERAL")? != "1" {
         return Err("requires an isolated store".into());
     }
     let stage = env::args().nth(1).ok_or("missing phase")?;
-    let db = open(matches!(stage.as_str(), "produce" | "m9-produce")).await?;
+    let db = open(matches!(
+        stage.as_str(),
+        "produce" | "m9-produce" | "m10-save"
+    ))
+    .await?;
+    if stage.starts_with("m10-") {
+        return checkpoints(db, &stage).await;
+    }
     if stage.starts_with("m9-") {
         return dispatch(db, &stage).await;
     }

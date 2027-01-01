@@ -1,4 +1,4 @@
-// Go driver for C30, M8 and M9, built only by scripts/check-interop.py.
+// Go driver for C30 and M8–M10, built only by scripts/check-interop.py.
 // The test-only ordinal injection is not a JobLoom CLI or SDK capability.
 package main
 
@@ -422,6 +422,52 @@ func dispatch(ctx context.Context, db store, phase string) any {
 	return map[string]any{"delivery": receipt.ID, "job": receipt.JobID, "finishes": ids}
 }
 
+func checkpoints(ctx context.Context, db store, phase string) any {
+	var fixture struct {
+		First  string         `json:"first_key"`
+		Second string         `json:"second_key"`
+		Value  map[string]any `json:"value"`
+	}
+	must(json.Unmarshal([]byte(os.Getenv("JOBLOOM_M10")), &fixture))
+	loom := jl.New(jl.WithBackend(db), jl.WithLeaseDuration(time.Second))
+	var calls []int
+	must(loom.RegisterJob("checkpoint", func(handler context.Context, job *jl.Job) error {
+		saved, err := jl.Step(handler, fixture.First, func(context.Context) (map[string]any, error) {
+			calls = append(calls, 1)
+			return fixture.Value, nil
+		}, "parse")
+		must(err)
+		check(reflect.DeepEqual(saved, fixture.Value))
+		if phase == "m10-save" {
+			// Only the step is durable. Do not settle the Job or drain the runtime.
+			must(json.NewEncoder(os.Stdout).Encode(map[string]any{"id": job.ID, "calls": calls}))
+			os.Exit(0)
+		}
+		ok, err := jl.Step(handler, fixture.Second, func(context.Context) (bool, error) {
+			calls = append(calls, 2)
+			return true, nil
+		}, "save")
+		must(err)
+		check(ok)
+		return nil
+	}))
+	id := os.Getenv("JOBLOOM_M10_ID")
+	if phase == "m10-save" {
+		value(loom.Enqueue(ctx, "checkpoint", nil))
+	} else {
+		check(phase == "m10-resume")
+		old := value(db.GetJob(ctx, id))
+		check(old.Status == jl.JobStatusRunning)
+		for value(db.Now(ctx)).Before(*old.LockedUntil) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		check(reflect.DeepEqual(value(db.RescueExpiredLeases(ctx)), []string{id}))
+	}
+	check(value(loom.RunOnce(ctx, "default", 1)) == 1 && phase == "m10-resume")
+	check(value(db.GetJob(ctx, id)).Status == jl.JobStatusCompleted)
+	return map[string]any{"id": id, "calls": calls}
+}
+
 func main() {
 	check(os.Getenv("JOBLOOM_TEST_EPHEMERAL") == "1" && len(os.Args) == 2)
 	ns := os.Getenv("JOBLOOM_C30_NS")
@@ -433,8 +479,12 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	db := open(ctx, jl.BackendMode(os.Getenv("JOBLOOM_C30_BACKEND")), ns, phase == "produce" || phase == "m9-produce" || phase == "m9-seed")
+	db := open(ctx, jl.BackendMode(os.Getenv("JOBLOOM_C30_BACKEND")), ns, phase == "produce" || phase == "m9-produce" || phase == "m9-seed" || phase == "m10-save")
 	defer db.Close()
+	if strings.HasPrefix(phase, "m10-") {
+		must(json.NewEncoder(os.Stdout).Encode(checkpoints(ctx, db, phase)))
+		return
+	}
 	if phase == "m9-seed" {
 		must(json.NewEncoder(os.Stdout).Encode(seedDispatch(ctx, db)))
 		return

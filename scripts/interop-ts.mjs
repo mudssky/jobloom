@@ -1,6 +1,7 @@
-// C30, M8 and M9 run this file inside an isolated build of the TS package, so every
+// C30 and M8–M10 run this file inside an isolated build of the TS package, so every
 // import goes through its published subpath instead of repository internals.
 import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -284,15 +285,54 @@ async function dispatch(store, phase) {
   return { delivery: receipt.id, job: receipt.jobId, finishes: finishes.map(r => r.jobId) }
 }
 
+async function checkpoints(store, phase) {
+  const { JobLoom } = await import('jobloom/worker')
+  const fixture = JSON.parse(process.env.JOBLOOM_M10)
+  const app = new JobLoom({ backend: store, leaseMs: 1000 })
+  const calls = []
+  app.registerJob('checkpoint', async (job, ctx) => {
+    const value = await ctx.step(fixture.first_key, () => {
+      calls.push(1)
+      return fixture.value
+    }, { label: 'parse' })
+    assert.deepEqual(value, fixture.value)
+    if (phase === 'm10-save') {
+      // Flush the small control message, but never complete the Job.
+      writeFileSync(1, JSON.stringify({ id: job.id, calls }))
+      process.exit(0)
+    }
+    assert.equal(await ctx.step(fixture.second_key, () => {
+      calls.push(2)
+      return true
+    }, { label: 'save' }), true)
+    return null
+  })
+  const id = process.env.JOBLOOM_M10_ID
+  if (phase === 'm10-save') {
+    await app.enqueue('checkpoint')
+  } else {
+    assert.equal(phase, 'm10-resume')
+    const old = await store.getJob(id)
+    assert.equal(old.status, 'running')
+    while (await store.now() < old.lockedUntil) await sleep(25)
+    assert.deepEqual(await store.rescueExpiredLeases(), [id])
+  }
+  assert.equal(await app.runOnce(), 1)
+  assert.equal(phase, 'm10-resume')
+  assert.equal((await store.getJob(id)).status, 'completed')
+  return { id, calls }
+}
+
 async function main() {
   assert.equal(process.env.JOBLOOM_TEST_EPHEMERAL, '1')
   assert.equal(process.argv.length, 3)
   const phase = process.argv[2]
-  assert.ok(['produce', 'consume', 'inspect'].includes(phase) || /^m[89]-/.test(phase))
+  assert.ok(['produce', 'consume', 'inspect'].includes(phase) || /^m(?:8|9|10)-/.test(phase))
   const namespace = process.env.JOBLOOM_C30_NS
   assert.match(namespace, /^c30_[a-f0-9]{16}$/)
-  const store = await open(namespace, phase === 'produce' || phase === 'm9-produce')
+  const store = await open(namespace, phase === 'produce' || phase === 'm9-produce' || phase === 'm10-save')
   try {
+    if (phase.startsWith('m10-')) return await checkpoints(store, phase)
     if (phase.startsWith('m9-')) {
       if (process.env.JOBLOOM_M9_CASE) {
         const { probe } = await import('./interop-dispatch.mjs')
