@@ -9,7 +9,7 @@ use super::{RedisBackend, transport::Remote, wire};
 use crate::backend::governance::*;
 use crate::{FallbackPolicy, Job, JobLoomError, RedisConfig, Result};
 
-/// Progress of one explicit offline 0001 → 0002 → 0003 → 0004 migration page.
+/// Progress of one explicit offline page toward the current layout.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RedisUpgrade {
     /// Current marker. Intermediate barriers are not completion.

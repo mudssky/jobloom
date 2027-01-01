@@ -87,7 +87,7 @@ class RedisBackend(SharedStore):
         async with cls(url, key_prefix, 100, False, 1) as backend:
             return await backend._link.call(
                 "upgrade_storage",
-                {"from_version": "0001", "to_version": "0004", "limit": limit},
+                {"limit": limit},
                 wire.upgraded,
                 probe=True,
             )

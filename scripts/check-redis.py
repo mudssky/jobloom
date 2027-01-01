@@ -525,14 +525,14 @@ class Governance(RedisFixture):
         marker = self.namespace + "version"
         self.assertEqual(self.call("list_queue_pauses"), [])
         self.assertIsNone(self.db.cmd("GET", marker))
-        self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
+        self.reject("invalid_state_transition", "upgrade_storage")
         self.call("upsert_worker", worker_id="w")
         self.assertEqual(self.db.cmd("GET", marker), "0004")
         self.db.cmd("DEL", marker, self.namespace + "initialized")
         self.reject("invalid_state_transition", "pause_queue", queue="q", id="p")
         self.assertIsNone(self.db.cmd("GET", marker))
         self.db.cmd("SET", marker, "0005")
-        self.reject("invalid_state_transition", "upgrade_storage", from_version="0001", to_version="0002")
+        self.reject("invalid_state_transition", "upgrade_storage")
         self.assertEqual(self.db.cmd("GET", marker), "0005")
 
     def test_offline_upgrade_is_paged_and_preserves_proofs(self):
@@ -558,22 +558,19 @@ class Governance(RedisFixture):
             self.db.cmd("ZADD", p+"list:--4:dead", 0, f"{100:014}{name}")
         self.db.cmd("DEL", p+"initialized")
         self.db.cmd("SET", p+"version", "0001")
-        upgrade = {"from_version": "0001", "to_version": "0002", "limit": 1}
         self.reject("invalid_state_transition", "time")
-        self.reject("invalid_argument", "upgrade_storage", **{**upgrade, "limit": 65})
+        self.reject("invalid_argument", "upgrade_storage", limit=65)
+        self.reject("invalid_argument", "upgrade_storage", from_version="0001", to_version="0002")
         self.assertIsNone(self.db.cmd("GET", p+"upgrade"))
-        for i in range(9):
+        for _ in range(9):
             self.assertEqual(self.db.cmd("GET", p+"version"), "0001")
             self.reject("invalid_state_transition", "claim", worker_id="w")
-            result = self.call("upgrade_storage", **upgrade)
-            self.assertEqual((result["inspected"], result["done"]), (1, i == 8))
+            result = self.call("upgrade_storage", limit=1)
+            self.assertEqual((result["inspected"], result["done"]), (1, False))
         self.assertEqual(self.db.cmd("GET", p+"version"), "0002")
         self.assertIsNone(self.db.cmd("GET", p+"upgrade"))
-        self.assertEqual(self.call("upgrade_storage", **upgrade), {"version": "0002", "done": True, "inspected": 0})
         self.reject("invalid_state_transition", "time")
-        self.assertTrue(self.call("upgrade_storage", from_version="0002", to_version="0003")["done"])
-        self.reject("invalid_state_transition", "time")
-        self.assertTrue(self.call("upgrade_storage", from_version="0003", to_version="0004")["done"])
+        self.assertEqual(self.call("upgrade_storage", limit=1), {"version": "0004", "done": True, "inspected": 0})
         self.assertEqual([r.get("next_allowed_at") for r in self.call("list_resource_limits")], [None, None, 200])
         self.assertEqual(len(self.call("preview_dead_jobs", error_code="busy")), 3)
         self.assertEqual(self.call("cleanup", workers_ms=1)["workers"], 3)
@@ -907,14 +904,16 @@ class Steps(RedisFixture):
         proof = self.start()
         marker = self.namespace + "version"
         self.db.cmd("SET", marker, "0001")
-        upgrade = dict(from_version="0001", to_version="0004", limit=1)
-        for version in ("0001", "0001", "0002", "0003", "0004", "0004"):
+        for version in ("0001", "0001", "0002", "0004", "0004"):
             if self.db.cmd("GET", marker) != "0004":
                 self.reject("invalid_state_transition", "list_job_steps", job_id="j")
                 self.reject("invalid_state_transition", "complete", **proof)
-            self.assertEqual(self.call("upgrade_storage", **upgrade),
+            self.assertEqual(self.call("upgrade_storage", limit=1),
                              dict(version=version, done=version == "0004", inspected=0))
-        self.reject("invalid_state_transition", "upgrade_storage", from_version="0002", to_version="0003")
+        self.reject("invalid_argument", "upgrade_storage", to_version="0003")
+        self.db.cmd("SET", marker, "0003")
+        self.reject("invalid_state_transition", "list_job_steps", job_id="j")
+        self.assertEqual(self.call("upgrade_storage"), dict(version="0004", done=True, inspected=0))
         self.assertIsNone(self.call("list_job_steps", job_id="none"))
         self.assertEqual(self.call("list_job_steps", job_id="j"), [])
         self.call("complete", **proof)
@@ -1067,13 +1066,12 @@ class Dispatch(RedisFixture):
                       initial_next_run_at=10 if i < 66 else 100)
         self.db.cmd("DEL", p+"schedules:due", p+"schedule_ids:active")
         self.db.cmd("SET", p+"version", "0002")
-        params = dict(from_version="0002", to_version="0003", limit=16)
         for i in range(5):
             self.reject("invalid_state_transition", "list_schedules")
-            result = self.call("upgrade_storage", **params)
+            result = self.call("upgrade_storage", limit=16)
             self.assertEqual((result["inspected"], result["done"]), (16 if i < 4 else 6, i == 4))
-        self.assertEqual(self.call("upgrade_storage", **params)["inspected"], 0)
-        self.assertTrue(self.call("upgrade_storage", from_version="0003", to_version="0004")["done"])
+            self.assertEqual(result["version"], "0004" if i == 4 else "0002")
+        self.assertEqual(self.call("upgrade_storage")["inspected"], 0)
         self.clock(10)
         page = self.call("list_due_schedules", cutoff=10)
         self.assertEqual((len(page), page[-1]["id"]), (64, "k63"))

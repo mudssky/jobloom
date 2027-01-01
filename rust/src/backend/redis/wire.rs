@@ -292,7 +292,7 @@ impl Reply for super::RedisUpgrade {
         if page.inspected > 64
             || !matches!(
                 (page.done, page.version.as_str()),
-                (true, "0004") | (false, "0001" | "0002" | "0003")
+                (true, "0004") | (false, "0001" | "0002")
             )
         {
             return Err(malformed());

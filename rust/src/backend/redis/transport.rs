@@ -89,7 +89,7 @@ impl Remote {
     pub(super) async fn upgrade(config: &RedisConfig, limit: usize) -> Result<super::RedisUpgrade> {
         let remote = Self::new(config)?;
         let conn = remote.socket().await.map_err(|_| unavailable())?;
-        let args = json!({"from_version":"0001", "to_version":"0004", "limit":limit});
+        let args = json!({"limit":limit});
         let reply = remote
             .invoke(&conn, "upgrade_storage", &serde_json::to_vec(&args)?)
             .await

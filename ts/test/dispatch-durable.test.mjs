@@ -202,9 +202,6 @@ async function oldRedis(t) {
   assert.equal(page.done, false)
   assert.equal(await version(), '0002')
   await assert.rejects(RedisBackend.open(opts), changed)
-  assert.equal((await RedisBackend.upgradeStorage(opts, 1)).done, false)
-  assert.equal(await version(), '0003')
-  await assert.rejects(RedisBackend.open(opts), changed)
   assert.equal((await RedisBackend.upgradeStorage(opts, 1)).done, true)
   assert.equal(await version(), '0004')
   return {

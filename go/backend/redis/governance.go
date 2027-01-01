@@ -199,7 +199,7 @@ func (b *Backend) ExpireJobs(ctx context.Context, limit int) (int, error) {
 	return *expired, nil
 }
 
-// UpgradeProgress is the confirmed result of one offline 0001 -> 0002 -> 0003 -> 0004 page.
+// UpgradeProgress is the confirmed result of one offline page toward the current layout.
 type UpgradeProgress struct {
 	Version   string
 	Done      bool
@@ -233,12 +233,12 @@ func UpgradeStorage(ctx context.Context, cfg Config, limit int) (UpgradeProgress
 		Done      *bool  `json:"done"`
 		Inspected *int   `json:"inspected"`
 	}
-	err = b.dispatch(ctx, "upgrade_storage", args{"from_version": "0001", "to_version": "0004", "limit": limit}, &reply)
+	err = b.dispatch(ctx, "upgrade_storage", args{"limit": limit}, &reply)
 	if err != nil {
 		return zero, err
 	}
 	if reply.Done == nil || reply.Inspected == nil || *reply.Inspected < 0 || *reply.Inspected > limit ||
-		*reply.Done && reply.Version != "0004" || !*reply.Done && reply.Version != "0001" && reply.Version != "0002" && reply.Version != "0003" {
+		*reply.Done && reply.Version != "0004" || !*reply.Done && reply.Version != "0001" && reply.Version != "0002" {
 		return zero, jl.ErrOutcomeUnknown
 	}
 	return UpgradeProgress{Version: reply.Version, Done: *reply.Done, Inspected: *reply.Inspected}, nil

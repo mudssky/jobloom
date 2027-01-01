@@ -122,10 +122,10 @@ if (redisEnabled) {
     await assert.rejects(RedisBackend.open({ ...opts, fallback: 'fallback_memory' }), changed)
     await assert.rejects(RedisBackend.upgradeStorage({ ...opts, readOnly: true }), { code: 'forbidden' })
     assert.equal(await marker(), '0001')
-    for (let n = 1; n <= 5; n++) {
+    for (let n = 1; n <= 4; n++) {
       const result = await RedisBackend.upgradeStorage(opts, 1)
-      assert.equal(result.done, n === 5)
-      assert.equal(result.version, ['0001', '0001', '0002', '0003', '0004'][n - 1])
+      assert.equal(result.done, n === 4)
+      assert.equal(result.version, ['0001', '0001', '0002', '0004'][n - 1])
       if (n === 3) {
         const legacy = await fixtureClient(t, opts)
         const old = await legacy.eval(dispatch || markerProbe, {

@@ -275,13 +275,16 @@ if REDIS_ENABLED:
                         del raw[field]
                     await client.hset(p + "schedules", key, json.dumps(raw))
                 await client.set(p + "version", "0002")
-            for source in (b"0002", b"0002", b"0002", b"0003"):
+            for last in (False, False, True):
                 with pytest.raises(JobLoomError, match=STALE):
                     await db.open(read_only=True)
-                assert await client.get(p + "version") == source
-                assert await RedisBackend.upgrade_storage(
-                    db.url, key_prefix=db.prefix, limit=8
-                ) is (source == b"0003")
+                assert await client.get(p + "version") == b"0002"
+                assert (
+                    await RedisBackend.upgrade_storage(
+                        db.url, key_prefix=db.prefix, limit=8
+                    )
+                    is last
+                )
             assert await client.get(p + "version") == b"0004"
             async with await db.open() as current:
                 await declare(current)

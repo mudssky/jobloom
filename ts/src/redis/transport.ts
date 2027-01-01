@@ -143,10 +143,10 @@ export class Remote {
     const remote = await Remote.#create(options)
     try {
       await remote.#connect(true)
-      return await remote.call('upgrade_storage', { from_version: '0001', to_version: '0004', limit }, raw => {
+      return await remote.call('upgrade_storage', { limit }, raw => {
         const result = raw as { version: string; done: boolean; inspected: number }
         check(typeof result.done === 'boolean' && (result.done ? result.version === '0004' :
-          ['0001', '0002', '0003'].includes(result.version)))
+          ['0001', '0002'].includes(result.version)))
         integer(result.inspected, 0, limit)
         return result
       })

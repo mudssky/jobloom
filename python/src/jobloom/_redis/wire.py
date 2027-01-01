@@ -156,9 +156,7 @@ def cleanup(raw: dict) -> CleanupResult:
 
 def upgraded(raw: dict) -> bool:
     require(type(raw) is dict and type(raw.get("done")) is bool)
-    require(
-        raw.get("version") in (("0004",) if raw["done"] else ("0001", "0002", "0003"))
-    )
+    require(raw.get("version") in (("0004",) if raw["done"] else ("0001", "0002")))
     check_int(raw["inspected"], 0, 64)
     return raw["done"]
 

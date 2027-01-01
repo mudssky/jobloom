@@ -221,7 +221,7 @@ to SQL 0006 or Redis 0004. For Redis call
 `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)`
 once per offline page until it returns True. Do not retry a lost response
 without inspecting the original [marker and cursor](../spec/v1/redis-model.md#step-layout-0004-m10).
-When upgrading from 0001, both 0002 and 0003 are intermediate offline steps.
+The script reads the existing marker; there is no version selection.
 
 ```python
 from jobloom import ReplayTarget

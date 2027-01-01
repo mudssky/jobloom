@@ -124,7 +124,7 @@ clients already connected are not forcibly evicted. To undo a storage
 upgrade, restore the backup offline; never edit ledger versions in place.
 For a quiescent Redis `0001`, `0002` or `0003` prefix call
 `RedisBackend::upgrade_storage(&config, 16).await?` one page at a time until
-`done` and `version == "0004"`. Both `0002` and `0003` are intermediate.
+`done` and `version == "0004"`. The script selects the source from storage.
 Never infer completion from an empty page.
 A reader does not upgrade. Keep every governed Redis client on `FailClosed`;
 reserve a separate prefix for disposable fallback traffic. Reconcile a lost

@@ -224,19 +224,9 @@ async fn c76_dispatch_layout_barrier() {
         );
         // Every page opens a new connection, with no in-process cursor.
         let page = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
-        assert_eq!((page.inspected, page.done), (n, false));
-        assert_eq!(page.version, if n == 3 { "0003" } else { "0002" });
+        assert_eq!((page.inspected, page.done), (n, n == 3));
+        assert_eq!(page.version, if n == 3 { "0004" } else { "0002" });
     }
-    assert_eq!(
-        RedisBackend::connect(cfg.clone())
-            .await
-            .err()
-            .unwrap()
-            .code(),
-        "invalid_state_transition"
-    );
-    let barrier = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
-    assert!(barrier.done && barrier.version == "0004" && barrier.inspected == 0);
     let again = RedisBackend::upgrade_storage(&cfg, 16).await.unwrap();
     assert!(again.done && again.inspected == 0);
     assert_eq!(

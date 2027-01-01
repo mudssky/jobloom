@@ -234,17 +234,10 @@ Old scripts reject `0002`; the new governed path rejects old, missing
 on populated storage, or unknown markers with `invalid_state_transition`.
 An empty namespace may be initialized by its first authorized write.
 
-With old writers fenced and a backup available, call `upgrade_storage`
-with `{"from_version":"0001","to_version":"0002","limit":16}`. Each call
-inspects at most `limit` entries (1–64, default 16) from **one** of three
-existing indexes: dead Jobs, Worker IDs, resource keys. It returns
-`{version,done,inspected}`. Keep the authority offline until `done` is true
-and the marker reads `0002`. Zero inspected does not mean done. The private
-`upgrade` cursor is persisted between pages; never reset it to work around a
-failure. If a response is lost, inspect the marker and cursor before
-resuming the same fenced upgrade. A confirmed 0002 invocation is a no-op.
-Do not run maintenance or the old script during a partial upgrade: the
-0001 marker alone cannot fence a legacy client.
+The [offline upgrader](#step-layout-0004-m10) inspects one bounded page
+from **one** of three existing indexes per call: dead Jobs, Worker IDs,
+resource keys. Finishing this stage advances 0001 to 0002, not to a
+usable runtime. The 0001 marker alone cannot fence an old client.
 
 The same KEYS/ARGV envelope applies. These operations use [§1.8](README.md#18-claim-protection-and-recovery-m8);
 use flat UTC ms fields and string ordinals, including expected tokens.
@@ -317,11 +310,9 @@ Preserve older version checks; a 0001 prefix must complete its 0002
 upgrade first. Retain existing Schedule IDs, revisions, cursor, history,
 leases and Runs without adding retroactive effects.
 
-Use `upgrade_storage` with `{"from_version":"0001","to_version":"0003","limit":16}`
-to advance a 0001 or 0002 namespace one page at a time. At the intermediate
-0002 boundary `done` is **false**. An explicit 0002 → 0003 upgrade also works.
-Stop only when `done` is true and `version` is 0003. A 0003 retry is a no-op.
-Old scripts must stay fenced while the marker is still readable by them.
+On the last page install the [current layout](#step-layout-0004-m10)
+directly. The step layout needs no data changes after the dispatch indexes
+are ready. No caller can install an older marker as its target.
 
 Use the [private field encoding](schema/README.md#private-input-also-used-by-redis).
 Private Schedule rows add target_kind, target (live Enqueue only), deleted,
@@ -369,12 +360,18 @@ local Memory substitution even when the producer marks work disposable.
 
 ## Step layout 0004 (M10)
 
-The new writer uses `upgrade_storage` with `to_version:"0004"` and
-`from_version` 0001, 0002 or 0003. Retain the previous migration pages;
-an intermediate version is not completion. From 0003 only the barrier
-changes. Advance once, never backfill Jobs. Final 0004 retry is a no-op.
-Readers and ordinary writers reject older or unknown layouts, including
-an old script used against a new prefix. Drain existing clients first.
+Drain and fence existing clients, then back up before calling
+`upgrade_storage`. The only input is `{"limit":16}` (1–64, default 16).
+The script reads the actual marker. No source or target arguments. Each
+reply is `{version,done,inspected}`. Only `done:true,version:"0004"`
+is completion, never an empty page. After a lost reply reconcile the
+marker and private `upgrade` cursor before continuing; never reset it.
+
+- 0001: rebuild governance indexes in pages, then continue from 0002.
+- 0002: backfill the dispatch indexes in pages, then install 0004.
+- 0003: install 0004 in one operation. No Jobs need step backfill.
+- 0004: a confirmed retry is a no-op. Missing and unknown sources fail
+  closed. Ordinary readers and writers never run these migrations.
 
 Each Job can have a single hash `prefix:v1/steps:<job_id>`, fields keyed
 by the versioned ASCII name. Store each private value as a JSON string

@@ -741,7 +741,8 @@ after locking. A deadlock or ambiguous commit is not a successful empty claim.
 
 ### Dispatch cutover (M9)
 
-Use SQL `0005` and [Redis `0003`](redis-model.md#dispatch-layout-0003-m9).
+Dispatch introduced SQL `0005` and [Redis `0003`](redis-model.md#dispatch-layout-0003-m9).
+These are historical layouts, not selectable targets of the current SDK.
 Use the [offline barrier](#governance-cutover) again. Older schedulers
 could treat an Enqueue definition as a callback; older consumers could
 settle the last member without its finish. Drain callback executions,
@@ -762,6 +763,10 @@ whole transition on failure; preflight all effects on non-rollback stores.
 ### Step cutover (M10)
 
 Use SQL `0006` or [Redis `0004`](redis-model.md#step-layout-0004-m10).
+There is one runtime layout per backend. Compare the storage contract,
+not SDK package versions. Reject incompatible layouts instead of falling
+back, dual-writing or negotiating an earlier protocol. Only the explicit
+offline upgrader needs to understand earlier layouts.
 Drain or fence all consumers, schedulers, cleanup writers and long-lived
 connections first, back up, upgrade the namespace and verify compatible
 handlers before resuming. This is an offline barrier, not a negotiation
@@ -779,7 +784,10 @@ is standalone with deployment-dependent durability. Default FailClosed returns
 backend_unavailable. FallbackMemory is opt-in best effort: only newly
 submitted independent, disposable jobs not yet sent to Redis are eligible.
 Never switch an uncertain write, lease, batch, schedule or shared control to
-another authority. [Governed Redis namespaces](redis-model.md#governance-layout-0002-m8)
+another authority. A Redis handle configured for disposable fallback
+rejects step lookup, commit and listing even when connected. Use a
+separate fail-closed reader for remote inspection.
+[Governed Redis namespaces](redis-model.md#governance-layout-0002-m8)
 require FailClosed. Redis recovery routes new work to Redis and drains all
 local pending/retry_wait/running work on its original owner. Keep the local
 view visible during drain. While serving local fallback health reports

@@ -5,6 +5,7 @@ local call, encode, decode = redis.call, cjson.encode, cjson.decode
 local op, raw = ARGV[1], ARGV[2]
 local p, req, now, revision, writing
 local handlers = {}
+local layout = '0004'
 local max_time, max_int = 99999999999999, 2147483647
 local max_token = '9223372036854775807'
 
@@ -82,7 +83,7 @@ local function begin_write()
     if not writing then
         writing = true
         -- Keep evidence of initialization even for a cache-only namespace.
-        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', '0004') end
+        if not revision then call('MSET', p .. 'initialized', '1', p .. 'version', layout) end
     end
 end
 
@@ -2226,12 +2227,17 @@ function handlers.list_config_schemas()
     return out, true
 end
 
+local function finish_stage(version, inspected)
+    begin_write()
+    call('DEL', p .. 'upgrade')
+    call('MSET', p .. 'initialized', '1', p .. 'version', version)
+    return {version=version, done=version == layout, inspected=inspected}
+end
+
 -- Offline only. Walk one bounded page of an immutable 0001 index per call.
 -- Rebuilding a page is idempotent, even after a lost response. All regular
 -- operations reject 0001; the operator must have fenced old writers first.
 local function upgrade_governance(limit)
-    if revision == '0002' then return {version=revision, done=true, inspected=0} end
-    check(revision == '0001', 'invalid_state_transition')
     local state = call('GET', p .. 'upgrade')
     state = state and decode(state) or {stage=1}
     local indexes = {job_index(nil, nil, 'dead'), p .. 'workers:ids', p .. 'resource_limits:keys'}
@@ -2275,32 +2281,17 @@ local function upgrade_governance(limit)
         call('SET', p .. 'upgrade', encode(state))
         return {version=revision, done=false, inspected=#rows}
     end
-    call('DEL', p .. 'upgrade')
-    call('MSET', p .. 'initialized', '1', p .. 'version', '0002')
-    return {version='0002', done=true, inspected=#rows}
+    return finish_stage('0002', #rows)
 end
 
 -- Version 0002 already has an ordered ID index. Backfill one immutable
 -- page under the same offline barrier. Never infer completion from row count.
 function handlers.upgrade_storage()
-    local source, target = req.from_version, req.to_version
+    for key in pairs(req) do check(key == 'limit') end
     local limit = number(req.limit, 1, 64, 16)
-    if target == '0002' and source == '0001' then return upgrade_governance(limit) end
-    check((target == '0003' or target == '0004') and
-          (source == '0001' or source == '0002' or (target == '0004' and source == '0003')))
-    if revision == target then return {version=revision, done=true, inspected=0} end
-    check(revision and revision >= source and revision < target, 'invalid_state_transition')
-    if revision == '0003' then
-        -- No step data to backfill. Keep the offline cutover explicit.
-        begin_write()
-        call('MSET', p .. 'initialized', '1', p .. 'version', '0004')
-        return {version='0004', done=true, inspected=0}
-    end
-    if revision == '0001' and source == '0001' then
-        local page = upgrade_governance(limit)
-        page.done = false
-        return page
-    end
+    if revision == layout then return {version=layout, done=true, inspected=0} end
+    if revision == '0001' then return upgrade_governance(limit) end
+    if revision == '0003' then return finish_stage(layout, 0) end
     check(revision == '0002', 'invalid_state_transition')
     local index = p .. 'schedule_ids'
     check(call('HLEN', p .. 'schedules') == call('ZCARD', index), 'invalid_state_transition')
@@ -2323,9 +2314,7 @@ function handlers.upgrade_storage()
         call('SET', p .. 'upgrade', encode(cursor))
         return {version=revision, done=false, inspected=#batch}
     end
-    call('DEL', p .. 'upgrade')
-    call('MSET', p .. 'initialized', '1', p .. 'version', '0003')
-    return {version='0003', done=target == '0003', inspected=#batch}
+    return finish_stage(layout, #batch)
 end
 
 local function dispatch()
@@ -2333,8 +2322,7 @@ local function dispatch()
     check(#ARGV == 2 and handlers[op] and #raw <= 8388608 and raw:match('^%s*{'))
     p = KEYS[1] .. ':v1/'
     revision = call('GET', p .. 'version')
-    check(not revision or revision == '0004' or
-          (op == 'upgrade_storage' and (revision == '0001' or revision == '0002' or revision == '0003')),
+    check(not revision or revision == layout or op == 'upgrade_storage',
           'invalid_state_transition')
     if not revision then
         -- A missing marker alongside persistent rows must not silently

@@ -113,8 +113,7 @@ uncertain acknowledgements and take a backup. Upgrade SQL to **0006**
 with `db upgrade` or an explicitly auto-migrating writer. For a legacy
 Redis **0001**, **0002** or **0003** prefix, call
 `redis.UpgradeStorage(ctx, cfg, 16)` once per confirmed page until `Done` is
-true and `Version` is **0004**. Both intermediate boundaries (0002 and 0003)
-report `Done=false`; an empty page is not completion. Never repeat a page
+true and `Version` is **0004**. An empty page is not completion. Never repeat a page
 after a lost response without checking the original authority. Readers
 never migrate. Follow the
 [cutover and rollback rules](../spec/v1/README.md#step-cutover-m10).

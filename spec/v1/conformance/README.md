@@ -259,7 +259,8 @@ happy path is evidence of a cross-language transfer.
 - **C87–C88.** Drop a response after a real successful commit, read
   back via a distinct handle without a second effect or automatic write.
   Exercise offline upgrades from M9, replay the C56 and C76 paths through
-  the current barrier and confirm no historical step was invented. A
+  the current barrier and confirm no historical step was invented. For
+  Redis pass only a page limit; earlier markers are inputs, not targets. A
   failed upgrade is not a reason to use an old namespace without fencing.
 
 **Integration acceptance.** For each of 12 ordered SDK pairs on each
