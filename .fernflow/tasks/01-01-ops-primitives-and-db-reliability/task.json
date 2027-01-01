@@ -1,24 +1,34 @@
 {
   "id": "ops-primitives-and-db-reliability",
   "name": "ops-primitives-and-db-reliability",
-  "title": "M9 规划：运维控制原语、调度语义增强与数据库工程加固",
-  "description": "队列/类型级暂停、批量 DLQ 治理、按 dedup_key 反查取消、execution_timeout 与取消广播、expires_at、debounce 防抖合并、自动维护循环、PG LISTEN 复用与 enqueue_and_wait",
-  "status": "planning",
+  "title": "M8 集成验收：队列治理、资源冷却与故障恢复",
+  "description": "验证多语言 Worker 在暂停、限流、执行超时、过期、死信重放与维护切主时仍能正确领取和恢复，补齐运维指南。",
+  "status": "completed",
   "dev_type": null,
-  "scope": null,
+  "scope": "integration",
   "package": null,
-  "priority": "P2",
+  "priority": "P1",
   "creator": "fernflow",
   "assignee": "fernflow",
   "createdAt": "2027-01-01",
-  "completedAt": null,
+  "completedAt": "2027-01-01",
   "branch": null,
   "base_branch": null,
   "worktree_path": null,
   "commit": null,
   "pr_url": null,
   "subtasks": [],
-  "children": [],
+  "children": [
+    "01-01-m8-governance-contract",
+    "01-01-m8-governance-storage",
+    "01-01-m8-go-governance",
+    "01-01-m8-rust-governance",
+    "01-01-m8-python-governance",
+    "01-01-m8-ts-governance",
+    "01-01-m8-governance-webui",
+    "01-01-m8-redis-run-frontier",
+    "01-01-m8-listener-cadence"
+  ],
   "parent": null,
   "relatedFiles": [],
   "notes": "",
@@ -28,10 +38,33 @@
         {
           "model": "gemini-4-neon",
           "host": "claude"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
         }
       ],
+      "write_scope": [
+        "scripts/check-interop.py",
+        "scripts/check-chaos.py",
+        "scripts/interop-*",
+        "rust/examples/**",
+        "docs/**",
+        "README.md",
+        "README.zh-CN.md",
+        "website/**",
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "spec/v1/retention.md",
+        "spec/v1/schema/README.md",
+        "spec/v1/redis-model.md",
+        "spec/v1/conformance/README.md"
+      ],
+      "depends_on": [
+        "01-01-m8-governance-webui"
+      ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-9-ops-primitives-and-reliability"
+      "milestone": "v0-8-ops-primitives-and-reliability"
     }
   }
 }

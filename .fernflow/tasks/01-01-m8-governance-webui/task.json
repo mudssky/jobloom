@@ -1,0 +1,62 @@
+{
+  "id": "m8-governance-webui",
+  "name": "m8-governance-webui",
+  "title": "M8-G：队列治理与死信重放控制台",
+  "description": "让授权操作者先看清目标、影响范围与重放数量，再执行暂停、恢复或有限重放。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "frontend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/**",
+        "scripts/check-webui.py",
+        "scripts/sync-webui.py",
+        "go/webui/assets/**",
+        "rust/webui/**",
+        "spec/v1/openapi.yaml",
+        "spec/v1/ops.md",
+        "spec/v1/webui.md",
+        "spec/v1/observability.md",
+        "spec/v1/conformance/README.md",
+        "spec/v1/conformance/scenarios.yaml",
+        "scripts/check-extensions.py",
+        "scripts/check-conformance.py",
+        "scripts/check-native.py",
+        "ts/test/fetch.test.mjs",
+        "ts/test/ops.test.mjs",
+        "go/webui/example/main.go"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m8-go-governance",
+        "01-01-m8-rust-governance",
+        "01-01-m8-python-governance",
+        "01-01-m8-ts-governance"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-8-ops-primitives-and-reliability"
+    }
+  }
+}

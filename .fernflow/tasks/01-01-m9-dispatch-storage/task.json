@@ -1,0 +1,53 @@
+{
+  "id": "m9-dispatch-storage",
+  "name": "m9-dispatch-storage",
+  "title": "M9-B：发生点入队、墓碑和批收尾的存储协议",
+  "description": "定义并验证同一存储内的定时投递与收尾入队，保证旧游标或重复结算不会产生新 Job。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/schema/**",
+        "spec/v1/redis/**",
+        "scripts/check-redis.py",
+        "scripts/check-schema.py",
+        "scripts/check-retention.py",
+        "scripts/sync-contracts.py",
+        "go/internal/contracts/**",
+        "rust/contracts/**",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**",
+        "spec/v1/redis-model.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-9-declarative-schedules-and-coordination"
+    }
+  }
+}

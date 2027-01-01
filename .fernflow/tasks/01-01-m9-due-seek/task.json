@@ -1,0 +1,47 @@
+{
+  "id": "m9-due-seek",
+  "name": "m9-due-seek",
+  "title": "M9-B 补充：防止 PostgreSQL 稀疏同刻深页退回单列索引",
+  "description": "C63 扩容复验发现相同 next_run_at 的稀疏积压会命中 0001 的单列索引并额外遍历整组。对本轮未发布的 0005 新索引、规范及门禁统一谓词，不改历史迁移。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/schema/*_0005.sql",
+        "spec/v1/schema/README.md",
+        "scripts/check-schema.py",
+        "go/internal/contracts/*_0005.sql",
+        "python/src/jobloom/assets/*_0005.sql",
+        "rust/contracts/*_0005.sql",
+        "ts/contracts/*_0005.sql"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-storage"
+      ]
+    }
+  }
+}

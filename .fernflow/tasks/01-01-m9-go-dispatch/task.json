@@ -1,0 +1,43 @@
+{
+  "id": "m9-go-dispatch",
+  "name": "m9-go-dispatch",
+  "title": "M9-C：Go 定时入队、批收尾与队列选择",
+  "description": "在 Go SDK 的四种后端实现声明式投递、墓碑、按终态代次收尾与本地队列策略，同步 net/http 与 CLI 并验证原生矩阵。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "go/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-storage"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-9-declarative-schedules-and-coordination"
+    }
+  }
+}

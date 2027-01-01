@@ -1,0 +1,43 @@
+{
+  "id": "m11-bounded-dag-review",
+  "name": "m11-bounded-dag-review",
+  "title": "M11：有界静态 DAG 与 WebUI 只读执行图设计评审",
+  "description": "用跨类型菱形依赖图评估静态 depends_on 的价值、执行语义和成本，并评审 WebUI 如何展示每次执行及阻塞原因。仅形成设计决策，不实现 API、调度逻辑或界面。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "design",
+  "package": null,
+  "priority": "P3",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "docs/design/bounded-dag.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-lightweight-durable-steps-and-deps"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-11-bounded-dag"
+    }
+  }
+}

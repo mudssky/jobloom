@@ -1,6 +1,8 @@
 # JobLoom v0 多语言统一任务队列与定时调度路线图
 
-以 `spec/v1` 为唯一公共行为和存储协议。M0.5 是 v0.1 发布前的前置批次，不改变五个正式里程碑的 ID 和版本；依赖以任务图为准。第二版原型获用户确认后开发正式 M3，不等于发布、部署或归档授权。没有执行的环境门禁必须显式报告。
+以 [spec/v1](../../../spec/v1/README.md) 为公共行为和存储协议的唯一依据。里程碑编号标识工作顺序，目标版本是规划，不改写历史里程碑，也不等同于组件标签或存储修订。M0.5 是 M1 的前置批次。
+
+**接下来**：先让线上任务可控，再打通定时投递与批收尾，最后支持单任务断点续跑。只有前面三种能力仍无法满足的跨任务依赖，才进入有界 DAG 评审。规划不代表开工、发布或部署授权。
 
 ## v0-1-rust-core
 
@@ -38,34 +40,54 @@ Go 运行时先行，两类 SQL 和 Redis 随后独立验收，CLI 后接入，M
 - `spec/v1` revision `0003` 新增轻量 DB 驱动配置表（非敏感 JSON + `revision`），支持跨集群 `global_limit` / 单节点 `local_limit` 并发上限、`draining` 优雅停接活、业务分层默认配置及可选 Schema 注册校验（写时兜底校验 + UI 自动表单）；
 - M7 核心能力落地后，同步重写英文/中文 README 与官网（`website/`），突出零中间件、跨语言多进程并发与差异化定位。
 
-## v0-8-lightweight-durable-steps
+## v0-8-ops-primitives-and-reliability
 
-远期探索（`v0.4.0+`，保持零独立编排 Server 与纯原生四语言库基因，天然覆盖 Agent 耐用运行底座）：
-- 第一档：借鉴数据库检查点思路，以单张可选表支持 `step(key, fn)` 断点续跑（含可选 `max_steps` 护栏，面向高成本 AI/媒体任务防重复烧 Token 与防死循环）及声明式 `depends_on` 扇出汇聚；
-- 第二档（按需评估）：引入 `waiting` 挂起态与 `signal` 外部事件唤醒，支撑长耗时人工审批与跨天休眠而不占用 Worker 并发槽位；并将 `signal` 扩展至 `running` 态轻量收件箱（`poll_signals()` 实现 Agent 运行中热转向）及可选的步骤/轨迹级只追加事件流（`jobloom_job_events` + `Last-Event-ID` 断点续传，不做逐 token 落库）。
+**M8 · v0.4.0 · [队列治理与生产可靠性](../../tasks/01-01-ops-primitives-and-db-reliability/prd.md)**
 
-## v0-9-ops-primitives-and-reliability
+- [首次评审：领取保护与恢复契约](../../tasks/01-01-m8-governance-contract/prd.md)。先做领取保护：暂停队列或队列内指定类型、共享 429 冷却、执行截止与过期作废。在途任务有明确的结算规则，其他资源仍能继续消费。
+- 再做恢复工具：独立死信筛选及有界重放、按业务去重键安全取消、可选单点清理（含离线 Worker 留存）与 PostgreSQL 通知复用。默认只读，运维接口不返回原始业务数据。
+- 验收重点：同一队列里站点 A 被限流时，扫描窗口外的站点 B 也能被领取。统一调整配额时的时间门槛和批量领取锁序；通知丢失、旧 Worker 迟到或维护节点切换都不破坏存储约束。
 
-远期规划（`v0.5.0`，运维急救原语、调度边界语义与数据库工程加固）：
-- 线上运维治理：队列级 / `job_type` 级一键暂停与恢复熔断、独立 Job 按条件批量 DLQ 重放与丢弃、按 `dedup_key` 反查与取消；
-- 调度语义增强：单次执行硬超时 `execution_timeout` + PG `NOTIFY` 毫秒级取消广播、任务过期作废 `expires_at`（过时不候）、`dedup_key` 尾沿防抖合并与覆盖最新 payload（`debounce`/`replace`）、复用 `resource_limits` 的全集群共享 429 冷却（`cooldown_resource`）；
-- 数据库多进程加固：内置 Leader-only 自动留存清理循环（Auto-Cleanup）、PG 同进程单条共享 `LISTEN` 连接复用与 `autovacuum` 运维防护、短任务同步等待结果原语（`enqueue_and_wait`）。
+## v0-9-declarative-schedules-and-coordination
 
-## v0-10-declarative-schedules-and-coordination
+**M9 · v0.5.0 · [定时入队、批收尾与多队列领取](../../tasks/01-01-declarative-schedules-and-coordination/prd.md)**
 
-远期规划（`v0.6.0`，跨语言声明式定时派发、批收尾回调、多种队列模式与分布式协调）：
-- 纯数据驱动的定时入队（Enqueue 型 Schedule，无需本地绑定回调）与动态注销/墓碑生命周期，打通跨语言控制面；
-- 复用现有 `generation` fencing 选主表暴露通用分布式租约/互斥锁公共原语（`AcquireLease` / `RunAsLeader`）；
-- 批任务 `submit_run` 支持 `on_finish` 终态汇总回调任务（随最后成员完成在同事务原子入队）；
-- **多种队列调度与领取模式（Queue Dispatch Modes）**：跨队列支持 `strict` / `round_robin` / `weighted`；单队列内支持 `priority_fifo`、`fair_by_key` / `fair_by_type`（含队列级默认每分组软并发上限，根治同类任务/大户挤占）与 `lifo`（配合 `expires_at` 削峰）；同 `concurrency_key` 支持 `strict_fifo` 严格串行防超车（面向 Agent 会话与实体有序流）。
+- 声明式 Schedule 可以不绑定本地业务回调，投递与执行分别记录；动态注销保留版本墓碑。先用 Run 的 `on_finish` 支持一批任务汇总，避免为简单收尾建图。
+- 调度器按存储时钟有界查询到期计划，不再每轮读取完整运维列表；保证异构回调和 Leader 续任的既有边界。
+- 多队列先支持单个运行时的 `strict`、`round_robin`、`weighted`。沿用 M8 的领取约束，不改变单队列默认顺序，不承诺跨实例严格公平。
+- 验收重点：两个调度器争抢同一发生点只投递一次；同一个 Run 经死信重试重新结束后，收尾任务可按终态代次区分。
 
-## 明确不做（长期红线）
+## v0-10-lightweight-durable-steps
 
-- 不做重型可视化 DAG / 低代码工作流编排平台（守住轻量 `step` + `depends_on` 边界）；
-- 不托管明文凭据 / Secret / Cookie；
-- 不做 Kafka 型高扇出事件广播总线或容器编排扩缩容；
-- 不承诺跨外部系统的强一致 Exactly-Once（始终保持 `at-least-once` + 幂等/Fencing 契约）。
+**M10 · v0.6.0 · [单个 Job 内的步骤检查点](../../tasks/01-01-lightweight-durable-steps-and-deps/prd.md)**
 
-## 后端与界面分轨
+- 只交付 Handler 内的 `step(key, fn)`、版本与容量限制、失主拒写、随 Job 清理和脱敏时间线。不新增 Job 状态，也不把普通任务放进回放引擎。
+- 验收重点：换语言接管同一 Job 时能复用已提交的兼容结果；旧尝试不能覆盖结果，克隆的新 Job 不继承步骤。外部调用成功但尚未存档的窗口仍需要业务幂等。
 
-后端与界面独立推进。M4/M5 的后端批次使用 `task plan --scope backend --next`，以已验收的 M2 为依赖；版本号与发布次序不变。第二版原型已确认，M3 的 React 控制台、嵌入与集成按 frontend 范围推进；后端任务不修改 webui/，Rust 与 CI 共享文件按顺序处理。
+## v0-11-bounded-dag
+
+**M11 · [有界静态 DAG 设计评审](../../tasks/01-01-m11-bounded-dag-review/prd.md) · 不绑定版本**
+
+- 仅在单次提交、同一存储命名空间内评估有限的静态 `depends_on`。先证明 Run 收尾和单 Job 步骤无法替代，再评审图规模、原子解锁、失败传播及每次存储操作的成本。
+- **代码定义工作流，WebUI 只读展示执行过程。** 若推进 DAG，首版须提供每次执行的依赖图，能看出哪些节点尚未入队、在等谁、失败影响哪些下游，并能查看关联 Job 详情。不做拖拽编排器。
+- 评审可以得出暂缓结论。未确认设计前不排 SDK 实现、不改 `spec/v1`，不把候选能力当成已有 API。
+
+## 排期与验收
+
+M8–M10 分别沿同一顺序推进：**A 协议与一致性场景（评审）→ B 存储与分发 → C–F 四语言 SDK 及各自 Ops 适配 → G 控制台与嵌入 → 父任务跨语言验收（里程碑评审）**。父任务保留原目录和需求边界；实际依赖、写入范围和检查点以 FernFlow 任务图为准。
+
+- A 阶段确定场景和证据要求，B 阶段落地 SQL / Lua 与分发资产；原生适配完成前不降低测试门槛，也不把中间产物作为可发布版本。
+- 先证明新旧版本能否混用。旧消费者若能绕开新约束，须明确隔离、排空、升级、启用及回滚顺序；不把新增字段等同于可滚动升级。
+- 在 [验证指南](../../../docs/verification.md) 的现有门禁上增加对应行为测试。向量检查、SDK 对各后端的实跑和跨语言互操作分别留证，跳过项单列。协议副本与嵌入资源由同步脚本生成。
+- 继续遵守宿主隔离、租约与 fencing。共享控制不得降级到本地内存，不托管明文凭据，不承诺外部副作用恰好一次。
+
+## 后续候选（不阻塞当前版本）
+
+| 能力 | 再排期的条件 |
+| --- | --- |
+| 批量丢弃死信、`debounce` / `replace`、`enqueue_and_wait` | 明确不可逆操作授权与回执、输入不可变边界及有界等待的结果权限。 |
+| `fair_by_key` / `fair_by_type`、分组软配额、`strict_fifo`、`lifo` | 先拿真实积压负载验证索引和尾延迟；严格有序需定义入队序号及延迟、退避、取消时的队头规则。 |
+| `AcquireLease` / `RunAsLeader` | 先验证现有 LeaderGuard 无法满足的宿主场景；不另建通用分布式锁服务。 |
+| `waiting` / `signal`、`poll_signals()`、可续传轨迹事件 | 分别评估长期释放槽位、运行中指令与事件留存需要；若需 `Last-Event-ID` 则独立定义可回放接口，不改变现有无回放 SSE，不逐 token 持久化。 |
+
+不做无限动态扩图、低代码工作流平台、独立编排服务、通用广播总线或容器扩缩容。

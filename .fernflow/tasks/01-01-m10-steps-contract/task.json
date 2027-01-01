@@ -1,0 +1,56 @@
+{
+  "id": "m10-steps-contract",
+  "name": "m10-steps-contract",
+  "title": "M10-A：冻结步骤身份、复用和容量契约",
+  "description": "定义单 Job 内的版本化步骤、失主拒写、重放策略、结果限制及只读投影。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-lightweight-durable-steps-and-deps",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "spec/v1/ops.md",
+        "spec/v1/webui.md",
+        "spec/v1/retention.md",
+        "spec/v1/observability.md",
+        "spec/v1/redis-model.md",
+        "spec/v1/openapi.yaml",
+        "spec/v1/ops-extensions.yaml",
+        "spec/v1/conformance/**",
+        "scripts/check-conformance.py",
+        "scripts/check-extensions.py",
+        "scripts/check-native.py"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-declarative-schedules-and-coordination"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-10-lightweight-durable-steps"
+    }
+  }
+}

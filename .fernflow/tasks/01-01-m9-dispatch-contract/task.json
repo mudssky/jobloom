@@ -1,0 +1,57 @@
+{
+  "id": "m9-dispatch-contract",
+  "name": "m9-dispatch-contract",
+  "title": "M9-A：冻结声明式派发、批终态与队列选择契约",
+  "description": "明确发生点和 Job 的对应关系、墓碑、手动派发、终态代次及多队列选择语义。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "spec/v1/ops.md",
+        "spec/v1/webui.md",
+        "spec/v1/retention.md",
+        "spec/v1/observability.md",
+        "spec/v1/redis-model.md",
+        "spec/v1/openapi.yaml",
+        "spec/v1/ops-extensions.yaml",
+        "spec/v1/conformance/**",
+        "scripts/check-conformance.py",
+        "scripts/check-extensions.py",
+        "scripts/check-native.py",
+        "docs/verification.md"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-ops-primitives-and-db-reliability"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-9-declarative-schedules-and-coordination"
+    }
+  }
+}

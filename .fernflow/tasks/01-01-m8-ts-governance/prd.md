@@ -1,0 +1,21 @@
+# M8-F：TypeScript 生产治理与恢复
+
+## Goal
+
+在 TypeScript SDK 的四种后端实现领取保护、超时/过期、死信治理和单点维护，同步 Fetch 适配和浏览器客户端并验证原生矩阵。
+
+## Requirements
+
+- 覆盖独立任务按键分流和同一 Run 内 65 个阻塞成员；验证 PG 反向多键领取与 Worker 重新注册时的维护安全。
+- 在 `sql/claim.ts` 和各后端统一配额、冷却及过期判定；用 AbortSignal 表达协作取消，显式处理异步回调迟到及通知订阅解绑。
+- 执行父项的暂停/恢复、冷却、执行截止、过期、按键取消、有限重放、自动维护和 PG 通知场景。关闭新配置时保留原行为。
+- 保持包根浏览器安全，Worker、Node 内置模块和数据库驱动只由独立入口加载；64 位序号不得经过 JS Number。
+
+## Verification Strategy
+
+在 `ts/` 执行 `npm run typecheck` 和 `npm pack --dry-run`，核对浏览器导入边界。在仓库根执行 `scripts/test-services.sh python3 scripts/check-native.py ts --monitor`，记录后端和场景结果。
+
+## Acceptance Criteria
+
+- [x] 覆盖取消后 Promise 迟到、并发预览重放、断连轮询恢复和旧服务能力缺失；不能重发不确定写入。
+- [x] Memory、SQLite、PostgreSQL、Redis 的适用原生场景均能由矩阵脚本识别；Ops 只读和越权拒绝覆盖新能力，未执行项不得视为通过。

@@ -1,13 +1,13 @@
 {
   "id": "lightweight-durable-steps-and-deps",
   "name": "lightweight-durable-steps-and-deps",
-  "title": "远期探索：轻量步骤存档（Step Checkpoint）、任务依赖（depends_on）与可选挂起信号（Wait/Signal）",
-  "description": "远期规划（v0.4.0+）：借鉴 DBOS 的零中间件数据库检查点思路，分两档演进：第一档以单张 jobloom_step_checkpoints 表实现跨四语言的 step(key, fn) 断点续跑及轻量 depends_on 扇出汇聚；第二档按需评估 waiting 挂起态与 signal 外部事件唤醒（面向长耗时 AI Agent 与人类审批场景），不引入中心 Server 或重型确定性回放引擎。",
+  "title": "M10 集成验收：轻量步骤存档与跨语言续跑",
+  "description": "验证单个 Job 在崩溃、失主、手动重试和克隆后的步骤隔离、存档限额与清理；依赖图另行评审。",
   "status": "planning",
   "dev_type": null,
-  "scope": null,
+  "scope": "integration",
   "package": null,
-  "priority": "P3",
+  "priority": "P2",
   "creator": "fernflow",
   "assignee": "fernflow",
   "createdAt": "2027-01-01",
@@ -18,7 +18,15 @@
   "commit": null,
   "pr_url": null,
   "subtasks": [],
-  "children": [],
+  "children": [
+    "01-01-m10-steps-contract",
+    "01-01-m10-steps-storage",
+    "01-01-m10-go-steps",
+    "01-01-m10-rust-steps",
+    "01-01-m10-python-steps",
+    "01-01-m10-ts-steps",
+    "01-01-m10-steps-webui"
+  ],
   "parent": null,
   "relatedFiles": [],
   "notes": "",
@@ -30,8 +38,21 @@
           "host": "claude"
         }
       ],
+      "write_scope": [
+        "scripts/check-interop.py",
+        "scripts/check-chaos.py",
+        "scripts/interop-*",
+        "rust/examples/**",
+        "docs/**",
+        "README.md",
+        "README.zh-CN.md",
+        "website/**"
+      ],
+      "depends_on": [
+        "01-01-m10-steps-webui"
+      ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-8-lightweight-durable-steps"
+      "milestone": "v0-10-lightweight-durable-steps"
     }
   }
 }

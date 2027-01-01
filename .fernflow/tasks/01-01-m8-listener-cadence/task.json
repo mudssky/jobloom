@@ -1,0 +1,43 @@
+{
+  "id": "m8-listener-cadence",
+  "name": "m8-listener-cadence",
+  "title": "M8-F 补充：对齐 TypeScript PostgreSQL 监听后的兜底轮询",
+  "description": "M8 启用 PostgreSQL LISTEN 后仍沿用 1 秒轮询，需遵循 Spec v1 已有默认值并以真实数据库回归。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "typescript",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "ts/src/worker/runtime.ts",
+        "ts/test/governance-services.test.mjs",
+        "ts/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m8-ts-governance"
+      ]
+    }
+  }
+}

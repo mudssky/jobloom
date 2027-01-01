@@ -1,11 +1,11 @@
 {
   "id": "declarative-schedules-and-coordination",
   "name": "declarative-schedules-and-coordination",
-  "title": "M10 规划：声明式跨语言定时派发、批终态回调与分布式协调原语",
-  "description": "纯数据驱动 Enqueue 型 Schedule 与动态注销、通用分布式租约/互斥锁原语、Run 终态汇总任务回调、多队列加权消费与多租户防饿死",
-  "status": "planning",
+  "title": "M9 集成验收：跨语言定时投递、批收尾与队列选择",
+  "description": "验证无本地回调的定时投递、注销重建、批终态收尾和多队列消费在并发、故障与旧模式下的边界。",
+  "status": "review",
   "dev_type": null,
-  "scope": null,
+  "scope": "integration",
   "package": null,
   "priority": "P2",
   "creator": "fernflow",
@@ -18,7 +18,18 @@
   "commit": null,
   "pr_url": null,
   "subtasks": [],
-  "children": [],
+  "children": [
+    "01-01-m9-dispatch-contract",
+    "01-01-m9-dispatch-storage",
+    "01-01-m9-go-dispatch",
+    "01-01-m9-rust-dispatch",
+    "01-01-m9-python-dispatch",
+    "01-01-m9-ts-dispatch",
+    "01-01-m9-dispatch-webui",
+    "01-01-m9-due-seek",
+    "01-01-m9-dispatch-input",
+    "01-01-m9-ops-inventory"
+  ],
   "parent": null,
   "relatedFiles": [],
   "notes": "",
@@ -28,10 +39,30 @@
         {
           "model": "gemini-4-neon",
           "host": "claude"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
         }
       ],
+      "write_scope": [
+        "scripts/check-interop.py",
+        "scripts/check-chaos.py",
+        "scripts/interop-*",
+        "rust/examples/**",
+        "docs/**",
+        "README.md",
+        "README.zh-CN.md",
+        "website/**",
+        "scripts/interop_dispatch.py",
+        "spec/v1/conformance/README.md"
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-webui"
+      ],
       "roadmap": "v0-polyglot-release",
-      "milestone": "v0-10-declarative-schedules-and-coordination"
+      "milestone": "v0-9-declarative-schedules-and-coordination",
+      "hold_reason": "M9 四 SDK、WebUI、持久化跨语言互操作与切换回滚演练均已通过，等待用户里程碑验收。未授权进入 M10。"
     }
   }
 }

@@ -1,0 +1,53 @@
+{
+  "id": "m8-governance-contract",
+  "name": "m8-governance-contract",
+  "title": "M8-A：冻结领取保护、截止时间与运维恢复契约",
+  "description": "先定义暂停、资源冷却、执行截止、过期、DLQ 和清理在四语言及各后端的可观察语义，评审混合版本方案。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "spec/v1/ops.md",
+        "spec/v1/webui.md",
+        "spec/v1/retention.md",
+        "spec/v1/observability.md",
+        "spec/v1/redis-model.md",
+        "spec/v1/openapi.yaml",
+        "spec/v1/ops-extensions.yaml",
+        "spec/v1/conformance/**",
+        "scripts/check-conformance.py",
+        "scripts/check-extensions.py",
+        "scripts/check-native.py"
+      ],
+      "checkpoint": "review",
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-8-ops-primitives-and-reliability"
+    }
+  }
+}

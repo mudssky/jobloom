@@ -1,0 +1,52 @@
+{
+  "id": "m10-steps-storage",
+  "name": "m10-steps-storage",
+  "title": "M10-B：检查点存储、租约校验与级联清理",
+  "description": "为已提交的步骤提供加性 SQL、Redis 原子操作、随 Job 删除的存档及分发资源。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-lightweight-durable-steps-and-deps",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/schema/**",
+        "spec/v1/redis/**",
+        "scripts/check-redis.py",
+        "scripts/check-schema.py",
+        "scripts/check-retention.py",
+        "scripts/sync-contracts.py",
+        "go/internal/contracts/**",
+        "rust/contracts/**",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m10-steps-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-10-lightweight-durable-steps"
+    }
+  }
+}

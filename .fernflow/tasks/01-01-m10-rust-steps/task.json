@@ -1,0 +1,43 @@
+{
+  "id": "m10-rust-steps",
+  "name": "m10-rust-steps",
+  "title": "M10-D：Rust 步骤存档与续跑",
+  "description": "在 Rust SDK 的四种后端实现Handler 步骤复用、受租约约束的提交、限额、清理与安全投影，同步可选的 HTTP/Tower 适配并验证原生矩阵。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-lightweight-durable-steps-and-deps",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "rust/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m10-steps-storage"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-10-lightweight-durable-steps"
+    }
+  }
+}

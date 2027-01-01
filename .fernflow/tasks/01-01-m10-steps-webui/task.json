@@ -1,0 +1,50 @@
+{
+  "id": "m10-steps-webui",
+  "name": "m10-steps-webui",
+  "title": "M10-G：脱敏步骤时间线",
+  "description": "在任务详情中区分步骤提交和复用，只展示获准的元数据，不公开原始输出。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": "frontend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-lightweight-durable-steps-and-deps",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/**",
+        "scripts/check-webui.py",
+        "scripts/sync-webui.py",
+        "go/webui/assets/**",
+        "rust/webui/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m10-go-steps",
+        "01-01-m10-rust-steps",
+        "01-01-m10-python-steps",
+        "01-01-m10-ts-steps"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-10-lightweight-durable-steps"
+    }
+  }
+}

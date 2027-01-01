@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "v0-polyglot-release",
   "title": "JobLoom v0 多语言统一任务队列与定时调度路线图",
-  "description": "M0.5 契约与参考实现校准 → M1 Rust → M2 Go/CLI 与双向互操作 → M3 原型验收及共享 WebUI → M4 Python/TS → M5 生产加固；按适用场景和真实后端留证。",
+  "description": "M0.5–M7 为多语言队列、调度、控制台、共享配额与动态配置基线；M8 先治理生产队列，M9 解耦投递与执行，M10 支持单 Job 续跑。M11 仅评估有界静态依赖图。",
   "status": "active",
   "scope": null,
   "naming": "version",
@@ -131,36 +131,68 @@
       ]
     },
     {
-      "id": "v0-8-lightweight-durable-steps",
-      "title": "M8 · 远期探索：轻量步骤存档（Step Checkpoint）、任务依赖与挂起信号",
+      "id": "v0-8-ops-primitives-and-reliability",
+      "title": "M8 · 队列治理与生产可靠性",
       "target_version": "v0.4.0",
-      "acceptance": "在不引入中心 Server 或重型回放引擎的前提下，按需分档落地跨四语言的 step(key, fn) 断点续跑、声明式 depends_on 汇聚与可选 waiting/signal 唤醒。",
+      "acceptance": "四语言共享后端验证队列/类型暂停、429 资源冷却、执行截止与过期处理；跨进程不误领、不误伤其他资源。验证有界死信重放、按键取消、单点清理与 PG 通知丢失兜底。",
       "checkpoint": "review",
       "external_ref": null,
       "tasks": [
-        "01-01-lightweight-durable-steps-and-deps"
-      ]
-    },
-    {
-      "id": "v0-9-ops-primitives-and-reliability",
-      "title": "M9 · 运维控制原语、调度语义增强与数据库工程加固",
-      "target_version": "v0.5.0",
-      "acceptance": "补齐队列/任务类型级熔断暂停、批量 DLQ 治理、按 dedup_key 反查取消、单次执行硬超时与取消广播、任务过期作废、防抖合并（debounce/replace）、Leader-only 自动留存清理、PG LISTEN 连接复用与同步等待结果原语，均保持 spec/v1 契约与四语言一致。",
-      "checkpoint": "review",
-      "external_ref": null,
-      "tasks": [
+        "01-01-m8-governance-contract",
+        "01-01-m8-governance-storage",
+        "01-01-m8-go-governance",
+        "01-01-m8-rust-governance",
+        "01-01-m8-python-governance",
+        "01-01-m8-ts-governance",
+        "01-01-m8-governance-webui",
         "01-01-ops-primitives-and-db-reliability"
       ]
     },
     {
-      "id": "v0-10-declarative-schedules-and-coordination",
-      "title": "M10 · 声明式跨语言定时派发、批终态回调与分布式协调原语",
-      "target_version": "v0.6.0",
-      "acceptance": "支持纯数据驱动 Enqueue 型 Schedule 与动态注销、暴露带 generation fencing 的通用分布式租约/互斥锁原语、支持 Run 终态原子触发汇总回调任务，以及多队列加权消费与单队列多租户公平防饿死。",
+      "id": "v0-9-declarative-schedules-and-coordination",
+      "title": "M9 · 声明式定时入队、批收尾与多队列领取",
+      "target_version": "v0.5.0",
+      "acceptance": "无本地回调的调度器原子投递，注销重建不复活旧定义；Run 每次符合条件的终态转换只入队一个收尾 Job。验证跨语言消费、同一 Run 重开、三种跨队列策略和原有领取约束。",
       "checkpoint": "review",
       "external_ref": null,
       "tasks": [
+        "01-01-m9-dispatch-contract",
+        "01-01-m9-dispatch-storage",
+        "01-01-m9-go-dispatch",
+        "01-01-m9-rust-dispatch",
+        "01-01-m9-python-dispatch",
+        "01-01-m9-ts-dispatch",
+        "01-01-m9-dispatch-webui",
         "01-01-declarative-schedules-and-coordination"
+      ]
+    },
+    {
+      "id": "v0-10-lightweight-durable-steps",
+      "title": "M10 · 单个 Job 内的步骤检查点",
+      "target_version": "v0.6.0",
+      "acceptance": "四语言可在同一 Job 重试时复用兼容的已提交步骤；拒绝失主写入，新 Job 不继承，存档有数量与字节上限，随 Job 清理。只读时间线不暴露输出，原有 Job 状态机不变。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-m10-steps-contract",
+        "01-01-m10-steps-storage",
+        "01-01-m10-go-steps",
+        "01-01-m10-rust-steps",
+        "01-01-m10-python-steps",
+        "01-01-m10-ts-steps",
+        "01-01-m10-steps-webui",
+        "01-01-lightweight-durable-steps-and-deps"
+      ]
+    },
+    {
+      "id": "v0-11-bounded-dag",
+      "title": "M11 · 有界静态 DAG 设计评审（候选）",
+      "target_version": null,
+      "acceptance": "评估小型静态依赖图的真实需求、原子解锁、失败传播、重试与留存成本。用同一案例评审首版 WebUI 只读执行图，覆盖未入队节点、阻塞原因、失败影响和关联 Job 详情。给出推进、缩小或暂缓结论；本阶段不改公共契约、不含实现、不承诺发版。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-m11-bounded-dag-review"
       ]
     }
   ]

@@ -1,0 +1,71 @@
+{
+  "id": "m9-dispatch-webui",
+  "name": "m9-dispatch-webui",
+  "title": "M9-G：定时派发与批收尾追踪",
+  "description": "区分派发与执行，受控创建和注销声明式计划，展示各次 Run 终态与收尾 Job 的关系。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "frontend",
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "webui/**",
+        "scripts/check-webui.py",
+        "scripts/sync-webui.py",
+        "go/webui/assets/**",
+        "rust/webui/**",
+        "spec/v1/openapi.yaml",
+        "spec/v1/README.md",
+        "spec/v1/sdk.md",
+        "spec/v1/redis-model.md",
+        "spec/v1/observability.md",
+        "spec/v1/ops.md",
+        "spec/v1/retention.md",
+        "spec/v1/webui.md",
+        "spec/v1/schema/README.md",
+        "spec/v1/conformance/README.md",
+        "scripts/check-conformance.py",
+        "scripts/check-extensions.py",
+        "scripts/check-native.py",
+        "docs/verification.md",
+        "website/**",
+        "ts/README.md",
+        "go/README.md",
+        "python/README.md",
+        "rust/README.md",
+        "go/webui/example/main.go",
+        "go/webui/example/dispatch.go"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-go-dispatch",
+        "01-01-m9-rust-dispatch",
+        "01-01-m9-python-dispatch",
+        "01-01-m9-ts-dispatch"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-9-declarative-schedules-and-coordination"
+    }
+  }
+}

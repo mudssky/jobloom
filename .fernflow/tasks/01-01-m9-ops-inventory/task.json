@@ -1,0 +1,41 @@
+{
+  "id": "m9-ops-inventory",
+  "name": "m9-ops-inventory",
+  "title": "M9-G 补充：校准 TS 端正式 Ops 全量路由回归",
+  "description": "正式激活七项 Dispatch 后，TS 原生全量路由试验仍按 29 个旧操作构造返回。测试应调用全部 36 项并验证真实闭合回执、请求体与挂载路径，不能放宽客户端拒绝校验。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "ts",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "ts/test/ops.test.mjs"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-webui"
+      ]
+    }
+  }
+}

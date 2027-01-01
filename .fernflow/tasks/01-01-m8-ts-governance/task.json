@@ -1,0 +1,43 @@
+{
+  "id": "m8-ts-governance",
+  "name": "m8-ts-governance",
+  "title": "M8-F：TypeScript 生产治理与恢复",
+  "description": "在 TypeScript SDK 的四种后端实现领取保护、超时/过期、死信治理和单点维护，同步 Fetch 适配和浏览器客户端并验证原生矩阵。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "ts/**"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m8-governance-storage"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-8-ops-primitives-and-reliability"
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "id": "m8-governance-storage",
+  "name": "m8-governance-storage",
+  "title": "M8-B：治理开关、时间约束与冷却的存储协议",
+  "description": "为领取保护和有界维护提供加性 SQL、Redis 原子脚本、迁移验证与四语言分发资产。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/schema/**",
+        "spec/v1/redis/**",
+        "scripts/check-redis.py",
+        "scripts/check-schema.py",
+        "scripts/check-retention.py",
+        "scripts/sync-contracts.py",
+        "go/internal/contracts/**",
+        "rust/contracts/**",
+        "python/src/jobloom/assets/**",
+        "ts/contracts/**",
+        "spec/v1/redis-model.md",
+        "spec/v1/README.md"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m8-governance-contract"
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-8-ops-primitives-and-reliability"
+    }
+  }
+}

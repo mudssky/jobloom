@@ -1,0 +1,45 @@
+{
+  "id": "m9-dispatch-input",
+  "name": "m9-dispatch-input",
+  "title": "M9-A 补充：固定 Ops 声明式输入的拒绝边界",
+  "description": "联查 C73 发现多语言对嵌套命令、业务键、目的地址与敏感字段识别不一。按已确认的禁止项统一原有四端边界，拒绝分支使用同一组 JSON 输入回归。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "spec",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-declarative-schedules-and-coordination",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/ops.md",
+        "spec/v1/conformance/dispatch-inputs.json",
+        "spec/v1/conformance/README.md",
+        "scripts/check-conformance.py",
+        "spec/v1/conformance/scenarios.yaml"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m9-dispatch-contract"
+      ]
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "id": "m8-redis-run-frontier",
+  "name": "m8-redis-run-frontier",
+  "title": "M8-B 补充：Redis 交错 Run 的有界续扫",
+  "description": "修复跨多个 Run 时 A 键关闭会让未检查的成员和后续 B 永久饥饿的反例，复查领取顺序、预算与四语言资产。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": "backend",
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": "2027-01-01",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-01-ops-primitives-and-db-reliability",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "write_scope": [
+        "spec/v1/redis/dispatch.lua",
+        "spec/v1/redis-model.md",
+        "scripts/check-redis.py",
+        "rust/contracts/dispatch.lua",
+        "go/internal/contracts/dispatch.lua",
+        "ts/contracts/dispatch.lua",
+        "python/src/jobloom/assets/dispatch.lua"
+      ],
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ],
+      "depends_on": [
+        "01-01-m8-governance-storage"
+      ]
+    }
+  }
+}
