@@ -1767,6 +1767,7 @@ scenarios:
     clock: *t0
     actors: [reader, control, replay, maintenance, editor]
     initial_state:
+      fixture: dispatch-inputs.json
       ops:
         writes: true
         grants: {reader: "ops:read", control: "ops:control", replay: "ops:replay", maintenance: "ops:maintenance", editor: "ops:dispatch"}

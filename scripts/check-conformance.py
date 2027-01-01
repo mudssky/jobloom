@@ -239,6 +239,31 @@ def check_queue_policies(path, expected):
             "C70: missing invalid weights")
 
 
+def check_dispatch_inputs(path, approved):
+    """Keep C73's nested input rejections independent of a particular SDK."""
+    corpus = json.loads(path.read_text(encoding="utf-8"))
+    require(corpus["valid"] == [row["input"] for row in approved], "C73: approved input drift")
+    invalid = corpus["invalid"]
+    require(all(isinstance(v, dict) and v not in corpus["valid"] for v in invalid),
+            "C73: invalid inputs must be distinct from valid objects")
+
+    def leaves(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                yield re.sub("[-_]", "", key).lower()
+                yield from leaves(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from leaves(child)
+        elif isinstance(value, str) and "://" in value:
+            yield "://"
+
+    required = set("command exec executable script shell url endpoint destination jobid lease leaseid leasems "
+                   "dedupkey concurrencykey resourcekey businesskey submissionid credentials password apikey ://".split())
+    require(required <= set(leaves(invalid)) and any(isinstance(v.get("nested"), list) for v in invalid),
+            "C73: incomplete reserved, sensitive or URL input coverage")
+
+
 def check_dispatch_vector(case, code, scenarios):
     """Keep the boundary fixtures stronger than a sequential happy path."""
     state, steps, expected = case["initial_state"], case["steps"], case["expected"]
@@ -263,6 +288,9 @@ def check_dispatch_vector(case, code, scenarios):
         require(state["fixture"] == "queue-policies.json", f"{code}: missing shared queue fixture")
         if code == "C70":
             check_queue_policies(scenarios.with_name(state["fixture"]), expected)
+    elif code == "C73":
+        require(state["fixture"] == "dispatch-inputs.json", "C73: missing declaration inputs")
+        check_dispatch_inputs(scenarios.with_name(state["fixture"]), state["ops"]["approved"])
     elif code == "C75":
         require([s["op"] for s in steps if s.get("lose_reply") and s["expect"]["error"] == "outcome_unknown"]
                 == ["dispatch_schedule", "complete"], "C75: missing lost commit acknowledgement")

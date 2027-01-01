@@ -165,7 +165,11 @@ registry is needed for automatic or manual Enqueue.
   not just the final queue. A named one-shot claim consumes no ticket.
 - **C73–C74.** Use real HTTP adapters and repeat writes with a read-only
   mount. Missing grant rejects before parsing or lookup; host policy adds
-  an independent check. Try unapproved queue, type and input separately,
+  an independent check. Use [dispatch-inputs.json](dispatch-inputs.json)
+  as the declaration's `input` on every adapter. With a valid grant,
+  malformed inputs return 400 before policy or storage, even if nested
+  in arrays. A valid input still needs host approval (403 on denial).
+  Try unapproved queue, type and input separately,
   plus malformed request IDs and duplicate fields. Exercise a legacy
   callback Run Now, forbidden kind substitution, equal-time delivery
   pagination and retained deliveries after retirement. In the CLI and

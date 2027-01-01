@@ -258,6 +258,16 @@ Job execution. The new operations expose the distinction explicitly.
   configuration. Only the SDK can set dedup/resource keys. To avoid
   silently dropping those options, replacement of definitions containing
   them requires the SDK (409).
+- At **every depth** of Ops `input`, including inside arrays, reject
+  sensitive keys/values using the existing configuration guard. Also
+  reject strings containing `://` and keys matching the following after
+  removing hyphens and underscores and folding ASCII case: `command`,
+  `exec`, `executable`, `script`, `shell`, `url`, `endpoint`, `destination`,
+  `jobid`, `lease`, `leaseid`, `leasems`, `dedupkey`, `concurrencykey`,
+  `resourcekey`, `businesskey`, `submissionid`, `credentials`. Presence alone
+  is invalid (400), including a null or false value. These checks do not
+  authorize arbitrary input. The host must still allowlist the exact
+  shape and values. See [C73 examples](conformance/dispatch-inputs.json).
 - `ops:dispatch` is a **new independent** grant. Require a writable host
   and explicit grant at each federation hop before lookup or forwarding.
   Even this grant is insufficient without host authorization of the exact

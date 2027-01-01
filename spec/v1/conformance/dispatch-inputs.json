@@ -1,0 +1,28 @@
+{
+  "valid": [
+    {"page": 1}
+  ],
+  "invalid": [
+    {"nested": [{"command": null}]},
+    {"exec": false},
+    {"executable": 0},
+    {"script": []},
+    {"shell": {}},
+    {"nested": [{"URL": null}]},
+    {"endPoint": false},
+    {"destination": 0},
+    {"jobId": "other"},
+    {"lease": 1},
+    {"lease_id": "other"},
+    {"lease-ms": 2000},
+    {"nested": [{"DeDUp-Key": "other"}]},
+    {"rows": [{"concurrency_key": "other"}]},
+    {"resourceKey": "other"},
+    {"business_key": "other"},
+    {"submission-ID": "other"},
+    {"credentials": null},
+    {"nested": [{"password": false}]},
+    {"apiKey": 0},
+    {"nested": ["fetch https://example.invalid/file"]}
+  ]
+}
