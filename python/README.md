@@ -52,7 +52,7 @@ to the decorator. A handler receives a detached `Job`; return a JSON value
 or `ExecutionResult.completed(...)`. Use `ExecutionResult.retry(message,
 retry_after_ms=...)` to override policy delay and jitter, or
 `ExecutionResult.failed(message)` for a permanent failure. An uncaught
-exception consumes the retry budget. Never include secrets in error text.
+business exception consumes the retry budget. Never include secrets in error text.
 
 - `run_once` counts acknowledged transitions, including retries. A failed
   acknowledgement raises rather than rerunning the handler. Check
@@ -73,7 +73,9 @@ exception consumes the retry budget. Never include secrets in error text.
 
 Pass a function, not an already started coroutine. A synchronous function
 runs off the event loop. On a hit the function is not called, including
-when the saved result is `None`.
+when the saved result is `None`. Cancelling a queued call or returning
+from the handler revokes permission to start it. Threads already running
+cannot be forcibly stopped; cooperate with `ctx.cancel_event` on lease loss.
 
 ```python
 from jobloom import current_context
@@ -94,6 +96,10 @@ Use strings for fractions or integers outside ±9007199254740991.
 Avoid secrets. Retry and in-place replay reuse committed results; clones
 and failed-member reruns do not. Retention removes steps with their Job.
 An external call before a crash can repeat; supply downstream idempotency.
+A commit rejected for capacity or conflict raises `invalid_state_transition`.
+If not handled, it sends the Job directly to the dead-letter queue. Failed
+lookups and unconfirmed writes instead surface from `run_once` without
+settlement. Exceptions raised by the callback retain the normal policy.
 Never retry an uncertain write on a different store. Memory is volatile;
 Redis handles with disposable fallback enabled reject step operations.
 

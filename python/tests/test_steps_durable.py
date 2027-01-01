@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,49 @@ async def test_step_deadline_crossed_during_job_lock_wait(database: Database):
         with pytest.raises(JobLoomError, match="fencing_mismatch"):
             await pending
         assert not (await store.list_job_steps(job.id)).steps
+
+
+@pytest.mark.parametrize("operation", ["INSERT", "UPDATE"])
+async def test_C86_expiry_inside_step_mutation_rolls_back(
+    database: Database, operation
+):
+    async with (
+        await database.open(auto_migrate=True) as store,
+        await database.open() as peer,
+    ):
+        reuse = operation == "UPDATE"
+        job = (
+            await store.enqueue(
+                EnqueueRequest("fetch", execution_timeout_ms=None if reuse else 200)
+            )
+        ).job
+        if reuse:
+            (old,) = await store.claim("old")
+            await store.commit_step(*old.owner, KEY, "1")
+            await store.fail_or_retry(
+                *old.owner, error_message="retry", retry_at=await store.now()
+            )
+        before = await peer.list_job_steps(job.id)
+        table = database.table("job_steps")
+        # Wait *after* the statement's clock predicate has already passed.
+        if database.pg:
+            delay = f'"{database.naming.schema}".delay_step'
+            async with database.native() as db:
+                await db.execute(f"""CREATE FUNCTION {delay}() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN PERFORM pg_sleep(0.35); RETURN NEW; END $$""")
+                await db.execute(f"""CREATE TRIGGER delay_step AFTER {operation} ON {table}
+                    FOR EACH ROW EXECUTE FUNCTION {delay}()""")
+        else:
+            await store._db.create_function("delay_step", 0, lambda: time.sleep(0.35))
+            await store._db.execute(f"""CREATE TEMP TRIGGER delay_step AFTER {operation} ON {table}
+                BEGIN SELECT delay_step(); END""")
+        (active,) = await store.claim("worker", lease_ms=200 if reuse else 30000)
+        with pytest.raises(JobLoomError, match="fencing_mismatch"):
+            if reuse:
+                await store.load_step(*active.owner, KEY)
+            else:
+                await store.commit_step(*active.owner, KEY, "2")
+        assert await peer.list_job_steps(job.id) == before
 
 
 async def test_C88_preserve_sql_job_and_reject_previous_client(

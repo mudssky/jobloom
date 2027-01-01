@@ -66,6 +66,8 @@ async def load(q: Session, job: str, attempt: str, token: int, key: str) -> str 
             q.stamp(expires),
             mismatch=STALE,
         )
+        # The statement itself can wait after evaluating its clock predicate.
+        require(await q.now() < expires, STALE)
     return text
 
 
@@ -102,6 +104,7 @@ async def commit(
         q.stamp(expires),
         mismatch=STALE,
     )
+    require(await q.now() < expires, STALE)
 
 
 async def timeline(q: Session, job: str) -> JobSteps:

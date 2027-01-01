@@ -4,6 +4,7 @@ import asyncio
 import json
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -231,6 +232,36 @@ async def test_C80_last_count_slot_and_last_byte(case: Case):
         await case.peer.commit_step(*claim.owner, "s0@v1", values[0])
         assert await case.store.get_job(job.id) == claim.job
         await case.peer.complete(*claim.owner)
+
+
+async def test_C80_propagated_commit_rejection_is_permanent(case: Case):
+    app = JobLoom(case.store)
+    calls = []
+
+    @app.task("fetch")
+    async def handle(job):
+        ctx = current_context()
+        count = job.payload_json
+
+        async def work():
+            calls.append(job.id)
+            if not count:
+                raise JobLoomError(INVALID)  # same code, business failure
+            return "x" * 4094 if count == 4 else 1
+
+        for i in range(count + 1):
+            await ctx.step(f"s{i}@v1", work)
+
+    for count in (32, 4, 0):
+        job = await case.enqueue(max_attempts=3, payload_json=count)
+        assert await app.run_once() == 1
+        settled = await case.peer.get_job(job.id)
+        assert settled.attempts == 1 and calls.count(job.id) == count + 1
+        assert len((await case.peer.list_job_steps(job.id)).steps) == count
+        if count:
+            assert settled.status == "dead" and settled.last_error_code == INVALID
+        else:
+            assert settled.status == "retry_wait"
 
 
 async def test_C81_key_guard_cancellation_and_conflicts(case: Case):
@@ -508,6 +539,27 @@ async def test_C85_plain_no_step_io_missing_capability_fails_closed(
             assert len(calls) == (0 if missing else 1)
 
 
+async def test_C78_propagated_lookup_failure_is_not_a_commit_refusal(
+    case: Case, monkeypatch
+):
+    app = JobLoom(case.store)
+
+    async def incompatible(*args):
+        raise JobLoomError(INVALID)
+
+    monkeypatch.setattr(case.store, "load_step", incompatible)
+
+    @app.task("fetch")
+    async def handle(_):
+        return await current_context().step(KEY, unexpected)
+
+    job = await case.enqueue(max_attempts=3)
+    with pytest.raises(JobLoomError, match=INVALID):
+        await app.run_once()
+    assert (await case.peer.get_job(job.id)).status == "running"
+    assert not (await case.peer.list_job_steps(job.id)).steps
+
+
 async def test_C86_cutoff_cancellation_and_detached_calls(case: Case):
     store, peer = case.store, case.peer
     job = await case.enqueue(execution_timeout_ms=200)
@@ -553,6 +605,72 @@ async def test_C86_cutoff_cancellation_and_detached_calls(case: Case):
         await asyncio.wait_for(detached[0], 5)
     await asyncio.wait_for(stopped.wait(), 5)
     assert not (await peer.list_job_steps(row.id)).steps
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("detach", [False, True])
+async def test_queued_step_never_starts_after_cancel_or_handler_exit(threaded, detach):
+    app = JobLoom()
+    loop = asyncio.get_running_loop()
+    queued = asyncio.Event()
+    release = threading.Event()
+    calls, tasks = [], []
+
+    class Pool(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            self.last = future
+            queued.set()
+            return future
+
+    def effect():
+        calls.append("stale")
+        return 1
+
+    async def work():
+        return effect()
+
+    async def fresh():
+        calls.append("fresh")
+        return 2
+
+    @app.task("fetch")
+    async def handle(_):
+        ctx = current_context()
+        pending = asyncio.create_task(ctx.step(KEY, effect if threaded else work))
+        tasks.append(pending)
+        if threaded:
+            await queued.wait()
+        else:
+            await asyncio.sleep(0)  # step has queued work, not yet run it
+        if detach:
+            return 3
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        return await ctx.step(KEY, fresh)
+
+    job = (await app.enqueue("fetch")).job
+    if threaded:
+        pool = Pool(max_workers=1)
+        loop.set_default_executor(pool)
+        pool.submit(release.wait, 10)
+        queued.clear()
+    try:
+        assert await asyncio.wait_for(app.run_once(), 5) == 1
+        if detach:
+            with pytest.raises(JobLoomError, match=STALE):
+                await tasks[0]
+        assert (await app.backend.get_job(job.id)).result_json == (3 if detach else 2)
+        if threaded:
+            await asyncio.sleep(0)  # propagate cancellation to the executor
+            assert pool.last.cancelled()
+    finally:
+        release.set()
+    if threaded:
+        await asyncio.to_thread(lambda: None)  # drain the previously blocked queue
+    assert calls == ([] if detach else ["fresh"])
+    assert len((await app.list_job_steps(job.id)).steps) == (0 if detach else 1)
 
 
 async def test_cancellation_cannot_be_swallowed_by_step_work():

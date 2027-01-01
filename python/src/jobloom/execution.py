@@ -8,7 +8,7 @@ import inspect
 import random
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, replace
 from typing import Any, TypeVar
@@ -45,17 +45,24 @@ _CURRENT_CONTEXT: contextvars.ContextVar[HandlerContext | None] = (
 )
 
 
-class _StepTransportError(JobLoomError):
-    """Keep a missing or uncertain authority out of the handler retry path."""
+class _StepStoreError(JobLoomError):
+    """An owner operation failed, not the user's callback."""
 
 
-async def _step_io(call: Awaitable[T]) -> T:
+class _StepCommitRejected(JobLoomError):
+    """A known refusal to add an immutable result is not retryable."""
+
+
+@contextmanager
+def _step_io(*, committing: bool = False):
     try:
-        return await call
+        yield
     except JobLoomError as exc:
-        if exc.code in ("outcome_unknown", "backend_unavailable"):
-            raise _StepTransportError(exc.code) from None
-        raise
+        if committing and exc.code == "invalid_state_transition":
+            raise _StepCommitRejected(exc.code) from None
+        raise _StepStoreError(exc.code) from None
+    except Exception:  # noqa: BLE001 - a third-party adapter may already have written
+        raise _StepStoreError("outcome_unknown") from None
 
 
 class HandlerContext:
@@ -117,8 +124,8 @@ class HandlerContext:
 
     def _end_steps(self) -> None:
         self._closed = True
-        if self._steps is not None and not self._steps.end.done():
-            self._steps.end.set_result(None)
+        if self._steps is not None:
+            self._steps.close()
 
     def _check_step(self) -> None:
         require(not self._closed and not self.is_cancelled, "fencing_mismatch")
@@ -146,21 +153,24 @@ class HandlerContext:
         load = getattr(self._backend, "load_step", None)
         commit = getattr(self._backend, "commit_step", None)
         if not callable(load) or not callable(commit):
-            raise _StepTransportError("backend_unavailable")
+            raise _StepStoreError("backend_unavailable")
         if self._steps is None:
-            self._steps = _StepScope(set(), self._loop.create_future())
+            self._steps = _StepScope(set(), set())
         steps = self._steps
         # One event loop, no await between checking and reserving the key.
         require(key not in steps.keys, "invalid_state_transition")
         steps.keys.add(key)
         try:
-            text = await _step_io(load(*self._owner, key))
-            self._check_step()
-            if text is None:
-                value = await steps.invoke(fn)
+            with _step_io():
+                text = await load(*self._owner, key)
                 self._check_step()
-                text = encode_step(value)
-                await _step_io(commit(*self._owner, key, text, label=label))
+                if text is not None:
+                    return decode_step(text)
+            value = await steps.invoke(fn)
+            self._check_step()
+            text = encode_step(value)
+            with _step_io(committing=True):
+                await commit(*self._owner, key, text, label=label)
             return decode_step(text)
         finally:
             steps.keys.remove(key)
@@ -252,32 +262,58 @@ class _StepScope:
     """Cancel detached work at handler return, never a storage acknowledgement."""
 
     keys: set[str]
-    end: asyncio.Future[None]
+    waiting: set[asyncio.Future[bool]]
+
+    def close(self) -> None:
+        for gate in self.waiting:
+            if not gate.done():
+                gate.set_result(False)
 
     async def invoke(self, fn: Callable[[], Any]) -> Any:
-        if inspect.iscoroutinefunction(fn):
-            value = await self._wait(fn())
-        else:
-            value = await self._wait(asyncio.to_thread(fn), threaded=True)
-            if inspect.isawaitable(value):
-                value = await self._wait(value)
+        # Cancelling the caller revokes its waiter immediately, even before
+        # the caller gets another loop turn. Recheck at actual callback entry.
+        gate = asyncio.get_running_loop().create_future()
+        self.waiting.add(gate)
+        in_thread = None if inspect.iscoroutinefunction(fn) else threading.Event()
+
+        def start():
+            if in_thread is not None:
+                in_thread.set()
+            if gate.done():
+                raise asyncio.CancelledError
+            return fn()
+
+        async def run():
+            if in_thread is None:
+                return await start()
+            value = await asyncio.to_thread(start)
+            in_thread.clear()
+            if not gate.done() and inspect.isawaitable(value):
+                return await value
+            return value
+
+        def finished(_):
+            if not gate.done():
+                gate.set_result(True)
+
+        pending = asyncio.create_task(run())
+        pending.add_done_callback(finished)
+        try:
+            require(await gate, "fencing_mismatch")
+        except (asyncio.CancelledError, JobLoomError):
+            # Cancel queued submissions too. Keep a running factory attached
+            # until we can dispose of any coroutine it produces.
+            if in_thread is None or not in_thread.is_set():
+                pending.cancel()
+            pending.add_done_callback(self._discard)
+            raise
+        finally:
+            self.waiting.remove(gate)
+        value = pending.result()
         if inspect.iscoroutine(value):
             value.close()
             fail("invalid_argument")
         return value
-
-    async def _wait(self, work: Awaitable[Any], *, threaded: bool = False) -> Any:
-        # Isolate cancellation even when the callback catches CancelledError.
-        pending = asyncio.ensure_future(work)
-        try:
-            await asyncio.wait((pending, self.end), return_when=asyncio.FIRST_COMPLETED)
-            require(not self.end.done(), "fencing_mismatch")
-        except (asyncio.CancelledError, JobLoomError):
-            if not threaded:
-                pending.cancel()
-            pending.add_done_callback(self._discard)
-            raise
-        return pending.result()
 
     @staticmethod
     def _discard(done: asyncio.Future) -> None:
@@ -563,9 +599,13 @@ class Executor:
                         retry_after_ms=exc.delay_ms,
                         error_code=exc.code,
                     ), False
+                except _StepCommitRejected as exc:
+                    return ExecutionResult.failed(
+                        "step commit rejected", error_code=exc.code
+                    ), False
                 except JobLoomError as exc:
                     if exc.code == "fencing_mismatch" or isinstance(
-                        exc, _StepTransportError
+                        exc, _StepStoreError
                     ):
                         raise
                     return ExecutionResult.retry(
