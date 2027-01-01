@@ -1,0 +1,35 @@
+{
+  "id": "m10-checkpoint-hardening",
+  "name": "m10-checkpoint-hardening",
+  "title": "M10 发版前修复：步骤取消、过期拒写、无损解码与失败结算",
+  "description": "补齐跨语言步骤回归场景，防止取消后启动业务、过期写入及 Rust 静默改变 JSON，统一容量拒绝的处理方式并精简已审查的重复代码。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
