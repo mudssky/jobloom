@@ -109,3 +109,30 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
   Distinguish requeued, changed, failed and unknown results. On disconnect
   refresh from the original service before offering a new confirmation.
   No raw keys or error text in the UI, URLs, storage or notifications.
+
+## Dispatch tracking (M9 review)
+
+- Use a successful [definitions read](ops.md#dispatch-operations-m9-review)
+  to detect this profile per service. A missing route is not an empty
+  inventory. Preserve old service reads and callback controls. Do not use
+  the legacy control path to work around a missing or denied dispatch grant.
+- Distinguish callback and Enqueue from CAS and leader. Show the intended
+  service, queue, type, cadence, local time zone and exact revision before
+  confirmation. A write requires host-advertised `ops:dispatch`; target
+  authorization is still server-side. Never load a private payload into
+  an editor. Require fresh approved input on replacement; clear it on
+  identity, target or service change. Do not persist or echo it.
+- Show pause separately from retirement. An exact ID check distinguishes
+  absent, live and retired. Explicitly confirm recreation against the
+  observed tombstone. Never substitute revision zero, auto-retry a 409
+  or move an old confirmation to another service or revision.
+- Generate one manual request ID per confirmed intent. A delivery receipt
+  or dedup hit does **not** mean the Job succeeded. Show the current
+  outcome separately, including retries, death and missing history.
+  On an unknown response reconcile the original service's history before
+  offering another action. Never silently mint a replacement ID.
+- Keep finish snapshots in descending generation order, even after a Run
+  reopens. Distinguish a condition miss, no configured history, truncated
+  history and a no-longer-retained Job. Resolve each delivery or finish
+  link by service and exact Job ID only. Never infer one from a name,
+  current batch counters or a matching Job on another service.

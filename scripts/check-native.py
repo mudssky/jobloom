@@ -36,7 +36,7 @@ def rust_cases(log):
             continue
         test, code = result[1], "C" + result[2]
         backend = RUST_TARGETS.get(target)
-        if target == "ops" and code in {"C29", "C49", "C50", "C51"}:
+        if target == "ops" and code in {"C29", "C49", "C50", "C51", "C73", "C74"}:
             backend = test.removeprefix(code.lower() + "_")
         if target == "runtime" and test == "c28_cron_dst_and_fixed_rate_coalescing":
             calendar = True
@@ -100,15 +100,21 @@ def ts_cases(log):
 READERS = {"rust": rust_cases, "go": go_cases, "python": python_cases, "ts": ts_cases}
 
 
-def reports(sdk, log):
+def reports(sdk, log, *, require_dispatch=False):
     doc = yaml.safe_load(CHECK["SCENARIOS"].read_text(encoding="utf-8"))
     ids = CHECK["check_vectors"](doc)
     found = defaultdict(list)
     for backend, code, test in READERS[sdk](log):
         found[backend, code].append(test)
+    # Only the review profile is staged. Any 0005 migration or native
+    # dispatch result requires the entire SDK matrix, never a partial pass.
+    dispatch = (require_dispatch or any((ROOT / "spec/v1/schema").glob("*_0005.sql"))
+                or any(code in CHECK["DISPATCH_CASES"] for _, code in found))
+    if not dispatch:
+        print("Native scope: C01–C56 baseline only; M9 dispatch not executed.", flush=True)
     complete = []
     for suite, scope in doc["coverage"].items():
-        if suite == "interop":
+        if suite == "interop" or (not dispatch and suite in CHECK["DISPATCH"]):
             continue
         for backend in scope["backends"]:
             results = []
@@ -159,13 +165,15 @@ def run(opts, env, work):
                     print("Failed Python test", case.get("name", "").split("[")[0])
         raise SystemExit("Native runner failed. Run the SDK suite directly on a disposable database.")
     log = xml.read_text(encoding="utf-8") if opts.sdk == "python" else process.stdout
-    return reports(opts.sdk, log)
+    return reports(opts.sdk, log, require_dispatch=opts.require_dispatch)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", choices=tuple(READERS))
     parser.add_argument("--race", action="store_true", help="Go race detector only")
+    parser.add_argument("--require-dispatch", action="store_true",
+                        help="require all M9 dispatch tests even before storage support lands")
     parser.add_argument("--monitor", action="store_true",
                         help="capture and validate real metrics, SSE and webhook samples (requires jsonschema)")
     parser.add_argument("--evidence-dir", type=Path)

@@ -52,6 +52,12 @@ coverage:
   governance_upgrade:
     backends: *shared
     cases: [C56]
+  dispatch:
+    backends: *all
+    cases: [C57, C58, C59, C60, C61, C62, C63, C64, C65, C66, C67, C68, C69, C70, C71, C72, C73, C74]
+  dispatch_durable:
+    backends: *shared
+    cases: [C75, C76]
 
 scenarios:
   - id: C01_basic_enqueue_claim_complete
@@ -1351,3 +1357,530 @@ scenarios:
     expected: {default_expiry: null, default_execution_timeout_ms: null, jobs: {j: {attempts: 1}}}
 
 
+
+  - id: C57_enqueue_schedule_competition
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: Two callback-free schedulers coalesce the same missed ticks; Job failure cannot rewrite a delivery.
+    clock: *t0
+    actors: [a, b, worker]
+    initial_state:
+      dispatchers: {a: [s], b: [s]}
+      handlers: {a: {}, b: {}}
+      schedules:
+        s:
+          kind: enqueue
+          interval_seconds: 10
+          revision: 1
+          next_run_at_ms: 0
+          target: &fetchTarget {queue: bulk, job_type: fetch, payload_json: {page: 1}}
+    steps:
+      - {at_ms: 0, actor: worker, op: pause_queue, queue: bulk}
+      - {at_ms: 25000, actor: a, race: fire, op: tick}
+      - {at_ms: 25000, actor: b, race: fire, op: tick}
+      - {at_ms: 25001, actor: a, op: tick, expect: {dispatched: 0}}
+      - {at_ms: 25002, actor: worker, op: claim, queue: bulk, expect: {jobs: []}}
+      - {at_ms: 25003, actor: worker, op: resume_queue, queue: bulk}
+      - {at_ms: 25004, actor: worker, op: claim, queue: bulk, as: work, expect: {count: 1, payload_json: {page: 1}}}
+      - {at_ms: 25005, actor: worker, op: fail, attempt: work}
+    expected:
+      races: {fire: {dispatched: 1}}
+      schedules: {s: {occurrences_ms: [0], next_run_at_ms: 30000, active_count: 0, consecutive_failures: 0}}
+      deliveries: [{status: completed, trigger_source: schedule, revision: 1, outcome: enqueued, job_of: work, job_status: dead}]
+      job_count: 1
+      callback_calls: 0
+
+  - id: C58_idle_leader_and_expired_dispatch
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: A future-only page still renews the leader; an expired holder cannot commit the same observation.
+    clock: *t0
+    actors: [a, b]
+    initial_state:
+      dispatchers: {a: [s], b: [s]}
+      leader_participants: [a, b]
+      leader_ttl_ms: 3000
+      scheduler_interval_ms: 1000
+      schedules: {s: {kind: enqueue, mode: leader, interval_seconds: 10, revision: 1, next_run_at_ms: 4000, target: *fetchTarget}}
+    steps:
+      - {at_ms: 0, actor: a, op: tick, as: old, expect: {due_rows: 0, leader: true, ttl_ms: 3000}}
+      - {at_ms: 1000, actor: a, op: tick, expect: {due_rows: 0, renewed_until_ms: 4000}}
+      - {at_ms: 3001, actor: b, op: acquire_leader, lock: scheduler, ttl_ms: 3000, expect: {accepted: false}}
+      - {at_ms: 4000, actor: b, op: acquire_leader, lock: scheduler, ttl_ms: 3000, as: current}
+      - {at_ms: 4000, actor: a, op: dispatch_schedule, schedule: s, guard: old, revision: 1, scheduled_for_ms: 4000, next_run_at_ms: 14000, expect: {error: fencing_mismatch}}
+      - {at_ms: 4001, actor: b, op: dispatch_schedule, schedule: s, guard: current, revision: 1, scheduled_for_ms: 4000, next_run_at_ms: 14000, expect: {outcome: enqueued}}
+    expected:
+      schedules: {s: {occurrences_ms: [4000], next_run_at_ms: 14000}}
+      job_count: 1
+      guards: {current: {generation_newer_than: old}}
+
+  - id: C59_manual_delivery_identity
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: A repeated manual intent returns one receipt while two distinct Jobs may overlap.
+    clock: *t0
+    actors: [a, b]
+    initial_state:
+      dispatchers: {a: [s], b: [s]}
+      schedules: {s: {kind: enqueue, mode: leader, interval_seconds: 10, revision: 1, paused: true, next_run_at_ms: 5000, target: *fetchTarget}}
+    steps:
+      - {at_ms: 0, actor: a, race: manual, op: dispatch_schedule_now, schedule: s, expected_revision: 1, request_id: &intent "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+      - {at_ms: 0, actor: b, race: manual, op: dispatch_schedule_now, schedule: s, expected_revision: 1, request_id: *intent}
+      - {at_ms: 1, actor: a, op: claim, queue: bulk, as: first}
+      - {at_ms: 2, actor: a, op: dispatch_schedule_now, schedule: s, expected_revision: 1, request_id: *intent, expect: {job_of: first}}
+      - {at_ms: 3, actor: b, op: dispatch_schedule_now, schedule: s, expected_revision: 1, request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      - {at_ms: 4, actor: b, op: claim, queue: bulk, as: second, expect: {count: 1}}
+    expected:
+      races: {manual: {successful_responses: 2, distinct_deliveries: 1, distinct_jobs: 1}}
+      schedules: {s: {occurrences_ms: [], active_count: 0, next_run_at_ms: 5000, paused: true}}
+      manual_deliveries: {count: 2, scheduled_for_ms: null}
+      distinct_running_jobs: 2
+
+  - id: C60_delivery_dedup_binding
+    category: dedup
+    suite: dispatch
+    applies_to: *all
+    summary: Bind a compatible active owner without bumping it; a different type cannot consume a tick.
+    clock: *t0
+    actors: [a]
+    initial_state:
+      dispatchers: {a: [s, other]}
+      jobs:
+        j: {queue: bulk, job_type: fetch, priority: -10, payload_json: {page: 2}, dedup_key: shared, run_at_ms: 5000}
+      schedules:
+        s: {kind: enqueue, interval_seconds: 10, next_run_at_ms: 0, revision: 1, target: {queue: bulk, job_type: fetch, dedup_key: shared}}
+        other: {kind: enqueue, interval_seconds: 10, next_run_at_ms: 0, revision: 1, target: {queue: bulk, job_type: convert, dedup_key: shared}}
+    steps:
+      - {at_ms: 0, actor: a, op: dispatch_schedule, schedule: s, revision: 1, scheduled_for_ms: 0, next_run_at_ms: 10000, expect: {outcome: deduplicated, job: j}}
+      - {at_ms: 1, actor: a, op: dispatch_schedule, schedule: other, revision: 1, scheduled_for_ms: 0, next_run_at_ms: 10000, expect: {error: already_exists}}
+    expected:
+      job_count: 1
+      jobs: {j: {priority: -10, run_at_ms: 5000, payload_json: {page: 2}, attempts: 0}}
+      schedules: {s: {occurrences_ms: [0], next_run_at_ms: 10000}, other: {occurrences_ms: [], next_run_at_ms: 0}}
+
+  - id: C61_retire_recreate_and_stale_tick
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: Even the very same next time cannot revive an old revision; retirement serializes with admission.
+    clock: *t0
+    actors: [admin, a]
+    initial_state: {dispatchers: {a: [s]}}
+    steps:
+      - {at_ms: 0, actor: admin, op: declare_schedule, schedule: s, expected_revision: 0, interval_seconds: 2, target: *fetchTarget, expect: {revision: 1}}
+      - {at_ms: 100, actor: admin, op: declare_schedule, schedule: s, expected_revision: 1, interval_seconds: 1, target: *fetchTarget, expect: {revision: 2, next_run_at_ms: 1100}}
+      - {at_ms: 100, actor: admin, op: set_schedule_paused, schedule: s, expected_revision: 2, paused: true, expect: {revision: 3}}
+      - {at_ms: 100, actor: admin, op: set_schedule_paused, schedule: s, expected_revision: 3, paused: true, expect: {revision: 3}}
+      - {at_ms: 100, actor: admin, op: unregister_schedule, schedule: s, expected_revision: 3, expect: {revision: 4, deleted: true}}
+      - {at_ms: 100, actor: admin, op: declare_schedule, schedule: s, expected_revision: 0, interval_seconds: 1, target: *fetchTarget, expect: {error: invalid_state_transition}}
+      - {at_ms: 100, actor: admin, op: declare_schedule, schedule: s, expected_revision: 4, interval_seconds: 1, target: *fetchTarget, expect: {revision: 5, next_run_at_ms: 1100}}
+      - {at_ms: 101, actor: admin, op: set_schedule_paused, schedule: s, expected_revision: 3, paused: true, expect: {error: invalid_state_transition}}
+      - {at_ms: 1100, actor: a, op: dispatch_schedule, schedule: s, revision: 2, scheduled_for_ms: 1100, next_run_at_ms: 2100, expect: {error: invalid_state_transition}}
+      - {at_ms: 1100, actor: a, race: retire, op: dispatch_schedule, schedule: s, revision: 5, scheduled_for_ms: 1100, next_run_at_ms: 2100}
+      - {at_ms: 1100, actor: admin, race: retire, op: unregister_schedule, schedule: s, expected_revision: 5}
+    expected:
+      tombstone: {id: s, revision: 6, deleted: true}
+      one_of:
+        - {job_count: 0, delivery_count: 0, races: {retire: {accepted: 1, errors: [invalid_state_transition]}}}
+        - {job_count: 1, delivery_count: 1, races: {retire: {accepted: 2}}, admitted_job_status: pending}
+
+  - id: C62_callback_retirement_fence
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: A callback's active lease drains before retirement; old local bindings cannot reclaim the name.
+    clock: *t0
+    actors: [old, fresh]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: old, op: register_schedule, schedule: cb, interval_seconds: 1, expect: {revision: 1}}
+      - {at_ms: 1, actor: old, op: register_schedule, schedule: cb, interval_seconds: 1, expect: {revision: 1, next_run_at_ms: 1000}}
+      - {at_ms: 2, actor: old, op: claim_manual, schedule: cb, as: active}
+      - {at_ms: 3, actor: fresh, op: unregister_schedule, schedule: cb, expected_revision: 1, expect: {error: schedule_already_running}}
+      - {at_ms: 4, actor: old, op: finish_schedule, execution: active, status: completed}
+      - {at_ms: 5, actor: fresh, op: unregister_schedule, schedule: cb, expected_revision: 1, expect: {revision: 2}}
+      - {at_ms: 6, actor: old, op: register_schedule, schedule: cb, interval_seconds: 1, expect: {error: invalid_state_transition}}
+      - {at_ms: 7, actor: fresh, op: declare_schedule, schedule: cb, expected_revision: 2, interval_seconds: 1, target: *fetchTarget, expect: {error: invalid_state_transition}}
+      - {at_ms: 8, actor: fresh, op: register_schedule, schedule: cb, expected_revision: 2, interval_seconds: 1, expect: {revision: 3}}
+      - {at_ms: 9, actor: old, op: register_schedule, schedule: cb, interval_seconds: 2, expect: {error: invalid_state_transition}}
+      - {at_ms: 1008, actor: old, op: tick, expect: {dispatched: 0}}
+      - {at_ms: 1008, actor: fresh, op: tick, expect: {dispatched: 1}}
+    expected: {schedules: {cb: {revision: 3, occurrences_ms: [1008]}}, manual_history_retained: true, job_count: 0}
+
+  - id: C63_due_cursor_ties_and_ineligible_page
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: An entire blocked page at the same time cannot hide later work or force a full inventory scan.
+    clock: *t0
+    actors: [scheduler, reader]
+    initial_state:
+      ops: {writes: false, scopes: ["ops:read"]}
+      due_series:
+        next_run_at_ms: 0
+        interval_seconds: 10
+        groups: {missing_callback: 20, denied_enqueue: 22, busy_callback: 22, local_callback: 1, allowed_enqueue: 1}
+      future_count: 4096
+      future_at_ms: 60000
+      page_size: 64
+    steps:
+      - {at_ms: 0, actor: scheduler, op: tick, expect: {cutoff_ms: 0, due_rows: 64, dispatched: 0, last_id: s0063}}
+      - {at_ms: 1, actor: scheduler, op: tick, expect: {cutoff_ms: 0, due_rows: 2, dispatched: 2, first_id: s0064}}
+      - {at_ms: 2, actor: scheduler, op: tick, expect: {cutoff_ms: 2, due_rows: 64, dispatched: 0, first_id: s0000}}
+      - {at_ms: 3, actor: reader, op: http, method: GET, path: /api/v1/schedules, expect: {status: 200, count: 4162}}
+    expected:
+      due_page_requests: [1, 1, 1]
+      scheduler_inventory_calls: 0
+      returned_future_rows: 0
+      callback_calls: 1
+      delivery_count: 1
+      untouched_prefix: 64
+
+  - id: C64_heterogeneous_callbacks_and_target_policy
+    category: schedule
+    suite: dispatch
+    applies_to: *all
+    summary: Heterogeneous CAS callbacks and a separately authorized dispatcher share storage, not local privileges.
+    clock: *t0
+    actors: [a, b, allowed, denied]
+    initial_state:
+      schedules:
+        left: &callbackDue {kind: callback, revision: 1, interval_seconds: 10, next_run_at_ms: 0}
+        right: *callbackDue
+        s: {kind: enqueue, revision: 1, interval_seconds: 10, next_run_at_ms: 0, target: *fetchTarget}
+      callbacks: {a: [left], b: [right]}
+      dispatchers: {allowed: [s]}
+      rejected_input: {denied: {page: 1}}
+    steps:
+      - {at_ms: 0, actor: denied, op: tick, expect: {dispatched: 0}}
+      - {at_ms: 0, actor: a, op: tick, expect: {dispatched: 1}}
+      - {at_ms: 0, actor: b, op: tick, expect: {dispatched: 1}}
+      - {at_ms: 1, actor: denied, op: dispatch_schedule_now, schedule: s, expected_revision: 1, request_id: *intent, expect: {error: forbidden}}
+      - {at_ms: 1, actor: allowed, op: tick, expect: {dispatched: 1}}
+      - {at_ms: 2, actor: allowed, op: tick, expect: {dispatched: 0}}
+    expected:
+      callback_owners: {left: a, right: b}
+      schedules: {s: {occurrences_ms: [0], next_run_at_ms: 10000}}
+      job_count: 1
+      worker_claims: 0
+      leader_acquisitions: 0
+
+  - id: C65_two_last_members_one_finish
+    category: batch_run
+    suite: dispatch
+    applies_to: *all
+    summary: Concurrent final settlements publish one immutable terminal summary and one independent Job.
+    clock: *t0
+    actors: [a, b, observer]
+    initial_state: {}
+    steps:
+      - at_ms: 0
+        actor: a
+        op: submit_run
+        as: r
+        run_concurrency: 2
+        items: [{item_key: x, priority: 1}, {item_key: y}]
+        on_finish: &finish {queue: reports, job_type: summarize, payload_json: {format: brief}}
+      - {at_ms: 1, actor: a, op: claim, as: first, expect: {jobs: [x]}}
+      - {at_ms: 1, actor: b, op: claim, as: second, expect: {jobs: [y]}}
+      - {at_ms: 2, actor: a, op: complete, attempt: first, race: pair}
+      - {at_ms: 2, actor: b, op: complete, attempt: second, race: pair}
+      - {at_ms: 3, actor: a, op: complete, attempt: first, expect: {error: fencing_mismatch}}
+      - {at_ms: 4, actor: observer, op: claim, queue: reports, as: report, expect: {count: 1, run_id: null}}
+      - {at_ms: 5, actor: observer, op: fail, attempt: report}
+    expected:
+      races: {pair: {accepted: 2}}
+      runs: {r: {status: completed, total_items: 2, completed_items: 2, running_items: 0}}
+      finishes: {r: [{terminal_generation: "1", status: completed, outcome: enqueued, job_of: report, job_status: dead}]}
+      finish_input: {format: brief}
+      job_count: 3
+
+  - id: C66_reopened_run_new_generation
+    category: batch_run
+    suite: dispatch
+    applies_to: *all
+    summary: Retrying a dead member reopens the same Run; children never inherit its side effect.
+    clock: *t0
+    actors: [a, ops]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: a, op: submit_run, items: [{item_key: x}], on_finish: *finish, as: r}
+      - {at_ms: 1, actor: a, op: claim, as: first}
+      - {at_ms: 2, actor: a, op: fail, attempt: first}
+      - {at_ms: 3, actor: ops, op: rerun_failed, run: r, as: subset}
+      - {at_ms: 4, actor: ops, op: clone_run, run: r, as: copy}
+      - {at_ms: 5, actor: ops, op: cancel_run, run: subset}
+      - {at_ms: 5, actor: ops, op: cancel_run, run: copy}
+      - {at_ms: 6, actor: ops, op: retry_dead_job, job: x}
+      - {at_ms: 6, actor: ops, op: inspect, expect: {runs: {r: {status: running, finished_at_ms: null, terminal_generation: "1"}}}}
+      - {at_ms: 7, actor: a, op: claim, as: second, expect: {jobs: [x], fencing_token: "2"}}
+      - {at_ms: 8, actor: a, op: complete, attempt: second}
+    expected:
+      runs: {r: {status: completed, completed_items: 1, failed_items: 0}}
+      finishes:
+        r:
+          - {terminal_generation: "2", status: completed, completed_items: 1, failed_items: 0, finished_at_ms: 8, outcome: enqueued}
+          - {terminal_generation: "1", status: failed, completed_items: 0, failed_items: 1, finished_at_ms: 2, outcome: enqueued}
+        subset: []
+        copy: []
+      distinct_pending_finish_jobs: 2
+      job_count: 5
+
+  - id: C67_cancel_versus_last_completion
+    category: batch_run
+    suite: dispatch
+    applies_to: *all
+    summary: A cancellation competes with the last completion; apply the condition only to the winning outcome.
+    clock: *t0
+    actors: [a, ops]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: a, op: submit_run, items: [{item_key: x}], on_finish: {queue: reports, job_type: summarize, when: [cancelled]}, as: r}
+      - {at_ms: 1, actor: a, op: claim, as: first}
+      - {at_ms: 2, actor: a, op: complete, attempt: first, race: terminal}
+      - {at_ms: 2, actor: ops, op: cancel_run, run: r, race: terminal}
+    expected:
+      one_of:
+        - job_count: 2
+          races: {terminal: {accepted: 1, errors: [fencing_mismatch]}}
+          finishes: {r: [{terminal_generation: "1", status: cancelled, cancelled_items: 1, outcome: enqueued}]}
+        - job_count: 1
+          races: {terminal: {accepted: 1, errors: [invalid_state_transition]}}
+          finishes: {r: [{terminal_generation: "1", status: completed, completed_items: 1, outcome: skipped}]}
+
+  - id: C68_expiry_rescue_and_member_cancel
+    category: batch_run
+    suite: dispatch
+    applies_to: *all
+    summary: Paused expiry, lost attempts and individual cancellation settle through the same terminal edge.
+    clock: *t0
+    actors: [a, maintenance]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: a, op: submit_run, items: [{item_key: x, priority: 2}, {item_key: y, expires_at_ms: 100}], on_finish: *finish, as: mixed}
+      - {at_ms: 1, actor: a, op: claim, as: ok, expect: {jobs: [x]}}
+      - {at_ms: 2, actor: a, op: complete, attempt: ok}
+      - {at_ms: 3, actor: a, op: pause_run, run: mixed}
+      - {at_ms: 4, actor: a, op: submit_run, items: [{item_key: z, max_attempts: 1, execution_timeout_ms: 95}], on_finish: *finish, as: lost}
+      - {at_ms: 5, actor: a, op: claim, as: timeout, expect: {jobs: [z]}}
+      - {at_ms: 6, actor: a, op: submit_run, items: [{item_key: single}], on_finish: *finish, as: cancelled}
+      - {at_ms: 7, actor: a, op: cancel_job, job: single}
+      - {at_ms: 100, actor: maintenance, op: expire_jobs, limit: 1, expect: {expired: 1}}
+      - {at_ms: 100, actor: maintenance, op: rescue_expired_leases, expect: {count: 1}}
+      - {at_ms: 101, actor: a, op: complete, attempt: timeout, expect: {error: fencing_mismatch}}
+      - {at_ms: 102, actor: maintenance, op: expire_jobs, expect: {expired: 0}}
+      - {at_ms: 102, actor: maintenance, op: rescue_expired_leases, expect: {count: 0}}
+    expected:
+      finishes:
+        mixed: [{terminal_generation: "1", status: partial_failed, completed_items: 1, cancelled_items: 1, outcome: enqueued}]
+        lost: [{terminal_generation: "1", status: failed, failed_items: 1, outcome: enqueued}]
+        cancelled: [{terminal_generation: "1", status: failed, cancelled_items: 1, outcome: enqueued}]
+      distinct_pending_finish_jobs: 3
+      job_count: 7
+
+  - id: C69_finish_retention_and_large_generation
+    category: retention
+    suite: dispatch
+    applies_to: *all
+    summary: Trim at 16 without rounding a generation, reusing an old decision or deleting a live standalone Job.
+    clock: *t0
+    actors: [a, ops]
+    initial_state:
+      runs:
+        r: {items: [{item_key: x}], on_finish: *finish, terminal_generation: "9007199254740992", retained_finishes: 16}
+    steps:
+      - {at_ms: 0, actor: a, op: claim, as: member}
+      - {at_ms: 1, actor: a, op: complete, attempt: member}
+      - {at_ms: 2, actor: ops, op: inspect, expect: {newest_generation: "9007199254740993", retained_finishes: 16, truncated: true}}
+      - {at_ms: 3, actor: ops, op: cleanup, jobs_ms: 1, limit: 1, expect: {runs: 1, jobs: 1}}
+      - {at_ms: 4, actor: a, op: claim, queue: reports, as: report, expect: {count: 1, terminal_generation: "9007199254740993"}}
+      - {at_ms: 5, actor: a, op: complete, attempt: report}
+    expected: {source_run_removed: true, source_history_removed: true, finish_job_status: completed, redeliveries: 0}
+
+  - id: C70_queue_priority_and_distribution
+    category: runtime
+    suite: dispatch
+    applies_to: *all
+    summary: Select only the start queue for each free slot; within a queue keep the normal priority rule.
+    clock: *t0
+    actors: [worker]
+    initial_state:
+      fixture: queue-policies.json
+      slots: 1
+      per_queue_priorities: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - {at_ms: 0, actor: worker, op: probe_policies, group: backlog, expect: {claims_per_policy: 12}}
+      - {at_ms: 1, actor: worker, op: probe_policies, group: invalid, expect: {error: invalid_argument, claim_calls: 0}}
+    expected:
+      counts: {strict: [12, 0, 0], round_robin: [4, 4, 4], weighted: [6, 4, 2]}
+      priority_order: descending
+      default_queue_unchanged: true
+
+  - id: C71_queue_holes_and_faults
+    category: runtime
+    suite: dispatch
+    applies_to: *all
+    summary: Probe distinct queues once, never turn an infrastructure error or uncertain claim into a new lease.
+    clock: *t0
+    actors: [worker]
+    initial_state:
+      fixture: queue-policies.json
+      slots: 1
+      holes: [empty, queue_paused, type_paused, unsupported_type, run_paused, saturated, cooldown, expired]
+    fault_injection: stop_on_backend_error_or_cancellation
+    steps:
+      - {at_ms: 0, actor: worker, op: probe_policies, group: holes, expect: {claims_per_policy: 3}}
+      - {at_ms: 1, actor: worker, op: probe_policies, group: all_empty, expect: {probes: [a, b, c], claims: 0}}
+      - {at_ms: 2, actor: worker, op: probe_policies, group: failure, expect: {probes: [a, b], error: backend_unavailable}}
+      - {at_ms: 3, actor: worker, op: probe_policies, group: lost_reply, expect: {probes: [a, b], error: outcome_unknown}}
+      - {at_ms: 4, actor: worker, op: probe_policies, group: shutdown, expect: {probes: [a], claims: 0}}
+    expected: {max_probes_per_turn: 3, blocked_attempts: 0, additional_leases_after_error: 0}
+
+  - id: C72_shared_queue_tickets
+    category: runtime
+    suite: dispatch
+    applies_to: *all
+    summary: Share tickets without holding the turn reservation across a storage wait or overbooking free slots.
+    clock: *t0
+    actors: [first, second, host]
+    initial_state:
+      slots: 2
+      queue_policy: {strategy: weighted, queues: [a, b, c], weights: [1, 1, 1]}
+      backlog: {a: 0, b: 1, c: 4}
+    fault_injection: hold_first_response_until_second_admission
+    steps:
+      - {at_ms: 0, actor: first, op: run_once, limit: 1, race: slots}
+      - {at_ms: 0, actor: second, op: run_once, limit: 1, race: slots}
+      - {at_ms: 1, actor: host, op: inspect, expect: {starts: [a, b], winners: [b, c], max_simultaneous_leases: 2}}
+      - {at_ms: 2, actor: host, op: run_once, queue: c, limit: 1, expect: {claimed_from: c}}
+      - {at_ms: 3, actor: host, op: run_once, limit: 1, expect: {probes: [c], claimed_from: c}}
+    expected: {races: {slots: {accepted: 2}}, producer_routing_changed: false, unreserved_claims: 0}
+
+  - id: C73_dispatch_permissions_and_revisions
+    category: http
+    suite: dispatch
+    applies_to: *all
+    summary: Independent dispatch grant plus host target authorization; a stale edit cannot bypass the tombstone.
+    clock: *t0
+    actors: [reader, control, replay, maintenance, editor]
+    initial_state:
+      ops:
+        writes: true
+        grants: {reader: "ops:read", control: "ops:control", replay: "ops:replay", maintenance: "ops:maintenance", editor: "ops:dispatch"}
+        approved: [{queue: bulk, job_type: fetch, input: {page: 1}}]
+    steps:
+      - {at_ms: 0, actor: reader, op: http, method: POST, path: /api/v1/schedules/declare, body: {}, expect: {status: 403}}
+      - {at_ms: 0, actor: control, op: http, method: POST, path: /api/v1/schedules/dispatch, body: {}, expect: {status: 403}}
+      - {at_ms: 0, actor: replay, op: http, method: POST, path: /api/v1/schedules/set-paused, body: {}, expect: {status: 403}}
+      - {at_ms: 0, actor: maintenance, op: http, method: POST, path: /api/v1/schedules/unregister, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: editor, op: http, method: GET, path: /api/v1/schedules/definitions, expect: {status: 403}}
+      - {at_ms: 1, actor: editor, op: http, method: POST, path: /api/v1/schedules/declare, body: {id: s, queue: bulk, job_type: fetch, interval_seconds: 5, input: {page: 1}}, expect: {status: 400}}
+      - at_ms: 1
+        actor: editor
+        op: http
+        method: POST
+        path: /api/v1/schedules/declare
+        body: {id: s, expected_revision: 0, queue: bulk, job_type: fetch, interval_seconds: 5, input: {page: 2}}
+        expect: {status: 403, reason: target_denied}
+      - at_ms: 2
+        actor: editor
+        op: http
+        method: POST
+        path: /api/v1/schedules/declare
+        body: &declaration {id: s, expected_revision: 0, queue: bulk, job_type: fetch, interval_seconds: 5, input: {page: 1}}
+        expect: {status: 200, kind: enqueue, revision: 1}
+      - {at_ms: 3, actor: control, op: http, method: POST, path: "/api/v1/schedules/{s}/run", expect: {status: 409, error: invalid_state_transition}}
+      - {at_ms: 4, actor: editor, op: http, method: POST, path: /api/v1/schedules/set-paused, body: {id: s, expected_revision: 1, paused: true}, expect: {status: 200, revision: 2}}
+      - {at_ms: 5, actor: editor, op: http, method: POST, path: /api/v1/schedules/dispatch, body: {id: s, expected_revision: 1, request_id: *intent}, expect: {status: 409}}
+      - {at_ms: 6, actor: editor, op: http, method: POST, path: /api/v1/schedules/dispatch, body: {id: s, expected_revision: 2, request_id: *intent}, expect: {status: 200, outcome: enqueued}}
+      - {at_ms: 7, actor: editor, op: http, method: POST, path: /api/v1/schedules/unregister, body: {id: s, expected_revision: 2}, expect: {status: 200, revision: 3, deleted: true}}
+      - {at_ms: 8, actor: editor, op: http, method: POST, path: /api/v1/schedules/declare, body: *declaration, expect: {status: 409}}
+      - {at_ms: 9, actor: reader, op: http, method: GET, path: "/api/v1/schedules/definitions?id=s", expect: {status: 200, count: 1, revision: 3, deleted: true}}
+      - {at_ms: 9, actor: reader, op: http, method: GET, path: /api/v1/schedules/definitions, expect: {status: 200, count: 0}}
+    expected: {job_count: 1, ungranted_storage_calls: 0, denied_writes: 0, responses_without: [input, payload_json, dedup_key]}
+
+  - id: C74_delivery_and_finish_views
+    category: http
+    suite: dispatch
+    applies_to: *all
+    summary: Keep immutable receipt identity, current target status and missing targets distinct on the wire.
+    clock: *t0
+    actors: [reader, control, worker]
+    initial_state:
+      ops: {writes: true, grants: {reader: "ops:read", control: "ops:control"}}
+      dispatchers: {worker: [s]}
+      schedules:
+        s: {kind: enqueue, interval_seconds: 5, revision: 1, next_run_at_ms: 0, target: *fetchTarget}
+      runs:
+        r: {items: [{item_key: x}], on_finish: *finish, terminal_generation: "9007199254740992", retained_finishes: 16}
+    steps:
+      - {at_ms: 0, actor: worker, op: tick, expect: {dispatched: 1}}
+      - {at_ms: 1, actor: worker, op: claim, queue: bulk, as: delivery}
+      - {at_ms: 2, actor: worker, op: fail, attempt: delivery, error_message: PRIVATE_DETAIL}
+      - {at_ms: 3, actor: worker, op: claim, as: member}
+      - {at_ms: 4, actor: worker, op: complete, attempt: member, result_json: {body: PRIVATE_RESULT}}
+      - {at_ms: 5, actor: control, op: http, method: GET, path: "/api/v1/schedules/{s}/deliveries", expect: {status: 403}}
+      - {at_ms: 5, actor: control, op: http, method: GET, path: "/api/v1/runs/{r}/finishes", expect: {status: 403}}
+      - {at_ms: 5, actor: reader, op: http, method: GET, path: "/api/v1/schedules/{s}/deliveries?limit=1", expect: {status: 200, outcome: enqueued, job_of: delivery, job_status: dead}}
+      - {at_ms: 5, actor: reader, op: http, method: GET, path: "/api/v1/runs/{r}/finishes", expect: {status: 200, terminal_generation: "9007199254740993", job_status: pending, truncated: true}}
+      - {at_ms: 6, actor: worker, op: cleanup, dead_ms: 1, expect: {jobs: 1}}
+      - {at_ms: 7, actor: reader, op: http, method: GET, path: "/api/v1/schedules/{s}/deliveries", expect: {status: 200, job_of: delivery, job_status: null}}
+      - {at_ms: 7, actor: reader, op: http, method: GET, path: "/api/v1/runs/{r}/finishes?limit=1", expect: {status: 400}}
+    expected:
+      responses_without: [input, payload_json, result_json, metadata_json, dedup_key, PRIVATE_DETAIL, PRIVATE_RESULT]
+      schedule_failures: 0
+      retained_deliveries: 1
+
+  - id: C75_dispatch_and_finish_lost_reply
+    category: distributed
+    suite: dispatch_durable
+    applies_to: *shared
+    summary: Reconcile the original authority after a lost delivery or final settlement acknowledgement.
+    clock: *t0
+    actors: [writer, peer]
+    fault_injection: drop_each_marked_reply_only_after_commit
+    initial_state:
+      dispatchers: {writer: [s], peer: [s]}
+      schedules: {s: {kind: enqueue, revision: 1, interval_seconds: 10, next_run_at_ms: 0, target: *fetchTarget}}
+      runs: {r: {items: [{item_key: x}], on_finish: *finish}}
+    steps:
+      - {at_ms: 0, actor: writer, op: dispatch_schedule, schedule: s, revision: 1, scheduled_for_ms: 0, next_run_at_ms: 10000, lose_reply: true, expect: {error: outcome_unknown}}
+      - {at_ms: 1, actor: peer, op: dispatch_schedule, schedule: s, revision: 1, scheduled_for_ms: 0, next_run_at_ms: 10000, expect: {error: invalid_state_transition}}
+      - {at_ms: 2, actor: peer, op: claim, as: member}
+      - {at_ms: 3, actor: peer, op: complete, attempt: member, lose_reply: true, expect: {error: outcome_unknown}}
+      - {at_ms: 4, actor: writer, op: reconnect}
+      - {at_ms: 5, actor: writer, op: inspect, expect: {delivery_count: 1, finish_count: 1}}
+    expected:
+      schedules: {s: {next_run_at_ms: 10000, occurrences_ms: [0]}}
+      finishes: {r: [{terminal_generation: "1", status: completed, outcome: enqueued}]}
+      job_count: 3
+      local_mutations: 0
+      automatic_resubmissions: 0
+
+  - id: C76_dispatch_layout_barrier
+    category: migration
+    suite: dispatch_durable
+    applies_to: *shared
+    summary: Preserve callback cursors and prior history while refusing unupgraded readers and fresh legacy writers.
+    clock: *t0
+    actors: [legacy, reader, operator]
+    fault_injection: try_pre_dispatch_handles_on_both_sides_of_cutover
+    initial_state:
+      layout_by_backend: {sqlite: "0004", postgres: "0004", redis: "0002"}
+      schedules: {cb: {interval_seconds: 60, paused: true, revision: 7, next_run_at_ms: 60000, retained_executions: 2}}
+      runs: {r: {status: completed, completed_items: 1, items: [{item_key: x, status: completed}]}}
+    steps:
+      - {at_ms: 0, actor: legacy, op: shutdown}
+      - {at_ms: 1, actor: reader, op: inspect, read_only: true, expect: {error: invalid_state_transition, layout_unchanged: true}}
+      - {at_ms: 2, actor: operator, op: upgrade_storage, expect: {layout_by_backend: {sqlite: "0005", postgres: "0005", redis: "0003"}}}
+      - {at_ms: 3, actor: operator, op: declare_schedule, schedule: s, expected_revision: 0, interval_seconds: 1, target: *fetchTarget}
+      - {at_ms: 4, actor: legacy, op: tick, fresh_handle: true, expect: {error: invalid_state_transition}}
+      - {at_ms: 4, actor: legacy, op: claim, fresh_handle: true, expect: {error: invalid_state_transition}}
+      - {at_ms: 5, actor: reader, op: inspect, read_only: true, expect: {callback_history_count: 2, finish_count: 0}}
+    expected:
+      schedules: {cb: {kind: callback, revision: 7, paused: true, next_run_at_ms: 60000}}
+      synthetic_deliveries: 0
+      worker_claims: 0

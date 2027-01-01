@@ -304,6 +304,55 @@ on **all** clients of a governed namespace. Do not admit governed work to a
 fallback queue, even before send: a local worker cannot observe a remote
 pause. Keep disposable fallback traffic on a separate authority.
 
+## Dispatch layout 0003 (M9 review)
+
+**Target, not the current Lua implementation.** Apply the [namespace
+barrier](README.md#dispatch-cutover-m9-review). Upgrade 0002 offline
+through the explicit paged operation (limit 1–64, default 16). Keep the
+marker at 0002 until the last verified page. Fence all old clients even
+between pages. Reject normal operations on an incomplete upgrade.
+Preserve older version checks; a 0001 prefix must complete its 0002
+upgrade first. Retain existing Schedule IDs, revisions, cursor, history,
+leases and Runs without adding retroactive effects.
+
+Use the v1 envelope, same clock and existing leader proof. Do not fetch
+or execute a second script to admit the related Job. In particular, no
+local Memory substitution even when the producer marks work disposable.
+
+| Operation | Inputs beyond the existing fields | Result |
+| --- | --- | --- |
+| upsert_schedule | callback only; expected_revision required after retirement | Callback state |
+| declare_schedule | calendar, mode, id, name, expected_revision, initial_next_run_at, private target | Enqueue state |
+| set_schedule_paused / unregister_schedule | schedule_id, expected_revision; paused boolean for the former | Changed definition or tombstone |
+| list_schedule_definitions | optional schedule_id for exact lookup including a tombstone | Public-safe current definitions |
+| list_due_schedules | cutoff, limit, optional paired after_ms and after_id | Bounded private definition page |
+| dispatch_schedule | schedule_id, instance_id, expected_revision, new job_id, trigger_source; automatic run_id, scheduled_for, next_run_at and leader generation if applicable; manual request_id instead | Finished delivery and Job association |
+| list_schedule_deliveries | schedule_id, page | Enqueue history with current Job status when retained |
+| submit_run | optional on_finish with when and private target | Run, no upfront finish Job |
+| list_run_finishes | run_id | Latest 16 generations and truncation flag |
+
+- Store due entries in one ordered index. For example, use a score-zero
+  ZSET with a fixed-width 14-digit Unix ms prefix followed by the raw
+  Schedule ID. Seek by exclusive full tuple and inclusive time cutoff
+  (exclusive next millisecond, or unbounded upper end at maximum).
+  Reindex on registration, both pause paths, resumption, replacement,
+  cursor advance, retirement and recreation. Page the existing Schedule
+  ID index during upgrade, not a global scan. Keep tombstones outside
+  the active inventory.
+- Recheck all proofs **before** mutation. The manual request binds its
+  ScheduleRun ID; an existing matching retained receipt wins before
+  generating a Job. Record a dedup hit without modifying the Job.
+  Use a delivery index ordered by start time and ID, removing its entries
+  with the existing finished history. Never discard tombstones with it.
+- Preflight the entire settlement including every affected Run, finish
+  target, counter and generated ID **before** the first write. Lua errors
+  do not roll back. Derive a distinct opaque finish Job ID from the Run
+  ID and new generation in a reserved namespace. Preserve the prevalidated
+  payload_json text; construct the private envelope without decoding the
+  business input. Use canonical decimal strings for terminal_generation,
+  just as for fencing tokens. Order by exact generation (not a float).
+  Never admit a finish by replaying a completed operation after reply loss.
+
 ## Fallback is a local availability trade-off
 
 | Situation | Required action |

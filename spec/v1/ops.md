@@ -160,7 +160,7 @@ Messages must not echo arbitrary input, private hosts or exception details.
 | 500 | internal_error |
 | 503 | backend_unavailable, registry_not_configured, outcome_unknown |
 
-An unavailable handler registry prevents **manual dispatch**, not reads.
+An unavailable handler registry prevents **manual callback execution**, not reads.
 `outcome_unknown` means the write may have committed. Reconcile with the
 original service; HTTP status alone cannot prove that a retry is safe.
 
@@ -228,6 +228,67 @@ For the CLI use `queue pauses`, `queue pause|resume --queue NAME` (optional
 not a live filter or an ID-only list. Direct database reads stay read-only;
 controls and replay require an authorized endpoint. Never provide a raw
 dedup-key command or a remote purge shortcut.
+
+## Dispatch operations (M9 review)
+
+The proposed `x-jobloom-dispatch` section of [openapi.yaml](openapi.yaml)
+is checked as a separate overlay. It is **not** advertised by existing
+services. Do not change the closed shapes or meanings of the 29 existing
+operations. Older readers can keep using the live inventory and ordinary
+ScheduleRun history. An Enqueue ScheduleRun reports **delivery**, never
+Job execution. The new operations expose the distinction explicitly.
+
+| Relative method and path | Permission | Semantics |
+| --- | --- | --- |
+| GET `/schedules/definitions` | `ops:read` | Live definitions by ID; optional exact `id` includes a matching tombstone |
+| POST `/schedules/declare` | `ops:dispatch` | Create, fully replace or explicitly recreate Enqueue using expected_revision |
+| POST `/schedules/set-paused` | `ops:dispatch` | Set one Enqueue pause at the observed revision |
+| POST `/schedules/unregister` | `ops:dispatch` | Retire one Enqueue revision, not physical deletion |
+| POST `/schedules/dispatch` | `ops:dispatch` | Manual Enqueue for an exact revision and request_id; return the committed delivery |
+| GET `/schedules/{id}/deliveries` | `ops:read` | Retained Enqueue receipts, newest first by started_at then ID, normal cursor and limits |
+| GET `/runs/{id}/finishes` | `ops:read` | Bounded, unpaged [terminal history](retention.md#dispatch-history-m9-review) |
+
+- Use HTTP 200 for these successes. Only the named GETs accept the specified
+  query parameters. Require closed JSON POST objects ≤64 KiB. Reject
+  duplicate/unknown fields, null optionals and missing preconditions.
+  Apply §1.4 calendar validation, exact ID and nonblank name checks.
+  Require a write-only JSON object `input` (≤16 KiB of original UTF-8 JSON)
+  for the approved, non-sensitive payload. Never accept a business key,
+  lease, Job ID, executable, URL destination or credentials as dispatch
+  configuration. Only the SDK can set dedup/resource keys. To avoid
+  silently dropping those options, replacement of definitions containing
+  them requires the SDK (409).
+- `ops:dispatch` is a **new independent** grant. Require a writable host
+  and explicit grant at each federation hop before lookup or forwarding.
+  Even this grant is insufficient without host authorization of the exact
+  [action and target](sdk.md#dispatch-capabilities-m9-review). Deny
+  by default (403), including an unapproved queue/type or input. A
+  read-only deployment never starts a dispatcher. Callback-only
+  `/schedules/{id}/run`, `/pause` and `/resume` cannot operate on Enqueue;
+  reject wrong-kind commands with 409, never reinterpret a legacy control
+  as permission to enqueue. Keep callback Run Now at 202.
+- A positive revision is an exact CAS, not a timestamp. Zero never matches
+  a tombstone. On 409 reload and require fresh confirmation, never rebase
+  a request automatically. Unknown IDs yield 404 for resource operations.
+  Definition lookup is a list (empty for absence); only an exact lookup
+  returns a tombstone. Keep retained deliveries readable after unregister.
+  The live schedule inside a definition must have the same ID as its wrapper.
+- Return only reviewed fields, never raw input, results, metadata or keys.
+  A delivery is immutable except for the **current** Job status projection.
+  A retained finish is `enqueued` or `skipped`. Only skipped summaries
+  omit the Job association. Keep job_id and use a null job_status when
+  the target is no longer retained. Lookup failure is not evidence of
+  deletion. Read associations in a bounded batch, not one call per row.
+  Validate canonical positive signed-int64 terminal generations, exact
+  parent IDs, order and terminal counts at the adapter and proxy, not just
+  the JSON Schema's string pattern. Refuse mismatched write receipts.
+  Apply [request identity and retention](README.md#enqueue-occurrences)
+  on both SDK and HTTP; a lost reply is not a new intent.
+- In the CLI plan `schedule definitions|deliveries`, `run finishes` and
+  `schedule declare|set-paused|unregister|dispatch`. The latter four take
+  the exact JSON body on stdin and require an authorized endpoint. Keep
+  direct database viewing read-only, credentials service-local and
+  declarative input out of arguments, URLs and logs.
 
 ## Companion CLI and local federation mount
 

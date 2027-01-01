@@ -1,0 +1,29 @@
+{
+  "queues": ["a", "b", "c"],
+  "turns": 12,
+  "backlog": [
+    {"strategy": "strict", "cycle": ["a"]},
+    {"strategy": "round_robin", "cycle": ["a", "b", "c"]},
+    {"strategy": "weighted", "weights": [3, 2, 1], "cycle": ["a", "a", "a", "b", "b", "c"]}
+  ],
+  "holes": [
+    {"strategy": "strict", "probes": [["a", "b"], ["a", "b"], ["a", "b"]]},
+    {"strategy": "round_robin", "probes": [["a", "b"], ["c"], ["a", "b"]]},
+    {"strategy": "weighted", "weights": [3, 2, 1], "probes": [["a", "b"], ["b"], ["c"]]}
+  ],
+  "invalid": [
+    {"strategy": "strict", "queues": []},
+    {"strategy": "strict", "queues": ["a", "a"]},
+    {"strategy": "round_robin", "queues": [" "]},
+    {"strategy": "random", "queues": ["a"]},
+    {"strategy": "strict", "queues": ["a"], "weights": [1]},
+    {"strategy": "round_robin", "queues": ["a"], "weights": [1]},
+    {"strategy": "weighted", "queues": ["a"]},
+    {"strategy": "weighted", "queues": ["a", "b"], "weights": [1]},
+    {"strategy": "weighted", "queues": ["a"], "weights": [0]},
+    {"strategy": "weighted", "queues": ["a"], "weights": [-1]},
+    {"strategy": "weighted", "queues": ["a"], "weights": [1.5]},
+    {"strategy": "weighted", "queues": ["a"], "weights": [true]},
+    {"strategy": "weighted", "queues": ["a"], "weights": [65]}
+  ]
+}

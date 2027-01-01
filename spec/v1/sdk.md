@@ -107,6 +107,80 @@ on `jlq_` followed by the first 32 lowercase hex digits of SHA-256 over the
 UTF-8 string `physical_schema:table_prefix`. A subscriber need not own a
 scheduler or maintenance lease.
 
+## Dispatch capabilities (M9 review)
+
+Use separate optional store capabilities for [atomic dispatch and
+finishes](README.md#19-declarative-dispatch-and-run-finishes-m9-review).
+Do not widen a required callback, reader or third-party backend interface.
+An old adapter can run the existing callback-only loop on its original
+layout, never interpret new rows or emulate an admission with two calls.
+Reject explicitly requested unsupported capabilities with
+`backend_unavailable` before changing state. An incompatible stored version
+is `invalid_state_transition`. Preserve the browser-safe TS root.
+
+- Keep `register_schedule` for callbacks and support an explicit expected
+  revision for guarded registration. Keep the old Run Now API callback-only.
+  Enqueue uses distinct declaration and manual verbs. Require an explicit
+  host policy for the namespace, action, schedule ID, cadence, mode, target
+  queue/type and exact private input. Default deny. Authorize replacements
+  against **both** the current and proposed definitions. A local handler,
+  leadership or Ops read/control grant supplies none of these rights.
+- An authorized scheduler can start with no local callbacks or Job handlers.
+  Do not issue wildcard Job claims. Before automatic or manual Enqueue,
+  evaluate the immutable definition against current dispatch policy outside
+  storage locks; submit only its exact revision and trigger proof, never
+  caller-replaced Job fields. A policy denial cannot spend an occurrence.
+  Do not run application code inside a transaction or Lua script.
+- Validate and detach `on_finish` when admitting a Run. The host authorizes
+  that target for every selected terminal generation, including outcomes
+  caused by later authorized cancellation or retry. No Ops command can
+  install or edit a finish. All settling stores, including maintenance-only
+  processes, must honor the stored policy without a local registry.
+- Use a single immutable [queue policy](retention.md#local-queue-policies-m9-review)
+  per consuming runtime. Validate before registration or claims. Keep
+  handler eligibility, availability, admission stop and hot slot checks
+  on each sweep. The registry advertises queue names once, not weights.
+
+### Bounded due discovery
+
+Built-in scheduler ticks must **not** call the complete Ops inventory.
+Use one indexed page per tick, across both modes and kinds. Use defaults
+and bounds below in every language; track the continuation in the local
+scheduler, never on the Schedule itself.
+
+1. At sweep start sample the authority clock (`cutoff`). Select enabled,
+   unpaused, non-deleted definitions with a non-null `next_run_at <= cutoff`
+   and strictly after the previous `(next_run_at, id)` tuple, in ascending
+   instant then bytewise ID order. Default and maximum page 64, minimum 1.
+   Use a seek, not OFFSET, a full sort or an unbounded read before slicing.
+2. Inspect at most the requested rows. Advance past **every inspected**
+   tuple, including absent callbacks, denied targets, busy guards and stale
+   observations. A full page continues next tick with this fixed cutoff.
+   A short or empty page ends the sweep; resample and restart next tick.
+   Never wrap or fetch a second page in the same tick. A continuously due
+   prefix cannot hide later stable rows. An insertion behind the cursor
+   waits for the next sweep. A restart may rescan, never redispatch a tick.
+3. Use the current store clock, not the sweep cutoff, for missed ticks and
+   the atomic claim. Recheck §1.4/§1.9 even for a just-read row. Compute
+   the proposed next time outside the write; a stale proposal loses CAS.
+   Process each tuple at most once per page. On shutdown stop before the
+   next operation. On store failure stop the pass and report it; keep the
+   last inspected position, not the end of an unread page. No retry of an
+   uncertain write. A read failure is not an empty result.
+4. Elect/renew independently of page contents, including empty, future-only
+   and entirely ineligible pages. Drive eligibility from configured leader
+   callbacks or explicit Enqueue leader participation, not a full scan.
+   Renewal must not wait for callbacks or a long page. Loss immediately
+   invalidates local leadership; the store still checks each proof. Standby
+   may run CAS. All leader contenders must cover the same callback revisions
+   **and** authorized leader targets. Use CAS for heterogeneous registries.
+
+Count one due-page request (≤64 records, no lookahead), at most one cutoff
+sample and at most one dispatch/claim per inspected row. Count renewal,
+clock reads, actual driver statements and callback work separately. Include
+the approved private definition for policy evaluation in the internal
+page, not in Ops. Use **no** per-future-schedule or per-skipped-row fetch.
+
 ## Packaged data and evidence
 
 Only the ordered SQLite/PostgreSQL pairs in `spec/v1/schema/` and

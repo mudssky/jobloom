@@ -19,30 +19,43 @@ GOVERNANCE = {
     "governance_redis": ({"C55"}, {"redis"}),
     "governance_upgrade": ({"C56"}, BACKENDS - {"memory"}),
 }
-GOVERNANCE_CASES = set().union(*(cases for cases, _ in GOVERNANCE.values()))
+DISPATCH = {
+    "dispatch": ({f"C{n}" for n in range(57, 75)}, BACKENDS),
+    "dispatch_durable": ({"C75", "C76"}, BACKENDS - {"memory"}),
+}
+DISPATCH_CASES = set().union(*(cases for cases, _ in DISPATCH.values()))
+MATRIX = GOVERNANCE | DISPATCH
 # Without a barrier these would be sequential happy paths, not race tests.
-GOVERNANCE_RACES = {
+REQUIRED_RACES = {
     "C41": ["claim", "pause_queue"],
     "C45": ["complete", "fail", "heartbeat", "rescue_expired_leases", "retry"],
     "C52": ["cleanup", "upsert_worker"],
     "C53": ["claim", "claim"],
+    "C57": ["tick", "tick"],
+    "C59": ["dispatch_schedule_now", "dispatch_schedule_now"],
+    "C61": ["dispatch_schedule", "unregister_schedule"],
+    "C65": ["complete", "complete"],
+    "C67": ["cancel_run", "complete"],
+    "C72": ["run_once", "run_once"],
 }
-CASES = {f"C{n:02}" for n in range(1, 40)} | GOVERNANCE_CASES
+CASES = {f"C{n:02}" for n in range(1, 77)}
 SUITES = {"backend", "runtime", "fallback", "leader", "sqlite", "http", "interop",
-          "worker_limits", "dynamic_config", *GOVERNANCE}
+          "worker_limits", "dynamic_config", *MATRIX}
 SDKS = {"rust", "go", "python", "ts"}
 # Validate the common step envelope, not an SDK-specific call signature.
 OPS = {
     "acquire_leader", "begin", "cancel_by_dedup_key", "cancel_job", "cancel_run", "claim", "claim_manual",
-    "claim_schedule", "cleanup", "clone_run", "commit", "complete", "cooldown_resource", "delete_config",
-    "delete_resource_limit", "deregister_worker", "disconnect", "drain_local", "enqueue", "enqueue_in_tx",
+    "claim_schedule", "cleanup", "clone_run", "commit", "complete", "cooldown_resource", "declare_schedule",
+    "delete_config", "delete_resource_limit", "deregister_worker", "disconnect", "dispatch_schedule",
+    "dispatch_schedule_now", "drain_local", "enqueue", "enqueue_in_tx",
     "expire_jobs", "fail", "finish_schedule", "get_effective_config", "get_job_by_dedup_key", "heartbeat",
     "heartbeat_worker", "http", "inspect", "list_configs", "list_queue_pauses", "list_workers", "next_cron",
-    "pause_job_type", "pause_queue", "pause_run", "reconnect", "register_config_schema", "release_leader",
+    "pause_job_type", "pause_queue", "pause_run", "probe_policies", "reconnect", "register_config_schema",
+    "register_schedule", "release_leader",
     "renew_leader", "rerun_failed", "rescue_expired_leases", "rescue_schedules", "resume_job_type",
     "resume_queue", "resume_run", "retry", "retry_dead_job", "rollback", "run_once", "seed_token",
-    "set_resource_limit", "shutdown", "start", "submit_run", "tick", "upgrade_storage", "upsert_config",
-    "upsert_worker",
+    "set_resource_limit", "set_schedule_paused", "shutdown", "start", "submit_run", "tick",
+    "unregister_schedule", "upgrade_storage", "upsert_config", "upsert_worker",
 }
 
 
@@ -55,21 +68,28 @@ REQUIRED = {
     "claim_manual": {"schedule"},
     "claim_schedule": {"schedule", "revision", "scheduled_for_ms", "next_run_at_ms"},
     "cooldown_resource": {"resource_key", "delay_ms"},
+    "declare_schedule": {"schedule", "expected_revision", "target"},
     "delete_config": {"scope_type", "scope_id"},
     "delete_resource_limit": {"resource_key"},
     "deregister_worker": {"worker_id"},
+    "dispatch_schedule": {"schedule", "revision", "scheduled_for_ms", "next_run_at_ms"},
+    "dispatch_schedule_now": {"schedule", "expected_revision", "request_id"},
     "finish_schedule": {"execution", "status"},
     "get_effective_config": {"namespace"},
     "get_job_by_dedup_key": {"queue", "dedup_key"},
     "heartbeat_worker": {"worker_id"},
     "http": {"method", "path"},
     "next_cron": {"cron_expr", "timezone", "after", "expect"},
+    "probe_policies": {"group", "expect"},
     "register_config_schema": {"namespace", "schema_json"},
+    "register_schedule": {"schedule"},
     "retry": {"attempt", "retry_at_ms"},
     "retry_dead_job": {"job"},
     "seed_token": {"job", "fencing_token"},
     "set_resource_limit": {"resource_key"},
+    "set_schedule_paused": {"schedule", "expected_revision", "paused"},
     "submit_run": {"items"},
+    "unregister_schedule": {"schedule", "expected_revision"},
     "upsert_config": {"scope_type", "scope_id", "config_json"},
     "upsert_worker": {"worker_id"},
     **{op: {"attempt"} for op in ("complete", "fail", "heartbeat")},
@@ -129,10 +149,10 @@ def check_steps(case, code, actors):
         require(len(group) >= 2 and len(set(participants)) == len(group) and
                 len(set(offsets)) == 1 and indices[-1] - indices[0] + 1 == len(group),
                 f"{code}: {name} needs contiguous simultaneous steps by distinct actors")
-    if code in GOVERNANCE_RACES:
-        require(any(sorted(steps[i]["op"] for i, _, _ in group) == GOVERNANCE_RACES[code]
+    if code in REQUIRED_RACES:
+        require(any(sorted(steps[i]["op"] for i, _, _ in group) == REQUIRED_RACES[code]
                     for group in races.values()),
-                f"{code}: missing governance race")
+                f"{code}: missing required race")
 
 
 def check_phase_fixture(path, api):
@@ -168,30 +188,124 @@ def check_claim_windows(path):
             "C42: missing boundary or incorrect progress bound")
 
 
-def check_governance_http(cases, paths):
+def check_queue_policies(path, expected):
+    """Recompute tickets and exact empty-prefix probes independently of the SDKs."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    queues, turns = data["queues"], data["turns"]
+    require(queues == ["a", "b", "c"] and turns == 12, "C70: incomplete backlog")
+    for group in ("backlog", "holes"):
+        rows = data[group]
+        require([r["strategy"] for r in rows] == ["strict", "round_robin", "weighted"],
+                f"C70: missing strategy for {group}")
+        for row in rows:
+            strategy = row["strategy"]
+            weights = row.get("weights", [1, 1, 1])
+            require(all(type(w) is int for w in weights)
+                    and (weights == [3, 2, 1] if strategy == "weighted" else "weights" not in row),
+                    f"C70: unexpected {strategy} weights")
+            tickets = [q for q, n in zip(queues, weights, strict=True) for _ in range(n)]
+            if group == "backlog":
+                cycle = tickets[:1] if strategy == "strict" else tickets
+                counts = [cycle.count(q) * (turns // len(cycle)) for q in queues]
+                require(row["cycle"] == cycle and expected["counts"][strategy] == counts,
+                        f"C70: {strategy} distribution drift")
+                continue
+            # Only 'a' is blocked. A serial sweep resumes after the winning
+            # ticket, not the skipped block and not the entire winning block.
+            cursor, probes = 0, []
+            for _ in range(3):
+                start = tickets[cursor]
+                if start == "a":
+                    cursor = tickets.index("b")
+                probes.append(["a", "b"] if start == "a" else [start])
+                cursor = 0 if strategy == "strict" else (cursor + 1) % len(tickets)
+            require(row["probes"] == probes, f"C71: {strategy} empty-prefix drift")
+
+    def valid(row):
+        names, weights = row["queues"], row.get("weights")
+        if not (1 <= len(names) <= 64 and all(q.strip() for q in names) and len(set(names)) == len(names)):
+            return False
+        if row["strategy"] != "weighted":
+            return row["strategy"] in ("strict", "round_robin") and "weights" not in row
+        return isinstance(weights, list) and len(names) == len(weights) and all(
+            type(w) is int and 1 <= w <= 64 for w in weights)
+
+    invalid = data["invalid"]
+    require(not any(valid(row) for row in invalid), "C70: valid policy in invalid corpus")
+    # Python considers True == 1; keep the type as well as the numeric value.
+    bad_weights = {(type(w), w) for row in invalid if row["strategy"] == "weighted" for w in row.get("weights", [])}
+    require({(int, -1), (int, 0), (int, 65), (bool, True), (float, 1.5)} <= bad_weights
+            and any(r["strategy"] == "weighted" and "weights" not in r for r in invalid),
+            "C70: missing invalid weights")
+
+
+def check_dispatch_vector(case, code, scenarios):
+    """Keep the boundary fixtures stronger than a sequential happy path."""
+    state, steps, expected = case["initial_state"], case["steps"], case["expected"]
+    if code == "C59":
+        intents = [s["request_id"] for s in steps if s["op"] == "dispatch_schedule_now"]
+        require(len(intents) == 4 and len(set(intents[:3])) == 1 and intents[3] != intents[0]
+                and all(re.fullmatch("[0-9a-f]{32}", value) for value in intents),
+                "C59: missing repeated and distinct intents")
+    elif code == "C63":
+        groups = state["due_series"]["groups"]
+        pages = [s["expect"]["due_rows"] for s in steps if s["op"] == "tick"]
+        blocked = sum(groups[k] for k in ("missing_callback", "denied_enqueue", "busy_callback"))
+        require(state["page_size"] == blocked == 64 and groups["local_callback"] == groups["allowed_enqueue"] == 1
+                and pages == [64, 2, 64] and state["future_count"] == 4096
+                and expected["due_page_requests"] == [1, 1, 1] and expected["scheduler_inventory_calls"] == 0,
+                "C63: missing bounded progress past an ineligible page")
+    elif code == "C66":
+        generations = [r["terminal_generation"] for r in expected["finishes"]["r"]]
+        require(generations == ["2", "1"] and expected["distinct_pending_finish_jobs"] == 2,
+                "C66: missing independent finish on reopen")
+    elif code in {"C70", "C71"}:
+        require(state["fixture"] == "queue-policies.json", f"{code}: missing shared queue fixture")
+        if code == "C70":
+            check_queue_policies(scenarios.with_name(state["fixture"]), expected)
+    elif code == "C75":
+        require([s["op"] for s in steps if s.get("lose_reply") and s["expect"]["error"] == "outcome_unknown"]
+                == ["dispatch_schedule", "complete"], "C75: missing lost commit acknowledgement")
+    elif code == "C76":
+        layouts = [s["expect"]["layout_by_backend"] for s in steps if s["op"] == "upgrade_storage"]
+        require(state["layout_by_backend"] == {"sqlite": "0004", "postgres": "0004", "redis": "0002"}
+                and layouts == [{"sqlite": "0005", "postgres": "0005", "redis": "0003"}],
+                "C76: missing dispatch version barrier")
+
+
+def check_http(cases, paths, suite, tag, count):
     """A declared grant must match both the permitted and rejected actors."""
     required = {(path, method) for path, item in paths.items() for method, op in item.items()
-                if "Governance" in op.get("tags", [])}
-    require(len(required) == 6, "governance: incomplete route inventory")
-    covered = set()
+                if tag in op.get("tags", [])}
+    require(len(required) == count, f"{suite}: incomplete route inventory")
+    covered, denied = set(), set()
     for case in cases:
-        if case["suite"] != "governance":
+        if case["suite"] != suite:
             continue
         for step in case["steps"]:
             if step["op"] != "http":
                 continue
-            path = step["path"].partition("?")[0]
+            path = re.sub(r"\{\w+\}", "{id}", step["path"].partition("?")[0])
             method = step["method"].lower()
             operation = paths[path][method]
             auth = case["initial_state"]["ops"]
             grants = [auth["grants"][step["actor"]]] if "grants" in auth else auth["scopes"]
             allowed = operation["x-permission"] in grants and (method == "get" or auth["writes"])
             status = step["expect"]["status"]
+            if not allowed:
+                denied.add((path, method))
+            elif operation["operationId"] == "declareSchedule" and status != 400:
+                target = {key: step["body"][key] for key in ("queue", "job_type", "input")}
+                allowed = target in auth["approved"]
+                require(allowed != (step["expect"].get("reason") == "target_denied"),
+                        f"{case['id']}: target policy drift")
             require(str(status) in operation["responses"] and allowed == (status != 403),
                     f"{case['id']}: {path} status or permission drift")
-            if status == 200:
+            if status == 200 and (path, method) in required:
                 covered.add((path, method))
-    require(covered == required, "governance: missing successful HTTP vector")
+    require(covered == required, f"{suite}: missing successful HTTP vector")
+    if suite == "dispatch":
+        require(required <= denied, "dispatch: missing rejected grant")
 
 
 def check_vectors(doc, scenarios=SCENARIOS):
@@ -205,8 +319,8 @@ def check_vectors(doc, scenarios=SCENARIOS):
         backends = strings(gate["backends"], f"{suite}.backends")
         require(backends <= BACKENDS, f"{suite}: unknown backend")
         cases = strings(gate["cases"], f"{suite}.cases")
-        if suite in GOVERNANCE:
-            require((cases, backends) == GOVERNANCE[suite], f"{suite}: incomplete governance matrix")
+        if suite in MATRIX:
+            require((cases, backends) == MATRIX[suite], f"{suite}: incomplete matrix")
         for code in cases:
             require(code not in required, f"{code}: assigned to multiple suites")
             required[code] = (suite, backends)
@@ -227,9 +341,11 @@ def check_vectors(doc, scenarios=SCENARIOS):
         require((case["suite"], targets) == required[code], f"{code}: scope differs from coverage")
         require(isinstance(case["initial_state"], dict), f"{code}: invalid initial_state")
         require(isinstance(case["expected"], dict) and case["expected"], f"{code}: empty expected")
-        if case["suite"] in ("fallback", "leader", "sqlite") or case["suite"].startswith("governance_"):
+        if case["suite"] in ("fallback", "leader", "sqlite", "dispatch_durable") or case["suite"].startswith("governance_"):
             require(case.get("fault_injection"), f"{code}: missing fault injection")
         check_steps(case, code, strings(case["actors"], f"{code}.actors"))
+        if code in DISPATCH_CASES:
+            check_dispatch_vector(case, code, scenarios)
         if code in {"C30", "C39"}:
             require(any(step.get("fixture") == "phase-labels.json" for step in case["steps"]),
                     f"{code}: missing shared phase fixture")
@@ -239,7 +355,9 @@ def check_vectors(doc, scenarios=SCENARIOS):
     require(ids.keys() == CASES, f"missing vectors: {sorted(CASES - ids.keys())}")
     api = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
     check_phase_fixture(scenarios.with_name("phase-labels.json"), api)
-    check_governance_http(doc["scenarios"], api["paths"])
+    check_http(doc["scenarios"], api["paths"], "governance", "Governance", 6)
+    paths = api["paths"] | api["x-jobloom-dispatch"]["paths"]
+    check_http(doc["scenarios"], paths, "dispatch", "Dispatch", 7)
     return ids
 
 

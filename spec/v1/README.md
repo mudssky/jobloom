@@ -13,6 +13,9 @@ Apply the [rollout barrier](#governance-cutover) before sharing a store.
 Neither the `v1` protocol label nor an older published package implies
 support for these operations.
 
+The [M9 dispatch profile](#19-declarative-dispatch-and-run-finishes-m9-review)
+is under review, not part of that current storage or public API.
+
 ## 1. Domain and atomic transitions
 
 ### 1.1 Run (optional batch)
@@ -139,6 +142,9 @@ on a conflict; do not silently adjust either setting. The independent job
 poll interval does not participate in this check.
 
 ### 1.4 Schedule and ScheduleRun
+
+These are the callback rules. The [proposed Enqueue target](#enqueue-occurrences)
+shares the calendar and automatic CAS, not the callback execution lease.
 
 Use exactly one positive integral interval_seconds or a numeric 5-field cron
 (minute first) / 6-field cron (second first). Common grammar: *, lists, ranges,
@@ -395,6 +401,149 @@ Never resolve a replacement and cancel it on the caller's behalf.
 For dead standalone Jobs use [preview and confirmed replay](ops.md#governance-operations-m8);
 the preview is neither an authorization nor a lock.
 
+### 1.9 Declarative dispatch and Run finishes (M9 review)
+
+**Proposed, not enabled by v1.** The current SDKs and public paths remain
+at M8. See the [capability boundary](sdk.md#dispatch-capabilities-m9-review),
+[Ops grants](ops.md#dispatch-operations-m9-review) and
+[executable inventory](conformance/README.md#m9-dispatch-inventory).
+This adds two ways to admit an ordinary Job, not another execution engine.
+
+#### Schedule identity and lifecycle
+
+`id` is the durable identity within a namespace, not the display name.
+Keep target kind (`callback` or `enqueue`) independent of election mode
+(`cas` or `leader`). Existing schedules are callbacks. Kind is immutable,
+even across deletion: use another ID to switch kinds. A live Enqueue
+definition stores the calendar, mode and a private Job target. Require
+explicit nonblank queue and job_type, validated payload_json (default
+`{}`) and optionally dedup_key and concurrency_key. For both Enqueue and
+finish targets, limit the supplied JSON text to 16 KiB of UTF-8 before
+admission, excluding any generated finish envelope. Validate once at
+definition/submission, not by reserializing in another language at fire
+time. Use priority 0, max_attempts 3 and run_at = dispatch time. No caller
+receipt, run_id, delayed start, expiry, cache or local fallback. No
+implicit lookup of the dispatcher's registered Job policies.
+
+Use one conditional write on the Schedule, including the missing-row case.
+Use exact integer revisions 1–2147483647. Zero is a create precondition,
+never a stored revision. Reject stale state, overflow and kind changes with
+`invalid_state_transition` before mutation; never wrap or recycle revisions.
+
+| Action | Required state | Effect |
+| --- | --- | --- |
+| Declare | Absent, expected_revision = 0 | Create at 1, enabled and unpaused |
+| Replace Enqueue | Live, exact positive revision | Full replacement, increment even for equal input, preserve enabled/paused |
+| Set Enqueue pause | Live, exact positive revision | Increment only on change; preserve automatic cursor |
+| Unregister either kind | Live, exact positive revision | Increment, retain tombstone and history; remove target, next time and due entry |
+| Recreate | Exact tombstone revision, same kind | Increment, fresh enabled/unpaused definition, no inherited inputs or cursor |
+
+Creation, replacement and recreation compute a fresh first occurrence
+strictly after store time per §1.4. Default name to ID, mode to CAS and
+timezone to UTC. Reject an already stale proposal. For Enqueue, compute
+the first instant after the later of now and the last automatic occurrence
+of this ID, even after history trim or clock regression.
+An explicit declaration is **not** an unconditional startup upsert. A
+tombstone is not an absent ID. Keep it through cleanup. Removal never
+cancels an admitted Job or rewrites a retained execution. For callbacks,
+reject unregister while a ScheduleRun is running (`schedule_already_running`);
+finish or rescue it first. Keep ordinary callback registration, manual
+execution and pause behavior from §1.4 on never-retired IDs. After first
+unregister require a matching revision even to rebind a callback; an old
+process cannot recreate or overwrite it by replaying startup registration.
+Bind local handlers to the observed definition revision, not just the ID.
+A stale binding neither claims nor executes a newer definition.
+
+#### Enqueue occurrences
+
+Authorize the exact persisted definition, not a Job supplied at fire time.
+A dispatcher may have **zero** business handlers. Automatic dispatch uses
+§1.4 calendar, missed-tick coalescing and the same unique
+`(schedule_id, scheduled_for)` across all revisions. Under one authority:
+
+1. Recheck kind, enabled, revision, pause, exact due cursor, proposed
+   next time strictly after now, and a live matching `scheduler` holder
+   and generation for automatic leader mode. A stale occurrence is
+   `invalid_state_transition`; a lost leadership proof is `fencing_mismatch`.
+2. If there is no active dedup owner, admit one standalone Job. Otherwise
+   bind that exact owner only if it is a non-expired standalone Job of the
+   intended type. An incompatible owner means `already_exists` without
+   consuming the occurrence. Never bump, reschedule or change a hit.
+3. Commit the Job decision, a **finished** ScheduleRun, schedule summary
+   and (automatic only) last fired scheduled_for and next cursor together.
+   No intermediate visible lease or client-side enqueue after CAS.
+   Store the definition revision, outcome (`enqueued` or `deduplicated`)
+   and exact job_id. The record is `completed` even if the Job later dies.
+   Neither completion nor failure
+   of that Job changes the dispatch record or schedule failure count.
+
+An Enqueue dispatch occupies only this atomic operation: no running_run_id
+after admission, no execution callback or leased dispatch to rescue.
+`allow_concurrent` is false for Enqueue; a distinct manual or later
+automatic occurrence may enqueue while the earlier Job is running.
+Use dedup for coalescing or a resource limit of one to serialize starts.
+M8 pause and cooldown affect **claim**, never this admission.
+
+Manual Enqueue requires a live enabled definition, exact revision and a
+fresh opaque request_id (32 lowercase hex digits). It may bypass a schedule
+pause, needs no leader, has no scheduled_for and never moves the cursor.
+Use `srun_` plus the request_id as its ScheduleRun ID. Concurrent or
+repeated requests for that same binding return the **same retained**
+delivery, not a second Job, even without a dedup key. Recheck authorization
+and current revision first. An ID collision with another binding is
+`already_exists`; never return another schedule's receipt. A distinct
+request is a new intent. Do not accept Enqueue through callback or
+event claims.
+
+Validation, authorization, storage conflicts or a failed CAS leave **no**
+partial transition. After an ambiguous commit report `outcome_unknown`;
+reconcile the original occurrence or manual ID on the same store. Never
+blindly repeat, choose a fresh request ID or switch authority. See
+[receipt lifetimes](retention.md#dispatch-history-m9-review).
+
+#### One finish per terminal generation
+
+`submit_run(on_finish=...)` may declare one private standalone target
+(queue, job_type, payload_json, optional concurrency_key) and `when`:
+a nonempty set of distinct terminal statuses, default all four. Reject
+dedup keys, caller receipts, expiry and nested dispatch. Validate and
+authorize the complete target at submission; it is immutable for that
+Run. It cannot block settlement on a later host callback or an unrelated
+active key. Runs without a policy have no finish history or generated Jobs.
+
+For a configured Run start terminal_generation at 0. In the **same**
+locked transition as the member, counters and Run, recompute §1.1 once
+after all changes to that Run. Only a nonterminal → terminal edge
+increments the generation. Seal one immutable summary keyed by
+`(run_id, terminal_generation)`. Use exact signed 64-bit ordinals, decimal
+strings on JSON boundaries. At maximum reject reopening, never wrap.
+
+| Result of the transition | Summary | Standalone Job |
+| --- | --- | --- |
+| Any pending, running or retry_wait member remains | None | None |
+| All succeeded | `completed` | Only if selected |
+| No successes and not cancelled by Run control | `failed` | Only if selected |
+| Some successes and some dead/cancelled members | `partial_failed` | Only if selected |
+| Whole-Run cancellation | `cancelled` once, not per member | Only if selected |
+| Rejected, stale or repeated settlement | No change | None |
+| In-place dead member retry | Reopen per §1.1, keep prior summaries | None until the next terminal edge |
+| Clone / rerun_failed | Independent child, no inherited policy | None |
+
+Apply this to normal and cache-hit completion, permanent failure, exhausted
+retry, timeout/lease rescue, start expiry, Job cancellation (including
+conditional cancellation by key) and whole-Run cancellation. A cancelled
+member is not a cancelled Run. Publish the summary even on a condition
+miss (`skipped`, no job_id). On a match reserve a fresh Job ID and enqueue
+immediately with the defaults above. Its
+private payload is `{"input": <declared JSON>, "run": <snapshot>}`.
+The snapshot contains run_id, terminal_generation, status, total_items,
+completed_items, failed_items, cancelled_items and finished_at_ms (UTC
+Unix milliseconds); running_items is zero. Never reconstruct an old
+summary from a reopened Run. The Job has no run_id membership, consumes
+no parent slot, and cannot change the parent's counts or terminal state.
+This guarantees admission per selected generation, **not** exactly-once
+execution or external effects.
+
 ## 2. Storage and migration boundary
 
 The seven domain tables and schema_migrations in schema/{sqlite,postgres}.sql
@@ -495,6 +644,26 @@ acquisition and **skip the contested work**, never treat a skipped gate as
 absent. Protect absent-row races too. Recheck the store clock and capacity
 after locking. A deadlock or ambiguous commit is not a successful empty claim.
 
+### Dispatch cutover (M9 review)
+
+Target SQL `0005` and [Redis `0003`](redis-model.md#dispatch-layout-0003-m9-review).
+Use the [offline barrier](#governance-cutover) again. Older schedulers
+could treat an Enqueue definition as a callback; older consumers could
+settle the last member without its finish. Drain callback executions,
+fence **all** writers including existing connections, back up, upgrade
+once per namespace and verify before enabling only compatible clients.
+Unsupported layouts fail closed; read-only handles never migrate. Keep
+existing schedules as callbacks, exact revisions, pause state, cursors,
+leader generations and history. No synthetic delivery or historical finish
+for earlier work. Reverting a feature flag does not downgrade storage.
+
+In PostgreSQL serialize Schedule changes before the scheduler lease
+check and Job admission. Protect first creation and recheck after waits;
+never take a Schedule or Leader lock while holding an admitted Job lock.
+Retain M8 Run → Job → Attempt ordering for settlement. The finish insert
+has no active-key conflict or dependency on any other Run. Roll back the
+whole transition on failure; preflight all effects on non-rollback stores.
+
 ## 3. Backends and fallback
 
 memory is volatile; sqlite is single-host; postgres is multi-instance; redis
@@ -567,6 +736,21 @@ Governance capabilities (see [SDK boundaries](sdk.md#governance-capabilities-m8)
 | Dead-letter preview | `preview_dead_jobs` | `PreviewDeadJobs` | `preview_dead_jobs` | `previewDeadJobs` |
 | Confirmed replay | `replay_dead_jobs` | `ReplayDeadJobs` | `replay_dead_jobs` | `replayDeadJobs` |
 | Bounded expiry pass | `expire_jobs` | `ExpireJobs` | `expire_jobs` | `expireJobs` |
+
+[Dispatch review targets](#19-declarative-dispatch-and-run-finishes-m9-review)
+(not yet SDK capabilities):
+
+| Operation | Rust | Go | Python | TypeScript |
+| --- | --- | --- | --- | --- |
+| Declare or replace Enqueue | `declare_schedule` | `DeclareSchedule` | `declare_schedule` | `declareSchedule` |
+| Conditional pause | `set_schedule_paused` | `SetSchedulePaused` | `set_schedule_paused` | `setSchedulePaused` |
+| Unregister | `unregister_schedule` | `UnregisterSchedule` | `unregister_schedule` | `unregisterSchedule` |
+| Manual Enqueue | `dispatch_schedule_now` | `DispatchScheduleNow` | `dispatch_schedule_now` | `dispatchScheduleNow` |
+| Read definitions | `list_schedule_definitions` | `ListScheduleDefinitions` | `list_schedule_definitions` | `listScheduleDefinitions` |
+| Deliveries | `list_schedule_deliveries` | `ListScheduleDeliveries` | `list_schedule_deliveries` | `listScheduleDeliveries` |
+| Terminal summaries | `list_run_finishes` | `ListRunFinishes` | `list_run_finishes` | `listRunFinishes` |
+| Due discovery (store) | `list_due_schedules` | `ListDueSchedules` | `list_due_schedules` | `listDueSchedules` |
+| Atomic dispatch (store) | `dispatch_schedule` | `DispatchSchedule` | `dispatch_schedule` | `dispatchSchedule` |
 
 The names apply to the corresponding capability, not to every custom
 adapter. In particular [retention and chunking](retention.md) do not add

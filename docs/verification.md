@@ -49,7 +49,8 @@ python3 scripts/check-webui.py
 
 ## 如何读测试结果
 
-- **静态与原生**：向量检查只验证 C01–C56 的契约。每种 SDK 必须实跑 C01–C29、C31–C56 共 196 个适用组合、33 份套件报告（Memory 46、SQLite 48、PostgreSQL 50、Redis 52）。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。
+- **静态与原生**：向量检查只验证 C01–C76 的契约。现有 M8 基线要求每种 SDK 实跑 C01–C29、C31–C56 共 196 个适用组合、33 份套件报告（Memory 46、SQLite 48、PostgreSQL 50、Redis 52）。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。
+- **M9 评审阶段**：[C57–C76](../spec/v1/conformance/README.md#m9-dispatch-inventory) 和 `x-jobloom-dispatch` 目前仅为评审契约，不能把基线通过当成已实现派发。给 `check-native.py` 加 `--require-dispatch` 可提前要求新矩阵。某 SDK 出现首项派发实测结果即要求该 SDK 全部通过；出现任一 `*_0005.sql` 后四端均须通过 274 个组合、40 份报告。原生证据、定时派发与批收尾的跨语言验收分开记录，不计入 C30。
 - **跨进程**：`check-interop.py` 先执行 24 组历史 SQL 升级（3 个旧修订 × 2 种 SQL × 4 个 SDK），再执行 36 个 C30 生产/消费方向和独立的 36 个[治理方向](../spec/v1/conformance/README.md#governance-exchanges)。后者在同一命名空间互换配置方与领取方，检查 257 条 A 之后的 B、共享冷却、配额替换、暂停交集、超时与作废、三项混合重放和维护切主。PG 还要通过 6 对语言的反向资源锁屏障。使用空目录 `--evidence-dir DIR` 留存证据；只有 `c30-*.json` 交给 `check-conformance.py --evidence`，`m8.json` 单独核对。仅验证单机 SQLite 可执行 `python3 scripts/check-interop.py --backend sqlite`，两类各 12 个方向，仍需四语言工具链。
 - **升级保护**：C56 应验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。可将本地已核对的 0001 Lua 路径通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT` 传给 TS 门禁以额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](polyglot-workers.md#5-upgrading-the-shared-store)，不能由新连接测试推断老进程已被驱逐。
 - **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。

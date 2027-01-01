@@ -107,6 +107,16 @@ never wait for delivery under a storage lock or on the worker's critical path.
 Allow overload to drop alerts, expose a safe failure indication and provide
 bounded cancellation/shutdown. Transport failure never changes a Job result.
 
+## Dispatch signals (M9 review)
+
+The [proposed dispatch operations](ops.md#dispatch-operations-m9-review)
+add no telemetry routes, labels, event kinds or grants. A committed
+Enqueue delivery can invalidate schedule history via `schedule_settled`.
+It is not a Job completion. A later failure of the target or an independent
+finish Job counts as a Job failure, not a failed ScheduleRun. Exclude
+tombstones from lag. Never include dispatch inputs, request IDs, target
+IDs or terminal summaries in invalidations, alerts or metric labels.
+
 ## Checking compatibility
 
 Validate this document separately from the base OpenAPI contract. With

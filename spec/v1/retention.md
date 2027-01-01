@@ -94,6 +94,27 @@ ineligible immediately but settlement awaits the next pass. The explicit
   Report `workers` removed separately. Presence is not a Job lease:
   never cancel an Attempt or release capacity by deleting a Worker.
 
+## Dispatch history (M9 review)
+
+Use the existing bounded finished ScheduleRun history (default 100,
+1–1000) and enabled schedule_runs_ms window, including Enqueue deliveries.
+A manual ID suppresses repeats **only while retained**, not after count
+or age eviction. Do not resubmit a missing/uncertain ID: reconcile outside
+the API if necessary. Automatic safety comes from the serialized cursor
+and revision, not the retention duration. Keep the last automatic Enqueue
+scheduled_for on the definition or tombstone, independent of manual runs
+and last_run_at. Neither cleanup nor unregister can reset a revision,
+revive a retired ID or rewind that boundary.
+
+For a [configured Run](README.md#one-finish-per-terminal-generation)
+retain its last **16** terminal snapshots, newest generation first.
+Evict older summaries without resetting terminal_generation. Remove
+remaining summaries with the source group (≤16 per Run, ≤1024 extra
+summaries per cleanup pass). The generated Job is independent: cleaning
+the parent never removes that Job, and deleting a terminal target never
+rewrites a receipt, frees another owner's key or triggers redelivery.
+Show a removed target as unavailable, not failed or never admitted.
+
 ## Fair queue rotation
 
 The default runtime consumes one configured queue in strict priority order.
@@ -105,6 +126,43 @@ infrastructure errors. Preserve priority order, eligibility, fencing and Run
 caps within each queue. Claim only a free slot. This is local fairness across
 queues, not a distributed quota or starvation protection within one queue.
 Separate latency-sensitive work and bulk imports into different queues.
+
+### Local queue policies (M9 review)
+
+An explicit `queue_policy` selects an ordered list of 1–64 distinct
+nonblank queue names and exactly one strategy. It is exclusive with a
+legacy rotation list or an explicitly configured single queue. Omission
+preserves the current single queue and legacy rotation options, including
+their existing handling of holes. An explicit one-shot queue bypasses
+selection and does not consume a turn. No producer routing changes.
+
+| Strategy | First probe for the next free slot |
+| --- | --- |
+| `strict` | Always the first queue. Continuous eligible work there may starve all later queues. |
+| `round_robin` | One ticket per queue, in declaration order. |
+| `weighted` | Each queue owns a consecutive block of 1–64 tickets. All weights required; integer only, not booleans. |
+
+Weights are invalid for the other strategies. Tickets start at zero and
+wrap at the sum of weights (≤4096). Use cumulative ranges; do not issue
+a storage call per ticket. With uninterrupted eligible backlog and no
+errors, each full cycle of **claims in ticket order** yields the declared
+ratio, e.g. `[3,2,1]` gives `A A A B B C`. This is not a latency,
+CPU-time, completion-order or cluster-wide guarantee.
+
+- For rotating strategies atomically reserve **one** start ticket before
+  I/O, advancing a cursor shared by all free slots in this runtime. Do not
+  hold a lock across I/O. A successful later probe advances past empty
+  blocks: if still the latest reservation, set the next ticket just after
+  the first ticket of the winning block. Never overwrite a newer turn,
+  including across wrap. No adjustment on empty sweep or error.
+- Probe distinct queues cyclically from the chosen queue in declaration
+  order, once each at most. Use normal M8 claims with limit 1, not peek
+  then claim. An empty result, including a saturated, paused, expired or
+  unsupported head, permits the next probe. Stop on one reservation,
+  cancellation, draining or **any** storage error; do not reroute an
+  ambiguous claim. After all N probes are empty return idle. A turn is
+  not a promise that a store has work or an extra execution slot.
+- See the shared [selection examples](conformance/queue-policies.json).
 
 ## Chunked admission
 

@@ -78,6 +78,118 @@ the original authority after lost replies. These are additional integration
 probes; neither an ordinary C30 enqueue/complete nor a static vector check
 demonstrates them.
 
+## M9 dispatch inventory
+
+These are [review targets](../README.md#19-declarative-dispatch-and-run-finishes-m9-review),
+**not** SDK results. Keep all 196 existing native checks, C30 and the
+independent M8 exchanges. Add 78 applicable cases per SDK, not 20 per
+backend. No source inspection or passing schema example certifies a case.
+
+| Suite | Backends | Cases |
+| --- | --- | --- |
+| `dispatch` | All four | C57–C62 schedule identity and admission, C63–C64 bounded discovery, C65–C69 terminal generations, C70–C72 local selection, C73–C74 HTTP |
+| `dispatch_durable` | SQLite, PostgreSQL, Redis | C75 ambiguous acknowledgements, C76 upgrade barrier |
+
+Until a `*_0005.sql` migration exists, the first native dispatch result
+from an SDK, or `--require-dispatch`, activates its **entire** M9 matrix.
+A partial implementation fails instead of issuing partial reports.
+Otherwise the runner explicitly reports the M8 baseline only. From the
+first migration all four native gates require **274 pairs / 40 reports**
+(Memory 64, SQLite 68, PostgreSQL 70, Redis 72). Preserve M8 C56's
+historical boundary separately from the new C76 cutover.
+
+### Dispatch driver conventions
+
+Use ordinary SDK calls, independent handles on durable stores, shared
+Memory for in-process actors and a fresh authority per case. Check
+persistent outcomes from a separate reader. `dispatchers` identifies
+explicitly authorized definitions, not handlers or Worker permissions.
+A missing target payload defaults to an empty object. No business
+registry is needed for automatic or manual Enqueue.
+
+- **C57–C62.** Race actual ticks after both schedulers observe the same
+  revision and due instant. Verify the receipt references the Job actually
+  claimed. In C58 bind `old` to the first tick's scheduler proof; run
+  another empty tick before stopping renewal. A stale proof must fail at
+  equality. In C59 issue the same manual intent concurrently, then reuse
+  it while retained. Verify no change to the next automatic occurrence.
+  Repeat C60 with an active Run member and an expired but unsettled owner.
+  Trim delivery history, retire and recreate under a regressed test clock;
+  check the automatic cursor stays beyond the last fired scheduled_for.
+  For C61 force **both** serialization orders; compare the complete
+  branches, including absence of orphan records. Exercise revision overflow
+  and stale edit/remove races. Use an old process binding, not a newly
+  registered substitute, in C62.
+- **C63.** Expand the five groups in the stated order to `s0000` through
+  `s0065` (four decimal digits), all at the same instant. The first 20
+  have no callback, the next 22 lack target permission and the next 22
+  have a live non-reentrant manual callback execution. Bind only the latter
+  callback group and the penultimate ID locally; authorize only the last
+  Enqueue. Count only **new** invocations. Check the 4096 future rows
+  remain untouched. Record due requests, rows, statements and clock calls
+  [separately](../sdk.md#bounded-due-discovery). Verify an indexed seek
+  (SQL plans, bounded Redis range, ordered Memory traversal). Repeat
+  with exact page multiples, an empty page and a definition moved behind
+  the cursor; no extra page in one tick. Check pause/resume, retirement
+  and recreation update discovery atomically.
+- **C64.** Also run the two heterogeneous CAS actors in parallel. Stop
+  admission during a page and switch policy between discovery and dispatch.
+  Recheck the stored revision under lock. Legacy callback-only adapters
+  may keep their previous path; unsupported dispatch must fail closed.
+- **C65–C68.** Check the entire frozen finish envelope on the actual
+  independent Job including counts, timestamp and generation. Count both
+  enqueued and skipped summaries. Force both orders of the C67 race.
+  Repeat with cache-hit completion, whole-Run cancellation of multiple
+  members, and a retryable failure whose budget is exhausted. Reject an
+  invalid finish or unsupported key before admitting any members. Exercise
+  exact 16 KiB and one byte over on both targets, including non-ASCII JSON.
+- **C69 and C74.** Seed a consistent previously reopened Run with 16
+  retained generations ending at `9007199254740992`, with their old
+  targets already cleaned. Seeding is test-only. Confirm that generation
+  `9007199254740993` and all Job IDs stay exact on the wire. Also cycle a
+  real Run through 17 generations and test rejection of reopening at
+  signed-int64 maximum. Check retention in both directions.
+- **C70–C71.** Load [queue-policies.json](queue-policies.json) verbatim.
+  Use a fresh runtime and backlog per strategy and subcase. Repeat the
+  specified cycle for 12 serial claims. Check default single-queue priority
+  and existing rotation separately. For each kind of hole block only A
+  and keep B/C backlogged. Inspect the exact probe arrays. Test 64/65
+  queues, weights 1/64, malformed inputs and conflicting options before
+  claiming. In type-safe languages reject unrepresentable inputs at the
+  decoding/type boundary, not by coercion. All-empty, fault and stop
+  probes begin at A for each strategy. A is empty; inject the indicated
+  error at B, or stop admission after A. Never ask C after a failed B.
+- **C72.** Two slots in the same runtime reserve A then B. Hold the empty
+  A response until B is claimed; that late slot must skip the now empty B
+  and reach C without rewinding the newer ticket. Check the next probes,
+  not just the final queue. A named one-shot claim consumes no ticket.
+- **C73–C74.** Use real HTTP adapters and repeat writes with a read-only
+  mount. Missing grant rejects before parsing or lookup; host policy adds
+  an independent check. Try unapproved queue, type and input separately,
+  plus malformed request IDs and duplicate fields. Exercise a legacy
+  callback Run Now, forbidden kind substitution, equal-time delivery
+  pagination and retained deliveries after retirement. In the CLI and
+  console test same IDs on two services, denial at either hop and stale
+  confirmations; no input or target key may appear in a response.
+- **C75–C76.** Drop only the marked replies **after** confirmed commit.
+  Count actual submissions, including during disconnect. Check pre-commit
+  failure separately: no cursor advance, partial settlement or orphan Job.
+  On Redis also test a disconnected fallback handle, preflight conflicts
+  in the last affected Run and interrupted bounded upgrades. Inspect
+  preserved callback cursors and reject a freshly opened legacy scheduler
+  and Worker. Do not assume already-connected old writers are evicted.
+
+### Dispatch integration acceptance
+
+Separately from native results, run different language schedulers and
+Workers on each durable store. Include a Go or TS declaration, two
+callback-free contenders, a lost reply, old leader recovery and a target
+that retries then dies. Compare actual receipts and UI projections. Repeat
+the last-member and reopen cases across SDKs, including cancellation,
+expiry and rescue. Measure due-page work on both sides of the boundary,
+and record queue first probes, claims and errors with continuously
+backlogged and ineligible inputs. These exchanges are not C30.
+
 ## Driver conventions
 
 - Start each case with an isolated namespace. Seed the named Job, Run and
@@ -133,7 +245,7 @@ The first two commands check the vectors and inventory only. `--evidence`
 is repeatable. Each JSON file covers one SDK/backend/suite and contains
 `spec_version` (`v1`), `sdk` (`rust`, `go`, `python`, `ts`), `backend`, `suite`,
 `peer_sdk` (interop only), and `results`: one object per required case
-with `id` (C01–C56), `test` (actual test name) and `status` (only `passed`
+with `id` (C01–C76), `test` (actual test name) and `status` (only `passed`
 counts). The native runner must aggregate all subtests and preserve failures
 and skips. The checker validates supplied reports only; it does not execute
 tests, infer results from source names, or certify unreported targets.
@@ -217,14 +329,15 @@ scripts/test-services.sh python3 scripts/check-native.py ts
 ```
 
 Each command executes the complete native test runner, not a source scan.
-It fails if any applicable C01–C29 or C31–C56 item is missing for its backend,
+It fails if any applicable baseline C01–C29 or C31–C56 item is missing for its backend,
 if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 196 case/backend pairs across 33 suite/backend reports.
+pass all 196 baseline case/backend pairs across 33 suite/backend reports,
+plus the [M9 cases](#m9-dispatch-inventory) once required.
 Rust uses the backend test binaries or `ops::cNN_<backend>` for C29 and
-C49–C51. The runner also requires its separate DST check. Go's race detector
+C49–C51 and proposed C73–C74. The runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
 these gates as regression checks, not a proof of exactly-once delivery.
