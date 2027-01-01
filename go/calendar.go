@@ -4,8 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	_ "time/tzdata" // Use IANA data even in minimal containers without zoneinfo.
 
+	"github.com/mudssky/jobloom/go/internal/timezone"
 	"github.com/robfig/cron/v3"
 )
 
@@ -58,8 +58,8 @@ func (d ScheduleDef) NextAfter(anchor, now time.Time) (time.Time, error) {
 		}
 		return next, nil
 	}
-	loc, err := time.LoadLocation(d.Timezone)
-	if err != nil {
+	zone, ok := timezone.Resolve(d.Timezone)
+	if !ok {
 		return time.Time{}, ErrInvalidArgument
 	}
 	plan, err := parseCron(d.CronExpr)
@@ -68,8 +68,7 @@ func (d ScheduleDef) NextAfter(anchor, now time.Time) (time.Time, error) {
 	}
 	// Search in synthetic UTC wall time, not in the real zone, so the
 	// calendar library cannot silently move a nonexistent time across a gap.
-	local := now.In(loc)
-	wall := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), time.UTC)
+	wall := zone.Wall(now)
 	for n := 0; n <= 86400; n++ {
 		previous := wall
 		wall = plan.Next(previous)
@@ -81,30 +80,9 @@ func (d ScheduleDef) NextAfter(anchor, now time.Time) (time.Time, error) {
 				break
 			}
 		}
-		if next, ok := firstOccurrence(wall, loc); ok && next.After(now) && ValidInstant(next) {
+		if next, ok := zone.First(wall); ok && next.After(now) && ValidInstant(next) {
 			return next, nil
 		}
 	}
 	return time.Time{}, ErrInvalidArgument
-}
-
-// A wall clock reading can map to zero, one or two real instants. Inspect
-// zone intervals in chronological order; the first matching UTC instant
-// handles non-hour transitions too, without relying on time.Date's DST choice.
-func firstOccurrence(wall time.Time, loc *time.Location) (time.Time, bool) {
-	end := wall.Add(24 * time.Hour)
-	for t := wall.Add(-24 * time.Hour); !t.After(end); {
-		local := t.In(loc)
-		_, offset := local.Zone()
-		_, until := local.ZoneBounds()
-		candidate := wall.Add(-time.Duration(offset) * time.Second)
-		if !candidate.Before(t) && (until.IsZero() || candidate.Before(until)) {
-			return candidate, true
-		}
-		if until.IsZero() || !until.After(t) {
-			break
-		}
-		t = until
-	}
-	return time.Time{}, false
 }

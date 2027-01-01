@@ -93,6 +93,46 @@ const delivery = `{"id":"srun_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schedule_id":"s
 const definition = `{"id":"s","revision":1,"kind":"enqueue","deleted":false,"queue":"q","job_type":"fetch","schedule":{"id":"s","name":"s","interval_seconds":10,"timezone":"UTC","mode":"cas","allow_concurrent":false,"enabled":true,"paused":false,"consecutive_failures":0,"next_run_at":"2026-01-01T00:00:10.000Z"}}`
 const finish = `{"finishes":[{"run_id":"r","terminal_generation":"1","status":"completed","total_items":1,"completed_items":1,"failed_items":0,"cancelled_items":0,"finished_at":"2026-01-01T00:00:00.000Z","outcome":"enqueued","job_id":"j","job_status":null}],"truncated":false}`
 
+func TestDispatchRelayCanonicalTimezone(t *testing.T) {
+	// Private input can itself contain a field named timezone. Only the
+	// calendar's token may change, never the authorized JSON text.
+	const input = `{ "timezone":"utc", "n":9007199254740993 }`
+	const body = `{"id":"s","expected_revision":0,"queue":"q","job_type":"fetch","interval_seconds":10,"input":` + input + `,"timezone": "us/PACIFIC"}`
+	var calls atomic.Int32
+	client := clientFor(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != strings.Replace(body, "us/PACIFIC", "America/Los_Angeles", 1) {
+			t.Error("wire input re-encoded or calendar not normalized")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, strings.Replace(definition, "UTC", "Us/Pacific", 1))
+	})
+	status, out, err := client.Do(t.Context(), "POST", apiPrefix+"schedules/declare", nil, []byte(body))
+	if status != 200 || err != nil || !strings.Contains(string(out), "America/Los_Angeles") {
+		t.Fatal("alias not canonical on receipt")
+	}
+	for _, invalid := range []string{"CST", "Local", " Asia/Shanghai", "Aſia/Shanghai", ""} {
+		status, _, err = client.Do(t.Context(), "POST", apiPrefix+"schedules/declare", nil, []byte(strings.Replace(body, "us/PACIFIC", invalid, 1)))
+		if status != 400 || !jl.IsCode(err, "invalid_argument") {
+			t.Fatal("relay accepted invalid calendar")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("invalid calendar forwarded")
+	}
+	legacy := strings.Replace(definition, "UTC", "CST", 1)
+	good := strings.Replace(strings.ReplaceAll(definition, `"s"`, `"z"`), "UTC", "asia/Calcutta", 1)
+	reader := clientFor(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"definitions":[`+legacy+","+good+`]}`)
+	})
+	status, out, err = reader.Do(t.Context(), "GET", apiPrefix+"schedules/definitions", nil, nil)
+	if err != nil || status != 200 || !strings.Contains(string(out), "Asia/Kolkata") || !strings.Contains(string(out), "CST") {
+		t.Fatal("legacy calendar poisoned relay inventory")
+	}
+}
+
 func TestDispatchRelayClosedProjections(t *testing.T) {
 	check := func(method, path, body, reply string, accept bool) {
 		t.Helper()
@@ -122,6 +162,10 @@ func TestDispatchRelayClosedProjections(t *testing.T) {
 	}
 	check("POST", "schedules/dispatch", manual, delivery, true)
 	check("POST", "schedules/declare", declare, definition, true)
+	check("POST", "schedules/declare", declare, strings.Replace(definition, "UTC", "Etc/UTC", 1), true)
+	check("POST", "schedules/declare", declare, strings.Replace(definition, "UTC", "CST", 1), false)
+	check("POST", "schedules/set-paused", `{"id":"s","expected_revision":1,"paused":false}`, strings.Replace(definition, "UTC", "CST", 1), true)
+	check("POST", "schedules/declare", declare, strings.Replace(definition, "UTC", "America/Vancouver", 1), false)
 	check("GET", "runs/r/finishes", "", finish, true)
 	for _, replace := range [][2]string{{`"1"`, `"01"`}, {`"1"`, `"0"`}, {`"1"`, `1`}, {`"1"`, `"9223372036854775808"`}, {`"r"`, `"wrong"`}, {`"completed"`, `"cancelled"`}, {`"total_items":1`, `"total_items":2`}, {`"enqueued"`, `"skipped"`}, {`"truncated":false`, `"truncated":true`}, {`"truncated":false`, `"truncated":false,"metadata_json":"PRIVATE"`}, {`"job_status":null`, `"payload_json":"PRIVATE"`}} {
 		check("GET", "runs/r/finishes", "", strings.Replace(finish, replace[0], replace[1], 1), false)

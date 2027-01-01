@@ -2,12 +2,10 @@ package sqlstore
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -20,39 +18,9 @@ type candidate struct {
 	at                         time.Time
 }
 
-// A sparse high-cardinality queue may have more keys than the discovery
-// budget. Remember a proven single-key prefix only as a seek hint. The
-// ordinary priority head and the gate itself are always read again.
-type claimScans struct {
-	mu      sync.Mutex
-	cursors map[string]claimCursor
-}
-type claimCursor struct {
-	head  string
-	after candidate
-}
-
-func (s *claimScans) get(id string) claimCursor {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.cursors[id]
-}
-func (s *claimScans) set(id string, c claimCursor) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if c.head == "" {
-		delete(s.cursors, id)
-		return
-	}
-	if s.cursors == nil || len(s.cursors) >= 256 {
-		s.cursors = make(map[string]claimCursor)
-	}
-	s.cursors[id] = c
-}
-
 // The ordinary claim index supplies the priority stream. A non-nil key
 // selects the narrower resource index (the empty key is the NULL stream).
-func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, key *string, after *candidate, pageSize int) ([]candidate, error) {
+func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, key *string, exclude []string, pageSize int) ([]candidate, error) {
 	stmt := "SELECT j.id,coalesce(j.run_id,''),coalesce(j.concurrency_key,''),j.priority,j.run_at FROM " + q.jobs + ` j
         WHERE j.queue=$1 AND j.status IN ('pending','retry_wait') AND j.run_at<=$2
         AND (j.expires_at IS NULL OR j.expires_at>$2)
@@ -74,9 +42,13 @@ func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, key *string, 
 		}
 		stmt += " AND j.job_type IN " + args.group(types...)
 	}
-	if after != nil {
-		pri, at, id := args.bind(after.priority), args.bind(q.stamp(after.at)), args.bind(after.id)
-		stmt += " AND (j.priority<" + pri + " OR (j.priority=" + pri + " AND (j.run_at>" + at + " OR (j.run_at=" + at + " AND j.id" + q.collation + ">" + id + "))))"
+	if len(exclude) > 0 {
+		values := make([]any, len(exclude))
+		for i, k := range exclude {
+			values[i] = k
+		}
+		// NULL is the unkeyed stream, not part of the excluded set.
+		stmt += " AND (j.concurrency_key IS NULL OR j.concurrency_key" + q.collation + " NOT IN " + args.group(values...) + ")"
 	}
 	stmt += " ORDER BY j.priority DESC,j.run_at,j.id" + q.collation + " LIMIT " + args.bind(pageSize)
 	rows, err := query(q, func(row Row) (candidate, error) {
@@ -88,97 +60,134 @@ func (q session) candidates(req jl.ClaimRequest, cutoff time.Time, key *string, 
 	return rows, err
 }
 
-// Seek over a whole blocked key rather than iterating over its backlog.
-// Do not use an incomplete sample of keys: the missing head might win.
-func (q session) otherHeads(req jl.ClaimRequest, cutoff time.Time, skip string) ([]candidate, bool, error) {
-	var heads []candidate
-	key := ""
-	for range 24 {
-		if key != skip {
-			rows, err := q.candidates(req, cutoff, &key, nil, 1)
-			if err != nil {
-				return nil, false, err
-			}
-			heads = append(heads, rows...)
-		}
-		col := "concurrency_key" + q.collation
+// Discover the distinct streams with bounded seeks before reading any
+// alternate heads. A partial set is never sufficient to select a winner.
+func (q session) otherHeads(req jl.ClaimRequest, cutoff time.Time, skip []string) ([]candidate, error) {
+	const maxStreams = 24
+	keys := []string{""}
+	col := "concurrency_key" + q.collation
+	for range maxStreams {
+		var next string
 		claimstats.From(q.ctx).Add(0, 1, 0)
 		err := dbError(q.row("SELECT concurrency_key FROM "+q.jobs+
 			" WHERE queue=$1 AND status IN ('pending','retry_wait') AND "+col+">$2 ORDER BY "+col+" LIMIT 1",
-			req.Queue, key).Scan(&key))
+			req.Queue, keys[len(keys)-1]).Scan(&next))
 		if errors.Is(err, jl.ErrNotFound) {
-			slices.SortFunc(heads, func(a, b candidate) int {
-				if a.priority > b.priority {
-					return -1
-				}
-				if a.priority < b.priority {
-					return 1
-				}
-				if c := a.at.Compare(b.at); c != 0 {
-					return c
-				}
-				return strings.Compare(a.id, b.id)
-			})
-			return heads, true, nil
+			break
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
+		keys = append(keys, next)
 	}
-	return nil, false, nil
+
+	var heads []candidate
+	if len(keys) > maxStreams {
+		// A high-cardinality queue may hide a second long blocked stream
+		// behind the first. Seek from the live priority head twice at most;
+		// never reuse an old position across claims. Each query applies all
+		// ordinary eligibility filters, including paused types and Runs.
+		for range 2 {
+			rows, err := q.candidates(req, cutoff, nil, skip, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(rows) == 0 {
+				break
+			}
+			heads = append(heads, rows[0])
+			if rows[0].concurrencyKey == "" {
+				break
+			}
+			skip = append(skip, rows[0].concurrencyKey)
+		}
+		return heads, nil
+	}
+	for _, key := range keys {
+		if slices.Contains(skip, key) {
+			continue
+		}
+		rows, err := q.candidates(req, cutoff, &key, nil, 1)
+		if err != nil {
+			return nil, err
+		}
+		heads = append(heads, rows...)
+	}
+	slices.SortFunc(heads, func(a, b candidate) int {
+		if a.priority > b.priority {
+			return -1
+		}
+		if a.priority < b.priority {
+			return 1
+		}
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	return heads, nil
 }
 
 type claimPlan struct {
 	rows     []candidate
 	prefix   int
-	cursorID string
-	heads    bool
+	excluded []string
 }
 
 func (q session) discover(req jl.ClaimRequest, cutoff time.Time) (claimPlan, error) {
-	// Half the budget for the ordinary stream, at most 24 alternate heads
-	// and 96 continuation rows: <= min(4096,max(256,16*limit)).
+	// Half the inspection budget for the ordinary stream leaves room for
+	// up to 24 indexed alternate heads (or 2 ordered exclusion probes).
 	size := min(2048, max(128, min(req.Limit, 256)*8))
 	front, err := q.candidates(req, cutoff, nil, nil, size)
 	p := claimPlan{rows: front, prefix: len(front)}
-	if err != nil || len(front) < size || front[0].concurrencyKey == "" {
+	if err != nil || len(front) < size {
 		return p, err
 	}
-	key := front[0].concurrencyKey
-	for _, c := range front[1:] {
-		if c.concurrencyKey != key {
+	const maxExcluded = 16
+	for _, row := range front {
+		key := row.concurrencyKey
+		if key == "" {
 			return p, nil
 		}
+		if !slices.Contains(p.excluded, key) {
+			if len(p.excluded) == maxExcluded {
+				return p, nil
+			}
+			p.excluded = append(p.excluded, key)
+		}
 	}
-	// This hint can only suppress speculative alternate discovery.
-	// The real gate (including absence) is locked by reserveKeys.
-	var configured bool
+	// This unlocked check only avoids speculative work on open queues.
+	// All keys are locked together later, before the first Run or Job.
+	bind, args := q.keySet(p.excluded)
+	at := args.bind(q.stamp(cutoff))
+	var closed int
 	claimstats.From(q.ctx).Add(0, 1, 0)
-	err = q.row("SELECT EXISTS(SELECT 1 FROM "+q.resourceLimits+" WHERE resource_key=$1)", key).Scan(&configured)
-	if err != nil || !configured {
+	err = q.row(q.closedStreams(bind, at), args...).Scan(&closed)
+	if err != nil || closed != len(p.excluded) {
 		return p, dbError(err)
 	}
-	heads, complete, err := q.otherHeads(req, cutoff, key)
-	if err != nil {
-		return p, err
-	}
-	if complete {
-		p.rows = append(front, heads...)
-		p.heads = true
-		return p, nil
-	}
-	types := slices.Clone(req.AcceptedJobTypes)
-	slices.Sort(types)
-	raw, _ := json.Marshal(append(types, req.Queue))
-	p.cursorID = checksum(string(raw))
-	old := q.scans.get(p.cursorID)
-	after := front[len(front)-1]
-	if old.head == front[0].id && old.after.concurrencyKey == key {
-		after = old.after
-	}
-	tail, err := q.candidates(req, cutoff, nil, &after, 96)
-	p.rows = append(front, tail...)
+	heads, err := q.otherHeads(req, cutoff, slices.Clip(p.excluded))
+	p.rows = append(front, heads...)
 	return p, err
+}
+
+// Used both as a speculative discovery hint and in the PostgreSQL write
+// guard. Count only limits that are still closed, using their live usage;
+// the presence of a configured limit alone does not prove a blocked key.
+func (q session) closedStreams(bind, at string) string {
+	return "SELECT count(*) FROM " + q.resourceLimits + " l WHERE l.resource_key" + bind +
+		" AND (l.cooldown_until>" + at + " OR (l.min_interval_ms>0 AND l.next_allowed_at>" + at + ")" +
+		" OR (l.max_concurrency IS NOT NULL AND l.max_concurrency<=(SELECT count(*) FROM " + q.jobs +
+		" j WHERE j.concurrency_key=l.resource_key AND j.status='running')))"
+}
+
+func (p claimPlan) stillBlocked(gates map[string]*reservation, now time.Time) bool {
+	for _, key := range p.excluded {
+		if !gates[key].blocked(now) {
+			return false
+		}
+	}
+	return true
 }
 
 type reservation struct {
@@ -315,20 +324,23 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 			// Only the first compatible head per alternate key is known.
 			// If that head races or is locked, its unseen successor could
 			// outrank every remaining key. Yield instead of guessing.
-			alternate := plan.heads && i >= plan.prefix
-			if i == plan.prefix {
-				// Seeking beyond the ordinary stream requires that the
-				// skipped gate is still closed. Never bypass a reopened A.
+			alternate := i >= plan.prefix
+			if alternate {
 				now, err = q.now()
 				if err != nil {
 					return nil, err
 				}
-				if !gates[plan.rows[0].concurrencyKey].blocked(now) {
+				if !plan.stillBlocked(gates, now) {
 					break
 				}
 			}
 			gate := gates[row.concurrencyKey]
 			if gate != nil && gate.blocked(now) {
+				if alternate {
+					// Skipping an alternate head hides all its successors.
+					// It must remain closed through the eventual reservation.
+					plan.excluded = append(plan.excluded, row.concurrencyKey)
+				}
 				continue
 			}
 			j, r, err := q.pair(row.id, row.parent, true)
@@ -345,7 +357,7 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 			if err != nil {
 				return nil, err
 			}
-			if i >= plan.prefix && !gates[plan.rows[0].concurrencyKey].blocked(now) {
+			if alternate && !plan.stillBlocked(gates, now) {
 				break
 			}
 			if j.Queue != req.Queue || j.ConcurrencyKey != row.concurrencyKey || j.Priority != row.priority ||
@@ -357,8 +369,12 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 				}
 				continue
 			}
-			claimed, err := q.assign(j, r, req, now)
-			if errors.Is(err, errStartExpired) {
+			var excluded []string
+			if alternate {
+				excluded = plan.excluded
+			}
+			claimed, err := q.assign(j, r, req, now, excluded)
+			if errors.Is(err, errStartChanged) {
 				if alternate {
 					break
 				}
@@ -387,26 +403,11 @@ func (s *Store) Claim(ctx context.Context, req jl.ClaimRequest) ([]jl.ClaimedJob
 				break
 			}
 		}
-		if plan.cursorID != "" {
-			var next claimCursor
-			first := plan.rows[0]
-			if len(result) == 0 && gates[first.concurrencyKey].blocked(now) && len(plan.rows) > plan.prefix {
-				next.head = first.id
-				for _, row := range plan.rows[plan.prefix:] {
-					if row.concurrencyKey != first.concurrencyKey {
-						next = claimCursor{}
-						break
-					}
-					next.after = row
-				}
-			}
-			q.scans.set(plan.cursorID, next)
-		}
 		return result, nil
 	})
 }
 
-var errStartExpired = errors.New("job expired during reservation")
+var errStartChanged = errors.New("job eligibility changed during reservation")
 
 // A job cannot change membership. Always acquire the Run before its Job,
 // including during cancellation, completion and rescue. Claim and start
@@ -438,7 +439,7 @@ func (q session) lookup(id string) (jl.Job, *jl.Run, error) {
 	return q.pair(id, parent, false)
 }
 
-func (q session) assign(j jl.Job, r *jl.Run, req jl.ClaimRequest, now time.Time) (jl.ClaimedJob, error) {
+func (q session) assign(j jl.Job, r *jl.Run, req jl.ClaimRequest, now time.Time, excluded []string) (jl.ClaimedJob, error) {
 	var zero jl.ClaimedJob
 	if j.FencingToken == math.MaxInt64 || j.Attempts >= j.MaxAttempts {
 		return zero, jl.ErrInvalidTransition
@@ -462,10 +463,19 @@ func (q session) assign(j jl.Job, r *jl.Run, req jl.ClaimRequest, now time.Time)
 	if j.StartedAt == nil {
 		j.StartedAt = &now
 	}
-	err = q.change(errStartExpired, "UPDATE "+q.jobs+` SET status='running',attempts=$1,fencing_token=$2,
+	stmt := "UPDATE " + q.jobs + ` SET status='running',attempts=$1,fencing_token=$2,
         active_attempt_id=$3,locked_by=$4,locked_until=$5,started_at=$6,updated_at=$7,phase=NULL WHERE id=$8 AND status=$9
-        AND (expires_at IS NULL OR expires_at>`+q.live("$7")+")",
-		j.Attempts, j.FencingToken, j.ActiveAttemptID, j.LockedBy, q.stamp(deadline), q.stamp(*j.StartedAt), q.stamp(now), j.ID, old)
+        AND (expires_at IS NULL OR expires_at>` + q.live("$7") + ")"
+	args := params{j.Attempts, j.FencingToken, j.ActiveAttemptID, j.LockedBy, q.stamp(deadline), q.stamp(*j.StartedAt), q.stamp(now), j.ID, old}
+	if q.pg && len(excluded) > 0 {
+		// Completions release capacity without locking the resource row.
+		// Recheck every excluded stream in this UPDATE's READ COMMITTED
+		// snapshot, after locking the alternate Run and Job. A reopened
+		// gate makes this reservation yield, never take a lower priority.
+		keys := args.bind(excluded) + "::text[]"
+		stmt += " AND cardinality(" + keys + ")=(" + q.closedStreams("=ANY("+keys+")", "clock_timestamp()") + ")"
+	}
+	err = q.change(errStartChanged, stmt, args...)
 	if err != nil {
 		return zero, err
 	}

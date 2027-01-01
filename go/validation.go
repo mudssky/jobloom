@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // DefaultLease applies to claims and renewals when a duration is omitted.
@@ -137,24 +138,27 @@ func (i SubmitRunItem) Request(r SubmitRunRequest) EnqueueRequest {
 
 // Normalize validates common scheduling fields before storing a definition.
 func (d ScheduleDef) Normalize() (ScheduleDef, error) {
-	if !validID(d.ID) {
-		return ScheduleDef{}, ErrInvalidArgument
-	}
 	d.Name = cmp.Or(d.Name, d.ID)
 	d.Mode = cmp.Or(d.Mode, ScheduleModeCAS)
-	d.Timezone = cmp.Or(d.Timezone, "UTC")
-	if _, err := time.LoadLocation(d.Timezone); err != nil || d.Timezone == "Local" ||
-		!validName(d.Name) || (d.Mode != ScheduleModeCAS && d.Mode != ScheduleModeLeader) {
-		return ScheduleDef{}, ErrInvalidArgument
-	}
-	if d.CronExpr == "" {
-		if d.IntervalSeconds <= 0 || d.IntervalSeconds > math.MaxInt32 {
-			return ScheduleDef{}, ErrInvalidArgument
-		}
-	} else if _, err := parseCron(d.CronExpr); d.IntervalSeconds != 0 || err != nil {
+	var ok bool
+	d.Timezone, ok = timezone.Lookup(cmp.Or(d.Timezone, "UTC"))
+	if !ok || !d.ValidForInventory() {
 		return ScheduleDef{}, ErrInvalidArgument
 	}
 	return d, nil
+}
+
+// ValidForInventory checks the stored shape without granting execution.
+// A legacy unknown zone remains readable; use Normalize for new definitions.
+func (d ScheduleDef) ValidForInventory() bool {
+	if !validID(d.ID) || !validName(d.Timezone) || !validName(d.Name) || (d.Mode != ScheduleModeCAS && d.Mode != ScheduleModeLeader) {
+		return false
+	}
+	if d.CronExpr == "" {
+		return d.IntervalSeconds > 0 && d.IntervalSeconds <= math.MaxInt32
+	}
+	_, err := parseCron(d.CronExpr)
+	return d.IntervalSeconds == 0 && err == nil
 }
 
 // Normalize applies the default page size. The extra row is for next_cursor.

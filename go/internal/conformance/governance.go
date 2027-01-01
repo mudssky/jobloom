@@ -132,6 +132,17 @@ type windowSpec struct {
 		Priority jl.Priority `json:"priority"`
 	}
 	Windows []windowSize `json:"windows"`
+	Mixed   struct {
+		Keys     []string
+		Winner   string
+		PerKey   []int `json:"per_key"`
+		MaxCalls int   `json:"max_calls"`
+	}
+	Reopen struct {
+		Head, Tail int
+		OtherKeys  int `json:"other_keys"`
+		Priorities []jl.Priority
+	}
 }
 
 type windowSize struct {
@@ -149,7 +160,23 @@ func claimWindows(t *testing.T, factory Factory) {
 	if json.Unmarshal(raw, &spec) != nil || len(spec.Shapes) != 2 || len(spec.Windows) < 4 || spec.Budget != 256 || spec.Limit != 1 || spec.Winner.Key == "" || spec.Blocked.Key == "" {
 		t.Fatal("invalid shared claim fixture")
 	}
+	if len(spec.Mixed.Keys) != 2 || len(spec.Mixed.PerKey) < 2 || spec.Mixed.MaxCalls < 1 || spec.Mixed.Winner == "" ||
+		spec.Reopen.Head < 128 || spec.Reopen.Tail < 128 || spec.Reopen.OtherKeys < 27 || len(spec.Reopen.Priorities) != 4 {
+		t.Fatal("missing mixed or reopen claim windows")
+	}
 	for _, shape := range spec.Shapes {
+		for _, n := range spec.Mixed.PerKey {
+			for _, order := range []string{"alternating", "grouped"} {
+				t.Run(fmt.Sprintf("%s-mixed-%s-%d", shape, order, n), func(t *testing.T) {
+					testScenario(t, factory).mixedKeys(spec, shape, order, n)
+				})
+			}
+		}
+		for _, change := range []string{"type", "run", "insert", "due"} {
+			t.Run(shape+"-reopen-middle-"+change, func(t *testing.T) {
+				testScenario(t, factory).reopenMiddle(spec, shape, change)
+			})
+		}
 		for _, gate := range []string{"capacity", "cooldown", "reopen"} {
 			for _, window := range append(spec.Windows, windowSize{N: 513, Max: 9}) {
 				if gate == "reopen" && window.N != 513 {
@@ -170,6 +197,11 @@ func claimWindows(t *testing.T, factory Factory) {
 
 func (s *scenario) measuredClaim(req jl.ClaimRequest) []jl.ClaimedJob {
 	s.Helper()
+	return s.measureClaim(req, 0)
+}
+
+func (s *scenario) measureClaim(req jl.ClaimRequest, promotions int) []jl.ClaimedJob {
+	s.Helper()
 	var counts claimstats.Counts
 	var finish func() claimstats.Counts
 	if s.ObserveClaim != nil {
@@ -181,7 +213,7 @@ func (s *scenario) measuredClaim(req jl.ClaimRequest) []jl.ClaimedJob {
 		counts = finish()
 	}
 	s.Logf("inspected=%d index_lookups=%d promoted=%d selected=%d", counts.Candidates, counts.Lookups, counts.Promoted, len(rows))
-	s.want(counts.Candidates > 0 && counts.Candidates <= min(4096, max(256, req.Limit*16)) && counts.Promoted == 0, "claim work exceeded inspection budget or was not measured")
+	s.want(counts.Candidates > 0 && counts.Candidates <= min(4096, max(256, req.Limit*16)) && counts.Promoted == promotions, "claim work exceeded inspection budget or was not measured")
 	return rows
 }
 
@@ -203,23 +235,9 @@ func (s *scenario) blockedPrefix(spec windowSpec, shape, gate string, w windowSi
 	// The extra fixture exceeds both a page and the alternate-key seek
 	// budget. A low-priority key discovered earlier must never win.
 	if w.N == 513 && gate != "cooldown" {
-		for i := range 30 {
-			items = append(items, jl.SubmitRunItem{ConcurrencyKey: fmt.Sprintf("0%02d", i), Priority: spec.Winner.Priority - 1})
-		}
+		items = addLowerKeys(items, 30, spec.Winner.Priority-1)
 	}
-	switch shape {
-	case "standalone":
-		inputs := make([]jl.EnqueueRequest, len(items))
-		for i, item := range items {
-			inputs[i] = item.Request(jl.SubmitRunRequest{TaskType: "fetch"})
-		}
-		_, err = s.Store.(jl.BatchEnqueuer).EnqueueBatch(s.ctx, inputs)
-		s.check(err)
-	case "run":
-		s.run(jl.SubmitRunRequest{TaskType: "fetch", RunConcurrency: 1, Items: items})
-	default:
-		s.Fatal("unexpected window shape")
-	}
+	s.seedStreams(shape, items)
 	var until time.Time
 	if gate == "cooldown" {
 		until, err = s.controls().CooldownResource(s.ctx, spec.Blocked.Key, 500*time.Millisecond)
@@ -238,26 +256,7 @@ func (s *scenario) blockedPrefix(spec windowSpec, shape, gate string, w windowSi
 		s.complete(winner[0])
 		s.enqueue(jl.EnqueueRequest{Priority: spec.Winner.Priority, ConcurrencyKey: spec.Winner.Key})
 	}
-	// Count actual untouched waiting Jobs across all pages, including
-	// the members hidden behind an active Run head.
-	f := jl.JobFilter{Queue: "default", Status: jl.JobStatusPending, Page: jl.Page{Limit: 200}}
-	untouched := 0
-	for {
-		rows, err := s.Peer.ListJobs(s.ctx, f)
-		s.check(err)
-		for _, j := range rows {
-			if j.ConcurrencyKey == spec.Blocked.Key {
-				s.want(j.Attempts == 0 && j.FencingToken == 0, "blocked claim spent a retry")
-				untouched++
-			}
-		}
-		if len(rows) < f.Limit {
-			break
-		}
-		last := rows[len(rows)-1]
-		f.Before = &jl.PageCursor{Time: last.CreatedAt, ID: last.ID}
-	}
-	s.want(untouched == w.N, "wrong number of blocked jobs")
+	s.untouchedStreams(map[string]int{spec.Blocked.Key: w.N})
 	if gate == "cooldown" {
 		s.at(until)
 	} else {

@@ -155,6 +155,15 @@ _ = created.Revision // retain for the next confirmed change
 return app.Start(ctx)
 ```
 
+- Schedule calendars use the [pinned IANA names and rules](../spec/v1/timezone/README.md),
+  not the host timezone database. Both interval and Cron definitions
+  canonicalize ASCII case and listed links before comparison or policy
+  evaluation. For example, `US/Pacific` becomes `America/Los_Angeles`.
+  Normalize the allowlist too. Omission defaults to UTC; ambiguous names
+  like `CST` are invalid. A legacy unsupported name remains visible in
+  inventory and produces an `invalid_state_transition` diagnostic when due.
+  The scheduler skips only that row. A revision-guarded repair must still
+  authorize its original target and spelling as well as the replacement.
 - Declarations replace the **whole** definition. Authorize both the observed
   and proposed targets. Pass the current revision to `SetSchedulePaused`,
   `DispatchScheduleNow` and `UnregisterSchedule`; the example policy **does
@@ -207,6 +216,11 @@ jobloom schedule dispatch --endpoint "$OPS_BASE" --json < approved-intent.json
 jobloom schedule unregister --endpoint "$OPS_BASE" --json < confirmed-removal.json
 ```
 
+Declaration input is checked **before** host policy. Each JSON object is
+limited to 128 members and every value (including null) to depth 8,
+counting the declaration at 0 and `input` at 1. The CLI preserves the
+private input's original bytes when normalizing the calendar name.
+
 A conflict needs a new read and confirmation. No Ops action installs a
 finish policy or replaces private SDK keys.
 
@@ -248,7 +262,11 @@ record. A Redis sweep never touches a disposable fallback generation.
   Probe each queue at most once; stop on any error or admission stop. The
   ratio is for continuously eligible claims, not latency or completion time.
   Do not combine a policy with `RuntimeOptions.Queue` or legacy rotation.
-  Producer routing and explicit one-shot claims remain independent.
+  Producer routing is unchanged. Under an explicit policy, `RunOnce` and
+  background workers share the local slot limit. If full or draining,
+  `RunOnce` returns idle without a probe or ticket. Naming a queue bypasses
+  ticket selection, not admission. Legacy unconfigured calls keep their
+  existing parallel behavior.
 - Pass `jl.WithFairQueues("interactive", "bulk")` to `jl.New` to rotate the
   first queue across local worker slots. `RunOnce(ctx, "", n)` uses the
   rotation too; an explicit queue still targets just that queue. Normal

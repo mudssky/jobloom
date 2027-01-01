@@ -27,6 +27,13 @@ func dispatchSeed(t *testing.T, b *Backend) conformance.DispatchSeed {
 		check(t, b.client.HSet(ctx, p+kind, id, raw).Err())
 	}
 	return conformance.DispatchSeed{
+		SetTimezone: func(id, zone string) {
+			edit("schedules", id, func(row map[string]json.RawMessage) {
+				raw, err := json.Marshal(zone)
+				check(t, err)
+				row["timezone"] = raw
+			})
+		},
 		SetSchedule: func(id string, due time.Time, revision int64, paused bool) {
 			edit("schedules", id, func(row map[string]json.RawMessage) {
 				var old int64

@@ -54,6 +54,16 @@ var Postgres0004 string
 //go:embed postgres_0005.sql
 var Postgres0005 string
 
+// TimezoneNames maps ASCII spellings and aliases to canonical IANA names.
+//
+//go:embed timezone-names.json
+var TimezoneNames []byte
+
+// TimezoneRules contains the pinned historical and recurring offset tables.
+//
+//go:embed timezone-rules.json
+var TimezoneRules []byte
+
 // Redis is the standalone v1 Lua dispatcher.
 //
 //go:embed dispatch.lua

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,13 @@ func TestDispatchDirectCommandsStayReadOnly(t *testing.T) {
 	_, err = db.CancelRun(ctx, r.ID)
 	check(t, err)
 	source := map[string]string{"JOBLOOM_DSN": "sqlite:" + path}
+	_, err = db.DB().ExecContext(ctx, "UPDATE jobloom_schedules SET timezone='CST' WHERE id='s'")
+	check(t, err)
+	for _, view := range []string{"list", "definitions"} {
+		if !strings.Contains(invoke(t, source, "schedule", view, "--json"), `"timezone":"CST"`) {
+			t.Fatal("direct view lost unknown calendar")
+		}
+	}
 	for _, tc := range []struct {
 		args  []string
 		value string
@@ -51,6 +59,46 @@ func TestDispatchDirectCommandsStayReadOnly(t *testing.T) {
 	check(t, err)
 	if state.Revision != 1 || state.Deleted || state.Paused {
 		t.Fatal("direct control changed definition")
+	}
+}
+
+func TestDispatchCLIInputBoundsAndZone(t *testing.T) {
+	var calls atomic.Int32
+	app := jl.New(jl.WithDispatchPolicy("test", func(_ context.Context, a jl.DispatchAuthorization) error {
+		if a.Definition.Timezone != "America/Los_Angeles" {
+			return jl.ErrForbidden
+		}
+		return nil
+	}))
+	h := app.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(func(*http.Request, jl.Permission) error { calls.Add(1); return nil }))
+	server := httptest.NewServer(h)
+	defer server.Close()
+	e := map[string]string{"JOBLOOM_TOKEN": "PRIVATE"}
+	args := []string{"schedule", "declare", "--json", "--endpoint", server.URL}
+	for n := 0; n <= 1; n++ {
+		keys := map[string]int{}
+		for i := 0; i < 128+n; i++ {
+			keys[strconv.Itoa(i)] = i
+		}
+		raw, err := json.Marshal(keys)
+		check(t, err)
+		for _, input := range []string{string(raw), `{"leaf":` + strings.Repeat("[", 6+n) + "null" + strings.Repeat("]", 6+n) + "}"} {
+			body := `{"id":"q` + strconv.Itoa(int(calls.Load())) + `","timezone":"US/pacific","interval_seconds":5,"queue":"b","job_type":"fetch","expected_revision":0,"input":` + input + "}"
+			if n == 0 {
+				view := invokeWithInput(t, e, body, args...)
+				if !strings.Contains(view, "America/Los_Angeles") || strings.Contains(view, `"input"`) {
+					t.Fatal("wrong declaration receipt")
+				}
+			} else {
+				var out, fail bytes.Buffer
+				if RunWithInput(t.Context(), args, env(e), strings.NewReader(body), &out, &fail) != 2 || out.Len() != 0 || !strings.Contains(fail.String(), "invalid_argument") {
+					t.Fatal("accepted oversize declaration")
+				}
+			}
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("invalid input reached the remote endpoint")
 	}
 }
 

@@ -77,7 +77,7 @@ func validDefinition(v ScheduleDefinition) bool {
 		s.RunningRunID != "" && !validID(s.RunningRunID) || s.NextRunAt != nil && !exactInstant(*s.NextRunAt) || s.LastRunAt != nil && !exactInstant(*s.LastRunAt) {
 		return false
 	}
-	if d, err := s.ScheduleDef.Normalize(); err != nil || d != s.ScheduleDef {
+	if !s.ScheduleDef.ValidForInventory() {
 		return false
 	}
 	if v.Kind == ScheduleEnqueue {

@@ -8,6 +8,13 @@ import (
 
 type object = map[string]any
 
+// Depth is counted from the declaration (0) including scalar and null
+// leaves. Each object, not the entire document, has its own member budget.
+const (
+	maxValueDepth    = 8
+	maxObjectMembers = 128
+)
+
 // ParseObject rejects duplicate keys. A regular map unmarshal silently accepts duplicate keys. Parse just the
 // shallow Ops envelopes, retaining integer lexemes and exact field names.
 func ParseObject(raw []byte) (object, bool) {
@@ -22,7 +29,7 @@ func ParseObject(raw []byte) (object, bool) {
 }
 
 func parseValue(d *json.Decoder, depth int) (any, bool) {
-	if depth > 8 {
+	if depth > maxValueDepth {
 		return nil, false
 	}
 	token, err := d.Token()
@@ -35,7 +42,7 @@ func parseValue(d *json.Decoder, depth int) (any, bool) {
 		for d.More() {
 			k, _ := d.Token()
 			name, ok := k.(string)
-			if _, duplicate := o[name]; !ok || duplicate || len(o) >= 128 {
+			if _, duplicate := o[name]; !ok || duplicate || len(o) >= maxObjectMembers {
 				return nil, false
 			}
 			v, ok := parseValue(d, depth+1)

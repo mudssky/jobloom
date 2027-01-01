@@ -8,9 +8,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 func (s ScheduleState) snapshot() ScheduleState {
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	s.LastScheduledFor = clonePtr(s.LastScheduledFor)
 	if s.Target != nil {
 		s.Target = clonePtr(s.Target)
@@ -60,7 +63,7 @@ func (m *MemoryBackend) upsertCallback(ctx context.Context, def ScheduleDef, ini
 			s = &ScheduleState{Enabled: true, Kind: ScheduleCallback}
 			m.schedules[def.ID] = s
 			m.occurrences[def.ID] = make(map[int64]bool)
-		} else if !s.Deleted && s.ScheduleDef == def {
+		} else if !s.Deleted && s.snapshot().ScheduleDef == def {
 			return s.snapshot(), nil
 		}
 		if s.Revision == math.MaxInt32 {
@@ -142,7 +145,7 @@ func (m *MemoryBackend) ClaimScheduleRun(ctx context.Context, req ScheduleClaim)
 		if s == nil {
 			return ScheduleRun{}, ErrNotFound
 		}
-		if !s.Enabled || s.Deleted || s.Kind != ScheduleCallback || (s.RetiredOnce || req.ExpectedRevision != 0) && s.Revision != req.ExpectedRevision {
+		if _, known := timezone.Lookup(s.Timezone); !known || !s.Enabled || s.Deleted || s.Kind != ScheduleCallback || (s.RetiredOnce || req.ExpectedRevision != 0) && s.Revision != req.ExpectedRevision {
 			return ScheduleRun{}, ErrInvalidTransition
 		}
 		var tick *time.Time

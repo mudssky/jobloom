@@ -11,6 +11,7 @@ import (
 // DispatchSeed provides only test-fixture mutations, never production APIs.
 // Schedules are declared and Runs are reopened normally before seeding.
 type DispatchSeed struct {
+	SetTimezone   func(id, zone string)
 	SetSchedule   func(id string, due time.Time, revision int64, paused bool)
 	SetGeneration func(id string, generation int64, history []jl.RunFinish)
 	AddFuture     func(due time.Time)
@@ -30,6 +31,7 @@ func SQLDispatchSeed(n jl.DatabaseNamingConfig, mode jl.BackendMode, exec func(s
 		return t
 	}
 	return DispatchSeed{
+		SetTimezone: func(id, zone string) { exec("UPDATE "+schedules+" SET timezone=$1 WHERE id=$2", zone, id) },
 		SetSchedule: func(id string, due time.Time, revision int64, paused bool) {
 			exec("UPDATE "+schedules+" SET next_run_at=$1,revision=$2,paused=$3 WHERE id=$4", stamp(due), revision, paused, id)
 		},

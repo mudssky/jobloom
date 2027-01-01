@@ -19,7 +19,7 @@ func RunRuntimeConformance(t *testing.T, factory Factory) {
 		run  func(*scenario)
 	}{
 		{"C06", retryAfter}, {"C15", rateAndCache}, {"C22", typedWorker},
-		{"C28", coalesced}, {"lease-loss-cancels-worker", workerLease},
+		{"C28", coalesced}, {"C28_pinned_calendars", pinnedCalendars}, {"lease-loss-cancels-worker", workerLease},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

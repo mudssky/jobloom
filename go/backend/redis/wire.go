@@ -11,6 +11,7 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/dispatchwire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 func newID(kind string) string {
@@ -175,6 +176,7 @@ func (r *row[T]) UnmarshalJSON(raw []byte) error {
 			return jl.ErrInternal
 		}
 		dst.UpdatedAt, dst.NextRunAt, dst.LastRunAt = v.Updated.Time, v.Next.ptr(), v.Last.ptr()
+		dst.Timezone, _ = timezone.Lookup(dst.Timezone)
 		dst.LastScheduledFor = v.Scheduled.ptr()
 		if len(v.Target) > 0 {
 			p, err := dispatchwire.Decode(v.Target, false)

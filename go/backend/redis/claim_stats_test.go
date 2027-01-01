@@ -11,8 +11,9 @@ import (
 	"github.com/mudssky/jobloom/go/internal/claimstats"
 )
 
-// C42 has no delayed inputs. Every HGET of this namespace's Jobs hash in
-// the script is an actual candidate visit, including inner Run members.
+// Count HGETs on this namespace's Jobs hash, including inner Run members.
+// Promotion reads precede the global-limit check; reservation also removes
+// a delayed index member, so ZREM itself is not evidence of a promotion.
 // Count commands only on the dedicated ephemeral server, never retain,
 // print or return raw monitor traffic. ECHO marks the end of one claim.
 func observeClaim(t *testing.T, b *Backend) func() func() claimstats.Counts {
@@ -62,6 +63,7 @@ func observeLookup(t *testing.T, b *Backend, due bool) func() func() claimstats.
 				t.Fatal("counter marker failed")
 			}
 			var counts claimstats.Counts
+			promoting := false
 			for {
 				line, err := reader.ReadString('\n')
 				if err != nil {
@@ -82,8 +84,18 @@ func observeLookup(t *testing.T, b *Backend, due bool) func() func() claimstats.
 					}
 					continue
 				}
+				if strings.Contains(line, `"ZRANGEBYSCORE" "`+b.prefix+`:v1/q:`) && strings.Contains(line, `:delayed"`) {
+					promoting = true
+				}
+				if strings.Contains(line, `"HGET" "`+b.prefix+`:v1/configs"`) {
+					promoting = false
+				}
 				if strings.Contains(line, `"HGET" "`+b.prefix+`:v1/jobs"`) {
-					counts.Candidates++
+					if promoting {
+						counts.Promoted++
+					} else {
+						counts.Candidates++
+					}
 				}
 				if strings.Contains(line, `"ZRANGE"`) || strings.Contains(line, `"ZRANGEBYSCORE"`) {
 					counts.Lookups++

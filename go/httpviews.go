@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // Public DTOs are explicit allowlists, not aliases or embeddings of storage
@@ -171,6 +172,7 @@ func runDTO(r Run) runView {
 }
 
 func scheduleDTO(s ScheduleState) scheduleView {
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	return scheduleView{ID: s.ID, Name: s.Name, CronExpr: s.CronExpr, IntervalSeconds: s.IntervalSeconds,
 		Timezone: s.Timezone, Mode: s.Mode, AllowConcurrent: s.AllowConcurrent, Enabled: s.Enabled,
 		Paused: s.Paused, RunningRunID: s.RunningRunID, NextRunAt: optionalStamp(s.NextRunAt),

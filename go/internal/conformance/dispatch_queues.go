@@ -378,4 +378,72 @@ func sharedQueueTickets(s *scenario) {
 	submitted, err := app.Enqueue(s.ctx, "fetch", nil)
 	s.check(err)
 	s.want(submitted.Job.Queue == "default", "queue policy rerouted producer")
+	for _, background := range []bool{false, true} {
+		s.singlePolicySlot(background)
+	}
+}
+
+// Hold a real active lease, not merely a handler-side semaphore. Both a
+// rotated and a named one-shot must return idle without an extra reservation.
+func (s *scenario) singlePolicySlot(background bool) {
+	s.Helper()
+	queues := []string{"one-a", "one-b"}
+	if background {
+		queues = []string{"bg-a", "bg-b"}
+	}
+	s.addBacklog(queues, 1)
+	trace := &queueTrace{Backend: s.Store}
+	app := jl.New(jl.WithBackend(trace), jl.WithQueuePolicy(jl.QueuePolicy{Strategy: jl.QueueRoundRobin, Queues: queues}))
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.check(app.RegisterJob("fetch", func(ctx context.Context, j *jl.Job) error {
+		if j.Queue == queues[0] {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}))
+	done := make(chan error, 1)
+	if background {
+		go func() { done <- app.Start(ctx) }()
+	} else {
+		go func() {
+			n, err := app.RunOnce(ctx, "", 1)
+			if n != 1 && err == nil {
+				err = jl.ErrInternal
+			}
+			done <- err
+		}()
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		s.Fatal("single slot worker did not enter")
+	}
+	trace.check(s, queues[0])
+	for _, named := range []string{"", queues[1]} {
+		n, err := app.RunOnce(ctx, named, 1)
+		s.check(err)
+		s.want(n == 0, "one-shot bypassed occupied slot")
+		trace.check(s)
+	}
+	if background {
+		cancel()
+	}
+	close(release)
+	select {
+	case err := <-done:
+		s.check(err)
+	case <-time.After(5 * time.Second):
+		s.Fatal("single-slot worker failed to drain")
+	}
+	n, err := app.RunOnce(s.ctx, "", 1)
+	s.check(err)
+	trace.check(s, queues[1])
+	s.want(n == 1, "busy one-shot spent a ticket or leaked a slot")
 }

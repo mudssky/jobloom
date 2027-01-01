@@ -47,9 +47,34 @@ func sharedDispatchInputs(s *scenario) {
 	_, source, _, _ := runtime.Caller(0)
 	raw, err := os.ReadFile(filepath.Join(filepath.Dir(source), "../../../spec/v1/conformance/dispatch-inputs.json"))
 	s.check(err)
-	var inputs struct{ Valid, Invalid []json.RawMessage }
+	var inputs struct {
+		Valid, Invalid []json.RawMessage
+		Limits         struct {
+			Depth   int `json:"max_depth"`
+			Members int `json:"max_object_members"`
+		}
+	}
 	s.check(json.Unmarshal(raw, &inputs))
-	s.want(len(inputs.Valid) > 0 && len(inputs.Invalid) > 0, "empty dispatch inputs")
+	s.want(len(inputs.Valid) > 0 && len(inputs.Invalid) > 0 && inputs.Limits.Depth == 8 && inputs.Limits.Members == 128, "empty dispatch input vectors or limits")
+	for n := 0; n <= 1; n++ {
+		members := make(map[string]int)
+		for i := range inputs.Limits.Members + n {
+			members[strconv.Itoa(i)] = i
+		}
+		object, err := json.Marshal(map[string]any{"nested": members})
+		s.check(err)
+		more := []json.RawMessage{object}
+		for _, leaf := range []string{"null", "1", "false", `"s"`, "{}"} {
+			// Declaration at 0, input at 1 and its first value at 2.
+			arrays := inputs.Limits.Depth - 2 + n
+			more = append(more, json.RawMessage(`{"list":`+strings.Repeat("[", arrays)+leaf+strings.Repeat("]", arrays)+"}"))
+		}
+		if n == 0 {
+			inputs.Valid = append(inputs.Valid, more...)
+		} else {
+			inputs.Invalid = append(inputs.Invalid, more...)
+		}
+	}
 	var calls int
 	app := jl.New(jl.WithBackend(s.Store), jl.WithDispatchPolicy("fixture", func(context.Context, jl.DispatchAuthorization) error { calls++; return nil }))
 	h := app.HTTPHandler(jl.WithOpsWrites(), jl.WithOpsAuthorizer(testGrant))

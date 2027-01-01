@@ -142,7 +142,7 @@ func validDefinition(row object, token string) bool {
 	}
 	def := jl.ScheduleDef{ID: projected["id"].(string), Name: projected["name"].(string), Mode: jl.ScheduleMode(projected["mode"].(string)), Timezone: projected["timezone"].(string), IntervalSeconds: number(projected["interval_seconds"])}
 	def.CronExpr, _ = projected["cron_expr"].(string)
-	if _, err := def.Normalize(); err != nil {
+	if !def.ValidForInventory() {
 		return false
 	}
 	row["schedule"] = projected

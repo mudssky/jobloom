@@ -126,25 +126,43 @@ func (q *queueRotation) reserve() (int, uint64) {
 	return index, ticket
 }
 
+// Called with Loom.mu held, including before the first ticket. A hot shrink
+// may have taken effect between probes; don't reserve past the new ceiling.
+func (l *Loom) canProbe(slot int) bool {
+	g := l.running
+	return g == nil || !g.stopping && g.admit.Err() == nil && !g.draining && g.inFlight+l.standaloneSlots <= g.limit && slot < g.limit
+}
+
 func (l *Loom) claimSlot(ctx context.Context, req ClaimRequest, slot int) ([]ClaimedJob, error) {
 	q := l.queues
-	if q == nil || req.Queue != "" {
+	if q == nil || q.strategy == "" && req.Queue != "" {
 		if req.Queue == "" {
 			req.Queue = l.options.Queue
 		}
 		return l.backend.Claim(ctx, req)
 	}
+	l.mu.RLock()
+	if !l.canProbe(slot) || ctx.Err() != nil {
+		l.mu.RUnlock()
+		return nil, ctx.Err()
+	}
+	if req.Queue != "" {
+		l.mu.RUnlock()
+		return l.backend.Claim(ctx, req)
+	}
 	start, ticket := q.reserve()
+	l.mu.RUnlock()
 	for i := range q.names {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		l.mu.RLock()
-		g := l.running
-		stop := g != nil && (g.stopping || g.draining || g.inFlight > g.limit || slot >= g.limit)
-		l.mu.RUnlock()
-		if stop {
-			return nil, nil
+		if i > 0 {
+			l.mu.RLock()
+			ok := l.canProbe(slot)
+			l.mu.RUnlock()
+			if !ok {
+				return nil, nil
+			}
 		}
 		index := (start + i) % len(q.names)
 		req.Queue = q.names[index]

@@ -7,6 +7,7 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/dispatchwire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // Keep explicit projection lists next to the scan destinations: an additive
@@ -101,6 +102,7 @@ func scanSchedule(row Row) (jl.ScheduleState, error) {
 	err := row.Scan(&s.ID, &s.Name, &s.Description, &s.CronExpr, &s.IntervalSeconds, &s.Timezone, &s.Mode, &s.AllowConcurrent,
 		&s.Enabled, &s.Paused, &s.Revision, &s.RunningRunID, nullable(&s.NextRunAt), nullable(&s.LastRunAt),
 		&s.LastStatus, &s.LastDurationMs, &s.LastSummary, &s.LastError, &s.ConsecutiveFailures, required(&s.UpdatedAt), &s.Kind, &target, &s.RetiredOnce, nullable(&s.LastScheduledFor), &s.Deleted)
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	if err == nil && target != "" {
 		p, e := dispatchwire.Decode([]byte(target), false)
 		if e != nil {

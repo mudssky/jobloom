@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 func (l *Loom) scheduleAvailable() bool {
@@ -367,6 +369,14 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 			continue
 		}
 		sweep.After = &PageCursor{ID: state.ID, Time: *state.NextRunAt}
+		// Diagnose a legacy calendar locally. Its persisted cursor and
+		// authorization must not be touched, nor other rows discarded.
+		zone, known := timezone.Lookup(state.Timezone)
+		if !known {
+			s.observeError(ErrInvalidTransition)
+			continue
+		}
+		state.Timezone = zone
 		if state.Mode == ScheduleModeLeader && !s.active(proof) {
 			continue
 		}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // ScheduleKind selects the action, independently of CAS or leader election.
@@ -81,6 +82,7 @@ func (s ScheduleState) Definition() ScheduleDefinition {
 		if s.Target != nil {
 			d.Queue, d.JobType = s.Target.Queue, s.Target.JobType
 		}
+		s.Timezone, _ = timezone.Lookup(s.Timezone)
 		s.Target, s.LastScheduledFor = nil, nil
 		s.Description, s.LastSummary, s.LastError = "", "", ""
 		s.RetiredOnce = false
@@ -143,7 +145,7 @@ func (r ScheduleDispatch) Matches(s ScheduleState, now time.Time) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
-	if s.Kind != ScheduleEnqueue || s.Deleted || !s.Enabled || s.Target == nil || s.Revision != r.ExpectedRevision || s.ID != r.ScheduleID {
+	if _, known := timezone.Lookup(s.Timezone); !known || s.Kind != ScheduleEnqueue || s.Deleted || !s.Enabled || s.Target == nil || s.Revision != r.ExpectedRevision || s.ID != r.ScheduleID {
 		return ErrInvalidTransition
 	}
 	if r.TriggerSource == TriggerManual {

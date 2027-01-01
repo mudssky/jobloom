@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // JobHandler processes a snapshot, never a mutable backend record. Set
@@ -63,9 +65,11 @@ type Loom struct {
 	fills       cacheFills
 	maintenance *maintenanceOptions
 
-	mu                sync.RWMutex
-	leadership        LeadershipState
-	running           *runGroup
+	mu         sync.RWMutex
+	leadership LeadershipState
+	running    *runGroup
+	// Explicit-policy calls admitted before Start also occupy capacity.
+	standaloneSlots   int
 	jobHandlers       map[string]registeredJob
 	scheduleHandlers  map[string]scheduleBinding
 	dispatchNamespace string
@@ -200,6 +204,10 @@ func (l *Loom) bindSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHan
 	}
 	if err != nil {
 		return ScheduleState{}, err
+	}
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
+	if s.ScheduleDef != def || s.Deleted || s.Kind == ScheduleEnqueue {
+		return ScheduleState{}, ErrOutcomeUnknown
 	}
 	l.mu.Lock()
 	old := l.scheduleHandlers[def.ID]

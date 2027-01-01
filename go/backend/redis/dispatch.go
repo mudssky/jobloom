@@ -9,6 +9,7 @@ import (
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/claimstats"
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 var _ jl.DispatchStore = (*Backend)(nil)
@@ -161,6 +162,7 @@ func decodeDefinition(raw []byte, d *jl.ScheduleDefinition) error {
 			return jl.ErrInternal
 		}
 		s.NextRunAt, s.LastRunAt, s.Revision, s.Kind = s.Next.ptr(), s.Last.ptr(), d.Revision, d.Kind
+		s.Timezone, _ = timezone.Lookup(s.Timezone)
 		d.Schedule = &s.ScheduleState
 	}
 	return nil

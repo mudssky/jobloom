@@ -526,6 +526,44 @@ func (l *Loom) configWatcher(g *runGroup, previous map[string]EffectiveConfig) {
 	}
 }
 
+// reserveOneShot shares a managed slot with background workers. A one-shot
+// invocation admitted before Start continues to occupy a slot across that
+// boundary. Once attached to a Start cycle, it releases only that cycle.
+func (l *Loom) reserveOneShot() (*runGroup, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	g := l.running
+	if g == nil {
+		if l.standaloneSlots >= l.options.Concurrency {
+			return nil, false
+		}
+		l.standaloneSlots++
+		return nil, true
+	}
+	if g.stopping || g.admit.Err() != nil || g.draining || g.inFlight+l.standaloneSlots >= g.limit {
+		return nil, false
+	}
+	g.inFlight++
+	// Serialize Add with Start closing admission and beginning its Wait.
+	g.wg.Add(1)
+	return g, true
+}
+
+func (l *Loom) releaseSlot(g *runGroup) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if g == nil {
+		l.standaloneSlots--
+		g = l.running
+	} else {
+		g.inFlight--
+	}
+	if g != nil && g.available != nil {
+		close(g.available)
+		g.available = nil
+	}
+}
+
 func (l *Loom) worker(g *runGroup, slot int) {
 	queue := l.options.Queue
 	if l.queues != nil {
@@ -540,7 +578,7 @@ func (l *Loom) worker(g *runGroup, slot int) {
 	for g.admit.Err() == nil {
 		l.mu.Lock()
 		poll, changed := g.poll, g.changed
-		if g.draining || slot >= g.limit || g.inFlight >= g.limit {
+		if g.draining || slot >= g.limit || g.inFlight+l.standaloneSlots >= g.limit {
 			var available <-chan struct{}
 			if !g.draining && slot < g.limit {
 				// A higher-numbered slot is still finishing after a shrink.
@@ -562,13 +600,7 @@ func (l *Loom) worker(g *runGroup, slot int) {
 		l.mu.Unlock()
 
 		n, err := l.runOnce(g.admit, g.work, queue, 1, slot)
-		l.mu.Lock()
-		g.inFlight--
-		if g.available != nil {
-			close(g.available)
-			g.available = nil
-		}
-		l.mu.Unlock()
+		l.releaseSlot(g)
 		if err != nil && (g.admit.Err() == nil || IsCode(err, ErrFencingMismatch.Code)) {
 			l.observeError(err)
 		}

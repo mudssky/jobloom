@@ -18,9 +18,7 @@ import (
 )
 
 // Store shares a SQL protocol across native pgx and database/sql SQLite.
-// Local cursors are bounded discovery hints, never authority for a claim.
 type Store struct {
-	scans                                                    claimScans
 	db                                                       DB
 	cfg                                                      Config
 	pg                                                       bool

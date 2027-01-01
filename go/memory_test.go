@@ -18,6 +18,13 @@ func (m *MemoryBackend) SeedTestToken(id string, token int64) {
 	m.jobs[id].FencingToken = token
 }
 
+// SeedTestTimezone models an old spelling without a calendar rewrite.
+func (m *MemoryBackend) SeedTestTimezone(id, zone string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.schedules[id].Timezone = zone
+}
+
 // SeedTestSchedule moves an existing definition while preserving its index.
 func (m *MemoryBackend) SeedTestSchedule(id string, due time.Time, revision int64, paused bool) {
 	m.mu.Lock()

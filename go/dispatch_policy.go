@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math"
 	"slices"
+
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 // DispatchAction distinguishes declaration, control and delivery authority.
@@ -72,7 +74,11 @@ func (l *Loom) authorizeDispatch(ctx context.Context, a DispatchAuthorization) (
 }
 
 func (l *Loom) authorizeCurrent(ctx context.Context, action DispatchAction, s ScheduleState) error {
-	if s.Kind != ScheduleEnqueue || s.Deleted || s.Target == nil {
+	zone, known := timezone.Lookup(s.Timezone)
+	s.Timezone = zone
+	// Repair and retirement still require approval of the exact legacy
+	// input. Execution, however, must stop before invoking host policy.
+	if !known && (action == DispatchAutomatic || action == DispatchManual) || s.Kind != ScheduleEnqueue || s.Deleted || s.Target == nil {
 		return ErrInvalidTransition
 	}
 	return l.authorizeDispatch(ctx, DispatchAuthorization{Action: action, Definition: s.ScheduleDef, Target: *s.Target, Revision: s.Revision, Current: true})
@@ -145,6 +151,7 @@ func (l *Loom) declareSchedule(ctx context.Context, req ScheduleDeclaration, ops
 	if err != nil {
 		return zero, err
 	}
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	if s.ID != req.Definition.ID || s.Revision != req.ExpectedRevision+1 || s.Kind != ScheduleEnqueue || s.Deleted ||
 		s.ScheduleDef != req.Definition || !sameTarget(s.Target, req.Target) || s.NextRunAt == nil || !s.NextRunAt.Equal(next) ||
 		s.Paused != (!current.Deleted && current.Paused) || s.Enabled != (current.Revision == 0 || current.Deleted || current.Enabled) {
@@ -161,6 +168,7 @@ func (l *Loom) observed(ctx context.Context, id string, revision int64) (Schedul
 	if err != nil {
 		return ScheduleState{}, err
 	}
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	if s.Deleted || s.Revision != revision || s.ID != id {
 		return ScheduleState{}, ErrInvalidTransition
 	}
@@ -192,6 +200,7 @@ func (l *Loom) SetSchedulePaused(ctx context.Context, id string, revision int64,
 	if s.Paused != paused {
 		revision++
 	}
+	updated.Timezone, _ = timezone.Lookup(updated.Timezone)
 	if updated.ID != id || updated.Kind != ScheduleEnqueue || updated.Deleted || updated.Paused != paused || updated.Revision != revision ||
 		updated.ScheduleDef != s.ScheduleDef || !sameTarget(updated.Target, *s.Target) {
 		return zero, ErrOutcomeUnknown

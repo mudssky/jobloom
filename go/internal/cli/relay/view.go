@@ -10,6 +10,7 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 type object = map[string]any
@@ -238,6 +239,7 @@ func (op operation) row(src object, token string) (object, bool) {
 			out["degraded_reason"] = "backend degraded"
 		}
 	case "schedule":
+		out["timezone"], _ = timezone.Lookup(out["timezone"].(string))
 		if (out["cron_expr"] == nil) == (out["interval_seconds"] == nil) {
 			return nil, false
 		}

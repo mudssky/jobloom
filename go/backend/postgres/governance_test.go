@@ -566,3 +566,117 @@ func TestC42LockedAlternateHeadCannotHideHigherPriorityTail(t *testing.T) {
 		t.Fatal("alternate priority was not restored")
 	}
 }
+
+// Hold the actual assignment statement after candidate and gate discovery.
+// Another session can finish an unrelated holder without acquiring its
+// resource row, so reusing the discovery count here would overtake B.
+type beforeAssignmentDB struct {
+	sqlstore.DB
+	entered, proceed chan struct{}
+}
+type beforeAssignmentTx struct {
+	sqlstore.Tx
+	db *beforeAssignmentDB
+}
+
+func (b *beforeAssignmentDB) Begin(ctx context.Context) (sqlstore.Tx, error) {
+	tx, err := b.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return beforeAssignmentTx{Tx: tx, db: b}, nil
+}
+func (tx beforeAssignmentTx) Exec(ctx context.Context, stmt string, args ...any) (int64, error) {
+	if strings.Contains(stmt, " SET status='running',attempts=") {
+		close(tx.db.entered)
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-tx.db.proceed:
+		}
+	}
+	return tx.Tx.Exec(ctx, stmt, args...)
+}
+
+func TestC42RecheckSkippedGatesAtAssignment(t *testing.T) {
+	for _, gate := range []string{"capacity", "cooldown"} {
+		t.Run(gate, func(t *testing.T) {
+			cfg, _ := namespace(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			writer := openTest(t, cfg)
+			db := &beforeAssignmentDB{DB: database{conn{writer.Pool()}, writer.Pool()}, entered: make(chan struct{}), proceed: make(chan struct{})}
+			reader, err := sqlstore.Open(ctx, db, sqlstore.Config{Mode: jl.BackendModePostgres, Naming: cfg.Naming})
+			if err != nil {
+				t.Fatal(err)
+			}
+			one := 1
+			for _, key := range []string{"A", "B"} {
+				if _, err = writer.SetResourceLimit(ctx, jl.ResourceLimit{ResourceKey: key, MaxConcurrency: &one}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err = writer.CooldownResource(ctx, "A", time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			var inputs []jl.EnqueueRequest
+			for i, key := range []string{"A", "B"} {
+				for range 170 {
+					inputs = append(inputs, jl.EnqueueRequest{JobType: "fetch", Priority: jl.Priority(50 - i*10), ConcurrencyKey: key})
+				}
+			}
+			inputs = append(inputs, jl.EnqueueRequest{JobType: "fetch", Priority: 20, ConcurrencyKey: "C"})
+			for i := range 27 {
+				inputs = append(inputs, jl.EnqueueRequest{JobType: "fetch", Priority: 10, ConcurrencyKey: fmt.Sprintf("low%d", i)})
+			}
+			if _, err = writer.EnqueueBatch(ctx, inputs); err != nil {
+				t.Fatal(err)
+			}
+			var holder jl.ClaimedJob
+			var until time.Time
+			if gate == "capacity" {
+				if _, err = writer.Enqueue(ctx, jl.EnqueueRequest{JobType: "fetch", Queue: "other", ConcurrencyKey: "B"}); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := writer.Claim(ctx, jl.ClaimRequest{Queue: "other", WorkerID: "outside"})
+				if err != nil || len(rows) != 1 {
+					t.Fatal("missing outside holder", err)
+				}
+				holder = rows[0]
+			} else {
+				until, err = writer.CooldownResource(ctx, "B", 800*time.Millisecond)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := jl.ClaimRequest{WorkerID: "inside", Limit: 1}
+			type result struct {
+				rows []jl.ClaimedJob
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() { rows, err := reader.Claim(ctx, req); done <- result{rows, err} }()
+			select {
+			case <-db.entered:
+			case <-ctx.Done():
+				t.Fatal("alternate did not reach assignment")
+			}
+			if gate == "capacity" {
+				if _, err = writer.Complete(ctx, holder.Job.ID, holder.Attempt.ID, holder.Job.FencingToken, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				pgEventually(t, "cooldown did not open", func() bool { now, err := writer.Now(ctx); return err == nil && !now.Before(until) })
+			}
+			close(db.proceed)
+			first := <-done
+			if first.err != nil || len(first.rows) != 0 {
+				t.Fatal("alternate overtook reopened stream", first.err)
+			}
+			rows, err := writer.Claim(ctx, req)
+			if err != nil || len(rows) != 1 || rows[0].Job.ConcurrencyKey != "B" {
+				t.Fatal("next discovery did not restore B", err)
+			}
+		})
+	}
+}

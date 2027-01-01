@@ -12,6 +12,8 @@ import (
 // a success count for lost or uncertain writes. It does not start a worker loop.
 // An empty queue uses the configured queue policy, legacy rotation, or
 // RuntimeOptions.Queue (default "default"). An explicit queue uses no ticket.
+// WithQueuePolicy shares the runtime slot limit, including for named queues;
+// a full or draining runtime returns idle without probing storage.
 func (l *Loom) RunOnce(ctx context.Context, queue string, limit int) (int, error) {
 	// Start calls runOnce directly and reports its own errors. Observe each
 	// rejected one-shot settlement once without double-counting that loop.
@@ -32,6 +34,27 @@ func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot in
 	l.mu.RUnlock()
 	if len(types) == 0 {
 		return 0, ErrRegistryNotConfigured
+	}
+	if err := admit.Err(); err != nil {
+		return 0, err
+	}
+	if slot < 0 && l.queues != nil && l.queues.strategy != "" {
+		g, ok := l.reserveOneShot()
+		if !ok {
+			return 0, nil
+		}
+		if g != nil {
+			defer g.wg.Done()
+			// Preserve the caller's cancellation and values, but stop new
+			// claims immediately on shutdown and let active work drain.
+			var cancelAdmit, cancelWork context.CancelFunc
+			admit, cancelAdmit = context.WithCancel(admit)
+			work, cancelWork = context.WithCancel(work)
+			stopAdmit := context.AfterFunc(g.admit, cancelAdmit)
+			stopWork := context.AfterFunc(g.work, cancelWork)
+			defer func() { stopAdmit(); stopWork(); cancelAdmit(); cancelWork() }()
+		}
+		defer l.releaseSlot(g)
 	}
 	req := ClaimRequest{Queue: queue, WorkerID: l.instanceID, Limit: 1,
 		LeaseDuration: l.options.LeaseDuration, AcceptedJobTypes: types}

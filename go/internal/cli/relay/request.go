@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -204,9 +205,16 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 			return nil, false
 		}
 		if op.key == "schedules/declare" {
-			_, err := (jl.ScheduleDef{ID: action.ID, Name: action.Name, Timezone: action.Timezone, Mode: jl.ScheduleMode(action.Mode), CronExpr: action.Cron, IntervalSeconds: action.Interval}).Normalize()
+			def, err := (jl.ScheduleDef{ID: action.ID, Name: action.Name, Timezone: action.Timezone, Mode: jl.ScheduleMode(action.Mode), CronExpr: action.Cron, IntervalSeconds: action.Interval}).Normalize()
 			if err != nil {
 				return nil, false
+			}
+			if action.Timezone != def.Timezone {
+				action.Timezone = def.Timezone
+				raw, ok = replaceZone(raw, action.Timezone)
+				if !ok {
+					return nil, false
+				}
 			}
 		}
 		op.dispatch = &action
@@ -282,6 +290,30 @@ func (op *operation) body(raw []byte) ([]byte, bool) {
 		op.ids = append(op.ids, id)
 	}
 	return checkedBody(map[string][]string{"job_ids": op.ids})
+}
+
+// Patch only the already-validated top-level timezone token. Marshaling an
+// object, even with RawMessage values, could compact the authorized input.
+func replaceZone(raw []byte, canonical string) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	for dec.More() {
+		name, err := dec.Token()
+		var value json.RawMessage
+		if err != nil || dec.Decode(&value) != nil {
+			return nil, false
+		}
+		if name == "timezone" {
+			end := int(dec.InputOffset())
+			encoded, _ := json.Marshal(canonical)
+			body := append(bytes.Clone(raw[:end-len(value)]), encoded...)
+			body = append(body, raw[end:]...)
+			return body, len(body) <= maxBody
+		}
+	}
+	return nil, false
 }
 
 func checkedBody(action any) ([]byte, bool) {
