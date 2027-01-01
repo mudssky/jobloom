@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
 from .. import transitions as tx
 from ..calendar import instant
+from ..dispatch import ScheduleDelivery, admission, check_receipt, intent
 from ..errors import require
 from ..models import (
     MAX_TOKEN,
@@ -14,8 +16,10 @@ from ..models import (
     ScheduleOwner,
     ScheduleRun,
     ScheduleState,
+    check_int,
     valid_text,
 )
+from . import jobs
 from .session import Session
 
 
@@ -95,29 +99,97 @@ async def change_term(
 
 
 async def upsert(
-    q: Session, values: dict[str, Any], initial: int | None
+    q: Session,
+    values: dict[str, Any],
+    initial: int | None,
+    expected: int | None = None,
 ) -> ScheduleState:
-    proposed = tx.upsert(None, values, initial, await q.now())
-    if await q.insert([proposed], ignore=True):
-        return proposed
-    current = await q.get(ScheduleState, proposed.id, lock=True)
+    await q.validate_target(values.get("target_json"))
+    if expected is not None:
+        check_int(expected, 0)
+    if not expected:
+        proposed = tx.upsert(None, values, initial, await q.now(), expected)
+        if await q.insert([proposed], ignore=True):
+            return proposed
+        require(expected is None, tx.INVALID)
+    current = await q.find(ScheduleState, values["id"], lock=True)
+    require(current is not None, tx.INVALID)
     revision = current.revision
-    tx.upsert(current, values, initial, await q.now())
+    tx.upsert(current, values, initial, await q.now(), expected)
     if current.revision != revision:
         await q.update(
             current,
-            "name description cron_expr interval_seconds timezone mode allow_concurrent revision next_run_at updated_at",
+            "name description cron_expr interval_seconds timezone mode allow_concurrent revision "
+            "next_run_at updated_at enabled paused target_json deleted",
             " AND revision=?",
             revision,
         )
     return current
 
 
+async def _running(q: Session, identifier: str) -> bool:
+    return await q.scalar(
+        f"SELECT EXISTS(SELECT 1 FROM {q.executions} WHERE schedule_id=? AND status='running')",
+        identifier,
+    )
+
+
+async def change(
+    q: Session, identifier: str, expected: int, paused: bool | None
+) -> ScheduleState:
+    state = await q.get(ScheduleState, identifier, lock=True)
+    running = paused is None and await _running(q, identifier)
+    tx.change_schedule(state, expected, paused, await q.now(), running=running)
+    if state.revision != expected:
+        await q.update(
+            state,
+            "enabled paused deleted retired_once revision next_run_at target_json updated_at",
+            " AND revision=?",
+            expected,
+        )
+    return state
+
+
 async def pause(q: Session, identifier: str, value: bool) -> ScheduleState:
     state = await q.get(ScheduleState, identifier, lock=True)
+    require(state.target_kind == "callback" and not state.deleted, tx.INVALID)
     state.paused, state.updated_at = value, await q.now()
     await q.update(state, "paused updated_at")
     return state
+
+
+async def _check_tick(
+    q: Session,
+    state: ScheduleState,
+    instance_id: str,
+    source: str,
+    revision: int | None,
+    scheduled_for: int | None,
+    next_run_at: int | None,
+    leader: LeaderGuard | None,
+    *,
+    enqueue: bool = False,
+) -> int:
+    guarded = source == "schedule" and state.mode == "leader"
+    if guarded:
+        require(
+            leader is not None
+            and leader.lock_name == "scheduler"
+            and leader.holder_id == instance_id
+            and not leader.lost.is_set(),
+            tx.STALE,
+        )
+        term = await _term(q, leader.lock_name)
+        require(
+            term is not None and term[:2] == (instance_id, leader.generation), tx.STALE
+        )
+    now = await q.now()
+    tx.validate_tick(
+        state, source, revision, scheduled_for, next_run_at, now, enqueue=enqueue
+    )
+    if guarded:
+        require(term[2] > now and not leader.lost.is_set(), tx.STALE)
+    return now
 
 
 async def claim(
@@ -132,30 +204,11 @@ async def claim(
     lease_ms: int,
 ) -> ScheduleRun:
     state = await q.get(ScheduleState, identifier, lock=True)
-    automatic = source == "schedule"
-    guarded = automatic and state.mode == "leader"
-    if guarded:
-        require(
-            leader is not None
-            and leader.lock_name == "scheduler"
-            and leader.holder_id == instance_id
-            and not leader.lost.is_set(),
-            tx.STALE,
-        )
-        term = await _term(q, leader.lock_name)
-        require(
-            term is not None and term[:2] == (instance_id, leader.generation), tx.STALE
-        )
-    now = await q.now()
-    tx.validate_tick(state, source, revision, scheduled_for, next_run_at, now)
-    if guarded:
-        require(term[2] > now and not leader.lost.is_set(), tx.STALE)
+    now = await _check_tick(
+        q, state, instance_id, source, revision, scheduled_for, next_run_at, leader
+    )
     if not state.allow_concurrent:
-        exists = await q.scalar(
-            f"SELECT EXISTS(SELECT 1 FROM {q.executions} WHERE schedule_id=? AND status='running')",
-            identifier,
-        )
-        require(not exists, "schedule_already_running")
+        require(not await _running(q, identifier), "schedule_already_running")
 
     row = tx.start_execution(
         state, instance_id, source, scheduled_for, next_run_at, now, lease_ms
@@ -164,22 +217,101 @@ async def claim(
     # guard, a changed definition or a duplicate tick rolls both back.
     require(await q.insert([row], ignore=True) == 1, tx.INVALID)
     columns = "running_run_id updated_at"
+    await _save_occurrence(q, state, columns, row, revision, next_run_at, leader)
+    return row
+
+
+async def _save_occurrence(
+    q: Session,
+    state: ScheduleState,
+    columns: str,
+    row: ScheduleRun,
+    revision: int | None,
+    next_run_at: int | None,
+    leader: LeaderGuard | None,
+) -> None:
+    automatic = row.trigger_source == "schedule"
+    guarded = automatic and state.mode == "leader"
     predicate = " AND enabled"
     args = []
     if automatic:
         columns += " next_run_at"
         predicate += f" AND NOT paused AND revision=? AND next_run_at=? AND next_run_at<={q.live} AND ?>{q.live}"
-        args.extend((revision, q.stamp(scheduled_for), q.stamp(next_run_at)))
+        args.extend((revision, q.stamp(row.scheduled_for), q.stamp(next_run_at)))
     if guarded:
         predicate += f""" AND EXISTS (SELECT 1 FROM {q.leaders} WHERE lock_name='scheduler'
              AND holder_id=? AND generation=? AND expires_at>{q.live})"""
-        args.extend((instance_id, leader.generation))
+        args.extend((row.instance_id, leader.generation))
     await q.update(
         state, columns, predicate, *args, mismatch=tx.STALE if guarded else tx.INVALID
     )
     if guarded:
         require(not leader.lost.is_set(), tx.STALE)
-    return row
+
+
+async def dispatch(
+    q: Session,
+    identifier: str,
+    instance_id: str,
+    revision: int,
+    source: str,
+    request_id: str | None,
+    scheduled_for: int | None,
+    next_run_at: int | None,
+    leader: LeaderGuard | None,
+    history_limit: int,
+) -> ScheduleDelivery:
+    require(valid_text(instance_id))
+    manual = intent(source, request_id, leader)
+    state = await q.get(ScheduleState, identifier, lock=True)
+    now = await _check_tick(
+        q,
+        state,
+        instance_id,
+        source,
+        revision,
+        scheduled_for,
+        next_run_at,
+        leader,
+        enqueue=True,
+    )
+    if manual:
+        prior = await q.find(ScheduleRun, manual, lock=True)
+        if prior:
+            check_receipt(prior, identifier, revision)
+            rows = await q.rows(f"SELECT status FROM {q.jobs} WHERE id=?", prior.job_id)
+            return ScheduleDelivery.project(prior, rows[0][0] if rows else None)
+    outcome = await jobs.admit(
+        q, admission(json.loads(state.target_json)), dispatch_at=now
+    )
+    row = tx.deliver(
+        state,
+        instance_id,
+        manual,
+        scheduled_for,
+        next_run_at,
+        now,
+        outcome.job.id,
+        outcome.deduplicated,
+    )
+    await q.insert([row])
+    columns = (
+        "last_run_at last_status last_duration_ms last_summary last_error "
+        "consecutive_failures last_scheduled_for updated_at"
+    )
+    await _save_occurrence(q, state, columns, row, revision, next_run_at, leader)
+    # A kind is immutable. Trim only receipts, never their target Jobs.
+    await q.execute(
+        f"""DELETE FROM {q.executions} WHERE schedule_id=? AND delivery_outcome IS NOT NULL
+        AND (started_at,id{q.collation}) < (
+            SELECT started_at,id FROM {q.executions}
+            WHERE schedule_id=? AND delivery_outcome IS NOT NULL
+            ORDER BY started_at DESC,id{q.collation} DESC LIMIT 1 OFFSET ?)""",
+        identifier,
+        identifier,
+        history_limit - 1,
+    )
+    return ScheduleDelivery.project(row, outcome.job.status)
 
 
 async def _owned(

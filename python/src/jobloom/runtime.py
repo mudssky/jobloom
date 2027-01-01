@@ -40,14 +40,24 @@ from .contracts import (
     RetryPolicy,
     ScheduleDef,
 )
+from .dispatch import (
+    DispatchPolicy,
+    RunFinishHistory,
+    ScheduleDefinition,
+    ScheduleDelivery,
+)
+from .dispatch_control import Dispatcher
 from .errors import JobLoomError, fail, require
 from .execution import Executor, JobHandler, ScheduleHandler, error_code
 from .governance import QueuePause, QueuePauseState, ReplayResult, ReplayTarget
 from .memory import MemoryBackend
 from .models import (
     ClaimedJob,
+    Cursor,
     EnqueueOutcome,
     EnqueueRequest,
+    EnqueueTarget,
+    FinishPolicy,
     Job,
     ResourceLimit,
     Run,
@@ -66,6 +76,7 @@ from .models import (
 )
 from .monitor import Monitor, _Registry
 from .progress import Observation
+from .queue_policy import QueueCursor, QueuePolicy
 from .retention import RetentionPolicy
 from .scheduler import Scheduler
 from .store import Backend
@@ -107,8 +118,9 @@ class JobLoom:
         *,
         service_name: str = "default",
         instance_id: str | None = None,
-        queue: str = "default",
+        queue: str | None = None,
         queues: Sequence[str] | None = None,
+        queue_policy: QueuePolicy | None = None,
         concurrency: int = 1,
         lease_ms: int = 30000,
         poll_interval_ms: int | None = None,
@@ -117,6 +129,10 @@ class JobLoom:
         leader_ttl_ms: int = 15000,
         shutdown_timeout_ms: int = 30000,
         scheduler_only: bool = False,
+        dispatch_policy: DispatchPolicy | None = None,
+        dispatch_namespace: str | None = None,
+        dispatch_leader: bool = False,
+        schedule_page_size: int | None = None,
         observer: Callable[[Observation], None] | None = None,
         worker_metadata: Any = None,
         maintenance_policy: RetentionPolicy | None = None,
@@ -124,7 +140,7 @@ class JobLoom:
     ):
         require(
             valid_text(service_name)
-            and valid_text(queue)
+            and (queue is None or valid_text(queue))
             and (instance_id is None or valid_text(instance_id))
         )
         require(
@@ -133,15 +149,18 @@ class JobLoom:
             and not inspect.iscoroutinefunction(observer)
         )
         require(type(scheduler_only) is bool)
-        if queues is not None:
+        if queue_policy is not None:
             require(
-                isinstance(queues, (tuple, list))
-                and 1 <= len(queues) <= 64
-                and all(valid_text(value) for value in queues)
-                and len(set(queues)) == len(queues)
+                isinstance(queue_policy, QueuePolicy)
+                and queue is None
+                and queues is None
             )
-        self._queues = tuple(queues) if queues else ()
-        self._rotation = 0
+        elif queues is not None:
+            queue_policy = QueuePolicy("round_robin", queues)
+        else:
+            queue_policy = QueuePolicy("strict", (queue or "default",))
+        self._queues = tuple(queue_policy.queues)
+        self._cursor = QueueCursor(queue_policy)
         self.backend = backend if backend is not None else MemoryBackend()
         require((maintenance_policy is None) == (maintenance_interval_ms is None))
         if maintenance_policy is not None:
@@ -181,7 +200,11 @@ class JobLoom:
             raise _LeaderTTLTooShort(resolved_sched)
         self.instance_id = instance_id or new_id("inst")
         self.service_name = service_name
-        self.queue, self.concurrency, self.lease_ms = queue, concurrency, lease_ms
+        self.queue, self.concurrency, self.lease_ms = (
+            queue or "default",
+            concurrency,
+            lease_ms,
+        )
         self.poll_interval_ms = resolved_poll
         self.scheduler_interval_ms = resolved_sched
         self._leader_ttl_ms = leader_ttl_ms
@@ -208,11 +231,18 @@ class JobLoom:
         self._registry: _Registry | None = None
         self._events: asyncio.Queue[Observation] = asyncio.Queue(maxsize=256)
         self._executor = Executor(self.backend, lease_ms, self._emit, self.enqueue)
-        self._scheduler = Scheduler(self, leader_ttl_ms)
+        self._dispatch = Dispatcher(
+            self, dispatch_namespace, dispatch_policy, dispatch_leader
+        )
+        if schedule_page_size is not None:
+            check_int(schedule_page_size, maximum=64)
+            self._capability("list_due_schedules")
+        self._scheduler = Scheduler(self, leader_ttl_ms, schedule_page_size or 64)
         self._background: set[asyncio.Task] = set()
         self._stop: asyncio.Event | None = None
         self._done = asyncio.Event()
         self._stopping = False
+        self._epoch = 0
 
     def register_job(
         self,
@@ -249,10 +279,73 @@ class JobLoom:
         return register
 
     async def register_schedule(
-        self, definition: ScheduleDef, handler: ScheduleHandler
+        self,
+        definition: ScheduleDef,
+        handler: ScheduleHandler,
+        *,
+        expected_revision: int | None = None,
     ) -> ScheduleState:
-        """Persist a definition and bind its zero-argument handler locally."""
-        return await self._scheduler.register(definition, handler)
+        """Bind a callback to its observed revision; retired IDs require explicit CAS."""
+        return await self._scheduler.register(definition, handler, expected_revision)
+
+    async def declare_schedule(
+        self,
+        definition: ScheduleDef,
+        target: EnqueueTarget,
+        *,
+        expected_revision: int,
+    ) -> ScheduleDefinition:
+        """Create with revision zero or replace the exact observed definition."""
+        return await self._dispatch.declare(definition, target, expected_revision)
+
+    async def set_schedule_paused(
+        self,
+        schedule_id: str,
+        *,
+        expected_revision: int,
+        paused: bool,
+    ) -> ScheduleDefinition:
+        """Pause automatic Enqueue without moving its cursor or cancelling a Job."""
+        require(type(paused) is bool)
+        return await self._dispatch.change(schedule_id, expected_revision, paused)
+
+    async def unregister_schedule(
+        self, schedule_id: str, *, expected_revision: int
+    ) -> ScheduleDefinition:
+        """Retire one callback or authorized Enqueue, preserving identity and history."""
+        return await self._dispatch.change(schedule_id, expected_revision, None)
+
+    async def dispatch_schedule_now(
+        self,
+        schedule_id: str,
+        *,
+        expected_revision: int,
+        request_id: str,
+    ) -> ScheduleDelivery:
+        """Deliver a manual intent, not a callback invocation or an execution outcome."""
+        return await self._dispatch.manual(schedule_id, expected_revision, request_id)
+
+    async def list_schedule_definitions(
+        self, schedule_id: str | None = None
+    ) -> list[ScheduleDefinition]:
+        """List public definitions. Exact lookup also returns a retained tombstone."""
+        return await self._capability("list_schedule_definitions")(schedule_id)
+
+    async def list_schedule_deliveries(
+        self,
+        schedule_id: str,
+        *,
+        limit: int = 50,
+        before: Cursor | None = None,
+    ) -> list[ScheduleDelivery]:
+        """Page delivery receipts and the latest target status."""
+        return await self._capability("list_schedule_deliveries")(
+            schedule_id, limit=limit, before=before
+        )
+
+    async def list_run_finishes(self, run_id: str) -> RunFinishHistory:
+        """Return up to 16 terminal generations and the truncation indicator."""
+        return await self._capability("list_run_finishes")(run_id)
 
     def schedule(
         self, definition: ScheduleDef | str | None = None, **options: Any
@@ -353,13 +446,16 @@ class JobLoom:
         run_concurrency: int = 1,
         max_attempts: int | None = None,
         metadata_json: Any = None,
+        on_finish: FinishPolicy | None = None,
     ) -> Run:
-        """Submit one Run of explicit RunItems or mappings of RunItem fields."""
+        """Submit one immutable batch and an optional authorized per-generation finish."""
         require(isinstance(items, (list, tuple)))
         try:
             members = [RunItem(**v) if isinstance(v, dict) else v for v in items]
         except TypeError:
             fail("invalid_argument")
+        if on_finish is not None:
+            on_finish = await self._dispatch.finish_policy(task_type, queue, on_finish)
         req = SubmitRunRequest(
             task_type,
             members,
@@ -367,6 +463,7 @@ class JobLoom:
             run_concurrency,
             self._executor.budget(task_type, max_attempts),
             metadata_json,
+            on_finish,
         )
         return await self.backend.submit_run(req)
 
@@ -475,27 +572,42 @@ class JobLoom:
             targets, max_per_second=max_per_second
         )
 
-    async def _claim(self, queue: str | None, types: list[str]) -> ClaimedJob | None:
-        queues = (queue,) if queue is not None else self._queues or (self.queue,)
-        # Reserve a turn synchronously, before any I/O. Other free slots can
-        # poll concurrently without a global claim lock.
-        turn = self._rotation if queue is None else 0
+    def _stopped(self, epoch: int) -> bool:
+        # A foreground tick or queue sweep can outlive a completed shutdown.
+        # Resetting the reusable runtime must not re-enable an older call.
+        return (
+            self._stopping
+            or self._epoch != epoch
+            or (self._stop is not None and self._stop.is_set())
+        )
+
+    async def _claim(
+        self, queue: str | None, types: list[str], epoch: int
+    ) -> ClaimedJob | None:
         if queue is None:
-            self._rotation += 1
+            queues = self._queues
+            turn, start = self._cursor.reserve()
+        else:
+            queues = (queue,)
+            turn = start = 0
         for skip in range(len(queues)):
-            if self._stopping or (self._stop is not None and self._stop.is_set()):
+            if (
+                self._stopped(epoch)
+                or self._draining
+                or self._in_flight > self._local_limit
+            ):
                 return None
+            index = (start + skip) % len(queues)
             rows = await self.backend.claim(
                 self.instance_id,
-                queue=queues[(turn + skip) % len(queues)],
+                queue=queues[index],
                 limit=1,
                 lease_ms=self.lease_ms,
                 accepted_job_types=types,
             )
             if rows:
-                if queue is None and self._rotation == turn + 1:
-                    # Advance over holes, but never undo a newer reservation.
-                    self._rotation += skip
+                if skip:
+                    self._cursor.won_after_hole(turn, index)
                 return rows[0]
         return None
 
@@ -515,20 +627,21 @@ class JobLoom:
         require(queue is None or valid_text(queue))
         types = list(self._executor.jobs)
         require(bool(types), "registry_not_configured")
+        epoch = self._epoch
         for count in range(limit):
             # Both one-shot and supervised calls share the live ceiling. No
             # await between the capacity check and reservation on this loop.
             while self._in_flight >= self._local_limit:
-                if self._draining or (self._stop and self._stop.is_set()):
+                if self._draining or self._stopped(epoch):
                     return count
                 if self._slot_release is None:
                     self._slot_release = asyncio.Event()
                 await self._wait_events(None, self._slot_release, self._stop)
-            if self._draining:
+            if self._draining or self._stopped(epoch):
                 return count
             self._in_flight += 1
             try:
-                claim = await self._claim(queue, types)
+                claim = await self._claim(queue, types, epoch)
                 if claim is None:
                     return count
                 if self._registry is not None:
@@ -690,7 +803,7 @@ class JobLoom:
                 pass
 
     def _worker_queues(self) -> list[str]:
-        return list(self._queues) if self._queues else [self.queue]
+        return list(self._queues)
 
     def _worker_job_types(self) -> list[str]:
         return sorted(self._executor.jobs)
@@ -917,7 +1030,10 @@ class JobLoom:
                 await self.tick()
             except Exception as exc:  # noqa: BLE001
                 self._emit(Observation("error", code=error_code(exc)))
-            await self._wait_events(self._dyn_tick, stop, wake)
+            pause = self._dyn_tick
+            if self._scheduler.participating:
+                pause = min(pause, self._leader_ttl_ms / 3000)
+            await self._wait_events(pause, stop, wake)
 
     def _apply_runtime_config(
         self, cfg: dict[str, Any], stop: asyncio.Event, workers_enabled: bool
@@ -1005,6 +1121,7 @@ class JobLoom:
         """Run workers, scheduling and lease recovery until stop or cancellation."""
         require(self._stop is None and not self._stopping, "already_exists")
         require(not getattr(self.backend, "read_only", False), "forbidden")
+        self._dispatch.check_scheduler()
         stop = stop if stop is not None else asyncio.Event()
         require(isinstance(stop, asyncio.Event))
         self._stop = stop
@@ -1048,6 +1165,8 @@ class JobLoom:
 
     async def _drain(self) -> None:
         self._stopping = True
+        self._epoch += 1
+        self._wake_slots()
         deadline = asyncio.get_running_loop().time() + self._grace
         if self._worker_registered and self._supports_workers():
             with suppress(Exception):

@@ -72,7 +72,7 @@ class RedisBackend(SharedStore):
     async def upgrade_storage(
         cls, url: str, *, key_prefix: str = "jobloom", limit: int = 16
     ) -> bool:
-        """Run one offline 0001→0002 page; True means the final marker is installed.
+        """Run one offline 0001→0002→0003 page; True means the final marker is installed.
 
         Fence all old writers first. Never retry an ambiguous response without
         reconciling the upgrade cursor and marker on the original authority.
@@ -85,7 +85,7 @@ class RedisBackend(SharedStore):
         async with cls(url, key_prefix, 100, False, 1) as backend:
             return await backend._link.call(
                 "upgrade_storage",
-                {"from_version": "0001", "to_version": "0002", "limit": limit},
+                {"from_version": "0001", "to_version": "0003", "limit": limit},
                 wire.upgraded,
                 probe=True,
             )

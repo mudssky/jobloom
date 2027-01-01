@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from bisect import insort
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable
 from copy import deepcopy
@@ -27,6 +29,19 @@ from .config import (
     validate_config_write,
 )
 from .contracts import BackendMode, ScheduleDef
+from .dispatch import (
+    FINISH_LIMIT,
+    RunFinish,
+    RunFinishHistory,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    admission,
+    check_receipt,
+    compatible,
+    due_bounds,
+    intent,
+    validate_history,
+)
 from .errors import require
 from .governance import (
     DeadPage,
@@ -48,6 +63,7 @@ from .models import (
     Cursor,
     EnqueueOutcome,
     EnqueueRequest,
+    EnqueueTarget,
     Job,
     LeaderGuard,
     QueueStats,
@@ -99,6 +115,7 @@ class MemoryBackend(Governance, WorkerPresence):
     """A volatile authority. Pass a controllable millisecond clock only in tests."""
 
     mode = BackendMode.MEMORY
+    supports_run_finish = True
     degraded = False
 
     def __init__(self, *, clock: Callable[[], int] = wall_ms, history_limit: int = 100):
@@ -107,6 +124,9 @@ class MemoryBackend(Governance, WorkerPresence):
         self._jobs: dict[str, Job] = {}
         self._attempts: dict[str, list[Attempt]] = defaultdict(list)
         self._runs: dict[str, Run] = {}
+        self._finishes: dict[str, deque[RunFinish]] = defaultdict(
+            lambda: deque(maxlen=FINISH_LIMIT)
+        )
         self._members: dict[str, list[Job]] = defaultdict(list)
         self._active: dict[tuple[str, str], Job] = {}
         self._receipts: dict[tuple[str, str], Job] = {}
@@ -117,6 +137,7 @@ class MemoryBackend(Governance, WorkerPresence):
         self._pauses: dict[tuple[str, str | None], QueuePause] = {}
         self._stats: dict[str, QueueStats] = {}
         self._schedules: dict[str, ScheduleState] = {}
+        self._due_schedules = ExpiryIndex()
         self._executions: dict[str, ScheduleRun] = {}
         self._finished: dict[str, deque[ScheduleRun]] = defaultdict(deque)
         self._ticks: set[tuple[str, int]] = set()
@@ -222,9 +243,14 @@ class MemoryBackend(Governance, WorkerPresence):
                     if self._running_by_key[job.concurrency_key] <= 0:
                         del self._running_by_key[job.concurrency_key]
             if job.run_id:
-                tx.update_run(
+                finish = tx.update_run(
                     self._runs[job.run_id], before, job.status, job.updated_at
                 )
+                if finish:
+                    receipt, target = finish
+                    self._finishes[job.run_id].appendleft(receipt)
+                    if target:
+                        self._insert_target(target)
         setattr(stats, job.status, getattr(stats, job.status) + 1)
         if job.status == "running":
             self._leases.set(job.id, job.locked_until)
@@ -251,6 +277,28 @@ class MemoryBackend(Governance, WorkerPresence):
             self._members[parent].append(job)
         self._index(job, None)
         return job
+
+    def _insert_target(self, job: Job) -> None:
+        # The target is validated at declaration. Unlike ordinary enqueue
+        # it cannot depend on a caller's retry policy or bump a dedup hit.
+        job.payload_json = json.loads(job.payload_json.text)
+        self._jobs[job.id] = job
+        self._index(job, None)
+
+    def _status(self, job_id: str | None) -> str | None:
+        return self._jobs[job_id].status if job_id in self._jobs else None
+
+    async def list_run_finishes(self, run_id: str) -> RunFinishHistory:
+        """Return the bounded snapshots with current, independently retained statuses."""
+        async with self._lock:
+            self._run(run_id)
+            return validate_history(
+                run_id,
+                [
+                    replace(row, job_status=self._status(row.job_id))
+                    for row in self._finishes.get(run_id, ())
+                ],
+            )
 
     async def enqueue(self, request: EnqueueRequest) -> EnqueueOutcome:
         """Check the lifetime receipt before any active-key promotion."""
@@ -438,7 +486,10 @@ class MemoryBackend(Governance, WorkerPresence):
                 job.status == "dead"
                 and (
                     not job.run_id
-                    or self._runs[job.run_id].control_status != "cancelled"
+                    or (
+                        self._runs[job.run_id].control_status != "cancelled"
+                        and self._runs[job.run_id].terminal_generation < MAX_TOKEN
+                    )
                 ),
                 tx.INVALID,
             )
@@ -644,14 +695,44 @@ class MemoryBackend(Governance, WorkerPresence):
         return self._schedules[schedule_id]
 
     async def upsert_schedule(
-        self, definition: ScheduleDef, initial_next_run_at: int | None
+        self,
+        definition: ScheduleDef,
+        initial_next_run_at: int | None,
+        *,
+        expected_revision: int | None = None,
     ) -> ScheduleState:
         """Only definition changes advance the revision and replace the cursor."""
-        values = tx.definition_values(definition)
+        return await self._put_schedule(
+            tx.definition_values(definition), initial_next_run_at, expected_revision
+        )
+
+    async def declare_schedule(
+        self,
+        definition: ScheduleDef,
+        target: EnqueueTarget,
+        initial_next_run_at: int,
+        *,
+        expected_revision: int,
+    ) -> ScheduleState:
+        """Replace a private target only at an exact observed revision."""
+        return await self._put_schedule(
+            tx.enqueue_values(definition, target),
+            initial_next_run_at,
+            expected_revision,
+        )
+
+    def _index_schedule(self, state: ScheduleState) -> None:
+        live = state.enabled and not state.paused and not state.deleted
+        self._due_schedules.set(state.id, state.next_run_at if live else None)
+
+    async def _put_schedule(
+        self, values: dict, initial: int | None, expected: int | None
+    ) -> ScheduleState:
         async with self._lock:
-            current = self._schedules.get(definition.id)
-            state = tx.upsert(current, values, initial_next_run_at, self._clock())
+            current = self._schedules.get(values["id"])
+            state = tx.upsert(current, values, initial, self._clock(), expected)
             self._schedules[state.id] = state
+            self._index_schedule(state)
             return deepcopy(state)
 
     async def get_schedule(self, schedule_id: str) -> ScheduleState:
@@ -662,12 +743,71 @@ class MemoryBackend(Governance, WorkerPresence):
     async def list_schedules(self) -> list[ScheduleState]:
         """List registered definitions in identifier order."""
         async with self._lock:
-            return [deepcopy(self._schedules[k]) for k in sorted(self._schedules)]
+            return [
+                deepcopy(self._schedules[k])
+                for k in sorted(self._schedules)
+                if not self._schedules[k].deleted
+            ]
+
+    async def list_schedule_definitions(
+        self, schedule_id: str | None = None
+    ) -> list[ScheduleDefinition]:
+        """Only an exact ID can reveal a tombstone."""
+        async with self._lock:
+            if schedule_id is not None:
+                require(valid_id(schedule_id))
+                row = self._schedules.get(schedule_id)
+                return [ScheduleDefinition.project(row)] if row else []
+            return [
+                ScheduleDefinition.project(self._schedules[k])
+                for k in sorted(self._schedules)
+                if not self._schedules[k].deleted
+            ]
+
+    async def list_due_schedules(
+        self,
+        cutoff: int,
+        *,
+        limit: int = 64,
+        after: Cursor | None = None,
+    ) -> list[ScheduleState]:
+        """Seek one detached page in the same exact-deadline index as leases."""
+        due_bounds(cutoff, limit, after)
+        async with self._lock:
+            page = self._due_schedules.due(min(cutoff, self._clock()), limit, after)
+            return [replace(self._schedules[key]) for _, key in page]
+
+    async def set_schedule_paused(
+        self, schedule_id: str, *, expected_revision: int, paused: bool
+    ) -> ScheduleState:
+        """Pause or resume an Enqueue schedule without changing its cursor."""
+        require(type(paused) is bool)
+        return await self._change_schedule(schedule_id, expected_revision, paused)
+
+    async def unregister_schedule(
+        self, schedule_id: str, *, expected_revision: int
+    ) -> ScheduleState:
+        """Retire either kind without deleting history or cancelling admitted work."""
+        return await self._change_schedule(schedule_id, expected_revision, None)
+
+    async def _change_schedule(
+        self, identifier: str, expected: int, paused: bool | None
+    ) -> ScheduleState:
+        async with self._lock:
+            state = self._schedule(identifier)
+            running = paused is None and any(
+                r.schedule_id == identifier for r in self._executions.values()
+            )
+            tx.change_schedule(state, expected, paused, self._clock(), running=running)
+            self._index_schedule(state)
+            return replace(state)
 
     async def _pause(self, schedule_id: str, pause: bool) -> ScheduleState:
         async with self._lock:
             state = self._schedule(schedule_id)
+            require(state.target_kind == "callback" and not state.deleted, tx.INVALID)
             state.paused, state.updated_at = pause, self._clock()
+            self._index_schedule(state)
             return deepcopy(state)
 
     async def pause_schedule(self, schedule_id: str) -> ScheduleState:
@@ -677,6 +817,87 @@ class MemoryBackend(Governance, WorkerPresence):
     async def resume_schedule(self, schedule_id: str) -> ScheduleState:
         """Resume automatic dispatch without shifting the anchor."""
         return await self._pause(schedule_id, False)
+
+    async def dispatch_schedule(
+        self,
+        schedule_id: str,
+        *,
+        instance_id: str,
+        expected_revision: int,
+        trigger_source: str,
+        request_id: str | None = None,
+        scheduled_for: int | None = None,
+        next_run_at: int | None = None,
+        leader: LeaderGuard | None = None,
+    ) -> ScheduleDelivery:
+        """Bind the observed occurrence and target in one authority operation."""
+        require(valid_text(instance_id))
+        manual = intent(trigger_source, request_id, leader)
+        async with self._lock:
+            state = self._schedule(schedule_id)
+            now = self._clock()
+            tx.validate_tick(
+                state,
+                trigger_source,
+                expected_revision,
+                scheduled_for,
+                next_run_at,
+                now,
+                enqueue=True,
+            )
+            if not manual and state.mode == "leader":
+                require(
+                    leader is not None
+                    and leader.lock_name == "scheduler"
+                    and leader.holder_id == instance_id
+                    and self._owns(leader, now),
+                    tx.STALE,
+                )
+            if manual:
+                require(manual not in self._executions, "already_exists")
+                previous = self._terminal.history.get(manual)
+                if previous:
+                    check_receipt(previous, schedule_id, expected_revision)
+                    return ScheduleDelivery.project(
+                        previous, self._status(previous.job_id)
+                    )
+            request = admission(json.loads(state.target_json))
+            existing = self._active.get((request.queue, request.dedup_key))
+            if existing:
+                compatible(existing, request, now)
+                job = existing
+            else:
+                job = tx.pending(request, now)
+                self._insert_target(job)
+            row = tx.deliver(
+                state,
+                instance_id,
+                manual,
+                scheduled_for,
+                next_run_at,
+                now,
+                job.id,
+                existing is not None,
+            )
+            self._remember_execution(row)
+            self._index_schedule(state)
+            return ScheduleDelivery.project(row, job.status)
+
+    async def list_schedule_deliveries(
+        self,
+        schedule_id: str,
+        *,
+        limit: int = 50,
+        before: Cursor | None = None,
+    ) -> list[ScheduleDelivery]:
+        """Retained delivery receipts with live status, even after unregister."""
+        async with self._lock:
+            self._schedule(schedule_id)
+            rows = (r for r in self._finished.get(schedule_id, ()) if r.job_id)
+            return [
+                ScheduleDelivery.project(r, self._status(r.job_id))
+                for r in _page(rows, limit, before, "started_at")
+            ]
 
     async def claim_schedule_run(
         self,
@@ -731,6 +952,7 @@ class MemoryBackend(Governance, WorkerPresence):
             )
             if scheduled_for is not None:
                 self._ticks.add((state.id, scheduled_for))
+                self._index_schedule(state)
             self._executions[row.id] = row
             return replace(row)
 
@@ -763,8 +985,14 @@ class MemoryBackend(Governance, WorkerPresence):
             self._schedule(row.schedule_id), row, status, now, summary, error_message
         )
         del self._executions[row.id]
+        self._remember_execution(row)
+
+    def _remember_execution(self, row: ScheduleRun) -> None:
         history = self._finished[row.schedule_id]
-        history.append(row)
+        if row.delivery_outcome:
+            insort(history, row, key=lambda r: (r.started_at, r.id))
+        else:
+            history.append(row)
         self._terminal.history[row.id] = row
         if len(history) > self._history_limit:
             del self._terminal.history[history.popleft().id]

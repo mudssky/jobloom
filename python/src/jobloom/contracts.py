@@ -45,6 +45,7 @@ _SQL_REVISIONS = {
     "0002": ("workers", "resource_limits"),
     "0003": ("configs", "config_schemas"),
     "0004": ("queue_pauses",),
+    "0005": ("run_finishes",),
 }
 _LOGICAL_TABLES = tuple(name for tables in _SQL_REVISIONS.values() for name in tables)
 

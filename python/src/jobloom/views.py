@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from datetime import datetime
 from typing import Any
 
 from .calendar import instant, stamp, wall_ms
 from .contracts import BackendMode
+from .dispatch import (
+    RunFinishHistory,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    validate_history,
+)
 from .errors import PROBLEMS, JobLoomError, fail, require
-from .models import MAX_TOKEN, WORKER_STATUSES, Cursor, valid_id, valid_text
+from .models import (
+    JOB_STATES,
+    MAX_INT,
+    MAX_TOKEN,
+    WORKER_STATUSES,
+    Cursor,
+    valid_id,
+    valid_text,
+)
 
 _FIELDS = {
     view: tuple(names.split())
@@ -65,6 +80,90 @@ def row(view: str, record: Any, labels: frozenset[str]) -> dict[str, Any]:
         if isinstance(value, str) and value in labels:
             output[field] = value
     return output
+
+
+def definition(record: ScheduleDefinition) -> dict[str, Any]:
+    """No payload, receipt key or execution summary is ever an Ops field."""
+    require(
+        valid_id(record.id)
+        and record.kind in ("callback", "enqueue")
+        and type(record.revision) is int
+        and 1 <= record.revision <= MAX_INT
+        and type(record.deleted) is bool,
+        "internal_error",
+    )
+    data = {
+        "id": record.id,
+        "revision": record.revision,
+        "kind": record.kind,
+        "deleted": record.deleted,
+    }
+    if not record.deleted:
+        state = record.schedule
+        require(state is not None and state.id == record.id, "internal_error")
+        data["schedule"] = row("schedule", state, frozenset())
+        if record.kind == "enqueue":
+            require(
+                valid_text(record.queue)
+                and valid_text(record.job_type)
+                and not state.allow_concurrent
+                and not state.running_run_id,
+                "internal_error",
+            )
+            data.update(queue=record.queue, job_type=record.job_type)
+    return data
+
+
+def delivery(record: ScheduleDelivery, identifier: str) -> dict[str, Any]:
+    """Separate committed admission from the current nullable execution status."""
+    require(
+        record.schedule_id == identifier
+        and valid_id(record.id)
+        and valid_id(record.job_id)
+        and type(record.revision) is int
+        and 1 <= record.revision <= MAX_INT
+        and record.outcome in ("enqueued", "deduplicated")
+        and (record.job_status is None or record.job_status in JOB_STATES),
+        "internal_error",
+    )
+    if record.trigger_source == "manual":
+        require(
+            record.scheduled_for is None
+            and re.fullmatch("srun_[0-9a-f]{32}", record.id),
+            "internal_error",
+        )
+    else:
+        require(
+            record.trigger_source == "schedule" and record.scheduled_for is not None,
+            "internal_error",
+        )
+    return {
+        "id": record.id,
+        "schedule_id": identifier,
+        "revision": record.revision,
+        "trigger_source": record.trigger_source,
+        "scheduled_for": stamp(record.scheduled_for)
+        if record.scheduled_for is not None
+        else None,
+        "started_at": stamp(record.started_at),
+        "outcome": record.outcome,
+        "job_id": record.job_id,
+        "job_status": record.job_status,
+    }
+
+
+def finishes(history: RunFinishHistory, run_id: str) -> dict[str, Any]:
+    """Reject mismatched or non-integral snapshots before projecting a generation."""
+    checked = validate_history(run_id, history.finishes)
+    data = []
+    for record in checked.finishes:
+        item = record.snapshot()
+        del item["finished_at_ms"]
+        item.update(finished_at=stamp(record.finished_at), outcome=record.outcome)
+        if record.job_id:
+            item.update(job_id=record.job_id, job_status=record.job_status)
+        data.append(item)
+    return {"finishes": data, "truncated": checked.truncated}
 
 
 def worker_view(record: Any) -> dict[str, Any]:

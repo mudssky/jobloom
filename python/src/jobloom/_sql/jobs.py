@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .. import transitions as tx
+from ..dispatch import FINISH_LIMIT, RunFinish, compatible
 from ..errors import fail, require
 from ..governance import QueuePauseState, check_binding
 from ..models import (
@@ -28,12 +29,14 @@ from . import configs, workers
 from .session import Session
 
 _ACTIVE_SQL = "status IN ('pending','retry_wait','running')"
-_RUN_STATE = "status control_status running_items completed_items failed_items cancelled_items started_at finished_at updated_at"
+_RUN_STATE = "status control_status running_items completed_items failed_items cancelled_items started_at finished_at updated_at terminal_generation"
 
 
-async def admit(q: Session, request: EnqueueRequest) -> EnqueueOutcome:
+async def admit(
+    q: Session, request: EnqueueRequest, *, dispatch_at: int | None = None
+) -> EnqueueOutcome:
     """DO NOTHING keeps the host transaction usable on constraint contention."""
-    now = await q.now()
+    now = await q.now() if dispatch_at is None else dispatch_at
     if request.submission_id and request.expires_at is not None:
         # A duplicate receipt still resolves even after its original start window.
         matched = await q.records(
@@ -70,6 +73,9 @@ async def admit(q: Session, request: EnqueueRequest) -> EnqueueOutcome:
             # The conflicting job just left the partial index.
             continue
         current = rows[0]
+        if dispatch_at is not None:
+            compatible(current, request, await q.now())
+            return EnqueueOutcome(current, True)
         promoted = tx.bump(current, request, await q.now())
         if promoted:
             await q.update(current, "priority run_at updated_at")
@@ -100,6 +106,7 @@ async def submit(
     for r in requests:
         tx.validate_start(r, now, clone=parent is not None)
     run = tx.new_run(request, now, parent, kind, reason)
+    await q.validate_target(run.on_finish_json)
     await q.insert([run])
     await q.insert([tx.pending(r, now, run.id) for r in requests])
     await q.wake()
@@ -157,14 +164,45 @@ async def control(q: Session, run_id: str, target: str) -> Run:
         )
         require(revoked == run.running_items, tx.INVALID)
         run.status, run.finished_at, run.running_items = "cancelled", now, 0
+        await _finish(q, tx.seal_run(run))
     await q.update(run, _RUN_STATE)
     await q.wake()
     return run
 
 
+async def _finish(q: Session, plan: tuple[RunFinish, Job | None] | None) -> None:
+    """The source row is already locked. A failed insert must abort settlement."""
+    if plan is None:
+        return
+    row, job = plan
+    if job:
+        await q.insert([job])
+        await q.wake()
+    await q.change(
+        f"""INSERT INTO {q.finishes}
+            (run_id,terminal_generation,status,total_items,completed_items,failed_items,cancelled_items,finished_at,job_id)
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+        row.run_id,
+        row.terminal_generation,
+        row.status,
+        row.total_items,
+        row.completed_items,
+        row.failed_items,
+        row.cancelled_items,
+        q.stamp(row.finished_at),
+        row.job_id,
+    )
+    if row.terminal_generation > FINISH_LIMIT:
+        await q.execute(
+            f"DELETE FROM {q.finishes} WHERE run_id=? AND terminal_generation<=?",
+            row.run_id,
+            row.terminal_generation - FINISH_LIMIT,
+        )
+
+
 async def _parent(q: Session, run: Run | None, previous: str, job: Job) -> None:
     if run is not None:
-        tx.update_run(run, previous, job.status, job.updated_at)
+        await _finish(q, tx.update_run(run, previous, job.status, job.updated_at))
         await q.update(run, _RUN_STATE)
 
 
@@ -620,7 +658,14 @@ async def finish(q: Session, identifier: str, outcome: str, **options: Any) -> J
 async def retry_dead(q: Session, identifier: str, expected: int | None) -> Job:
     job, run = await _lookup(q, identifier)
     require(
-        job.status == "dead" and (not run or run.control_status != "cancelled"),
+        job.status == "dead"
+        and (
+            not run
+            or (
+                run.control_status != "cancelled"
+                and run.terminal_generation < MAX_TOKEN
+            )
+        ),
         tx.INVALID,
     )
     now = await q.now()

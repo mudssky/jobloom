@@ -196,6 +196,32 @@ class RunItem:
         return cls(**{f.name: getattr(job, f.name) for f in fields(cls)})
 
 
+@dataclass(frozen=True, slots=True)
+class _Target:
+    queue: str
+    job_type: str
+    payload_json: Any = field(default_factory=dict, repr=False)
+    concurrency_key: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueueTarget(_Target):
+    """Private Schedule input. A compatible active key binds without promotion."""
+
+    dedup_key: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class FinishPolicy(_Target):
+    """Standalone Job admitted for selected terminal generations (default: all)."""
+
+    when: Sequence[str] | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.when, list):
+            object.__setattr__(self, "when", tuple(self.when))
+
+
 @dataclass(slots=True)
 class SubmitRunRequest:
     """One atomic Run; membership cannot be appended after admission."""
@@ -206,6 +232,7 @@ class SubmitRunRequest:
     run_concurrency: int = 1
     max_attempts: int = 3
     metadata_json: Any = field(default=None, repr=False)
+    on_finish: FinishPolicy | None = field(default=None, repr=False)
 
     def prepare(self) -> list[EnqueueRequest]:
         check_int(self.run_concurrency)
@@ -321,6 +348,8 @@ class Run:
     metadata_json: Any = field(default=None, repr=False)
     started_at: int | None = None
     finished_at: int | None = None
+    on_finish_json: str | None = field(default=None, repr=False)
+    terminal_generation: int = 0
 
 
 @dataclass(slots=True)
@@ -373,6 +402,11 @@ class ScheduleState(ScheduleDef):
     consecutive_failures: int = 0
     last_summary: str | None = field(default=None, repr=False)
     last_error: str | None = field(default=None, repr=False)
+    target_kind: str = "callback"
+    target_json: str | None = field(default=None, repr=False)
+    retired_once: bool = False
+    last_scheduled_for: int | None = None
+    deleted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,6 +434,9 @@ class ScheduleRun:
     error_message: str | None = field(default=None, repr=False)
     finished_at: int | None = None
     duration_ms: int | None = None
+    schedule_revision: int | None = None
+    delivery_outcome: str | None = None
+    job_id: str | None = None
 
     @property
     def owner(self) -> ScheduleOwner:

@@ -18,6 +18,17 @@ from .contracts import (
     RetryPolicy,
     ScheduleDef,
 )
+from .dispatch import (
+    DispatchPolicy,
+    DispatchRequest,
+    DispatchStore,
+    RunFinish,
+    RunFinishHistory,
+    RunFinishStore,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    ScheduleView,
+)
 from .errors import JobLoomError, PermanentError, RetryAfterError
 from .execution import HandlerContext, current_context, set_phase
 from .governance import QueuePause, QueuePauseState, ReplayResult, ReplayTarget
@@ -28,6 +39,8 @@ from .models import (
     ClaimedJob,
     EnqueueOutcome,
     EnqueueRequest,
+    EnqueueTarget,
+    FinishPolicy,
     Job,
     LeaderGuard,
     QueueStats,
@@ -45,6 +58,7 @@ from .models import (
 from .monitor import Monitor
 from .ops import ASGIApp, bearer_auth
 from .progress import Observation, ProgressReporter
+from .queue_policy import QueuePolicy
 from .retention import CleanupResult, CleanupStore, RetentionPolicy
 from .runtime import JobLoom
 from .store import (
@@ -75,11 +89,16 @@ __all__ = [
     "ConfigEntry",
     "ConfigSchema",
     "DatabaseNamingConfig",
+    "DispatchPolicy",
+    "DispatchRequest",
+    "DispatchStore",
     "EffectiveConfig",
     "EnqueueOutcome",
     "EnqueueRequest",
+    "EnqueueTarget",
     "ExecutionResult",
     "FallbackPolicy",
+    "FinishPolicy",
     "HandlerContext",
     "Job",
     "JobLoom",
@@ -95,6 +114,7 @@ __all__ = [
     "ProgressReporter",
     "QueuePause",
     "QueuePauseState",
+    "QueuePolicy",
     "QueueStats",
     "QueueStore",
     "RateLimitPolicy",
@@ -106,13 +126,19 @@ __all__ = [
     "RetryAfterError",
     "RetryPolicy",
     "Run",
+    "RunFinish",
+    "RunFinishHistory",
+    "RunFinishStore",
     "RunItem",
     "RunStore",
     "ScheduleDef",
+    "ScheduleDefinition",
+    "ScheduleDelivery",
     "ScheduleOwner",
     "ScheduleRun",
     "ScheduleState",
     "ScheduleStore",
+    "ScheduleView",
     "SubmitRunRequest",
     "WebhookConfig",
     "WebhookStatus",

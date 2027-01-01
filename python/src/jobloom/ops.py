@@ -17,14 +17,19 @@ from .config import (
     CONFIG_SCOPE_TYPES,
     RUNTIME_NAMESPACE,
     builtin_runtime_config_schema,
+    is_sensitive_key,
+    reject_sensitive_config,
     valid_config_namespace,
 )
+from .contracts import ScheduleDef
+from .dispatch import MAX_INPUT, StoredPayload
 from .errors import JobLoomError, fail, require, safe_label, validate_error_code
 from .governance import ReplayTarget
 from .models import (
     JOB_STATES,
     RUN_STATES,
     WORKER_STATUSES,
+    EnqueueTarget,
     check_int,
     valid_id,
     valid_text,
@@ -41,6 +46,11 @@ Send = Callable[[dict[str, Any]], Awaitable[None]]
 
 READ, CONTROL, REPLAY = "ops:read", "ops:control", "ops:replay"
 MAINTENANCE = "ops:maintenance"
+DISPATCH = "ops:dispatch"
+_RESERVED_INPUT = frozenset(
+    "command exec executable script shell url endpoint destination jobid lease leaseid leasems "
+    "dedupkey concurrencykey resourcekey businesskey submissionid credentials".split()
+)
 _LISTS = {
     "queues/pauses": ("list_queue_pauses", "pause", "pauses", ("queue",)),
     "jobs/dead": (
@@ -53,17 +63,29 @@ _LISTS = {
     "runs": ("list_runs", "run", "runs", ("status",)),
     "jobs/{id}/attempts": ("list_attempts", "attempt", "attempts", ()),
     "schedules/{id}/runs": ("list_schedule_runs", "execution", "runs", ()),
+    "schedules/{id}/deliveries": (
+        "list_schedule_deliveries",
+        "delivery",
+        "deliveries",
+        (),
+    ),
 }
 _READS = {
     "health",
     "queues/stats",
     "schedules",
+    "schedules/definitions",
+    "runs/{id}/finishes",
     "workers",
     "configs",
     "config-schemas",
     *_LISTS,
 }
 _WRITES = {
+    "schedules/declare": (DISPATCH, "declare", "definition", 200),
+    "schedules/set-paused": (DISPATCH, "set_paused", "definition", 200),
+    "schedules/unregister": (DISPATCH, "unregister", "definition", 200),
+    "schedules/dispatch": (DISPATCH, "dispatch", "delivery", 200),
     "queues/pause": (CONTROL, "pause", "pause_state", 200),
     "queues/resume": (CONTROL, "resume", "pause_state", 200),
     "jobs/replay": (REPLAY, "replay_dead_jobs", "batch", 200),
@@ -97,7 +119,7 @@ def bearer_auth(token: str, scopes: Collection[str] = (READ,)) -> Authorize:
     )
     expected = token.encode("ascii")
     grants = frozenset(scopes)
-    require(grants <= {READ, CONTROL, REPLAY, MAINTENANCE})
+    require(grants <= {READ, CONTROL, REPLAY, MAINTENANCE, DISPATCH})
 
     def authorize(scope: Scope, permission: str) -> bool:
         headers = _headers(scope, b"authorization")
@@ -281,7 +303,11 @@ def _config_query(raw: bytes) -> dict[str, str]:
 
 
 async def _json_object_body(
-    scope: Scope, receive: Receive, *, empty: bool = False
+    scope: Scope,
+    receive: Receive,
+    *,
+    empty: bool = False,
+    preserve_input: bool = False,
 ) -> dict[str, Any]:
     limit = 0 if empty else 65536
     lengths = _headers(scope, b"content-length")
@@ -320,11 +346,51 @@ async def _json_object_body(
         return out
 
     try:
-        data = json.loads(buf.decode("utf-8"), object_pairs_hook=unique)
+        text = buf.decode("utf-8")
+        data = json.loads(text, object_pairs_hook=unique)
+        if preserve_input:
+            require(isinstance(data, dict) and type(data.get("input")) is dict)
+            _check_dispatch_input(data["input"])
+            data["input"] = _original_input(text)
     except (ValueError, RecursionError):
         fail("invalid_argument")
     require(isinstance(data, dict))
     return data
+
+
+def _check_dispatch_input(value: Any) -> None:
+    """A valid grant must not turn a vetted target into a general-purpose sink."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = key.replace("-", "").replace("_", "")
+            require(
+                not is_sensitive_key(key)
+                and (not name.isascii() or name.lower() not in _RESERVED_INPUT)
+            )
+            _check_dispatch_input(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_dispatch_input(child)
+    elif isinstance(value, str):
+        require("://" not in value)
+        reject_sensitive_config(value)
+
+
+def _original_input(text: str) -> StoredPayload:
+    # The complete document already parsed with duplicate checking. Locate
+    # the top-level value by JSON tokens, not a regex or reserialization:
+    # whitespace and escape sequences also spend the 16 KiB allowance.
+    decoder = json.JSONDecoder()
+    pos = 1 + text.index("{")
+    while True:
+        key, pos = decoder.raw_decode(text, re.compile(r"\s*").match(text, pos).end())
+        start = re.compile(r"\s*:\s*").match(text, pos).end()
+        _, pos = decoder.raw_decode(text, start)
+        if key == "input":
+            raw = text[start:pos]
+            require(len(raw.encode()) <= MAX_INPUT)
+            return StoredPayload(raw)
+        pos = text.index(",", pos) + 1
 
 
 async def _body(scope: Scope, receive: Receive, batch: bool) -> list[str]:
@@ -364,6 +430,7 @@ class ASGIApp:
             require(
                 self.writes
                 and self.controller is not None
+                and not getattr(self.reader, "read_only", False)
                 and self.authorize is not None,
                 "forbidden",
             )
@@ -382,7 +449,19 @@ class ASGIApp:
             args = [] if resource is None else [resource]
             rows = await getattr(self.reader, method)(*args, **params)
             limit = params["limit"] - 1
-            result = {name: [views.row(view, v, self.labels) for v in rows[:limit]]}
+            if view == "delivery":
+                last = params["before"]
+                for delivery in rows:
+                    key = delivery.started_at, delivery.id
+                    require(
+                        (last is None or key < last)
+                        and delivery.schedule_id == resource,
+                        "internal_error",
+                    )
+                    last = key
+                result = {name: [views.delivery(v, resource) for v in rows[:limit]]}
+            else:
+                result = {name: [views.row(view, v, self.labels) for v in rows[:limit]]}
             if len(rows) > limit:
                 last = rows[limit - 1]
                 at = getattr(
@@ -396,6 +475,29 @@ class ASGIApp:
                 )
                 result["next_cursor"] = views.cursor(at, last.id)
             return result
+        if path == "schedules/definitions":
+            identifier = _fields(query, {"id"}).get("id")
+            require(identifier is None or valid_id(identifier))
+            lookup = getattr(self.reader, "list_schedule_definitions", None)
+            require(callable(lookup), "not_found")
+            rows = await lookup(identifier)
+            require(
+                all(
+                    (identifier == r.id if identifier is not None else not r.deleted)
+                    for r in rows
+                )
+                and all(
+                    left.id < right.id
+                    for left, right in zip(rows, rows[1:], strict=False)
+                ),
+                "internal_error",
+            )
+            return {"definitions": [views.definition(r) for r in rows]}
+        if path == "runs/{id}/finishes":
+            require(not query)
+            read = getattr(self.reader, "list_run_finishes", None)
+            require(callable(read), "not_found")
+            return views.finishes(await read(resource), resource)
         if path == "workers":
             params = _worker_query(query)
             return {
@@ -449,6 +551,60 @@ class ASGIApp:
             ]
         }
 
+    async def _schedule_write(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        require(all(value is not None for value in body.values()))
+        identifier = body.pop("id", None)
+        require(valid_id(identifier))
+        expected = check_int(
+            body.pop("expected_revision", None), 0 if op == "declare" else 1
+        )
+        dispatcher = self.controller._dispatch
+        if op == "dispatch":
+            require(body.keys() == {"request_id"})
+            receipt = await self.controller.dispatch_schedule_now(
+                identifier,
+                expected_revision=expected,
+                request_id=body["request_id"],
+            )
+            return views.delivery(receipt, identifier)
+        if op == "declare":
+            require(
+                body.keys()
+                <= {
+                    "name",
+                    "interval_seconds",
+                    "cron_expr",
+                    "timezone",
+                    "mode",
+                    "queue",
+                    "job_type",
+                    "input",
+                }
+            )
+            require(
+                valid_text(body.get("name", identifier))
+                and valid_text(body.get("queue"))
+                and valid_text(body.get("job_type"))
+                and isinstance(body.get("input"), StoredPayload)
+            )
+            target = EnqueueTarget(
+                body.pop("queue"), body.pop("job_type"), body.pop("input")
+            )
+            try:
+                definition = ScheduleDef(id=identifier, **body)
+            except (ValueError, TypeError):
+                fail("invalid_argument")
+            result = await dispatcher.declare(definition, target, expected, ops=True)
+        else:
+            if op == "set_paused":
+                require(body.keys() == {"paused"} and type(body["paused"]) is bool)
+            else:
+                require(op == "unregister" and not body)
+            result = await dispatcher.change(
+                identifier, expected, body.get("paused"), ops=True
+            )
+        return views.definition(result)
+
     async def _batch(self, ids: list[str]) -> dict[str, Any]:
         results = []
         for identifier in ids:
@@ -472,6 +628,11 @@ class ASGIApp:
         permission, operation, view, status = _WRITES[path]
         await self._allow(scope, permission)
         require(not query)
+        if permission == DISPATCH:
+            body = await _json_object_body(
+                scope, receive, preserve_input=operation == "declare"
+            )
+            return status, await self._schedule_write(operation, body)
         if view == "pause_state":
             body = await _json_object_body(scope, receive)
             require(

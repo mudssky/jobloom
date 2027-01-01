@@ -21,12 +21,22 @@ from ..config import (
     validate_config_write,
 )
 from ..contracts import ScheduleDef
+from ..dispatch import (
+    RunFinishHistory,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    due_bounds,
+    intent,
+    target_fields,
+    validate_history,
+)
 from ..errors import require
 from ..governance import Governance
 from ..models import (
     RUN_STATES,
     CacheEntry,
     Cursor,
+    EnqueueTarget,
     LeaderGuard,
     ResourceLimit,
     Run,
@@ -53,6 +63,8 @@ from .transport import Link
 class SharedStore(Governance, WorkerPresence):
     """No shared operation ever falls through to an in-process delegate."""
 
+    supports_run_finish = True
+
     def __init__(
         self,
         url: str,
@@ -74,7 +86,7 @@ class SharedStore(Governance, WorkerPresence):
         require(isinstance(request, SubmitRunRequest))
         require(isinstance(request.items, (tuple, list)) and len(request.items) <= 1024)
         items = [wire.job_input(r, member=True) for r in request.prepare()]
-        if any(
+        if request.on_finish is not None or any(
             v["execution_timeout_ms"] is not None or v["expires_at"] is not None
             for v in items
         ):
@@ -88,6 +100,9 @@ class SharedStore(Governance, WorkerPresence):
                 "max_attempts": request.max_attempts,
                 "run_concurrency": request.run_concurrency,
                 "metadata_json": encode_json(request.metadata_json),
+                "on_finish": target_fields(request.on_finish, finish=True)
+                if request.on_finish is not None
+                else None,
                 "items": items,
             },
             wire.run,
@@ -171,13 +186,170 @@ class SharedStore(Governance, WorkerPresence):
         return self._link.online and not self._link.read_only
 
     async def upsert_schedule(
-        self, definition: ScheduleDef, initial_next_run_at: int | None
+        self,
+        definition: ScheduleDef,
+        initial_next_run_at: int | None,
+        *,
+        expected_revision: int | None = None,
     ) -> ScheduleState:
         """Validate cron and timezone locally; preserve the cursor on identical definitions."""
         params = tx.definition_values(definition)
+        if expected_revision is not None:
+            params["expected_revision"] = check_int(expected_revision, 0)
         if initial_next_run_at is not None:
             params["initial_next_run_at"] = instant(initial_next_run_at)
         return await self._link.call("upsert_schedule", params, wire.schedule)
+
+    async def declare_schedule(
+        self,
+        definition: ScheduleDef,
+        target: EnqueueTarget,
+        initial_next_run_at: int,
+        *,
+        expected_revision: int,
+    ) -> ScheduleState:
+        """Declare one validated immutable target on the remote authority."""
+        require(self.governance_enabled, tx.INVALID)
+        params = tx.definition_values(definition)
+        params.update(
+            target=target_fields(target),
+            expected_revision=check_int(expected_revision, 0),
+            initial_next_run_at=instant(initial_next_run_at),
+        )
+        return await self._link.call("declare_schedule", params, wire.schedule)
+
+    async def set_schedule_paused(
+        self, schedule_id: str, *, expected_revision: int, paused: bool
+    ) -> ScheduleState:
+        """Change an Enqueue pause without dropping the due cursor."""
+        require(self.governance_enabled, tx.INVALID)
+        require(type(paused) is bool)
+        return await self._link.call(
+            "set_schedule_paused",
+            {
+                "schedule_id": schedule_id,
+                "expected_revision": check_int(expected_revision),
+                "paused": paused,
+            },
+            wire.schedule,
+        )
+
+    async def unregister_schedule(
+        self, schedule_id: str, *, expected_revision: int
+    ) -> ScheduleState:
+        """Retain the observed identity and delivered history."""
+        require(self.governance_enabled, tx.INVALID)
+        return await self._link.call(
+            "unregister_schedule",
+            {
+                "schedule_id": schedule_id,
+                "expected_revision": check_int(expected_revision),
+            },
+            wire.schedule,
+        )
+
+    async def list_schedule_definitions(
+        self, schedule_id: str | None = None
+    ) -> list[ScheduleDefinition]:
+        """Public-safe definitions, including an exact tombstone on request."""
+        require(schedule_id is None or valid_id(schedule_id))
+        return await self._link.call(
+            "list_schedule_definitions",
+            {"schedule_id": schedule_id},
+            wire.many(wire.definition),
+        )
+
+    async def list_due_schedules(
+        self,
+        cutoff: int,
+        *,
+        limit: int = 64,
+        after: Cursor | None = None,
+    ) -> list[ScheduleState]:
+        """One seek request including the private input for host authorization."""
+        due_bounds(cutoff, limit, after)
+        args = {"cutoff": cutoff, "limit": limit}
+        if after:
+            args.update(after_ms=after[0], after_id=after[1])
+        return await self._link.call(
+            "list_due_schedules", args, wire.many(wire.schedule)
+        )
+
+    async def dispatch_schedule(
+        self,
+        schedule_id: str,
+        *,
+        instance_id: str,
+        expected_revision: int,
+        trigger_source: str,
+        request_id: str | None = None,
+        scheduled_for: int | None = None,
+        next_run_at: int | None = None,
+        leader: LeaderGuard | None = None,
+    ) -> ScheduleDelivery:
+        """Resolve a manual intent or automatic tick without client-side enqueue."""
+        require(self.governance_enabled, tx.INVALID)
+        require(valid_text(instance_id))
+        manual = intent(trigger_source, request_id, leader)
+        params = {
+            "schedule_id": schedule_id,
+            "expected_revision": check_int(expected_revision),
+            "instance_id": instance_id,
+            "job_id": new_id("job"),
+            "trigger_source": trigger_source,
+            "history_limit": self._history,
+        }
+        if manual:
+            require(scheduled_for is None and next_run_at is None)
+            params["request_id"] = request_id
+        else:
+            if leader:
+                require(
+                    leader.lock_name == "scheduler"
+                    and leader.holder_id == instance_id
+                    and not leader.lost.is_set(),
+                    tx.STALE,
+                )
+                params["generation"] = str(leader.generation)
+            params.update(
+                run_id=new_id("srun"),
+                scheduled_for=instant(scheduled_for),
+                next_run_at=instant(next_run_at),
+            )
+
+        def receipt(raw: dict) -> ScheduleDelivery:
+            result = wire.delivery(raw)
+            require(
+                result.schedule_id == schedule_id
+                and result.revision == expected_revision
+                and result.id == (manual or params["run_id"])
+                and result.trigger_source == trigger_source
+                and result.scheduled_for == scheduled_for
+            )
+            return result
+
+        return await self._link.call("dispatch_schedule", params, receipt)
+
+    async def list_schedule_deliveries(
+        self,
+        schedule_id: str,
+        *,
+        limit: int = 50,
+        before: Cursor | None = None,
+    ) -> list[ScheduleDelivery]:
+        """Look up retained receipts and current statuses on Redis only."""
+        return await self._link.call(
+            "list_schedule_deliveries",
+            wire.page(limit, before, schedule_id=schedule_id),
+            wire.many(wire.delivery),
+        )
+
+    async def list_run_finishes(self, run_id: str) -> RunFinishHistory:
+        """Read current statuses with the latest 16 sealed summaries."""
+        rows = await self._link.call(
+            "list_run_finishes", {"run_id": run_id}, wire.many(wire.run_finish)
+        )
+        return validate_history(run_id, rows)
 
     async def get_schedule(self, schedule_id: str) -> ScheduleState:
         """Return a snapshot of one definition and current cursor."""
@@ -243,6 +415,8 @@ class SharedStore(Governance, WorkerPresence):
                 and scheduled_for is None
                 and next_run_at is None
             )
+            if expected_revision is not None:
+                params["expected_revision"] = check_int(expected_revision)
         return await self._link.call("claim_schedule_run", params, wire.execution)
 
     async def heartbeat_schedule_run(

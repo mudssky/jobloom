@@ -168,8 +168,19 @@ async def test_all_routes_and_detached_manual_execution(case: Case):
     replay = json.dumps({"targets": [{"id": j1.id, "fencing_token": "1"}]}).encode()
     assert not (await call("jobs/replay", body=replay))["results"][0]["ok"]
     assert await call("maintenance/expire", body=b"{}") == {"expired": 0}
+    assert (await call("schedules/definitions"))["definitions"][0]["kind"] == "callback"
+    assert await call("schedules/{id}/deliveries", schedule) == {"deliveries": []}
+    assert await call("runs/{id}/finishes", pending.id) == {
+        "finishes": [],
+        "truncated": False,
+    }
+    # None of the existing four grants can authorize a dispatch mutation.
+    for action in ("declare", "set-paused", "unregister", "dispatch"):
+        assert (await call("schedules/" + action, status=403, body=b"!"))[
+            "code"
+        ] == "forbidden"
     assert (
-        seen == _READS.union(_WRITES) and len(seen) == 28
+        seen == _READS.union(_WRITES) and len(seen) == 35
     )  # GET and POST configs share a path
 
 

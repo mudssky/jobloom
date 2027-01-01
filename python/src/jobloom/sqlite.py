@@ -33,6 +33,7 @@ class SQLiteBackend(SQLStore):
         read_only: bool = False,
         busy_timeout_ms: int = 5000,
         preserve_journal_mode: bool = False,
+        history_limit: int = 100,
     ) -> SQLiteBackend:
         """Open a path or :memory:. No caller-supplied URI can override the mode."""
         require(
@@ -54,9 +55,11 @@ class SQLiteBackend(SQLStore):
         )
         memory = raw == ":memory:"
         require(not memory or not read_only)
-        store = cls(naming, read_only)
+        store = cls(naming, read_only, history_limit)
         store._lock = asyncio.Lock()
-        store._wakeup_event: asyncio.Event | None = None if read_only else asyncio.Event()
+        store._wakeup_event: asyncio.Event | None = (
+            None if read_only else asyncio.Event()
+        )
         mode = "ro" if read_only else "rwc" if auto_migrate else "rw"
         try:
             import aiosqlite

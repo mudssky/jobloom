@@ -399,3 +399,26 @@ async def test_config_cap_serializes_equivalent_pg_schema_names(tmp_path):
                     (other,) = await peer.claim("c")
                     await peer.complete(*other.owner)
                 assert await JobLoom(first).delete_config(scope, "default")
+
+
+async def test_dispatch_targets_must_fit_eventual_jsonb_before_admission(tmp_path):
+    from .dispatch_support import FINISH, TARGET, dispatcher
+
+    async with (
+        namespace("postgres", tmp_path) as database,
+        await database.open(auto_migrate=True) as db,
+    ):
+        app = dispatcher(db)
+        definition = ScheduleDef.every("safe", 10)
+        await app.declare_schedule(definition, TARGET, expected_revision=0)
+        poisoned = {"nested": ["\x00"]}
+        with pytest.raises(JobLoomError, match="invalid_argument"):
+            await app.declare_schedule(
+                definition, replace(TARGET, payload_json=poisoned), expected_revision=1
+            )
+        with pytest.raises(JobLoomError, match="invalid_argument"):
+            await app.submit_run(
+                "fetch", [{}], on_finish=replace(FINISH, payload_json=poisoned)
+            )
+        assert (await db.get_schedule("safe")).revision == 1
+        assert await db.list_runs() == await db.list_jobs() == []

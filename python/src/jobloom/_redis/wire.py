@@ -10,6 +10,13 @@ from typing import Any, TypeVar, get_type_hints
 
 from ..calendar import MAX_MS, instant
 from ..config import ConfigEntry, ConfigSchema, valid_config_namespace, valid_scope_type
+from ..dispatch import (
+    RunFinish,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    ScheduleView,
+    intent,
+)
 from ..errors import JobLoomError, fail, require
 from ..models import (
     JOB_STATES,
@@ -54,6 +61,10 @@ READS = frozenset(
         "get_schedule",
         "list_schedules",
         "list_schedule_runs",
+        "list_due_schedules",
+        "list_schedule_definitions",
+        "list_schedule_deliveries",
+        "list_run_finishes",
         "cache_get",
         "list_workers",
         "get_resource_limit",
@@ -143,7 +154,7 @@ def cleanup(raw: dict) -> CleanupResult:
 
 def upgraded(raw: dict) -> bool:
     require(type(raw) is dict and type(raw.get("done")) is bool)
-    require(raw.get("version") == ("0002" if raw["done"] else "0001"))
+    require(raw.get("version") in (("0003",) if raw["done"] else ("0001", "0002")))
     check_int(raw["inspected"], 0, 64)
     return raw["done"]
 
@@ -159,19 +170,32 @@ def row(model: type[T], data: dict) -> T:
     columns = _columns(model)
     for key, value in data.items():
         require(key in columns and key != "lost")
-        if key.endswith("_json"):
+        if key in ("on_finish_json", "target_json"):
+            require(type(value) is str)
+        elif key.endswith("_json"):
             if value is not None or key == "payload_json":
                 data[key] = _business(value)
-        elif key in ("fencing_token", "attempt_no", "generation"):
+        elif key in (
+            "fencing_token",
+            "attempt_no",
+            "generation",
+            "terminal_generation",
+        ):
             require(
                 isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", value)
             )
-            data[key] = check_int(int(value), int(model is not Job), MAX_TOKEN)
+            data[key] = check_int(int(value), int(model not in (Job, Run)), MAX_TOKEN)
         elif key == "mode":
             require(value in ("cas", "leader"))
         elif value is not None and (
             key.endswith("_at")
-            or key in ("locked_until", "scheduled_for", "execution_deadline")
+            or key
+            in (
+                "locked_until",
+                "scheduled_for",
+                "last_scheduled_for",
+                "execution_deadline",
+            )
         ):
             instant(value)
         elif type(value) is bool:
@@ -211,11 +235,48 @@ def attempt(raw: dict) -> Attempt:
 
 
 def run(raw: dict) -> Run:
+    if "on_finish" in raw:
+        raw["on_finish_json"] = encode_json(raw.pop("on_finish"))
     return row(Run, raw)
 
 
 def schedule(raw: dict) -> ScheduleState:
+    if "target" in raw:
+        raw["target_json"] = encode_json(raw.pop("target"))
     return row(ScheduleState, raw)
+
+
+def definition(raw: dict) -> ScheduleDefinition:
+    require(raw["kind"] in ("callback", "enqueue") and type(raw["deleted"]) is bool)
+    check_int(raw["revision"])
+    if "schedule" in raw:
+        state = row(ScheduleView, raw["schedule"])
+        require(state.id == raw["id"] and not raw["deleted"])
+        raw["schedule"] = state
+    return ScheduleDefinition(**raw)
+
+
+def delivery(raw: dict) -> ScheduleDelivery:
+    item = row(ScheduleDelivery, raw)
+    check_int(item.revision)
+    require(item.outcome in ("enqueued", "deduplicated") and valid_id(item.job_id))
+    require(item.job_status is None or item.job_status in JOB_STATES)
+    if item.trigger_source == "manual":
+        require(item.scheduled_for is None and item.id == intent("manual", item.id[5:]))
+    else:
+        require(item.trigger_source == "schedule" and item.scheduled_for is not None)
+    return item
+
+
+def run_finish(raw: dict) -> RunFinish:
+    outcome = raw.pop("outcome")
+    require(("job_id" in raw) == ("job_status" in raw))
+    receipt = row(RunFinish, raw)
+    require(
+        outcome == receipt.outcome
+        and (receipt.job_status is None or receipt.job_status in JOB_STATES)
+    )
+    return receipt
 
 
 def execution(raw: dict) -> ScheduleRun:

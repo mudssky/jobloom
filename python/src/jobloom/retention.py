@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left, insort
+from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -93,8 +93,13 @@ class ExpiryIndex:
             insort(self._entries, (new, key))
             self._times[key] = new
 
-    def due(self, cutoff: int, limit: int) -> list[tuple[int, str]]:
-        return [item for item in self._entries[:limit] if item[0] <= cutoff]
+    def due(
+        self, cutoff: int, limit: int, after: tuple[int, str] | None = None
+    ) -> list[tuple[int, str]]:
+        start = bisect_right(self._entries, after) if after else 0
+        return [
+            item for item in self._entries[start : start + limit] if item[0] <= cutoff
+        ]
 
 
 T = TypeVar("T", Job, Run, ScheduleRun)
@@ -187,6 +192,7 @@ class _TerminalIndex:
                 for j in members:
                     self._drop(store, j)
                 del store._members[run.id], store._runs[run.id], self.runs[run.id]
+                store._finishes.pop(run.id, None)
                 jobs += len(members)
                 runs += 1
                 if runs == policy.limit:

@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from typing import Any, TypeVar
 
+from ..calendar import instant
+from ..dispatch import (
+    FINISH_LIMIT,
+    RunFinish,
+    RunFinishHistory,
+    ScheduleDelivery,
+    validate_history,
+)
 from ..errors import require
 from ..governance import DeadPage, QueuePause
 from ..models import (
@@ -21,6 +29,49 @@ from ..models import (
 from .session import Session
 
 T = TypeVar("T", Job, Attempt, Run, ScheduleRun)
+
+
+async def finishes(q: Session, run_id: str) -> RunFinishHistory:
+    await q.scalar(f"SELECT 1 FROM {q.runs} WHERE id=?", run_id)
+    rows = await q.rows(
+        f"""SELECT f.run_id,f.terminal_generation,f.status,f.total_items,f.completed_items,
+            f.failed_items,f.cancelled_items,f.finished_at,f.job_id,j.status
+            FROM {q.finishes} f LEFT JOIN {q.jobs} j ON j.id=f.job_id
+            WHERE f.run_id=? ORDER BY f.terminal_generation DESC LIMIT ?""",
+        run_id,
+        FINISH_LIMIT,
+    )
+    return validate_history(
+        run_id, [RunFinish(*r[:7], instant(r[7]), *r[8:]) for r in rows]
+    )
+
+
+async def deliveries(
+    q: Session,
+    schedule_id: str,
+    limit: int,
+    before: Cursor | None,
+) -> list[ScheduleDelivery]:
+    check_page(limit, before)
+    await q.scalar(f"SELECT 1 FROM {q.schedules} WHERE id=?", schedule_id)
+    seek, args = "", []
+    if before:
+        seek = f" AND (s.started_at,s.id{q.collation}) < (?,?)"
+        args = [q.stamp(before[0]), before[1]]
+    rows = await q.rows(
+        f"""SELECT s.id,s.schedule_id,s.schedule_revision,s.trigger_source,s.scheduled_for,
+            s.started_at,s.delivery_outcome,s.job_id,j.status
+            FROM {q.executions} s LEFT JOIN {q.jobs} j ON j.id=s.job_id
+            WHERE s.schedule_id=? AND s.delivery_outcome IS NOT NULL{seek}
+            ORDER BY s.started_at DESC,s.id{q.collation} DESC LIMIT ?""",
+        schedule_id,
+        *args,
+        limit,
+    )
+    return [
+        ScheduleDelivery(*r[:4], q.decode("scheduled_for", r[4]), instant(r[5]), *r[6:])
+        for r in rows
+    ]
 
 
 async def page(

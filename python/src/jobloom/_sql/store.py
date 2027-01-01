@@ -9,6 +9,12 @@ from typing import Any, TypeVar
 from .. import transitions as tx
 from ..config import RUNTIME_NAMESPACE, ConfigEntry, ConfigSchema
 from ..contracts import BackendMode, DatabaseNamingConfig, ScheduleDef
+from ..dispatch import (
+    RunFinishHistory,
+    ScheduleDefinition,
+    ScheduleDelivery,
+    due_bounds,
+)
 from ..errors import require
 from ..governance import DeadPage, Governance, QueuePause, QueuePauseState
 from ..models import (
@@ -20,6 +26,7 @@ from ..models import (
     Cursor,
     EnqueueOutcome,
     EnqueueRequest,
+    EnqueueTarget,
     Job,
     LeaderGuard,
     QueueStats,
@@ -33,7 +40,9 @@ from ..models import (
     WorkerFilter,
     WorkerStatus,
     check_claim,
+    check_int,
     prepare_batch,
+    valid_id,
 )
 from ..presence import WorkerPresence
 from ..retention import _DISABLED, CleanupResult, RetentionPolicy
@@ -51,9 +60,13 @@ class SQLStore(Governance, WorkerPresence):
     """Shared SQLite and PostgreSQL capabilities, without a mandatory driver."""
 
     mode: BackendMode
+    supports_run_finish = True
     degraded = False
 
-    def __init__(self, naming: DatabaseNamingConfig, read_only: bool):
+    def __init__(
+        self, naming: DatabaseNamingConfig, read_only: bool, history_limit: int = 100
+    ):
+        self._history_limit = check_int(history_limit, maximum=1000)
         self._layout = Layout(self.mode == BackendMode.POSTGRES, naming)
         self._read_only = read_only
         self._closed = False
@@ -372,12 +385,129 @@ class SQLStore(Governance, WorkerPresence):
         await self._write(read.cache_set, key, value_json, expires_at)
 
     async def upsert_schedule(
-        self, definition: ScheduleDef, initial_next_run_at: int | None
+        self,
+        definition: ScheduleDef,
+        initial_next_run_at: int | None,
+        *,
+        expected_revision: int | None = None,
     ) -> ScheduleState:
         """Replace changed definitions without resetting pause, guard or history."""
         return await self._write(
-            schedules.upsert, tx.definition_values(definition), initial_next_run_at
+            schedules.upsert,
+            tx.definition_values(definition),
+            initial_next_run_at,
+            expected_revision,
         )
+
+    async def declare_schedule(
+        self,
+        definition: ScheduleDef,
+        target: EnqueueTarget,
+        initial_next_run_at: int,
+        *,
+        expected_revision: int,
+    ) -> ScheduleState:
+        """Declare or replace Enqueue under an exact missing/live/retired precondition."""
+        return await self._write(
+            schedules.upsert,
+            tx.enqueue_values(definition, target),
+            initial_next_run_at,
+            expected_revision,
+        )
+
+    async def set_schedule_paused(
+        self, schedule_id: str, *, expected_revision: int, paused: bool
+    ) -> ScheduleState:
+        """Change an Enqueue pause at the observed revision."""
+        require(type(paused) is bool)
+        return await self._write(
+            schedules.change, schedule_id, expected_revision, paused
+        )
+
+    async def unregister_schedule(
+        self, schedule_id: str, *, expected_revision: int
+    ) -> ScheduleState:
+        """Keep the current identity and automatic watermark, not its private input."""
+        return await self._write(schedules.change, schedule_id, expected_revision, None)
+
+    async def dispatch_schedule(
+        self,
+        schedule_id: str,
+        *,
+        instance_id: str,
+        expected_revision: int,
+        trigger_source: str,
+        request_id: str | None = None,
+        scheduled_for: int | None = None,
+        next_run_at: int | None = None,
+        leader: LeaderGuard | None = None,
+    ) -> ScheduleDelivery:
+        """Admit a Job and the bound finished receipt in the same owned transaction."""
+        return await self._write(
+            schedules.dispatch,
+            schedule_id,
+            instance_id,
+            expected_revision,
+            trigger_source,
+            request_id,
+            scheduled_for,
+            next_run_at,
+            leader,
+            self._history_limit,
+        )
+
+    async def list_due_schedules(
+        self,
+        cutoff: int,
+        *,
+        limit: int = 64,
+        after: Cursor | None = None,
+    ) -> list[ScheduleState]:
+        """Fetch a single private seek page, without lookahead or a per-row read."""
+        due_bounds(cutoff, limit, after)
+        async with self._session() as q:
+            predicate = (
+                "WHERE enabled IS TRUE AND paused IS FALSE AND NOT deleted AND next_run_at IS NOT NULL "
+                f"AND next_run_at<=? AND next_run_at<={q.live}"
+            )
+            args = [q.stamp(cutoff)]
+            if after is not None:
+                predicate += f" AND (next_run_at,id{q.collation})>(?,?)"
+                args.extend((q.stamp(after[0]), after[1]))
+            return await q.records(
+                ScheduleState,
+                predicate + f" ORDER BY next_run_at,id{q.collation} LIMIT ?",
+                *args,
+                limit,
+            )
+
+    async def list_schedule_definitions(
+        self, schedule_id: str | None = None
+    ) -> list[ScheduleDefinition]:
+        """The public inventory excludes tombstones except on exact lookup."""
+        if schedule_id is None:
+            states = await self.list_schedules()
+        else:
+            require(valid_id(schedule_id))
+            async with self._session() as q:
+                states = await q.records(ScheduleState, "WHERE id=?", schedule_id)
+        return [ScheduleDefinition.project(row) for row in states]
+
+    async def list_schedule_deliveries(
+        self,
+        schedule_id: str,
+        *,
+        limit: int = 50,
+        before: Cursor | None = None,
+    ) -> list[ScheduleDelivery]:
+        """Page deliveries with a single join for the current target status."""
+        async with self._session() as q:
+            return await read.deliveries(q, schedule_id, limit, before)
+
+    async def list_run_finishes(self, run_id: str) -> RunFinishHistory:
+        """Read sealed generations without reconstructing old counts."""
+        async with self._session() as q:
+            return await read.finishes(q, run_id)
 
     async def get_schedule(self, schedule_id: str) -> ScheduleState:
         """Read one definition and its current cursor."""
@@ -387,7 +517,9 @@ class SQLStore(Governance, WorkerPresence):
     async def list_schedules(self) -> list[ScheduleState]:
         """List definitions in ascending ID order."""
         async with self._session() as q:
-            return await q.records(ScheduleState, "ORDER BY id" + q.collation)
+            return await q.records(
+                ScheduleState, "WHERE NOT deleted ORDER BY id" + q.collation
+            )
 
     async def list_schedule_runs(
         self, schedule_id: str, *, limit: int = 50, before: Cursor | None = None

@@ -181,11 +181,13 @@ the test's own loopback proxy, not the server or peer connections.
 
 ## Claim controls and recovery
 
-Stop old writers before [upgrading](../spec/v1/README.md#governance-cutover)
-to SQL 0004 or Redis 0002. For Redis call
+Stop all old clients and back up the authority before the
+[dispatch cutover](../spec/v1/README.md#dispatch-cutover-m9-review)
+to SQL 0005 or Redis 0003. For Redis call
 `await RedisBackend.upgrade_storage(url, key_prefix=prefix, limit=16)`
 once per offline page until it returns True. Do not retry a lost response
-without inspecting the original [marker and cursor](../spec/v1/redis-model.md#governance-layout-0002-m8).
+without inspecting the original [marker and cursor](../spec/v1/redis-model.md#dispatch-layout-0003-m9-review).
+When upgrading from 0001, 0002 is an intermediate offline step, not completion.
 
 ```python
 from jobloom import ReplayTarget
@@ -237,6 +239,50 @@ Store instants are UTC Unix milliseconds. The enqueue option `run_at` also
 accepts an aware datetime. `trigger_schedule_now` waits for completion;
 `accept_schedule_now` only waits for admission.
 
+### Dispatch without a local callback
+
+Run [examples/dispatch.py](examples/dispatch.py) from this checkout. It
+separates a scheduler with no business registry from a consuming worker.
+The example uses Memory and an immediate manual intent. For automatic
+work start the approved scheduler with `await scheduler.start(stop)`.
+Built-in stores fetch at most one due page per tick (`schedule_page_size`,
+1–64, default 64). Set `dispatch_leader=True` to participate in leader
+election for Enqueue. Contenders must agree on leader targets and callback
+revisions. Use CAS for heterogeneous registries.
+
+- Configure `dispatch_namespace` and a synchronous or asynchronous
+  `dispatch_policy(DispatchRequest)` returning True only for reviewed actions,
+  source, calendar and exact input. Defaults deny. The host binds the
+  namespace label to one backend; it is not a database selector.
+  Synchronous policies run off the event loop, like synchronous handlers.
+  Approve both old and proposed live definitions on replacement. The
+  request contains private values, including `payload_text`; never log it.
+  Raw storage commands are for trusted adapters, not a public controller.
+- `declare_schedule` with `expected_revision=0` creates only an unused ID.
+  `list_schedule_definitions(id)` also finds tombstones. For edits,
+  `set_schedule_paused`, `unregister_schedule` and recreation supply the
+  reviewed revision; after retirement even `register_schedule` needs it.
+  Use another ID to switch kinds. A retired target's Jobs are not revoked.
+- `dispatch_schedule_now` takes a 32-digit lowercase hex intent. It can
+  bypass a schedule pause but never a claim pause. Inspect
+  `list_schedule_deliveries` after a lost reply: the receipt, not target
+  execution, is deduplicated while retained. Never rotate the intent to
+  retry an unknown outcome. An active dedup hit does not change priority.
+- `submit_run(..., on_finish=FinishPolicy(...))` authorizes one independent
+  Job on each selected terminal edge (`when` defaults to all four outcomes).
+  In-place dead retry can reopen the same Run. The next settlement creates
+  a new generation; a clone or rerun does **not** inherit the policy.
+  Inspect `list_run_finishes` for the latest 16 snapshots, including skipped
+  ones. Each target input is at most 16 KiB before the generated envelope.
+  The worker still needs idempotent external effects.
+
+For custom adapters, `DispatchStore` and `RunFinishStore` are separate
+capabilities. Set `supports_run_finish = True` only when all terminal
+paths handle the policy atomically. A read-only history method is not
+enough. PostgreSQL checks both types of future payload against JSONB
+before saving them, so a valid JSON escape such as `\u0000` cannot
+block a later Run settlement.
+
 ## ASGI
 
 Mount `app.asgi()` relative to the host's prefix. This is **read-only but
@@ -244,8 +290,10 @@ unauthenticated** by default. A separate `ASGIApp(reader, health=snapshot)`
 needs only read capabilities and a health callback. Use host authentication
 or `bearer_auth(token, scopes)` to protect reads. Enabling mutations requires
 `app.asgi(writes=True, authorize=...)` and the appropriate independent
-`ops:control`, `ops:replay` or `ops:maintenance` grant. The last authorizes
-one expiry pass, never physical deletion. Cookie-based hosts must enforce CSRF.
+`ops:control`, `ops:replay`, `ops:maintenance` or `ops:dispatch` grant.
+Maintenance authorizes one expiry pass, never physical deletion. Dispatch
+also requires the host policy; it never grants read or callback control.
+Cookie-based hosts must enforce CSRF.
 Accepted manual runs outlive the request; keep the loop alive and
 `await app.shutdown()` before closing the store.
 
@@ -261,6 +309,12 @@ empty, unsupported, paused or saturated work, but stops the sweep on storage
 failure. Priority still applies **within** each queue. This is not a cluster
 quota. An explicit `run_once(queue="bulk")` bypasses rotation. Producers still
 choose the destination at enqueue time.
+
+Alternatively pass `queue_policy=QueuePolicy("weighted", ["a", "b", "c"], [3, 2, 1])`
+instead of `queue` or `queues`. Under continuous eligible backlog, free slots
+reserve A A A B B C in turn order, not completion order. Weights are
+integers from 1 to 64. Use `"strict"` (possible starvation) or
+`"round_robin"` without weights. No strategy probes a queue twice per slot.
 
 ```python
 from jobloom import EnqueueRequest, RetentionPolicy

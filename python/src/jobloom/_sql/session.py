@@ -10,6 +10,7 @@ from datetime import timedelta
 from typing import Any, TypeVar
 
 from ..calendar import EPOCH, instant, wall_ms
+from ..dispatch import StoredPayload
 from ..errors import JobLoomError, fail, require
 from ..models import (
     Attempt,
@@ -34,7 +35,8 @@ _TABLES = {
     ScheduleRun: "schedule_runs",
 }
 _COLUMNS = {model: tuple(f.name for f in fields(model)) for model in _TABLES}
-_BOOL = ("allow_concurrent", "paused", "enabled")
+_BOOL = ("allow_concurrent", "paused", "enabled", "deleted", "retired_once")
+_PRIVATE_TEXT = ("target_json", "on_finish_json")
 
 
 class SQLiteBusyError(JobLoomError):
@@ -90,7 +92,7 @@ def driver_error(exc: Exception, *, commit: bool = False) -> JobLoomError:
         return JobLoomError("already_exists")
     if state in ("25006", "42501"):
         return JobLoomError("forbidden")
-    if state in ("22003", "23514", "23502", "23503", "22021", "22P02") or (
+    if state in ("22003", "23514", "23502", "23503", "22021", "22P02", "22P05") or (
         code is not None and code & 255 == 19
     ):
         return JobLoomError("invalid_argument")
@@ -105,6 +107,7 @@ def _time(name: str) -> bool:
     return name.endswith("_at") or name in (
         "locked_until",
         "scheduled_for",
+        "last_scheduled_for",
         "execution_deadline",
         "cooldown_until",
     )
@@ -121,6 +124,7 @@ class Session:
         self.live = "clock_timestamp()" if self.pg else SQLITE_CLOCK
         self.jobs = layout.tables["jobs"]
         self.runs = layout.tables["runs"]
+        self.finishes = layout.tables["run_finishes"]
         self.attempts = layout.tables["attempts"]
         self.schedules = layout.tables["schedules"]
         self.executions = layout.tables["schedule_runs"]
@@ -135,6 +139,8 @@ class Session:
 
     async def wake(self) -> None:
         """Polling-only writers still signal peers, and only on transaction commit."""
+        if self.woke:
+            return
         self.woke = True
         if self.pg:
             await self.execute("SELECT pg_notify(?,'')", self.layout.channel)
@@ -168,12 +174,16 @@ class Session:
             return None
         if _time(name):
             return self.stamp(value)
-        if name.endswith("_json"):
+        if name.endswith("_json") and name not in _PRIVATE_TEXT:
             if self.pg:
                 from psycopg.types.json import Jsonb
 
+                if isinstance(value, StoredPayload):
+                    return Jsonb(value, dumps=lambda payload: payload.text)
                 return Jsonb(value, dumps=encode_json)
-            return encode_json(value)
+            return (
+                value.text if isinstance(value, StoredPayload) else encode_json(value)
+            )
         return value
 
     def decode(self, name: str, value: Any) -> Any:
@@ -184,7 +194,7 @@ class Session:
         if name in _BOOL:
             require(value in (0, 1), INVALID)
             return bool(value)
-        if not self.pg and name.endswith("_json"):
+        if not self.pg and name.endswith("_json") and name not in _PRIVATE_TEXT:
             try:
                 return json.loads(value)
             except (ValueError, TypeError, RecursionError):
@@ -247,6 +257,17 @@ class Session:
         table = self.layout.tables[_TABLES[model]]
         rows = await self.rows(f"SELECT {cols} FROM {table} {suffix}", *args)
         return [self.record(model, row) for row in rows]
+
+    async def validate_target(self, private: str | None) -> None:
+        """A valid JSON string can still be illegal in PostgreSQL JSONB (e.g. NUL).
+
+        Reject at definition time, before TEXT can poison later settlement.
+        Do not fetch, rewrite or log the business value.
+        """
+        if self.pg and private is not None:
+            await self.execute(
+                "SELECT ?::jsonb IS NOT NULL", json.loads(private)["payload_json"]
+            )
 
     async def find(
         self, model: type[T], identifier: str, *, lock: bool = False, skip: bool = False

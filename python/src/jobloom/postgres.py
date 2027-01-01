@@ -45,6 +45,7 @@ class PostgresBackend(SQLStore):
         read_only: bool = False,
         pool_size: int = 4,
         enable_listen_notify: bool | None = None,
+        history_limit: int = 100,
     ) -> PostgresBackend:
         """Verify or explicitly initialize a namespace; acquire connections lazily."""
         require(
@@ -57,7 +58,7 @@ class PostgresBackend(SQLStore):
         )
         require(not (read_only and (auto_migrate or notify)))
         check_int(pool_size, maximum=256)
-        store = cls(naming, read_only)
+        store = cls(naming, read_only, history_limit)
         store._dsn = dsn
         store._notify = notify
         store._wakeup_event: asyncio.Event | None = asyncio.Event() if notify else None

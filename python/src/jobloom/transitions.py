@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+import json
+from dataclasses import fields, replace
 from typing import Any
 
 from .calendar import instant
 from .contracts import ScheduleDef
+from .dispatch import RunFinish, admission, target_fields
 from .errors import fail, require
 from .models import (
     MAX_INT,
     MAX_TOKEN,
     Attempt,
     EnqueueRequest,
+    EnqueueTarget,
     Job,
     Run,
     ScheduleRun,
     ScheduleState,
     SubmitRunRequest,
     check_int,
+    encode_json,
     new_id,
     snapshot_json,
     valid_id,
@@ -116,6 +120,9 @@ def new_run(
         run_concurrency=req.run_concurrency,
         total_items=len(req.items),
         metadata_json=snapshot_json(req.metadata_json),
+        on_finish_json=encode_json(target_fields(req.on_finish, finish=True))
+        if req.on_finish is not None
+        else None,
         parent_run_id=parent,
         rerun_kind=kind,
         rerun_reason=reason,
@@ -124,7 +131,9 @@ def new_run(
     )
 
 
-def update_run(run: Run, previous: str, status: str, now: int) -> None:
+def update_run(
+    run: Run, previous: str, status: str, now: int
+) -> tuple[RunFinish, Job | None] | None:
     """Apply exactly one Job status delta, including a DLQ transition back to pending."""
     counters = {
         "running": "running_items",
@@ -151,6 +160,33 @@ def update_run(run: Run, previous: str, status: str, now: int) -> None:
             run.status = "failed"
         else:
             run.status = "partial_failed"
+        return seal_run(run)
+    return None
+
+
+def seal_run(run: Run) -> tuple[RunFinish, Job | None] | None:
+    """Called once on the terminal edge, including whole-Run cancellation."""
+    if run.on_finish_json is None:
+        return None
+    require(
+        run.terminal_generation < MAX_TOKEN and run.finished_at is not None, INVALID
+    )
+    run.terminal_generation += 1
+    receipt = RunFinish(
+        run.id,
+        run.terminal_generation,
+        run.status,
+        run.total_items,
+        run.completed_items,
+        run.failed_items,
+        run.cancelled_items,
+        run.finished_at,
+    )
+    policy = json.loads(run.on_finish_json)
+    if "when" in policy and run.status not in policy["when"]:
+        return receipt, None
+    job = pending(admission(policy, receipt), run.finished_at)
+    return replace(receipt, job_id=job.id), job
 
 
 def assign(job: Job, worker_id: str, until: int, now: int) -> Attempt:
@@ -267,21 +303,88 @@ def definition_values(definition: ScheduleDef) -> dict[str, Any]:
     return values
 
 
+def enqueue_values(definition: ScheduleDef, target: EnqueueTarget) -> dict[str, Any]:
+    values = definition_values(definition)
+    require(not values["allow_concurrent"])
+    return {
+        **values,
+        "target_kind": "enqueue",
+        "target_json": encode_json(target_fields(target)),
+    }
+
+
 def upsert(
-    current: ScheduleState | None, values: dict[str, Any], initial: int | None, now: int
+    current: ScheduleState | None,
+    values: dict[str, Any],
+    initial: int | None,
+    now: int,
+    expected: int | None = None,
 ) -> ScheduleState:
+    kind = values.get("target_kind", "callback")
+    if expected is not None:
+        check_int(expected, 0)
+        require(expected == (current.revision if current else 0), INVALID)
+    elif kind == "enqueue" or (current and current.retired_once):
+        fail(INVALID)
+    if current:
+        require(current.target_kind == kind, INVALID)
     if initial is not None:
         initial = instant(initial)
+    if kind == "enqueue":
+        require(initial is not None)
+        require(
+            initial > now
+            and (
+                not current
+                or current.last_scheduled_for is None
+                or initial > current.last_scheduled_for
+            ),
+            INVALID,
+        )
     if current is None:
         return ScheduleState(**values, next_run_at=initial, updated_at=now)
-    if all(getattr(current, k) == v for k, v in values.items()):
+    if (
+        kind == "callback"
+        and not current.deleted
+        and all(getattr(current, k) == v for k, v in values.items())
+    ):
         return current
     require(current.revision < MAX_INT, INVALID)
+    if current.deleted:
+        current.deleted, current.enabled, current.paused = False, True, False
     for k, v in values.items():
         setattr(current, k, v)
     current.revision += 1
     current.next_run_at, current.updated_at = initial, now
     return current
+
+
+def change_schedule(
+    state: ScheduleState,
+    expected: int,
+    paused: bool | None,
+    now: int,
+    *,
+    running: bool = False,
+) -> None:
+    """None retires either kind; a boolean conditionally pauses only Enqueue."""
+    require(not state.deleted and state.revision == check_int(expected), INVALID)
+    if paused is not None:
+        require(type(paused) is bool)
+        require(state.target_kind == "enqueue", INVALID)
+        if state.paused == paused:
+            return
+    else:
+        require(not running, "schedule_already_running")
+    require(state.revision < MAX_INT, INVALID)
+    state.revision += 1
+    state.updated_at = now
+    if paused is None:
+        state.deleted = state.retired_once = True
+        state.enabled = state.paused = False
+        state.target_json = state.next_run_at = state.running_run_id = None
+    else:
+        state.paused = paused
 
 
 def validate_tick(
@@ -291,8 +394,17 @@ def validate_tick(
     scheduled_for: int | None,
     next_run_at: int | None,
     now: int,
+    *,
+    enqueue: bool = False,
 ) -> None:
-    require(state.enabled, INVALID)
+    require(
+        state.enabled
+        and not state.deleted
+        and state.target_kind == ("enqueue" if enqueue else "callback"),
+        INVALID,
+    )
+    if enqueue or state.retired_once or revision is not None:
+        require(revision is not None and state.revision == check_int(revision), INVALID)
     if source == "schedule":
         check_int(revision)
         require(
@@ -303,6 +415,10 @@ def validate_tick(
             not state.paused
             and state.revision == revision
             and state.next_run_at == scheduled_for
+            and (
+                state.last_scheduled_for is None
+                or scheduled_for > state.last_scheduled_for
+            )
             and scheduled_for <= now < next_run_at,
             INVALID,
         )
@@ -312,6 +428,35 @@ def validate_tick(
             and scheduled_for is None
             and next_run_at is None
         )
+
+
+def deliver(
+    state: ScheduleState,
+    instance_id: str,
+    run_id: str | None,
+    scheduled_for: int | None,
+    next_run_at: int | None,
+    now: int,
+    job_id: str,
+    deduplicated: bool,
+) -> ScheduleRun:
+    """A delivery is finished on admission. It has no execution lease."""
+    row = ScheduleRun(
+        id=run_id or new_id("srun"),
+        schedule_id=state.id,
+        instance_id=instance_id,
+        trigger_source="manual" if run_id else "schedule",
+        scheduled_for=scheduled_for,
+        started_at=now,
+        locked_until=None,
+        schedule_revision=state.revision,
+        job_id=job_id,
+        delivery_outcome="deduplicated" if deduplicated else "enqueued",
+    )
+    if scheduled_for is not None:
+        state.next_run_at, state.last_scheduled_for = next_run_at, scheduled_for
+    finish_execution(state, row, "completed", now)
+    return row
 
 
 def start_execution(
