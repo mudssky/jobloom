@@ -50,25 +50,28 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 
 1. 先在 [一致性场景](../spec/v1/conformance/scenarios.yaml) 明确输入、预期和适用后端。边界值交给同一份数据驱动，例如 C39 的[阶段标签样例](../spec/v1/conformance/phase-labels.json)，不要给四种语言分别维护四份期望。
 2. 每种语言用原生 API 执行场景并检查持久化结果。新增编号也要登记到向量检查器；缺少某个适用后端的成功记录、跳过或失败都不能通过 `check-native.py`。跨进程可见的变更还要让不同 SDK 互相写入、读取，不能只查方法名和类型声明。
-3. SQL 只追加成对的连续修订。CI 对照当前历史中的各 SDK 发布标签拒绝改写或删除旧 SQL，即使一起重生成副本也不例外。同步脚本、结构检查和互操作门禁从权威文件发现版本。后者先让每个 SDK 逐个升级所有历史前缀，核对原始字节校验和及旧 Job，再独立执行 C30、治理和派发互操作。不要把升级用例计入互操作方向数。
+3. SQL 只追加成对的连续修订。CI 对照当前历史中的各 SDK 发布标签拒绝改写或删除旧 SQL，即使一起重生成副本也不例外。同步脚本、结构检查和互操作门禁从权威文件发现版本。后者先让每个 SDK 逐个升级所有历史前缀，核对原始字节校验和、旧 Job 和空步骤表，再独立执行互操作。不要把升级用例计入互操作方向数。
 4. 变更治理或派发接口时，核对正式 OpenAPI 中的 `Governance`、`Dispatch` 操作、向量成功与拒绝路径、独立权限及请求和回执绑定。SDK、CLI 联邦代理与 WebUI 要一起验证，不能从读取成功推断写权限，也不能把带令牌的确认重放替换成 ID 批量重试。
+5. 用不带查询参数的 `GET /services` 核对联邦服务和权限。检查步骤时间线在拒绝读取、空存档、任务缺失、服务不可用和同 ID 切换服务时的行为。CLI、代理和 WebUI 都不能展示步骤键、未授权标签或结果。
 
 ## 如何读测试结果
 
-- **静态与原生**：向量检查只验证 C01–C76 的契约。每种 SDK 必须实跑 C01–C29、C31–C76 共 274 个适用组合、40 份套件报告（Memory 64、SQLite 68、PostgreSQL 70、Redis 72），含 [78 项派发检查](../spec/v1/conformance/README.md#m9-dispatch-inventory)。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。原生证据、定时派发与批收尾的跨语言验收分开记录，不计入 C30。
-- **升级与互操作**：`check-interop.py` 先执行 32 组历史 SQL 升级（4 个旧修订 × 2 种 SQL × 4 个 SDK）。随后分别执行 C30、[队列治理](../spec/v1/conformance/README.md#governance-exchanges)、[定时入队与收尾](../spec/v1/conformance/README.md#dispatch-integration-acceptance) 各 36 个有向组合。治理另有 6 对语言的 PostgreSQL 反向资源锁检验。只跑 `--backend sqlite` 时三类各 12 个方向，仍需四语言工具链。
+- **静态与原生**：向量检查只验证 C01–C88 的契约。每种 SDK 必须实跑 C01–C29、C31–C88 共 320 个适用组合、47 份套件报告（Memory 74、SQLite 80、PostgreSQL 82、Redis 84），含 [78 项派发检查](../spec/v1/conformance/README.md#m9-dispatch-inventory)和 [46 项步骤检查](../spec/v1/conformance/README.md#m10-step-inventory)。缺失、跳过、失败均不能通过。Go race 与零 CGO 分开；Python 从本次 sdist 构建的 wheel 安装；TypeScript 检查浏览器入口及实际驱动。
+- **升级与互操作**：`check-interop.py` 先执行 40 组历史 SQL 升级（5 个旧修订 × 2 种 SQL × 4 个 SDK）。随后分别执行 C30、[队列治理](../spec/v1/conformance/README.md#governance-exchanges)、[定时入队与收尾](../spec/v1/conformance/README.md#dispatch-integration-acceptance)、[步骤接管](../spec/v1/conformance/README.md#step-integration-acceptance) 各 36 个有向组合。治理另有 6 对语言的 PostgreSQL 反向资源锁检验。只跑 `--backend sqlite` 时四类各 12 个方向，仍需四语言工具链。
 - **派发与收尾**：调度端自动派发，异语言 Worker 重试至死信；同一批次失败后原地重开，第二次终结产生另一个独立收尾任务。每个存储另测两个进程跨同一时间戳分页竞争、旧 Leader 回归、回调、注销重建、提交后丢回复、最后两个成员并发结算、取消、过期与租约回收。三种队列策略分别核对探测顺序、领取分布、故障停止和单槽并发。选用 `--webui` 时 Chromium 直接检查该次 Go → Python 的真实服务视图，不用模拟数据。
-- **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发方向和跨进程竞争分别看 `m8.json`、`m9.json` 和 `m9-barriers.json`；浏览器模式每个存储另存派发、尝试和收尾截图。未选 `--webui` 不算验证过真实跨语言界面。
-- **升级保护**：C56 和 C76 分别验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。可将本地已核对的 0001、0002 Lua 路径分别通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT`、`JOBLOOM_TEST_REDIS_0002_SCRIPT` 传给 TS 门禁以额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](polyglot-workers.md#5-upgrading-the-shared-store)，不能由新连接测试推断老进程已被驱逐。
+- **步骤接管**：首个进程在处理器内提交第一步后直接退出，不结算 Job。另一语言等存储时钟达到租约截止，回收并处理同一 Job。核对跨语言 JSON、第一步回调未再次执行、第二步恰好执行一次、两次尝试和 CLI 读取的脱敏时间线。
+- **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发、跨进程竞争和步骤接管分别看 `m8.json`、`m9.json`、`m9-barriers.json` 和 `m10.json`；浏览器模式每个存储另存派发、尝试、收尾和步骤四张截图。未选 `--webui` 不算验证过真实跨语言界面。
+- **升级保护**：C56、C76、C88 覆盖三次存储切换，验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。将本地已核对的历史 Lua 路径分别通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT`、`JOBLOOM_TEST_REDIS_0002_SCRIPT`、`JOBLOOM_TEST_REDIS_0003_SCRIPT` 传给 TS 门禁可额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](best-practices.md#6-启用队列治理与回滚)，不能由新连接测试推断老进程已被驱逐。
 - **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。
 - **并发抢占**：Go 的 `worker-contention` 在每个后端同时运行 8 个执行槽，持久化后端使用两个独立句柄。检查任务 ID、尝试序号、令牌、链路字段、最终计数和批次并发上限。`JOBLOOM_STRESS_JOBS` 设置独立任务数（16–8192，默认 64），另有 12 个并发上限为 2 的批次成员。无故障时的唯一确认不代表外部副作用恰好一次。
-- **强杀接管**：`check-chaos.py` 需要 POSIX 和安装了相应驱动的 Python SDK。它只向自己创建的子进程发 `SIGKILL`，先从另一连接观察自动续租，再按存储时钟等到期。两个连接竞争回收和领取，必须只有一个胜者；旧尝试的心跳、完成、失败和重试都要被拒绝，最终保留 `lost → completed`、链路和回执。可用 `python3 scripts/check-chaos.py --backend sqlite` 无容器验证。Memory 本来就不跨进程接管。
+- **强杀接管**：`check-chaos.py` 需要 POSIX 和安装了相应驱动的 Python SDK。它先从另一连接观察自动续租和已提交但尚未返回的步骤，再向自己的子进程发 `SIGKILL`，按存储时钟等到期。两个连接竞争回收和领取，必须只有一个胜者。已确认的 `null` 被复用，未提交的外部操作重做。旧尝试不能读写步骤、续租或结算。最终保留 `lost → completed`、链路和回执。可用 `python3 scripts/check-chaos.py --backend sqlite` 无容器验证。Memory 不跨进程接管。
+- **普通任务成本**：同一脚本按后端分别执行 16 个普通和 16 个含单步的任务。核对成功状态、返回值、步骤读取和提交次数（0/0 对 16/16）。耗时只覆盖执行，不含入队和事后查验；不要把本机耗时设为门禁或当作部署承诺。
 - **断网与锁竞争**：各 SDK 的原生用例另行注入 Redis 断连、响应丢失和恢复，验证默认关闭回退，以及明确开启回退时的本地排空。Redis 脚本门禁不代替网络故障测试。SQLite 忙锁测试同时检查宿主事务和库管理的独立事务，不能靠提高超时来掩盖失败。
 - **通知丢失**：每个 PG 生产端的提交要能被独立监听器观察到，载荷为空。`check-chaos.py` 还会断开隔离库里本次创建的共享监听会话，暂缓重连，验证排空中的真实 Worker 能靠配置轮询恢复并只处理一次测试任务，再检查重连后两个订阅者均可唤醒且最后关闭释放会话。
 
 ## 发布前核对
 
-- 运行时只从包内读取资源。修改权威 SQL / Lua 后执行 `python3 scripts/sync-contracts.py --write`，与四份生成资源一起审查。发布过的迁移不可覆盖；新修订需追加迁移及升级测试。Rust 和 TS 的[发布包检查](releases.md)会对照同一份清单核对归档内的全部 SQL / Lua，缺少、多出或字节不符均不通过。
+- 运行时只从包内读取资源。修改权威 SQL、Lua 或时区数据后执行 `python3 scripts/sync-contracts.py --write`，与四份生成资源一起审查。发布过的迁移不可覆盖；新修订需追加迁移及升级测试。Rust 和 TS 的[发布包检查](releases.md)按同一份清单核对归档。另按[官网验证说明](../website/README.md#验证)检查四份 ZIP 的资源字节，解压后实际运行示例。
 - 场景完整性、单个 SDK 使用场景的执行结果、跨语言互操作是三项独立证据。向量检查通过不代表 SDK 通过；发布时必须查看各目标实际测试结果，不能把缺少数据库环境导致的跳过当作成功。格式见[一致性说明](../spec/v1/conformance/README.md)。
 - CI 使用固定版本与校验和的 Betterleaks 扫描提交范围，缺基线时扫描 HEAD。提交前也要检查未跟踪文件和生成资源；Git 历史扫描本身不覆盖工作区。
 - SDK 改动按目录触发，契约、公共脚本、WebUI 或 CI 改动运行全部语言门禁。Go、Rust 以及 TS 浏览器入口和共享模块还要重建 WebUI 并核对嵌入资源；仅改 TS Worker 或驱动不触发界面门禁。零 CGO 构建和测试是产品要求；Go race 工具需要 CGO，单独验证。没有数据库环境的本地测试不能替代集成门禁。
