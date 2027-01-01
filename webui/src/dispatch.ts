@@ -2,7 +2,9 @@ import {
   type DeclareScheduleRequest,
   type DispatchScheduleRequest,
   JobLoomApiError,
+  normalizeTimezone,
   type ScheduleDelivery,
+  validDispatchInputShape,
 } from 'jobloom'
 import type { Service } from './data'
 import type { Snapshot } from './domain'
@@ -36,8 +38,12 @@ export function canDispatch(snapshot: Snapshot | undefined) {
   )
 }
 
+function validText(s: string) {
+  return !!s.trim() && !/[\p{Cc}\p{Cs}]/u.test(s)
+}
+
 export function validId(id: string) {
-  return !!id.trim() && id !== '.' && id !== '..' && !/[\\/\p{Cc}\p{Cs}]/u.test(id)
+  return validText(id) && id !== '.' && id !== '..' && !/[\\/]/.test(id)
 }
 
 export function newIntent() {
@@ -92,13 +98,7 @@ export function approvedInput(raw: string): DeclareScheduleRequest['input'] | nu
     // JSON.parse collapses duplicate (even escaped) names. Compare object
     // members with the original separators outside quoted strings.
     const separators = raw.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1
-    if (
-      !value ||
-      typeof value !== 'object' ||
-      Array.isArray(value) ||
-      fields !== separators ||
-      bytes(JSON.stringify(value)) > 16384
-    )
+    if (!validDispatchInputShape(value) || fields !== separators || bytes(JSON.stringify(value)) > 16384)
       return null
     return value
   } catch {
@@ -113,10 +113,11 @@ export function declaration(data: FormData, id: string, revision: number) {
   const mode = read('mode')
   const interval = read('interval_seconds')
   const cron = read('cron_expr')
-  const validText = (s: string) => !!s.trim() && !/[\p{Cc}\p{Cs}]/u.test(s)
+  const timezone = normalizeTimezone(read('timezone'))
   if (
     !validId(id) ||
-    !['name', 'queue', 'job_type', 'timezone'].every((k) => validText(read(k))) ||
+    !timezone ||
+    !['name', 'queue', 'job_type'].every((k) => validText(read(k))) ||
     (mode !== 'cas' && mode !== 'leader') ||
     !!interval === !!cron ||
     (interval && (!/^[1-9]\d*$/.test(interval) || Number(interval) > 2147483647)) ||
@@ -129,7 +130,7 @@ export function declaration(data: FormData, id: string, revision: number) {
     name: read('name'),
     queue: read('queue'),
     job_type: read('job_type'),
-    timezone: read('timezone'),
+    timezone,
     mode,
     input,
     ...(cron ? { cron_expr: cron } : { interval_seconds: Number(interval) }),

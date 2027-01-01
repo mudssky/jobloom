@@ -476,6 +476,8 @@
   "dispatch.intervalSeconds": "Interval (seconds)",
   "dispatch.seconds": "Every {{n}} s",
   "dispatch.cron": "Cron expression",
+  "dispatch.zoneHint": "Cron uses the schedule time zone. Intervals are fixed. Times are displayed in your device zone ({{zone}}).",
+  "dispatch.unknownZone": "Unrecognized schedule time zone. Replace the definition with a supported IANA name before dispatch.",
   "dispatch.input": "Approved JSON input",
   "dispatch.inputHint": "Supply a fresh object, up to 16 KiB. No secrets, destinations or business keys. Changing the queue or job type clears this field.",
   "dispatch.badFields": "Check the target, time zone and interval or numeric 5- or 6-field cron expression.",

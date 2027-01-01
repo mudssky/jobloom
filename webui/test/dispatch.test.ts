@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import cases from '../../spec/v1/conformance/dispatch-inputs.json'
+import calendar from '../../spec/v1/conformance/timezones.json'
 import { approvedInput, declaration, findReceipt, newIntent, validId } from '../src/dispatch'
 import { delivery } from './fixtures'
 
@@ -7,6 +8,15 @@ describe('write-only declaration review', () => {
   it('checks the common C73 inventory before putting a value in a POST', () => {
     for (const row of cases.valid) expect(approvedInput(JSON.stringify(row))).toEqual(row)
     for (const row of cases.invalid) expect(approvedInput(JSON.stringify(row))).toBeNull()
+    const widest = Object.fromEntries(
+      Array.from({ length: cases.limits.max_object_members }, (_, i) => [`n${i}`, 1]),
+    )
+    expect(approvedInput(JSON.stringify(widest))).toEqual(widest)
+    expect(approvedInput(JSON.stringify({ ...widest, extra: 1 }))).toBeNull()
+    let nested: unknown = 1
+    for (let n = 2; n < cases.limits.max_depth; n++) nested = [nested]
+    expect(approvedInput(JSON.stringify({ nested }))).toEqual({ nested })
+    expect(approvedInput(JSON.stringify({ nested: [nested] }))).toBeNull()
   })
   it('rejects duplicate and unsafe JSON without mistaking punctuation inside strings for fields', () => {
     for (const raw of [
@@ -56,6 +66,14 @@ describe('write-only declaration review', () => {
     const result = declaration(form, 'daily', 4)
     expect(result).toMatchObject({ expected_revision: 4, cron_expr: '*/5 * * * *' })
     expect(result).not.toHaveProperty('interval_seconds')
+    for (const [name, timezone] of Object.entries(calendar.names)) {
+      form.set('timezone', name)
+      expect(declaration(form, 'daily', 4)).toMatchObject({ timezone })
+    }
+    for (const name of calendar.invalid) {
+      form.set('timezone', name)
+      expect(declaration(form, 'daily', 4)).toBe('dispatch.badFields')
+    }
     form.delete('input')
     expect(declaration(form, 'daily', 4)).toBe('dispatch.badInput')
   })

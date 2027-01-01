@@ -918,7 +918,10 @@ export interface components {
             name?: string;
             interval_seconds?: number;
             cron_expr?: string;
-            /** @default UTC */
+            /**
+             * @description JobLoom IANA name or accepted alias; receipts use canonical spelling.
+             * @default UTC
+             */
             timezone: string;
             /**
              * @default cas

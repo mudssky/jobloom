@@ -476,6 +476,8 @@
   "dispatch.intervalSeconds": "间隔（秒）",
   "dispatch.seconds": "每 {{n}} 秒",
   "dispatch.cron": "Cron 表达式",
+  "dispatch.zoneHint": "Cron 按计划时区执行，固定间隔不受时区影响。页面时间按设备时区（{{zone}}）显示。",
+  "dispatch.unknownZone": "无法识别计划时区，请使用支持的 IANA 时区替换定义后再派发。",
   "dispatch.input": "获准输入（JSON）",
   "dispatch.inputHint": "请重新提供不超过 16 KiB 的 JSON 对象。禁止密钥、目标地址和业务键。更改队列或任务类型会清空此项。",
   "dispatch.badFields": "请核对目标、时区和间隔，或使用 5 至 6 段数字 Cron 表达式。",

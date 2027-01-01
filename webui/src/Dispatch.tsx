@@ -2,8 +2,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   type DeclareScheduleRequest,
   JobLoomApiError,
+  normalizeTimezone,
   type ScheduleDefinition,
   type ScheduleDelivery,
+  scheduleTimezones,
 } from 'jobloom'
 import { useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
@@ -11,7 +13,7 @@ import { useConsole } from './context'
 import { Deliveries } from './DispatchHistory'
 import { problem, type Service } from './data'
 import { canDispatch, declaration, newIntent, validId } from './dispatch'
-import { scheduleState } from './domain'
+import { scheduleState, timeZone } from './domain'
 import { type Key, useLocale } from './i18n'
 import { Button, Dialog, Facts, Issue, Loading, Pill } from './ui'
 
@@ -59,9 +61,13 @@ function Lookup({ service }: { service: Service }) {
   )
 }
 
+function declarationName(definition?: ScheduleDefinition): Key {
+  if (!definition) return 'dispatch.create'
+  return definition.deleted ? 'dispatch.recreate' : 'dispatch.replace'
+}
+
 function actionName(action: Action, definition?: ScheduleDefinition): Key {
-  if (action.kind !== 'declare') return `dispatch.${action.kind}`
-  return !definition ? 'dispatch.create' : definition.deleted ? 'dispatch.recreate' : 'dispatch.replace'
+  return action.kind === 'declare' ? declarationName(definition) : `dispatch.${action.kind}`
 }
 
 function TargetFacts({
@@ -120,9 +126,7 @@ function Editor({
   return (
     <Dialog
       kind="drawer"
-      title={t(
-        !definition ? 'dispatch.create' : definition.deleted ? 'dispatch.recreate' : 'dispatch.replace',
-      )}
+      title={t(declarationName(definition))}
       close={cancel}
       dismissOnBackdrop={false}
       footer={
@@ -224,9 +228,17 @@ function Editor({
               variant="field"
               id="dispatch-zone"
               name="timezone"
+              list="dispatch-timezones"
+              aria-describedby="zone-hint"
+              spellCheck={false}
               required
               defaultValue={s?.timezone ?? 'UTC'}
             />
+            <datalist id="dispatch-timezones">
+              {scheduleTimezones.map((zone) => (
+                <option key={zone} value={zone} />
+              ))}
+            </datalist>
           </label>
           <label>
             {t('detail.mode')}
@@ -236,6 +248,7 @@ function Editor({
             </select>
           </label>
         </div>
+        <small id="zone-hint">{t('dispatch.zoneHint', { zone: timeZone })}</small>
         <label>
           {t('dispatch.input')}
           <textarea
@@ -468,13 +481,18 @@ function Inspector({ service, id }: Target) {
               </Button>
             )}
             {live && s.enabled && (
-              <Button icon="play" kind="primary" disabled={!ready} onClick={() => ask({ kind: 'now' })}>
+              <Button
+                icon="play"
+                kind="primary"
+                disabled={!ready || !normalizeTimezone(s.timezone)}
+                onClick={() => ask({ kind: 'now' })}
+              >
                 {t('dispatch.now')}
               </Button>
             )}
             {!live && (
               <Button kind="primary" disabled={!ready} onClick={() => setEditor({ definition })}>
-                {t(definition ? 'dispatch.recreate' : 'dispatch.create')}
+                {t(declarationName(definition))}
               </Button>
             )}
           </>
@@ -548,9 +566,19 @@ function Inspector({ service, id }: Target) {
                   ],
                   [t('detail.zone'), s.timezone],
                   [t('detail.mode'), s.mode === 'cas' ? 'CAS' : t('status.leader')],
-                  [t('table.next'), s.enabled && !s.paused ? fmt.stamp(s.next_run_at) : '—'],
+                  [
+                    t('table.next'),
+                    s.enabled && !s.paused && normalizeTimezone(s.timezone)
+                      ? fmt.stamp(s.next_run_at)
+                      : '—',
+                  ],
                 ]}
               />
+              {!normalizeTimezone(s.timezone) && (
+                <p className="inline-error" role="alert">
+                  {t('dispatch.unknownZone')}
+                </p>
+              )}
               {writable && !failure && (
                 <Button kind="compact" disabled={!ready} onClick={() => setEditor({ definition })}>
                   {t('dispatch.replace')}

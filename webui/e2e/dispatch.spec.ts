@@ -159,6 +159,7 @@ test('a concurrent retirement invalidates a reviewed replacement; recreation use
     writes.push(String(body.expected_revision))
     if (writes.length === 1) {
       expect(body.input).toEqual({ value: 'private-draft' })
+      expect(body.timezone).toBe('Asia/Shanghai')
       state = { id: 'hourly', kind: 'enqueue', deleted: true, revision: 4 }
       return route.fulfill({
         status: 409,
@@ -184,7 +185,14 @@ test('a concurrent retirement invalidates a reviewed replacement; recreation use
   await modal.getByLabel('Queue', { exact: true }).fill('alternate')
   await expect(input).toHaveValue('')
   await input.fill('{"value":"private-draft"}')
+  const zone = modal.getByLabel('Time zone', { exact: true })
+  await zone.fill('CST')
   await button(modal, 'Review schedule').click()
+  await expect(modal.getByRole('alert')).toContainText('time zone')
+  expect(writes).toEqual([])
+  await zone.fill('asia/shanghai')
+  await button(modal, 'Review schedule').click()
+  await expect(modal.getByText('Asia/Shanghai')).toBeVisible()
   await expect(modal).not.toContainText('private-draft')
   await expect(modal.getByText('alternate')).toBeVisible()
   await button(modal, 'Confirm: Replace definition').click()
