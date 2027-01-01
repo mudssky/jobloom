@@ -7,6 +7,11 @@ A process may die between a side effect and its acknowledgement. Handlers must
 use an idempotent business key, an outbox, or a downstream conditional write;
 per-job fencing is not a global lock on an external resource.
 
+**Review boundary:** [M8 governance](#18-claim-protection-and-recovery-m8)
+targets SQL revision `0004` and Redis layout `0002`. It is a contract for
+implementers, not a capability of a v1 endpoint or a released SDK. The
+[rollout barrier](#governance-cutover) applies before any shared use.
+
 ## 1. Domain and atomic transitions
 
 ### 1.1 Run (optional batch)
@@ -274,6 +279,115 @@ the handler but finish the claimed Attempt; never persist a stale worker's
 result as a cache entry. Optional observers receive sanitized events after
 commit, not in a storage lock. Observer failure cannot change job outcome.
 
+### 1.8 Claim protection and recovery (M8)
+
+#### Eligibility and ordering
+
+All rows in this table must pass. Discovery is only a hint; recheck under
+the authority's write guard **before** allocating an Attempt or a slot.
+Recheck capacity against earlier selections in the same claim.
+
+| Gate | Required for a new start |
+| --- | --- |
+| Worker | Local slots available, not draining, accepts the type. A raw administrative claim may omit the type filter, not the storage guards below. |
+| Job | In the requested queue, pending or retry_wait, `run_at <= now`, no elapsed `expires_at`. |
+| Pause | Neither the queue nor the exact `(queue, job_type)` is paused. No cross-queue wildcard. |
+| Run | Standalone, or active nonterminal parent with a free slot. |
+| Shared capacity | Both namespace and queue ceilings allow another running Job. |
+| Resource | No applicable cap is full and both start-time gates below have opened. |
+
+Pause and resume set the requested scope idempotently, including empty
+queues. They do not change other scopes, Worker state, Run control, admission,
+priority or retry budgets. Serialize with claim even when no pause row exists.
+Claim first: its Attempt can start or finish after the pause response. Pause
+first: no new reservation until that scope resumes. Removing a pause is not a
+promise of capacity. A failed check never spends a retry.
+
+Keep §1.2 ordering among eligible unlocked candidates. Across repeated calls
+on the same handle, queue and accepted types, a stable prefix of N otherwise
+eligible Jobs blocked on **one** key A must not hide the first eligible B.
+With `limit=1`, reach B within `ceil((N+1)/64)` calls, including inside one
+Run with a free slot. This is a progress bound, not a fixed page size.
+Limit candidate inspections per call to `min(4096, max(256, 16 * limit))`
+including inner Run members; count skipped candidates, not just returned Jobs.
+Report due promotion and index lookups separately. Indexed exclusion or a
+bounded continuation is fine; never restart forever on the same blocked page,
+spin until empty or rely on an unbounded scan. Reconsider the head when the
+gate opens; a continuation is not permission to skip a newly eligible head.
+Changing arrivals and contended locks have no global fairness guarantee.
+
+#### Pacing and explicit cooldown
+
+Use the store clock and a namespace-wide resource key, not a queue-local
+timer. A claim can start at equality with **both** deadlines. Admission,
+completion, ordinary retries and skipped claims never move either deadline.
+
+| Operation | Ordinary `next_allowed_at` | Explicit `cooldown_until` |
+| --- | --- | --- |
+| Successful claim | With positive interval, set to `now + min_interval_ms`; otherwise absent | Unchanged |
+| Replace limit, positive interval | Keep any already issued gate; new interval applies at the next start | Unchanged |
+| Replace limit, interval omitted or 0 | Clear immediately (replacement, not patch); §1.5 still requires at least one field | Unchanged |
+| `cooldown_resource(key, delay)` | Unchanged | Atomically set to `max(previous, now + delay)` and return that instant |
+| Delete limit | Remove ordinary state; recreation starts fresh | Reject with `invalid_state_transition` while cooldown is live |
+
+Require a configured key (`not_found` otherwise); a concurrency-only limit
+or an explicit zero interval suffices. Delay is an integer 1–86400000 ms.
+Invalid keys, delays or timestamp overflow are `invalid_argument` without
+mutation. An upstream 429 is a reason for the application to request a
+cooldown, **not** an automatic conversion of a Job's `RetryAfter`.
+
+#### Three independent clocks
+
+Persist optional `execution_timeout_ms` (integer 1–86400000) and `expires_at`
+(absolute UTC ms) on standalone Jobs and Run items. Omission means no such
+bound. New admissions require expiry strictly after both now and effective
+run_at; reject an invalid input/batch with `invalid_argument`. An existing
+receipt still resolves its original intent. Dedup bumps never replace either
+field. Clone and rerun copy both; neither children nor manual retries silently
+refresh an elapsed expiry (reject with `invalid_state_transition`). Reject
+non-integral durations and out-of-range deadline arithmetic with
+`invalid_argument` before reserving any slots.
+
+| Boundary | Storage decision at `now` |
+| --- | --- |
+| Start expiry | Only start if `now < expires_at` or absent. A running Attempt may still renew and finish. |
+| Execution timeout | Each claim computes its own immutable `deadline = attempt.started_at + execution_timeout_ms`, not from the Job's first start. Absence means infinity. |
+| Renewable lease | Initially `locked_until = min(now + lease, deadline)`. Only a live owner may renew to `min(max(old, now + lease), deadline)`. |
+
+Apply §1.3 to **every** write, including progress and cache-hit completion.
+At `now >= locked_until` even an unrescued owner gets `fencing_mismatch`:
+no result, cache fill, budget or counter changes. Signal cooperative
+cancellation; neither a timer nor a cancelled future proves a callback or
+external effect stopped. A bounded rescue wins once, marks the Attempt
+`lost` and records `execution_timeout` if the deadline was the effective
+cutoff (including a tie), otherwise `lease_expired`, even on a late sweep.
+
+On an accepted failure or rescue release running slots once. Permanent
+failure or exhausted budget wins: Job dead. Otherwise retry normally
+(rescue: now) **unless** start expiry has elapsed. In that case cancel
+as expired instead; keep the losing Attempt's own cause and status
+(`lost` for rescue, `failed` for an acknowledged failure). A retry scheduled
+beyond expiry remains subject to expiry, never to an early start.
+
+An [expiry pass](retention.md#expiry-and-maintenance-m8) atomically turns
+elapsed pending/retry_wait Jobs into `cancelled` with private reason
+`job_expired`, setting finished_at and releasing active dedup without
+removing the receipt. No new Attempt, no budget charge. Until settlement
+the key remains occupied; dedup cannot revive the Job. Count one cancelled
+member, not a dead item; recompute §1.1 even for a paused Run. No new Job or
+Attempt status. A competing cancellation, expiry or rescue cannot settle
+the same transition twice.
+
+#### Recovery targets
+
+SDK-only lookup by nonempty `(queue, dedup_key)` returns the active Job or
+absence. Cancellation requires the observed Job ID and exact fencing token.
+Recheck key ownership, ID, token and cancellable state in one write; missing
+binding is `not_found`, a changed binding/proof is `invalid_state_transition`.
+Never resolve a replacement and cancel it on the caller's behalf.
+For dead standalone Jobs use [preview and confirmed replay](ops.md#governance-operations-m8);
+the preview is neither an authorization nor a lock.
+
 ## 2. Storage and migration boundary
 
 The seven domain tables and schema_migrations in schema/{sqlite,postgres}.sql
@@ -338,6 +452,37 @@ must be bounded; never detach active jobs or prune live schedule executions.
 See [retention and throughput](retention.md) for explicit windows, bounded
 maintenance, queue rotation, per-chunk atomicity and cache coalescing.
 
+### Governance cutover
+
+M8 is a **namespace cutover**, not a rolling switch. A pre-M8 consumer
+can ignore pauses or acknowledge timed-out work. An open-time version
+check does not evict an already connected writer.
+
+1. Inventory all writers (including dispatchers, control, rescue and
+   maintenance), stop admission and claims, drain or fence in-flight work
+   and stop old processes. Fence old connections at the host. Reconcile
+   uncertain writes on their original authority; take a recoverable backup.
+2. Upgrade SQL through the normal additive ledger or follow the
+   [Redis barrier](redis-model.md#governance-layout-0002-m8). Existing work
+   has no timeout, expiry or pause. Preserve IDs, receipts, Attempts and
+   tokens. Keep an ordinary gate only for a positive interval. No implicit
+   migration by a reader. Use an isolated namespace if versions must coexist.
+3. Verify the revision and mixed-language probes before admitting only
+   upgraded writers. Reject unsupported layouts with
+   `invalid_state_transition`, not a local retry. Never advertise support
+   from `spec_version` alone. On failure stop writers; prefer a compatible
+   roll-forward. Restore a matched pre-cutover backup only after reconciling
+   later writes and side effects. Never edit the ledger, strip the marker
+   or run an older consumer against live governed work.
+
+On PostgreSQL serialize applicable global then queue caps, pause scopes
+(queue before types), resource gates, Runs, Jobs and Attempts, in that
+order. Within each class acquire blocking locks in stable byte order,
+independent of claim priority and queue. Alternatively use non-waiting
+acquisition and **skip the contested work**, never treat a skipped gate as
+absent. Protect absent-row races too. Recheck the store clock and capacity
+after locking. A deadlock or ambiguous commit is not a successful empty claim.
+
 ## 3. Backends and fallback
 
 memory is volatile; sqlite is single-host; postgres is multi-instance; redis
@@ -345,7 +490,8 @@ is standalone with deployment-dependent durability. Default FailClosed returns
 backend_unavailable. FallbackMemory is opt-in best effort: only newly
 submitted independent, disposable jobs not yet sent to Redis are eligible.
 Never switch an uncertain write, lease, batch, schedule or shared control to
-another authority. Redis recovery routes new work to Redis and drains all
+another authority. [Governed Redis namespaces](redis-model.md#governance-layout-0002-m8)
+require FailClosed. Redis recovery routes new work to Redis and drains all
 local pending/retry_wait/running work on its original owner. Keep the local
 view visible during drain. While serving local fallback health reports
 backend_mode=redis_memory_fallback and degraded=true even with no reason.
@@ -395,6 +541,20 @@ All SDKs MUST share the exact same domain verbs, mapped strictly to each languag
 | Register config schema | `register_config_schema` | `RegisterConfigSchema` | `register_config_schema` | `registerConfigSchema` |
 | List config schemas | `list_config_schemas` | `ListConfigSchemas` | `list_config_schemas` | `listConfigSchemas` |
 | Subscribe config changes | `on_config_change` | `OnConfigChange` | `on_config_change` | `onConfigChange` |
+
+M8 review targets (see [SDK boundaries](sdk.md#governance-capabilities-m8)):
+
+| Operation | Rust | Go | Python | TypeScript |
+| --- | --- | --- | --- | --- |
+| Queue control | `pause_queue` / `resume_queue` | `PauseQueue` / `ResumeQueue` | `pause_queue` / `resume_queue` | `pauseQueue` / `resumeQueue` |
+| Queue-local type control | `pause_job_type` / `resume_job_type` | `PauseJobType` / `ResumeJobType` | `pause_job_type` / `resume_job_type` | `pauseJobType` / `resumeJobType` |
+| Paused scopes | `list_queue_pauses` | `ListQueuePauses` | `list_queue_pauses` | `listQueuePauses` |
+| Extend cooldown | `cooldown_resource` | `CooldownResource` | `cooldown_resource` | `cooldownResource` |
+| Active key lookup | `get_job_by_dedup_key` | `GetJobByDedupKey` | `get_job_by_dedup_key` | `getJobByDedupKey` |
+| Conditional key cancel | `cancel_by_dedup_key` | `CancelByDedupKey` | `cancel_by_dedup_key` | `cancelByDedupKey` |
+| Dead-letter preview | `preview_dead_jobs` | `PreviewDeadJobs` | `preview_dead_jobs` | `previewDeadJobs` |
+| Confirmed replay | `replay_dead_jobs` | `ReplayDeadJobs` | `replay_dead_jobs` | `replayDeadJobs` |
+| Bounded expiry pass | `expire_jobs` | `ExpireJobs` | `expire_jobs` | `expireJobs` |
 
 The names apply to the corresponding capability, not to every custom
 adapter. In particular [retention and chunking](retention.md) do not add

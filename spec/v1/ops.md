@@ -125,7 +125,7 @@ or send the revision originally read to update an existing row. On 409
 do not silently retry with a newer revision. Delete is unconditional and
 returns `{"deleted": true}` or `{"deleted": false}`.
 
-Other single-resource commands carry no request body. Return the updated view
+Other existing single-resource commands carry no request body. Return the updated view
 on 200 and the newly created child Run on 201. Run Now checks that a
 handler is registered, atomically reserves the manual ScheduleRun, and
 returns **202** with its initial `running` view without waiting for the
@@ -162,6 +162,72 @@ Messages must not echo arbitrary input, private hosts or exception details.
 An unavailable handler registry prevents **manual dispatch**, not reads.
 `outcome_unknown` means the write may have committed. Reconcile with the
 original service; HTTP status alone cannot prove that a retry is safe.
+
+## Governance operations (M8)
+
+These **proposed** additions are staged under `x-jobloom-governance` in
+[OpenAPI](openapi.yaml), outside the active paths consumed by current
+clients. They are not telemetry extensions. Only advertise a capability
+after its controller, storage and clients agree. Older services may return
+404: never substitute a legacy mutation.
+
+| Method and relative path | Grant | Effect |
+| --- | --- | --- |
+| GET `/queues/pauses` | `ops:read` | Page of active pauses, including empty queues; optional exact queue filter |
+| POST `/queues/pause`, `/queues/resume` | `ops:control` | Set one queue or queue-local type pause |
+| GET `/jobs/dead` | `ops:read` | Preview retained standalone dead Jobs only |
+| POST `/jobs/replay` | `ops:replay` | Requeue an explicit, guarded selection |
+| POST `/maintenance/expire` | `ops:maintenance` | One bounded [expiry pass](retention.md#expiry-and-maintenance-m8), counts only |
+
+All grants are independent. In particular control cannot replay or perform
+maintenance. Require a writable controller and explicit authorization on
+**both** sides of a federation hop before any mutation. No HTTP route
+accepts raw resource or dedup keys, installs a cleanup policy, runs physical
+deletion or returns worker metadata. An authorized read is not consent to
+write. Reject nonempty POST queries, unknown/duplicate fields, explicit
+nulls or invalid bounds before any writes. Require JSON objects up to 64 KiB.
+
+**Pause.** Omit `job_type` for the whole queue; an empty string is not a
+wildcard. Return the exact target and its resulting `paused` flag, not a
+claimability prediction. Duplicate pause preserves the pause ID/time.
+Resume of an absent pause succeeds. A new pause after resume gets a fresh
+ID. List by `(paused_at, id)` descending using the normal cursor and page
+limits. A matching type pause and a queue pause can coexist.
+
+**Preview.** Apply exact queue, job_type and reviewed error_code filters
+and a half-open finished-time window `[finished_from, finished_before)`
+before the cursor and limit. All filters are optional; reject reversed
+or empty windows and non-allowlisted codes with `invalid_argument` before
+lookup. Sort by `(finished_at, id)` descending, limit 1–100 (default 50).
+Use the same live cursor semantics as other lists. Return only ID, queue,
+type, finished time, exact decimal fencing token and optionally the reviewed
+code. A page is not a reservation, a global count or a replay ticket.
+
+**Confirm.** Submit 1–100 distinct `{id, fencing_token}` targets from the
+confirmed page, never filters. Reject repeated IDs even with different
+tokens, noncanonical or out-of-int64 tokens and malformed selections as a
+whole. Recheck existence, standalone membership, dead state, token, expiry
+and active-key conflicts in the same write per ID. A changed state or a
+second death under the same ID is `invalid_state_transition`; a removed
+Job is `not_found`, a reassigned dedup key is `already_exists`. Reuse
+the manual retry transition and `BatchRetryResponse` in input order,
+including mixed outcomes. No rollback of earlier successes. This never
+changes the selection semantics of `/jobs/retry-batch`.
+
+The controller starts at most `max_per_second` item operations per request
+(1–100, default 10). Space starts by at least `ceil(1000/max_per_second)`
+ms on a monotonic clock, **outside** transactions, with no catch-up burst.
+This is neither a cluster quota nor a handler rate limit. Stop scheduling
+on caller cancellation; on a lost acknowledgement reconcile at the original
+service. Never automatically repeat an uncertain write or switch authorities.
+
+For the CLI use `queue pauses`, `queue pause|resume --queue NAME` (optional
+`--job-type TYPE`), `job dead` and `job replay`. Preview filters use
+`--queue`, `--job-type`, `--error-code`, `--finished-from` and
+`--finished-before`. Replay reads the reviewed JSON selection from stdin,
+not a live filter or an ID-only list. Direct database reads stay read-only;
+controls and replay require an authorized endpoint. Never provide a raw
+dedup-key command or a remote purge shortcut.
 
 ## Companion CLI and local federation mount
 

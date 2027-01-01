@@ -1,4 +1,4 @@
-"""Check the optional Ops contract and, when supplied, real SDK wire samples."""
+"""Check Ops extensions, staged governance operations and supplied wire samples."""
 
 import argparse
 import json
@@ -31,10 +31,86 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def check_spec():
+def check_governance(base):
+    """Validate the proposed routes as OpenAPI without publishing them to clients."""
+    from openapi_spec_validator import validate
+
+    profile = base["x-jobloom-governance"]
+    paths = profile["paths"]
+    # Bind each model to its operation too: a valid but unguarded legacy
+    # BatchRetryRequest must never substitute for a confirmed selection.
+    expected = {
+        "listQueuePauses": ("queues/pauses", "read", None, "QueuePausePage"),
+        "pauseClaims": ("queues/pause", "control", "QueuePauseTarget", "QueuePauseState"),
+        "resumeClaims": ("queues/resume", "control", "QueuePauseTarget", "QueuePauseState"),
+        "previewDeadJobs": ("jobs/dead", "read", None, "DeadJobPage"),
+        "replayDeadJobs": ("jobs/replay", "replay", "ReplayDeadJobsRequest", "BatchRetryResponse"),
+        "expireJobs": ("maintenance/expire", "maintenance", "ExpireJobsRequest", "ExpireJobsResponse"),
+    }
+    prefix = "#/x-jobloom-governance/schemas/"
+    require(not paths.keys() & base["paths"].keys(), "governance shadows a core operation")
+    validate({**base, "paths": base["paths"] | paths})
+    require(len(paths) == len(expected), "unexpected governance path count")
+    for name, (route, grant, request, result) in expected.items():
+        item = paths["/api/v1/" + route]
+        method = "post" if request else "get"
+        require(set(item) == {method}, f"{name}: unexpected method")
+        op = item[method]
+        require(op["operationId"] == name and op["x-permission"] == "ops:" + grant, f"{name}: grant drift")
+        if request:
+            body = op["requestBody"]
+            require(op["security"] == [{"Bearer": []}] and body["required"], f"{name}: unprotected write")
+            require(body["content"]["application/json"]["schema"] == {"$ref": prefix + request},
+                    f"{name}: request drift")
+        ref = "#/components/schemas/" if result == "BatchRetryResponse" else prefix
+        require(op["responses"]["200"]["content"]["application/json"]["schema"] == {"$ref": ref + result},
+                f"{name}: result drift")
+
+    schemas = profile["schemas"]
+    fields = {
+        "QueuePauseTarget": {"queue", "job_type"}, "QueuePauseState": {"queue", "job_type", "paused"},
+        "QueuePausePage": {"pauses", "next_cursor"}, "DeadJobPage": {"jobs", "next_cursor"},
+        "ReplayDeadJobsRequest": {"targets", "max_per_second"},
+        "ExpireJobsRequest": {"limit"}, "ExpireJobsResponse": {"expired"},
+    }
+    require(schemas.keys() == fields.keys(), "governance model drift")
+    for name, schema in schemas.items():
+        Draft202012Validator.check_schema(schema)
+        require(schema["additionalProperties"] is False and set(schema["properties"]) == fields[name],
+                f"unsafe {name} fields")
+    for model, collection, row_fields in (
+        ("DeadJobPage", "jobs", {"id", "queue", "job_type", "finished_at", "fencing_token", "last_error_code"}),
+        ("QueuePausePage", "pauses", {"id", "queue", "job_type", "paused_at"}),
+        ("ReplayDeadJobsRequest", "targets", {"id", "fencing_token"}),
+    ):
+        row = schemas[model]["properties"][collection]["items"]
+        require(row["additionalProperties"] is False and set(row["properties"]) == row_fields,
+                f"unsafe {model} fields")
+
+    def accepts(name, value):
+        schema = {**base, "$ref": prefix + name}
+        return Draft202012Validator(schema).is_valid(value)
+
+    targets = [{"id": str(i), "fencing_token": "9007199254740993"} for i in range(101)]
+    require(accepts("ReplayDeadJobsRequest", {"targets": targets[:100], "max_per_second": 100}),
+            "missing bounded replay")
+    for invalid in ([], targets, targets[:1] * 2, [{"id": "a", "fencing_token": 1}], [{"id": "a"}]):
+        require(not accepts("ReplayDeadJobsRequest", {"targets": invalid}), "unsafe replay selection")
+    require(not accepts("ReplayDeadJobsRequest", {"targets": targets[:1], "max_per_second": 0}),
+            "unbounded replay")
+    require(accepts("ExpireJobsRequest", {"limit": 64}) and not accepts("ExpireJobsRequest", {"limit": 65}),
+            "expiry budget drift")
+
+
+def check_spec(*, static=False):
     """No optional route can quietly become a public core operation."""
     base = yaml.safe_load((SPEC / "openapi.yaml").read_text(encoding="utf-8"))
     doc = yaml.safe_load((SPEC / "ops-extensions.yaml").read_text(encoding="utf-8"))
+    # Only the static CI gate needs openapi-spec-validator. SDK jobs validate
+    # actual telemetry samples with PyYAML and jsonschema alone.
+    if static:
+        check_governance(base)
+        print("Governance review routes valid; no SDK handlers executed.")
     require(doc["security"] == [{"Bearer": []}], "extensions must require authentication")
     require(set(doc["paths"]) == {"/api/v1/metrics", "/api/v1/events"}, "unexpected paths")
     require(not doc["paths"].keys() & base["paths"].keys(), "extension overlaps core API")
@@ -122,7 +198,7 @@ def main():
     for opt in ("metrics", "events", "alert"):
         parser.add_argument("--" + opt, action="append", type=Path, default=[])
     args = parser.parse_args()
-    schemas = check_spec()
+    schemas = check_spec(static=not any((args.samples, args.metrics, args.events, args.alert)))
     count = 0
     for folder in args.samples:
         args.metrics.append(folder / "metrics.txt")

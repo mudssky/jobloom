@@ -56,12 +56,58 @@ for a single-service API.
   is never committed, retried or rolled back by the SDK. Use the same
   migration ledger, clock and Redis failure policy as Rust and Go.
 
+## Governance capabilities (M8)
+
+The [M8 verbs](README.md#5-polyglot-api-vocabulary-mandatory-verb-parity)
+are review targets, not requirements on an existing reader or third-party
+adapter. Preserve the old interfaces. A missing capability cannot be
+emulated by a client-side read, sleep and unconditional write.
+
+- Use explicit nonempty queue and, for type controls, job type. Return the
+  current state of **that scope** on pause/resume. The HTTP adapter maps
+  `pauseClaims`/`resumeClaims` to the queue verb when the type is omitted,
+  otherwise to the queue-local type verb. The pause list and dead preview are
+  read capabilities; their [filters and ordering](ops.md#governance-operations-m8)
+  apply before pagination in storage.
+- The resource key and dedup key never cross Ops. The host passes
+  `(queue, dedup_key, expected_job_id, expected_fencing_token)` to conditional
+  cancel. Cooldown is a separate shared write, even inside a handler;
+  do not repeat it after a lost response or turn it into a Job retry.
+- Pass timeout duration and absolute expiry on enqueue, atomic batch/chunk
+  inputs and Run items. Use exact milliseconds; native optional durations
+  must distinguish absence from an invalid explicit zero. Start an Attempt's
+  timeout at reservation, including time spent waiting for a local permit
+  or cache fill. Stop renewing at the cutoff, signal the handler and discard
+  late results; cancellation is not confirmation of a storage transition.
+- Replay consumes an immutable ordered selection of ID/token pairs and
+  a rate, not a resumable query. Return the same per-ID outcomes as Ops.
+  In particular neither a privileged SDK caller nor a CLI may replace
+  guarded replay with a loop of legacy ID-only retries.
+- Run [expiry and retention](retention.md#expiry-and-maintenance-m8)
+  independently of handler registration and queue pauses. Enabling a
+  controller does not enable a maintenance loop.
+- Worker registration replaces capabilities; a heartbeat patches them.
+  Preserve omitted lists, concurrency and metadata. An explicit empty
+  list clears it, and explicit JSON null clears private metadata. Do not
+  collapse these into omission or expose metadata in Ops. A heartbeat
+  for a removed registration returns `not_found`, never an implicit upsert.
+
+On PostgreSQL, keep polling-only configurations valid. With listening
+enabled, share one **dedicated** LISTEN session per compatible process/runtime,
+database, credential identity, connection security settings and physical
+namespace. Do not share across principals or transaction pools. Fan out
+bounded wakeups to independent subscribers; the last unsubscribe releases
+the session. Enqueue, cancellation and config changes signal only on commit;
+rollback sends nothing. A lost socket or dropped notification never disables
+polling/heartbeat checks. After reconnect, resubscribe then reconcile the
+store before relying on hints. Never put keys, credentials or payloads into
+channel names, notification bodies or diagnostics.
+
 ## Packaged data and evidence
 
-Only `spec/v1/schema/{sqlite,postgres}.sql`,
-`spec/v1/schema/{sqlite,postgres}_0002.sql`,
-`spec/v1/schema/{sqlite,postgres}_0003.sql` and `spec/v1/redis/dispatch.lua`
-are authoritative. `python3 scripts/sync-contracts.py --write` refreshes the
+Only the ordered SQLite/PostgreSQL pairs in `spec/v1/schema/` and
+`spec/v1/redis/dispatch.lua` are authoritative.
+`python3 scripts/sync-contracts.py --write` refreshes the
 four package-local copies. The default check compares bytes including final
 newlines. Build the wheel and npm tarball with these resources; drivers
 must not access the repository, current working directory or network to find

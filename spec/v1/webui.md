@@ -89,3 +89,20 @@ Do not enable or infer writes from a client role, a URL, or a read succeeding.
   separately: the delete operation has no revision precondition.
 - Do not automatically subscribe to optional telemetry routes or expose a
   proxy to arbitrary paths. Use only the [core Ops operations](openapi.yaml).
+
+## Governance review target (M8)
+
+- Use the [governance operations](ops.md#governance-operations-m8) only
+  after positive per-service capability and grant checks. An unsupported
+  route is not an empty list. Read-only, unsupported or disconnected
+  targets send no control requests. Do not infer support from `v1`.
+- Show the queue and type pause independently of a draining Worker,
+  paused Run or saturated cap. Resuming one scope is not “all clear”.
+  Never hide a queue pause behind a type filter or incomplete page.
+- Preview standalone dead Jobs, showing the filters, service, selection
+  size and rate. Freeze the exact IDs **and decimal tokens** on confirmation.
+  Clear selection on service, filter, identity or page change. A background
+  refresh cannot silently substitute a new death of the same Job.
+  Distinguish requeued, changed, failed and unknown results. On disconnect
+  refresh from the original service before offering a new confirmation.
+  No raw keys or error text in the UI, URLs, storage or notifications.

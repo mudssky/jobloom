@@ -1,10 +1,12 @@
-# JobLoom v1 — standalone Redis, layout 0001
+# JobLoom v1 — standalone Redis
 
 [Domain invariants](README.md) apply. [dispatch.lua](redis/dispatch.lua) is
 the executable contract; **all SDKs ship the same bytes**. One invocation is
 one atomic operation, including multi-index updates. Never replace it with a
 sequence of client reads and writes. This implementation targets standalone
 Redis 7+; keys are derived inside the script and Redis Cluster is not supported.
+The active layout is `0001`. [Layout 0002](#governance-layout-0002-m8)
+is the M8 review target, **not** implemented by the current script.
 
 ## Wire protocol
 
@@ -217,6 +219,68 @@ applying changes. Do not corrupt keys externally or partially grant writes.
   in their pending/retry state.
   History limits do **not** expire terminal Job/Run rows or their receipts.
   Capacity planning must include these until explicitly removed by `cleanup`.
+
+## Governance layout 0002 (M8)
+
+Apply the [cutover barrier](README.md#governance-cutover). Never let an
+old script silently bypass a new constraint. Use a fresh prefix or explicitly
+upgrade a quiescent `0001` namespace. Under exclusive operator control,
+validate the marker, preserve records and generation counters, prepare
+new indexes in bounded pages and change `version` to `0002` **last**.
+Do not admit writers during a partial upgrade. Readers never migrate.
+Old scripts reject `0002`; the new governed path rejects old, missing
+on populated storage, or unknown markers with `invalid_state_transition`.
+An empty namespace may be initialized by its first authorized write.
+
+The same KEYS/ARGV envelope applies. These operations use [§1.8](README.md#18-claim-protection-and-recovery-m8);
+use flat UTC ms fields and string ordinals, including expected tokens.
+
+| Operation | Request | data |
+| --- | --- | --- |
+| pause_queue / resume_queue | queue, fresh id on pause | {queue, paused} |
+| pause_job_type / resume_job_type | queue, job_type, fresh id on pause | {queue, job_type, paused} |
+| list_queue_pauses | page, queue? | active pause rows in descending (paused_at, id) order |
+| cooldown_resource | resource_key, delay_ms | resulting cooldown_until (Unix ms) |
+| get_job_by_dedup_key | queue, dedup_key | active Job or null, SDK only |
+| cancel_by_dedup_key | queue, dedup_key, expected_job_id, expected_fencing_token | conditionally cancelled Job, SDK only |
+| preview_dead_jobs | page, queue?, job_type?, error_code?, finished_from?, finished_before? | standalone dead rows by (finished_at, id) descending |
+| retry_dead_job | job_id, expected_fencing_token? | with a token, require that exact standalone death; omission retains legacy semantics |
+| expire_jobs | limit? (1..64, default 16) | number of waiting Jobs cancelled as expired |
+
+- Extend enqueue and Run items with `execution_timeout_ms?` and `expires_at?`.
+  Keep the per-Attempt cutoff separate from the renewable lease. Index
+  effective `locked_until` in the lease ZSET; compare against sampled TIME
+  on every owner write and rescue. Maintain a separate due index for waiting
+  Job expiry; pending jobs may expire before promotion, including paused
+  Run members. Settle and repair heads, dedup and counts atomically.
+- Index pauses by exact scope and by time/ID. Queue and type lookups are
+  distinct even when names contain separators. A repeated pause must not
+  replace the ID or reset its timestamp. Check both gates inside claim,
+  including before taking another member of an already opened Run.
+- Store `cooldown_until` independently of `next_allowed_at` in the resource
+  row. Check both gates even when the ordinary interval is absent. A
+  replacement that disables pacing clears only the ordinary gate. Apply
+  the same progress budget to the queue/type merge and inner Run streams;
+  do not return `again` repeatedly for an unchanged blocked head.
+- Maintain a standalone dead index over finish time and ID. Apply filters
+  before limits. The SDK validates the entire [replay selection](ops.md#governance-operations-m8)
+  and paces one guarded `retry_dead_job` invocation per ID. Never sleep
+  inside Lua or use a read followed by an unguarded retry. Check the
+  original dedup binding before cancelling a Job in the same script.
+- Extend `cleanup` with `workers_ms?` and a separate Worker removal count.
+  Use a bounded Worker expiry index. An automatic pass carries the
+  `maintenance` holder and generation; validate its live lease in the
+  deletion script. Recheck Worker identity and last heartbeat under that
+  guard. The scheduler guard is never a substitute. On heartbeat, encode
+  explicit metadata clearing as the JSON **text** `"null"`; a missing
+  field is unchanged.
+
+Validate all inputs, owner proofs, counter bounds and affected rows before
+the first mutation. Redis does not roll back a failed script. A lost write
+reply is `outcome_unknown`; reconcile before acting again. Use FailClosed
+on **all** clients of a governed namespace. Do not admit governed work to a
+fallback queue, even before send: a local worker cannot observe a remote
+pause. Keep disposable fallback traffic on a separate authority.
 
 ## Fallback is a local availability trade-off
 

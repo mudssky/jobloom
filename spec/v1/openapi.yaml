@@ -1019,3 +1019,232 @@ components:
         message:
           type: string
           description: Public explanation without interpolated input, backend details or stack traces.
+
+# M8 review target only. Keep paths and generated clients at the implemented
+# surface until the SDKs and browser can activate these operations together.
+x-jobloom-governance:
+  paths:
+    /api/v1/queues/pauses:
+      get:
+        operationId: listQueuePauses
+        x-permission: ops:read
+        summary: Active queue and queue-local type pauses, newest first
+        parameters:
+          - { $ref: "#/components/parameters/Queue" }
+          - { $ref: "#/components/parameters/Limit" }
+          - { $ref: "#/components/parameters/Cursor" }
+        responses:
+          "200":
+            description: Paused scopes, including empty queues
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-governance/schemas/QueuePausePage" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/queues/pause:
+      post:
+        operationId: pauseClaims
+        x-permission: ops:control
+        security: [{ Bearer: [] }]
+        summary: Stop new reservations in exactly one scope
+        requestBody: &pauseTarget
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-governance/schemas/QueuePauseTarget" }
+        responses: &pauseResponses
+          "200":
+            description: Resulting state of this scope, not effective eligibility
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-governance/schemas/QueuePauseState" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/queues/resume:
+      post:
+        operationId: resumeClaims
+        x-permission: ops:control
+        security: [{ Bearer: [] }]
+        summary: Clear only the named pause without bypassing other limits
+        requestBody: *pauseTarget
+        responses: *pauseResponses
+
+    /api/v1/jobs/dead:
+      get:
+        operationId: previewDeadJobs
+        x-permission: ops:read
+        summary: Preview standalone dead Jobs by finished_at then ID, descending
+        parameters:
+          - { $ref: "#/components/parameters/Queue" }
+          - { $ref: "#/components/parameters/JobType" }
+          - name: error_code
+            in: query
+            description: Exact match, reviewed codes only
+            schema: { type: string, pattern: "^[a-z][a-z0-9_.-]{0,63}$" }
+          - name: finished_from
+            in: query
+            description: Inclusive lower bound
+            schema: { $ref: "#/components/schemas/Instant" }
+          - name: finished_before
+            in: query
+            description: Exclusive upper bound
+            schema: { $ref: "#/components/schemas/Instant" }
+          - name: limit
+            in: query
+            schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          - { $ref: "#/components/parameters/Cursor" }
+        responses:
+          "200":
+            description: Live selection, not a reservation
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-governance/schemas/DeadJobPage" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/jobs/replay:
+      post:
+        operationId: replayDeadJobs
+        x-permission: ops:replay
+        security: [{ Bearer: [] }]
+        summary: Requeue the confirmed standalone deaths, never a filter
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-governance/schemas/ReplayDeadJobsRequest" }
+        responses:
+          "200":
+            description: One independent result per selected ID, in request order
+            content:
+              application/json:
+                schema: { $ref: "#/components/schemas/BatchRetryResponse" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+    /api/v1/maintenance/expire:
+      post:
+        operationId: expireJobs
+        x-permission: ops:maintenance
+        security: [{ Bearer: [] }]
+        summary: Settle one page of expired waiting Jobs without deleting history
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema: { $ref: "#/x-jobloom-governance/schemas/ExpireJobsRequest" }
+        responses:
+          "200":
+            description: Jobs actually cancelled by this pass
+            content:
+              application/json:
+                schema: { $ref: "#/x-jobloom-governance/schemas/ExpireJobsResponse" }
+          "400": { $ref: "#/components/responses/InvalidArgument" }
+          "401": { $ref: "#/components/responses/Unauthorized" }
+          "403": { $ref: "#/components/responses/Forbidden" }
+          "429": { $ref: "#/components/responses/RateLimited" }
+          "500": { $ref: "#/components/responses/Internal" }
+          "503": { $ref: "#/components/responses/Unavailable" }
+
+  schemas:
+    QueuePauseTarget:
+      type: object
+      additionalProperties: false
+      required: [queue]
+      properties:
+        queue: { type: string, minLength: 1 }
+        job_type: { type: string, minLength: 1 }
+    QueuePauseState:
+      type: object
+      additionalProperties: false
+      required: [queue, paused]
+      properties:
+        queue: { type: string, minLength: 1 }
+        job_type: { type: string, minLength: 1 }
+        paused: { type: boolean }
+    QueuePausePage:
+      type: object
+      additionalProperties: false
+      required: [pauses]
+      properties:
+        pauses:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, queue, paused_at]
+            properties:
+              id: { type: string, minLength: 1 }
+              queue: { type: string, minLength: 1 }
+              job_type: { type: string, minLength: 1 }
+              paused_at: { $ref: "#/components/schemas/Instant" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+    DeadJobPage:
+      type: object
+      additionalProperties: false
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, queue, job_type, finished_at, fencing_token]
+            properties:
+              id: { type: string, minLength: 1, maxLength: 255 }
+              queue: { type: string, minLength: 1 }
+              job_type: { type: string, minLength: 1 }
+              finished_at: { $ref: "#/components/schemas/Instant" }
+              fencing_token: { $ref: "#/components/schemas/Ordinal" }
+              last_error_code: { $ref: "#/components/schemas/PublicLabel" }
+        next_cursor: { $ref: "#/components/schemas/Cursor" }
+    ReplayDeadJobsRequest:
+      type: object
+      additionalProperties: false
+      required: [targets]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          description: IDs must also be unique across different fencing tokens.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, fencing_token]
+            properties:
+              id: { type: string, minLength: 1, maxLength: 255 }
+              fencing_token: { $ref: "#/components/schemas/Ordinal" }
+        max_per_second: { type: integer, minimum: 1, maximum: 100, default: 10 }
+    ExpireJobsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        limit: { type: integer, minimum: 1, maximum: 64, default: 16 }
+    ExpireJobsResponse:
+      type: object
+      additionalProperties: false
+      required: [expired]
+      properties:
+        expired: { type: integer, minimum: 0, maximum: 64 }

@@ -2,7 +2,8 @@
 
 These are separate capabilities, **off by default**. They do not weaken
 [ownership, atomic admission or priority](README.md). Read-only access never
-starts maintenance. No new public HTTP mutations or SQL revision are needed.
+starts maintenance. The existing explicit cleanup pass does not require
+the proposed [M8 maintenance capability](#expiry-and-maintenance-m8).
 
 ## Bounded terminal cleanup
 
@@ -53,6 +54,42 @@ and cancelled work can expire; dead Jobs are retained.
   No global key scan, cross-authority replay or transfer of local work.
   Remote maintenance never runs against a fallback delegate instead. Normal
   leader and cache expiry are unrelated to terminal record retention.
+
+## Expiry and maintenance (M8)
+
+**Expiry settles work; retention removes history.** A queue pause, Worker
+drain or disabled cleanup must not prevent correctness recovery. In the
+regular rescue loop perform one bounded `expire_jobs(limit)` pass across
+queues, even with no eligible handlers. A maintenance-only host can run
+this pass without claiming. With no process running, expired Jobs are
+ineligible immediately but settlement awaits the next pass. The explicit
+[Ops pass](ops.md#governance-operations-m8) never deletes a record.
+
+- Limit 1–64 (default 16) inspected Jobs per pass, ordered by
+  `(expires_at, id)` ascending using a due index, independent of run_at.
+  Only pending/retry_wait with `expires_at <= store_now` qualify. Lock
+  Run before Job, recheck time, state, parent and ownership, then apply
+  [§1.8](README.md#18-claim-protection-and-recovery-m8). Return the number
+  actually expired, not matches inspected. Concurrent passes may skip
+  locked work. No unbounded loop or claim-time sweep.
+- Automatic **deletion** is separately opt-in. A writable host configures
+  a positive cadence and retention policy. Acquire the namespace's
+  `maintenance` lease, independent of `scheduler`. Use the existing
+  holder/generation/expiry protocol. Validate a live guard under the same
+  write lock as each deletion batch, not just when starting the loop.
+  Stop on loss; stale proofs fail with `fencing_mismatch`. Never run
+  overlapping passes or immediately loop to exhaust a backlog. An explicit
+  operator cleanup must not bypass an active automatic maintainer.
+- Add `workers_ms` with the same window bounds and **off** semantics as
+  above. For both deregistration and heartbeat expiry use the recorded
+  `expires_at` as offline time (deregistration sets it to now). Inspect at
+  most `limit` expired candidates by `(expires_at, worker_id)` per pass.
+  Delete only if still offline and `expires_at <= now - workers_ms`.
+  Recheck the registration, heartbeat and expiry under lock; skip a
+  refreshed or re-registered worker. Neither worker_id nor started_at
+  alone is proof: an upsert can preserve both. Remove its own indexes only.
+  Report `workers` removed separately. Presence is not a Job lease:
+  never cancel an Attempt or release capacity by deleting a Worker.
 
 ## Fair queue rotation
 
