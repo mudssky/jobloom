@@ -35,6 +35,8 @@ pub async fn c77_step_lazy_retry_and_version(f: Fixture) {
             ctx.attempt_id.clear();
             ctx.fencing_token = 0;
             job.id.clear();
+            ctx.report_phase("start").await.unwrap();
+            ctx.set_phase("read").await.unwrap();
             let value = ctx
                 .step_with_label("parse@v1", "parse", || {
                     assert!(first);
@@ -202,13 +204,21 @@ pub async fn c78_step_portable_codec(f: Fixture) {
             "invalid_state_transition",
         );
         assert_eq!(ctx.step("wide@v1", never::<String>).await.unwrap(), value);
+        let literal = json!({"nested": [{"$serde_json::private::RawValue": "42"}]});
+        ctx.step("literal@v1", || async { Ok(literal.clone()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.step("literal@v1", never::<Value>).await.unwrap(),
+            literal
+        );
         ExecutionResult::completed(None)
     })
     .unwrap();
     let id = db.enqueue(job()).await.unwrap().job.id;
     app.run_once("default", 1).await.unwrap();
     let rows = timeline(db, &id).await;
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].size_bytes, 4096);
 }
 
@@ -342,6 +352,55 @@ pub async fn c80_step_capacity_race(f: Fixture) {
             "invalid_state_transition",
         );
         db.complete(&lease, None).await.unwrap();
+    }
+
+    let app = JobLoom::with_backend("worker", db.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    app.register_job("fetch", move |ctx, job| {
+        let counter = counter.clone();
+        async move {
+            let count = job.payload_json.as_u64().unwrap();
+            for i in 0..=count {
+                ctx.step(&format!("save{i}@v1"), || async {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => Err(JobLoomError::InvalidStateTransition("business".into())),
+                        4 => Ok("x".repeat(4094)),
+                        _ => Ok("x".to_owned()),
+                    }
+                })
+                .await?;
+            }
+            Ok(ExecutionResult::completed(None))
+        }
+    })
+    .unwrap();
+    for count in [32, 4, 0] {
+        let id = db
+            .enqueue(EnqueueRequest {
+                max_attempts: 3,
+                ..EnqueueRequest::new("fetch", json!(count))
+            })
+            .await
+            .unwrap()
+            .job
+            .id;
+        assert_eq!(app.run_once("default", 1).await.unwrap(), 1);
+        let settled = db.get_job(&id).await.unwrap();
+        assert_eq!(calls.swap(0, Ordering::SeqCst), count + 1);
+        assert_eq!(timeline(db, &id).await.len(), count);
+        assert_eq!(settled.attempts, 1);
+        if count == 0 {
+            assert_eq!(settled.status, JobStatus::RetryWait);
+            assert_eq!(settled.last_error_code.as_deref(), Some("handler_error"));
+        } else {
+            assert_eq!(settled.status, JobStatus::Dead);
+            assert_eq!(
+                settled.last_error_code.as_deref(),
+                Some("invalid_state_transition")
+            );
+        }
     }
 }
 
@@ -562,6 +621,9 @@ pub async fn c86_step_execution_cutoff_and_cancel(f: Fixture) {
     app.run_once("default", 1).await.unwrap();
     let mut expired = retained.lock().unwrap().take().unwrap();
     expired.cancellation = CancellationToken::new();
+    expired.job_id.clear();
+    error(expired.report_phase("late").await, "fencing_mismatch");
+    error(expired.set_phase("late").await, "fencing_mismatch");
     error(
         expired.step("cancel@v1", never::<()>).await,
         "fencing_mismatch",

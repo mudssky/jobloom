@@ -344,6 +344,9 @@ pub async fn c68_expiry_rescue_and_member_cancel(f: Fixture) {
     }
     sealed(b, &exhausted.id, RunStatus::Failed, 1).await;
 
+    async fn unexpected(_: JobContext, _: Job) -> ExecutionResult {
+        panic!("cache hit must skip the handler")
+    }
     let loom = JobLoom::with_backend("cache", b.clone());
     loom.register_job_with_options(
         "fetch",
@@ -354,7 +357,7 @@ pub async fn c68_expiry_rescue_and_member_cancel(f: Fixture) {
             },
             ..Default::default()
         },
-        |_, _| async { panic!("cache hit must skip the handler") },
+        unexpected,
     )
     .unwrap();
     let mut cached = single();

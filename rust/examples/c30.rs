@@ -370,44 +370,57 @@ async fn dispatch(db: Arc<dyn Backend>, stage: &str) -> TestResult<Value> {
 }
 
 async fn checkpoints(db: Arc<dyn Backend>, phase: &str) -> TestResult<Value> {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // The fixture must not normalize the very object name tested on a hit.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Payload {
+        literal: BTreeMap<String, String>,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Value>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Handoff {
+        first_key: String,
+        second_key: String,
+        value: Payload,
+    }
     let saving = phase == "m10-save";
-    let fixture: Value = serde_json::from_str(&env::var("JOBLOOM_M10")?)?;
+    let fixture: Handoff = serde_json::from_str(&env::var("JOBLOOM_M10")?)?;
+    let expected = serde_json::to_value(fixture.value)?;
     let app = JobLoom::with_backend("rust", db.clone())
         .with_lease_duration(std::time::Duration::from_secs(1))?;
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     app.register_job("checkpoint", move |ctx, job| {
         let count = counter.clone();
-        let fixture = fixture.clone();
+        let expected = expected.clone();
+        let first = fixture.first_key.clone();
+        let second = fixture.second_key.clone();
         async move {
-            let first = fixture["first_key"].as_str().unwrap();
             let saved = ctx
-                .step_with_label(first, "parse", || async {
+                .step_with_label(&first, "parse", || async {
                     assert!(saving);
                     count.fetch_add(1, Ordering::SeqCst);
-                    Ok(fixture["value"].clone())
+                    Ok(expected.clone())
                 })
-                .await
-                .unwrap();
-            assert_eq!(saved, fixture["value"]);
+                .await?;
+            assert_eq!(saved, expected);
             if saving {
                 // Leave a running Job and a confirmed, visible step in this test process.
                 assert_eq!(count.load(Ordering::SeqCst), 1);
                 println!("{}", json!({"id":job.id, "calls":[1]}));
                 std::process::exit(0);
             }
-            let second = fixture["second_key"].as_str().unwrap();
             assert!(
-                ctx.step_with_label(second, "save", || async {
+                ctx.step_with_label(&second, "save", || async {
                     count.fetch_add(1, Ordering::SeqCst);
                     Ok(true)
                 })
-                .await
-                .unwrap()
+                .await?
             );
-            jobloom::ExecutionResult::completed(None)
+            Ok(jobloom::ExecutionResult::completed(None))
         }
     })?;
     if saving {

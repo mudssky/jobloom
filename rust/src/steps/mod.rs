@@ -114,7 +114,7 @@ pub(crate) fn attempt_no(
 /// mutable public identity fields, or keep a mutex locked while awaiting.
 pub(crate) struct ExecutionScope {
     pub(crate) lease: JobLease,
-    cancellation: CancellationToken,
+    pub(crate) cancellation: CancellationToken,
     active: Mutex<HashSet<String>>,
     pub(crate) last_phase: Mutex<Option<(String, std::time::Instant)>>,
 }
@@ -170,7 +170,7 @@ impl JobContext {
     /// ```
     pub async fn step<T, F, Fut>(&self, key: &str, work: F) -> Result<T>
     where
-        T: Serialize + DeserializeOwned,
+        T: Serialize + DeserializeOwned + 'static,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
@@ -181,7 +181,7 @@ impl JobContext {
     /// hides it unless the host has explicitly allowlisted the label.
     pub async fn step_with_label<T, F, Fut>(&self, key: &str, label: &str, work: F) -> Result<T>
     where
-        T: Serialize + DeserializeOwned,
+        T: Serialize + DeserializeOwned + 'static,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
@@ -190,7 +190,7 @@ impl JobContext {
 
     async fn run_step<T, F, Fut>(&self, key: &str, label: Option<&str>, work: F) -> Result<T>
     where
-        T: Serialize + DeserializeOwned,
+        T: Serialize + DeserializeOwned + 'static,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
@@ -204,10 +204,17 @@ impl JobContext {
             return Err(lost());
         }
         let _guard = scope.enter(key)?;
-        let store = self.backend.step_store().ok_or_else(unavailable)?;
+        let read_error = |error| JobLoomError::StepStorage {
+            source: Box::new(error),
+            committing: false,
+        };
+        let store = self
+            .backend
+            .step_store()
+            .ok_or_else(|| read_error(unavailable()))?;
         let execute = async {
-            if let Some(raw) = store.load_step(lease, key).await? {
-                return codec::decode(&raw);
+            if let Some(raw) = store.load_step(lease, key).await.map_err(read_error)? {
+                return codec::decode(&raw).map_err(read_error);
             }
             if scope.cancellation.is_cancelled() {
                 return Err(lost());
@@ -217,7 +224,13 @@ impl JobContext {
             if scope.cancellation.is_cancelled() {
                 return Err(lost());
             }
-            store.commit_step(lease, key, &raw, label).await?;
+            store
+                .commit_step(lease, key, &raw, label)
+                .await
+                .map_err(|error| JobLoomError::StepStorage {
+                    source: Box::new(error),
+                    committing: true,
+                })?;
             Ok(value)
         };
         tokio::select! {

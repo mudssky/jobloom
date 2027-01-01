@@ -103,21 +103,23 @@ impl JobContext {
     /// Renew the original lease and report a safe phase without coalescing repeats.
     pub async fn report_phase(&self, phase: impl Into<String>) -> Result<()> {
         let phase = phase.into();
-        crate::types::validate_phase(&phase)?;
+        self.check_phase(&phase)?;
         self.write_phase(phase).await
+    }
+
+    fn check_phase(&self, phase: &str) -> Result<()> {
+        crate::types::validate_phase(phase)?;
+        if self.scope.cancellation.is_cancelled() {
+            return Err(JobLoomError::FencingMismatch {
+                job_id: self.scope.lease.job_id.clone(),
+            });
+        }
+        Ok(())
     }
 
     async fn write_phase(&self, phase: String) -> Result<()> {
         self.backend
-            .heartbeat(
-                &JobLease {
-                    job_id: self.job_id.clone(),
-                    attempt_id: self.attempt_id.clone(),
-                    fencing_token: self.fencing_token,
-                },
-                self.lease_duration_ms,
-                Some(phase),
-            )
+            .heartbeat(&self.scope.lease, self.lease_duration_ms, Some(phase))
             .await
             .inspect_err(|e| self.runtime.emit(Observation::Error { code: e.code() }))
     }
@@ -125,12 +127,7 @@ impl JobContext {
     /// Update the active attempt phase via a fenced heartbeat (validated safe label <= 64 chars).
     pub async fn set_phase(&self, phase: impl Into<String>) -> Result<()> {
         let phase = phase.into();
-        crate::types::validate_phase(&phase)?;
-        if self.cancellation.is_cancelled() {
-            return Err(JobLoomError::FencingMismatch {
-                job_id: self.job_id.clone(),
-            });
-        }
+        self.check_phase(&phase)?;
         {
             let guard = self
                 .scope
@@ -156,7 +153,7 @@ impl JobContext {
 }
 
 type JobHandlerFn =
-    Arc<dyn Fn(JobContext, Job) -> BoxFuture<'static, ExecutionResult> + Send + Sync>;
+    Arc<dyn Fn(JobContext, Job) -> BoxFuture<'static, Result<ExecutionResult>> + Send + Sync>;
 #[derive(Clone)]
 struct RegisteredSchedule {
     revision: i64,
@@ -342,10 +339,14 @@ impl JobLoom {
     }
 
     /// Register exactly one handler per type. Existing handlers are never silently replaced.
+    /// Return an [ExecutionResult] or propagate step errors with `?` from a
+    /// `Result<ExecutionResult>`. Only a confirmed commit refusal is permanent;
+    /// other step store errors surface without settlement.
     pub fn register_job<F, Fut>(&self, job_type: impl Into<String>, handler: F) -> Result<()>
     where
         F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ExecutionResult> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Into<Result<ExecutionResult>>,
     {
         self.register_job_with_policy(job_type, RetryPolicy::default(), handler)
     }
@@ -359,7 +360,8 @@ impl JobLoom {
     ) -> Result<()>
     where
         F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ExecutionResult> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Into<Result<ExecutionResult>>,
     {
         self.register_job_with_options(
             job_type,
@@ -380,7 +382,8 @@ impl JobLoom {
     ) -> Result<()>
     where
         F: Fn(JobContext, Job) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ExecutionResult> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Into<Result<ExecutionResult>>,
     {
         let key = job_type.into();
         if key.trim().is_empty() {
@@ -407,7 +410,10 @@ impl JobLoom {
         guard.insert(
             key,
             RegisteredJob {
-                handler: Arc::new(move |ctx, job| Box::pin(handler(ctx, job))),
+                handler: Arc::new(move |ctx, job| {
+                    let work = handler(ctx, job);
+                    Box::pin(async move { work.await.into() })
+                }),
                 retry: options.retry,
                 gate,
                 cache: options.cache,

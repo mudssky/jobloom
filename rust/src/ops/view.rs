@@ -182,6 +182,7 @@ pub(super) fn problem(error: &JobLoomError) -> (StatusCode, Value) {
     use JobLoomError::*;
     use http::StatusCode as S;
     let (status, message) = match error {
+        StepStorage { source, .. } => return problem(source),
         NotFound(_) => (S::NOT_FOUND, "resource not found"),
         AlreadyExists(_) => (S::CONFLICT, "resource already exists"),
         FencingMismatch { .. } => (S::CONFLICT, "fencing token or active attempt mismatch"),

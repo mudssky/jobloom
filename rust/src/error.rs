@@ -31,6 +31,14 @@ pub enum JobLoomError {
     #[error("submission or commit outcome unknown")]
     OutcomeUnknown,
 
+    /// Error propagated by an owner operation, not by the step callback.
+    /// The underlying machine code remains unchanged.
+    #[error("{source}")]
+    StepStorage {
+        source: Box<JobLoomError>,
+        committing: bool,
+    },
+
     #[error("authentication required")]
     Unauthorized,
 
@@ -62,6 +70,7 @@ impl JobLoomError {
             Self::RateLimited(_) => "rate_limited",
             Self::BackendUnavailable(_) | Self::SqliteBusy { .. } => "backend_unavailable",
             Self::OutcomeUnknown => "outcome_unknown",
+            Self::StepStorage { source, .. } => source.code(),
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::RegistryNotConfigured(_) => "registry_not_configured",

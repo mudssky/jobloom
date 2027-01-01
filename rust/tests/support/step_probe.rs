@@ -31,6 +31,9 @@ impl Backend for Probe {
 impl StepStore for Probe {
     async fn load_step(&self, lease: &JobLease, key: &str) -> Result<Option<String>> {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        if key == "bad@v1" {
+            return Err(JobLoomError::InvalidStateTransition("bad archive".into()));
+        }
         self.db.step_store().unwrap().load_step(lease, key).await
     }
     async fn commit_step(
@@ -45,7 +48,11 @@ impl StepStore for Probe {
             .step_store()
             .unwrap()
             .commit_step(lease, key, raw, label)
-            .await
+            .await?;
+        if key == "lost@v1" {
+            return Err(JobLoomError::OutcomeUnknown);
+        }
+        Ok(())
     }
 }
 
@@ -100,6 +107,26 @@ pub async fn c85_step_capability_and_plain_fast_path(f: Fixture) {
     db.enabled.store(true, Ordering::SeqCst);
     let stepped = run("step", n).await;
     assert_eq!(counts(), (n + 1, n, n));
+    app.register_job("propagate", |ctx, job| async move {
+        ctx.step(job.payload_json.as_str().unwrap(), || async { Ok(true) })
+            .await?;
+        Ok(ExecutionResult::completed(None))
+    })
+    .unwrap();
+    for (key, code) in [
+        ("bad@v1", "invalid_state_transition"),
+        ("lost@v1", "outcome_unknown"),
+    ] {
+        let id = db
+            .enqueue(EnqueueRequest::new("propagate", json!(key)))
+            .await
+            .unwrap()
+            .job
+            .id;
+        error(app.run_once("default", 1).await, code);
+        assert_eq!(db.get_job(&id).await.unwrap().status, JobStatus::Running);
+    }
+    assert_eq!(counts(), (n + 3, n + 2, n + 1));
     eprintln!(
         "C85 {:?}: {n} plain {plain:?} owner calls=0; {n} stepped {stepped:?} loads={n} commits={n}",
         db.mode()

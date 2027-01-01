@@ -77,21 +77,24 @@ use jobloom::{ExecutionResult, JobLoom};
 
 fn register(loom: &JobLoom) -> jobloom::Result<()> {
     loom.register_job("index", |ctx, job| async move {
-        let parsed = ctx.step_with_label("parse@v1", "parse", || async {
+        let words = ctx.step_with_label("parse@v1", "parse", || async {
             // Replace this with expensive, idempotent work.
             Ok(job.payload_json["text"].as_str().unwrap_or_default()
                 .split_whitespace().count())
-        }).await;
-        match parsed {
-            Ok(words) => ExecutionResult::completed(Some(words.into())),
-            Err(error) => ExecutionResult::retry(error.code(), None),
-        }
+        }).await?;
+        Ok(ExecutionResult::completed(Some(words.into())))
     })
 }
 ```
 
-Use `ctx.step("parse@v1", || async { Ok(42) }).await` without a label.
-A new format, input or meaning needs a new version. The typed result must
+Use `ctx.step("parse@v1", || async { Ok(42) }).await?` without a label.
+Return `jobloom::Result<ExecutionResult>` for automatic step handling.
+A propagated commit refusal (capacity or conflict) sends the Job directly
+to `dead` with `invalid_state_transition`. Failed lookups and uncertain
+writes surface from `run_once` without settlement. Callback failures use
+the usual retry policy. You can still return an explicit `ExecutionResult`.
+
+A new format, input or meaning needs a new version. The owned (`'static`) result must
 round-trip through serde as portable JSON: null, booleans, strings, safe
 integers (±9007199254740991), arrays or objects with unique string names,
 depth at most 16. Encode decimals and larger identifiers as strings. Each

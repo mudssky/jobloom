@@ -7,50 +7,69 @@ use serde::{
     de::{self, DeserializeSeed, Visitor},
     ser::{self, Serialize},
 };
-use std::{borrow::Cow, collections::HashSet};
+use serde_json::Value;
+use std::any::{Any, TypeId};
+use std::borrow::Cow;
 
 const MAX_DEPTH: usize = 16;
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
 
-// serde_json classifies lexical -0 as a float. Normalize only this exact
-// integer token for decoding. Never touch strings or retained wire bytes.
-fn integer_zero(raw: &str) -> Cow<'_, str> {
-    if !raw.contains("-0") {
-        return Cow::Borrowed(raw);
-    }
+// A host can enable serde_json's arbitrary_precision feature for the whole
+// dependency graph. It presents fractions and oversized integers as maps.
+// Check number tokens before that boundary, and normalize only a literal -0
+// for decoding. The JSON parser still checks syntax and the retained bytes
+// are never rewritten.
+fn integer_tokens(raw: &str) -> crate::Result<Cow<'_, str>> {
+    let mut normalized = Cow::Borrowed(raw);
+    let bytes = raw.as_bytes();
     let mut quoted = false;
-    let mut escape = false;
-    let mut normalized = raw.as_bytes().to_vec();
-    for (i, b) in raw.bytes().enumerate() {
-        if escape {
-            escape = false;
-        } else if quoted && b == b'\\' {
-            escape = true;
-        } else if b == b'"' {
-            quoted = !quoted;
-        } else if !quoted
-            && b == b'-'
-            && raw.as_bytes().get(i + 1) == Some(&b'0')
-            && raw
-                .as_bytes()
-                .get(i + 2)
-                .is_none_or(|c| c.is_ascii_whitespace() || b",]}".contains(c))
-        {
-            normalized[i] = b' ';
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'-' | b'0'..=b'9' if !quoted => {
+                let start = i;
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                let token = &raw[start..i];
+                if bytes.get(i).is_some_and(|b| b".eE".contains(b))
+                    || !token
+                        .parse::<i64>()
+                        .is_ok_and(|n| n.unsigned_abs() <= MAX_INTEGER)
+                {
+                    return Err(invalid("invalid step result"));
+                }
+                if token == "-0" {
+                    normalized.to_mut().replace_range(start..start + 1, " ");
+                }
+                continue;
+            }
+            _ => {}
         }
+        i += 1;
     }
-    Cow::Owned(String::from_utf8(normalized).expect("only ASCII minus replaced"))
+    Ok(normalized)
 }
 
-pub(super) fn decode<T: Serialize + de::DeserializeOwned>(raw: &str) -> crate::Result<T> {
-    let checked = checked(raw).map_err(|_| super::conflict())?;
-    let value: T = serde_json::from_str(&checked).map_err(|_| super::conflict())?;
-    // Derived Deserialize may silently ignore unknown fields. Compare the
-    // represented data, not object order or escaping. This check is only
-    // for typed reads; commit idempotency still requires exact bytes.
-    let data =
-        |text: &str| serde_json::from_str::<serde_json::Value>(text).map_err(|_| super::conflict());
-    if data(&encode(&value).map_err(|_| super::conflict())?)? != data(&checked)? {
+pub(super) fn decode<T: Serialize + de::DeserializeOwned + 'static>(raw: &str) -> crate::Result<T> {
+    let original = checked(raw).map_err(|_| super::conflict())?;
+    // Value's own Deserialize treats certain object names as raw JSON
+    // directives. The visitor already built the exact tree; don't parse it
+    // again through that lossy path, even for a nested object.
+    if TypeId::of::<T>() == TypeId::of::<Value>() {
+        let data: Box<dyn Any> = Box::new(original);
+        return data
+            .downcast::<T>()
+            .map(|v| *v)
+            .map_err(|_| super::conflict());
+    }
+    let value = T::deserialize(&original).map_err(|_| super::conflict())?;
+    // Derived deserializers may silently drop fields. Compare literal trees,
+    // not two copies that went through the same typed deserializer.
+    if encoded(&value).map_err(|_| super::conflict())?.1 != original {
         return Err(super::conflict());
     }
     Ok(value)
@@ -60,25 +79,23 @@ pub(super) fn check(raw: &str) -> crate::Result<()> {
     checked(raw).map(|_| ())
 }
 
-fn checked(raw: &str) -> crate::Result<Cow<'_, str>> {
+fn checked(raw: &str) -> crate::Result<Value> {
     let bad = || invalid("invalid step result");
     if raw.len() > MAX_RESULT_BYTES {
         return Err(bad());
     }
-    let normalized = integer_zero(raw);
+    let normalized = integer_tokens(raw)?;
     let mut decoder = serde_json::Deserializer::from_str(&normalized);
-    Node(0)
-        .deserialize(&mut decoder)
-        .and_then(|_| decoder.end())
-        .map_err(|_| bad())?;
-    Ok(normalized)
+    let value = Node(0).deserialize(&mut decoder).map_err(|_| bad())?;
+    decoder.end().map_err(|_| bad())?;
+    Ok(value)
 }
 
 struct Node(usize);
 
 impl<'de> DeserializeSeed<'de> for Node {
-    type Value = ();
-    fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+    type Value = Value;
+    fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
         if self.0 > MAX_DEPTH {
             return Err(de::Error::custom("step too deep"));
         }
@@ -87,41 +104,41 @@ impl<'de> DeserializeSeed<'de> for Node {
 }
 
 impl<'de> Visitor<'de> for Node {
-    type Value = ();
+    type Value = Value;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("portable step JSON")
     }
-    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-        while seq.next_element_seed(Node(self.0 + 1))?.is_some() {}
-        Ok(())
+    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(Node(self.0 + 1))? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
     }
-    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-        let mut names = HashSet::new();
+    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut fields = serde_json::Map::new();
         while let Some(name) = map.next_key::<String>()? {
-            if !names.insert(name) {
+            let value = map.next_value_seed(Node(self.0 + 1))?;
+            if fields.insert(name, value).is_some() {
                 return Err(de::Error::custom("duplicate name"));
             }
-            map.next_value_seed(Node(self.0 + 1))?;
         }
-        Ok(())
+        Ok(Value::Object(fields))
     }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+        Ok(text.into())
     }
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
     }
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<(), E> {
-        self.visit_u64(value.unsigned_abs())
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
     }
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<(), E> {
-        if value > MAX_INTEGER {
-            return Err(de::Error::custom("unsafe integer"));
-        }
-        Ok(())
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
     }
 }
 
@@ -129,14 +146,17 @@ impl<'de> Visitor<'de> for Node {
 // Options, structs and arrays. Wrap nested values before that lossy boundary.
 // Keep the actual JSON formatting and escaping in serde_json.
 pub(super) fn encode<T: Serialize>(value: &T) -> crate::Result<String> {
+    encoded(value).map(|(raw, _)| raw)
+}
+
+fn encoded<T: Serialize>(value: &T) -> crate::Result<(String, Value)> {
     let mut buf = [0u8; MAX_RESULT_BYTES];
     let mut remaining = &mut buf[..];
     serde_json::to_writer(&mut remaining, &Portable(value, 0))
         .map_err(|_| invalid("invalid step result"))?;
     let used = MAX_RESULT_BYTES - remaining.len();
     let raw = std::str::from_utf8(&buf[..used]).map_err(|_| invalid("invalid step result"))?;
-    check(raw)?;
-    Ok(raw.into())
+    Ok((raw.into(), checked(raw)?))
 }
 
 struct Portable<'a, T: ?Sized>(&'a T, usize);
@@ -299,6 +319,45 @@ mod tests {
             encode(&BTreeMap::from([("7", true)])).unwrap(),
             r#"{"7":true}"#
         );
+    }
+
+    #[test]
+    fn serializer_private_names_remain_literal_object_keys() {
+        let raw = r#"{"$serde_json::private::RawValue":"42"}"#;
+        let value = decode::<serde_json::Value>(raw).unwrap();
+        assert_eq!(value["$serde_json::private::RawValue"], "42");
+        assert_eq!(encode(&value).unwrap(), raw);
+        let nested = r#"[{"$serde_json::private::RawValue":"null"},{"$serde_json::private::RawValue":"not JSON"}]"#;
+        assert_eq!(
+            encode(&decode::<serde_json::Value>(nested).unwrap()).unwrap(),
+            nested
+        );
+        assert!(decode::<i64>(raw).is_err());
+        let literal_number = r#"{"$serde_json::private::Number":"1.5"}"#;
+        assert_eq!(
+            encode(&decode::<Value>(literal_number).unwrap()).unwrap(),
+            literal_number
+        );
+        for numeric in [
+            "1.5",
+            "-0.0",
+            "1e0",
+            "18446744073709551616",
+            "[-9223372036854775809]",
+        ] {
+            assert!(check(numeric).is_err(), "{numeric}");
+        }
+
+        #[derive(Serialize, Deserialize)]
+        struct Typed {
+            field: serde_json::Value,
+        }
+        // A typed deserializer which cannot retain the object must fail,
+        // not compare two equally lossy interpretations of the same value.
+        let wrapped = format!(r#"{{"field":{raw}}}"#);
+        if let Ok(record) = decode::<Typed>(&wrapped) {
+            assert_eq!(record.field, value);
+        }
     }
 
     #[test]

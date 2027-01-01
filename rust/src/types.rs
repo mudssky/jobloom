@@ -302,6 +302,12 @@ pub(crate) fn validate_phase(phase: &str) -> Result<()> {
     Ok(())
 }
 
+impl From<ExecutionResult> for crate::Result<ExecutionResult> {
+    fn from(value: ExecutionResult) -> Self {
+        Ok(value)
+    }
+}
+
 impl ExecutionResult {
     /// Acknowledge the job with an optional JSON result.
     pub fn completed(result_json: Option<Value>) -> Self {

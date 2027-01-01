@@ -122,12 +122,22 @@ impl JobLoom {
             // Detached context clones lose step permissions when the handler returns,
             // even if final settlement has to wait for a storage lock.
             let _end_handler = cancellation.drop_guard();
-            Ok((
-                (registered.handler)(context, item.job).await,
-                false,
-                permit,
-                lane,
-            ))
+            let outcome = match (registered.handler)(context, item.job).await {
+                Ok(value) => value,
+                Err(JobLoomError::StepStorage { source, committing }) => {
+                    if !committing || !matches!(*source, JobLoomError::InvalidStateTransition(_)) {
+                        return Err(*source);
+                    }
+                    ExecutionResult::permanent_with_code(source.code(), "step commit rejected")?
+                }
+                Err(e @ JobLoomError::FencingMismatch { .. }) => return Err(e),
+                Err(_) => ExecutionResult::Retry {
+                    error_code: Some("handler_error".into()),
+                    error_message: "handler failed".into(),
+                    retry_after_ms: None,
+                },
+            };
+            Ok((outcome, false, permit, lane))
         };
         // Keep the lane through both fenced completion and cache publication.
         // Early errors or a dropped worker release only this Job's guards.
