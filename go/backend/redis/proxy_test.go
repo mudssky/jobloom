@@ -25,15 +25,15 @@ type faultProxy struct {
 	online  bool
 	clients map[net.Conn]struct{}
 
-	dropDispatch, dropSettlement atomic.Bool
-	dispatches, settlements      atomic.Int64
-	drop                         atomic.Bool
-	admissions                   atomic.Int64
-	dropCleanup                  atomic.Bool
-	cleanups                     atomic.Int64
-	cooldownAfter                atomic.Int64
-	cooldowns                    atomic.Int64
-	appliedCooldown              atomic.Int64
+	dropDispatch, dropSettlement, dropStep atomic.Bool
+	dispatches, settlements                atomic.Int64
+	drop                                   atomic.Bool
+	admissions                             atomic.Int64
+	dropCleanup                            atomic.Bool
+	cleanups                               atomic.Int64
+	cooldownAfter                          atomic.Int64
+	cooldowns                              atomic.Int64
+	appliedCooldown                        atomic.Int64
 }
 
 func proxied(t *testing.T, cfg Config, online bool) (*faultProxy, Config) {
@@ -142,6 +142,12 @@ func (p *faultProxy) replies(src *bufio.Reader, dst io.Writer) {
 				payload = make([]byte, n+2)
 				if _, err := io.ReadFull(src, payload); err != nil {
 					return
+				}
+				if p.dropStep.Load() {
+					var reply struct{ Data bool }
+					if json.Unmarshal(payload[:n], &reply) == nil && reply.Data && p.dropStep.Swap(false) {
+						return
+					}
 				}
 				// TIME probes and cooldowns are both numbers. Arm this branch
 				// only for a future deadline, never for an ordinary clock reply.

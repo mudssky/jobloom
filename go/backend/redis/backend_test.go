@@ -34,7 +34,11 @@ func factory(t *testing.T) conformance.Fixture {
 	t.Helper()
 	cfg := config(t)
 	b := open(t, cfg)
-	return conformance.Fixture{Store: b, Peer: open(t, cfg), DispatchSeed: dispatchSeed(t, b), SeedToken: seedToken(t, b), ObserveClaim: observeClaim(t, b)}
+	return conformance.Fixture{Store: b, Peer: open(t, cfg), DispatchSeed: dispatchSeed(t, b), StepCount: func(id string) int {
+		n, err := b.client.HLen(t.Context(), cfg.KeyPrefix+":v1/steps:"+id).Result()
+		check(t, err)
+		return int(n)
+	}, SeedToken: seedToken(t, b), ObserveClaim: observeClaim(t, b)}
 }
 
 func TestBackend(t *testing.T) { t.Parallel(); conformance.RunBackendConformance(t, factory) }

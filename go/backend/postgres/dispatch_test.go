@@ -12,14 +12,23 @@ import (
 	"github.com/mudssky/jobloom/go/internal/sqlstore"
 )
 
-func TestC76PostgresDispatchCutover(t *testing.T) {
+func TestC76PostgresDispatchCutover(t *testing.T) { runCutover(t, false) }
+
+func TestC88PostgresStepCutover(t *testing.T) { runCutover(t, true) }
+
+func runCutover(t *testing.T, steps bool) {
+	seed, checkLegacy, run := conformance.SeedPreDispatchSQL, conformance.PreDispatchWriterCheck, conformance.RunDispatchCutover
+	if steps {
+		seed, checkLegacy, run = conformance.SeedPreStepSQL, conformance.PreStepWriterCheck, conformance.RunStepCutover
+	}
+
 	cfg, c := namespace(t)
 	ctx := t.Context()
 	cfg.Naming.TablePrefix = "jobloom_"
 	if _, err := c.Exec(ctx, "SET search_path TO "+pgx.Identifier{cfg.Naming.Schema}.Sanitize()); err != nil {
 		t.Fatal("cannot select test schema")
 	}
-	conformance.SeedPreDispatchSQL(true, func(stmt string, args ...any) {
+	seed(true, func(stmt string, args ...any) {
 		if _, err := c.Exec(ctx, stmt, args...); err != nil {
 			t.Fatal("legacy dispatch fixture failed", err)
 		}
@@ -30,14 +39,14 @@ func TestC76PostgresDispatchCutover(t *testing.T) {
 			return jl.ErrBackendUnavailable
 		}
 		defer closeSession(previous)
-		rows, err := previous.Query(ctx, "SELECT version,checksum FROM jobloom_schema_migrations ORDER BY version LIMIT 5")
+		rows, err := previous.Query(ctx, "SELECT version,checksum FROM jobloom_schema_migrations ORDER BY version LIMIT 6")
 		if err != nil {
 			return jl.ErrBackendUnavailable
 		}
 		defer rows.Close()
-		return conformance.PreDispatchWriterCheck(rows, true)
+		return checkLegacy(rows, true)
 	}
-	conformance.RunDispatchCutover(t, legacy, func(ro bool) (jl.Backend, error) {
+	run(t, legacy, func(ro bool) (jl.Backend, error) {
 		cfg.ReadOnly, cfg.AutoMigrate = ro, !ro
 		b, err := Open(ctx, cfg)
 		if err != nil {
@@ -45,14 +54,18 @@ func TestC76PostgresDispatchCutover(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = b.Close() })
 		var latest string
-		if c.QueryRow(ctx, "SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest) != nil || latest != "0005" {
-			t.Fatal("wrong dispatch revision")
+		if c.QueryRow(ctx, "SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest) != nil || latest != "0006" {
+			t.Fatal("wrong storage revision")
 		}
 		return b, nil
 	})
 }
 
-func TestC75PostgresDispatchLostReply(t *testing.T) {
+func TestC75PostgresDispatchLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLDispatchFaults) }
+
+func TestC87PostgresStepLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLStepFaults) }
+
+func runSQLFault(t *testing.T, run func(*testing.T, conformance.Fixture, sqlstore.DB, sqlstore.Config)) {
 	cfg, c := namespace(t)
 	a := openTest(t, cfg)
 	cfg.AutoMigrate = false
@@ -63,7 +76,7 @@ func TestC75PostgresDispatchLostReply(t *testing.T) {
 		}
 	}, nil)
 	db := database{conn{a.pool}, a.pool}
-	conformance.RunSQLDispatchFaults(t, conformance.Fixture{Store: a, Peer: peer, DispatchSeed: seed}, db, sqlstore.Config{Mode: jl.BackendModePostgres, Naming: cfg.Naming})
+	run(t, conformance.Fixture{Store: a, Peer: peer, DispatchSeed: seed}, db, sqlstore.Config{Mode: jl.BackendModePostgres, Naming: cfg.Naming})
 }
 
 func TestRejectUnrepresentableDispatchInput(t *testing.T) {

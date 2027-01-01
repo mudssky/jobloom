@@ -398,7 +398,7 @@ func TestC56PostgresGovernanceCutover(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = b.Close() })
 		var latest string
-		if control.QueryRow(ctx, "SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest) != nil || latest != "0005" {
+		if control.QueryRow(ctx, "SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest) != nil || latest != "0006" {
 			t.Fatal("missing governance revision")
 		}
 		return b, nil

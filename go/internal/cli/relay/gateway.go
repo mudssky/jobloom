@@ -205,6 +205,12 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 		}
 		path = "/" + rest
 	}
+	// Every GET is a read. Check both grants before lookup decodes a
+	// resource ID, so a rejected reader cannot use validation as an oracle.
+	dst := g.targets[id]
+	if r.Method == http.MethodGet && (!g.allowsCaller(jl.OpsRead) || dst.client != nil && !dst.allows(jl.OpsRead)) {
+		return failure(jl.ErrForbidden)
+	}
 	op, err := lookup(r.Method, path)
 	if err != nil {
 		return failure(err)
@@ -212,7 +218,6 @@ func (g *gateway) handle(r *http.Request) (int, []byte, error) {
 	if !g.allowsCaller(op.permission) {
 		return failure(jl.ErrForbidden)
 	}
-	dst := g.targets[id]
 	if g.reader == nil {
 		if dst.client == nil {
 			return failure(jl.ErrNotFound)

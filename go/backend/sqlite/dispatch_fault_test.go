@@ -10,7 +10,11 @@ import (
 	"github.com/mudssky/jobloom/go/internal/sqlstore"
 )
 
-func TestC75SQLiteDispatchLostReply(t *testing.T) {
+func TestC75SQLiteDispatchLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLDispatchFaults) }
+
+func TestC87SQLiteStepLostReply(t *testing.T) { runSQLFault(t, conformance.RunSQLStepFaults) }
+
+func runSQLFault(t *testing.T, run func(*testing.T, conformance.Fixture, sqlstore.DB, sqlstore.Config)) {
 	ctx := t.Context()
 	cfg := Config{DSN: filepath.Join(t.TempDir(), "ack.db"), AutoMigrate: true}
 	a, err := Open(ctx, cfg)
@@ -30,5 +34,5 @@ func TestC75SQLiteDispatchLostReply(t *testing.T) {
 			t.Fatal(err)
 		}
 	}, nil)
-	conformance.RunSQLDispatchFaults(t, conformance.Fixture{Store: a, Peer: other, DispatchSeed: seed}, p, sqlstore.Config{Mode: jl.BackendModeSQLite})
+	run(t, conformance.Fixture{Store: a, Peer: other, DispatchSeed: seed}, p, sqlstore.Config{Mode: jl.BackendModeSQLite})
 }

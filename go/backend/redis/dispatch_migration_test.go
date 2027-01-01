@@ -97,12 +97,12 @@ func TestC76RedisDispatchCutover(t *testing.T) {
 					t.Fatal("upgrade exceeded cursor bounds")
 				}
 				if progress.Done {
-					if progress.Version != "0003" || pages < 3 || raw.Exists(ctx, p+"upgrade").Val() != 0 {
+					if progress.Version != "0004" || pages < 3 || raw.Exists(ctx, p+"upgrade").Val() != 0 {
 						t.Fatal("upgrade committed prematurely")
 					}
 					break
 				}
-				if progress.Version != "0002" || raw.Get(ctx, p+"version").Val() != "0002" {
+				if (progress.Version != "0002" && progress.Version != "0003") || raw.Get(ctx, p+"version").Val() != progress.Version {
 					t.Fatal("published marker before last page")
 				}
 				for _, reader := range []bool{false, true} {

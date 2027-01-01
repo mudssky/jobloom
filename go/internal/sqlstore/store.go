@@ -22,7 +22,7 @@ type Store struct {
 	db                                                       DB
 	cfg                                                      Config
 	pg                                                       bool
-	jobs, runs, attempts, schedules, executions              string
+	jobs, runs, attempts, schedules, executions, steps       string
 	leaders, cache, migrations, workers                      string
 	resourceLimits, configs, configSchemas, pauses, finishes string
 	collation, channel                                       string
@@ -61,7 +61,7 @@ func layout(cfg Config) (*Store, error) {
 	cfg.Naming = names
 	s := &Store{cfg: cfg, pg: cfg.Mode == jl.BackendModePostgres}
 	for logical, dest := range map[string]*string{
-		"jobs": &s.jobs, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
+		"jobs": &s.jobs, "job_steps": &s.steps, "runs": &s.runs, "attempts": &s.attempts, "schedules": &s.schedules,
 		"schedule_runs": &s.executions, "leader_leases": &s.leaders, "cache": &s.cache, "schema_migrations": &s.migrations,
 		"workers": &s.workers, "resource_limits": &s.resourceLimits,
 		"configs": &s.configs, "config_schemas": &s.configSchemas, "queue_pauses": &s.pauses, "run_finishes": &s.finishes,

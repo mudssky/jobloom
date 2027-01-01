@@ -50,7 +50,11 @@ func fixture(t *testing.T) conformance.Fixture {
 		}
 		t.Log("due plan:", plan)
 	})
-	return conformance.Fixture{Store: a, Peer: open(t, cfg), DispatchSeed: seed, SeedToken: func(id string, token int64) {
+	return conformance.Fixture{Store: a, Peer: open(t, cfg), DispatchSeed: seed, StepCount: func(id string) int {
+		var n int
+		must(t, a.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM tenant_job_steps WHERE job_id=?", id).Scan(&n))
+		return n
+	}, SeedToken: func(id string, token int64) {
 		execute(t, a.DB(), "UPDATE tenant_jobs SET fencing_token=? WHERE status='pending' AND id=?", token, id)
 	}}
 }

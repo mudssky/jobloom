@@ -42,7 +42,7 @@ func WithOpsAuthorizer(fn func(*http.Request, Permission) error) HTTPOption {
 	return func(o *ops) { o.authorize = fn }
 }
 
-// WithPublicLabels allows the reviewed phase/error labels to appear in Ops
+// WithPublicLabels allows reviewed phase, error and step labels in Ops
 // views. By default all handler-provided labels and messages are private.
 func WithPublicLabels(labels ...string) HTTPOption {
 	return func(o *ops) {
@@ -228,6 +228,7 @@ func (o *ops) routes(options []HTTPOption) http.Handler {
 	mount("GET /api/v1/queues/pauses", OpsRead, 200, o.listQueuePauses)
 	mount("GET /api/v1/jobs/dead", OpsRead, 200, o.previewDeadJobs)
 	mount("GET /api/v1/jobs", OpsRead, 200, o.listJobs)
+	snapshot("GET /api/v1/jobs/{id}/steps", o.listJobSteps)
 	mount("GET /api/v1/jobs/{id}/attempts", OpsRead, 200, o.listAttempts)
 	mount("GET /api/v1/runs", OpsRead, 200, o.listRuns)
 	mount("GET /api/v1/workers", OpsRead, 200, o.listWorkers)

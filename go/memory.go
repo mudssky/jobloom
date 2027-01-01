@@ -38,6 +38,7 @@ type MemoryBackend struct {
 
 	jobs                         map[string]*Job
 	attempts                     map[string][]*Attempt
+	steps                        map[string][]memoryStep
 	active                       map[queueKey]*Job
 	receipts                     map[queueKey]*Job
 	queues                       map[string]*memoryQueue

@@ -150,6 +150,11 @@ func (c *Client) send(ctx context.Context, op operation, query url.Values, raw [
 		return op.unconfirmed()
 	}
 	defer resp.Body.Close()
+	// Older hosts may have only the HTTP router's plain 404. Synthesize a
+	// safe capability error without reading or forwarding its diagnostic.
+	if op.view == "steps" && resp.StatusCode == http.StatusNotFound {
+		return failure(jl.ErrNotFound)
+	}
 	if resp.ContentLength > maxReply || !jsonContent(resp.Header) || resp.Header.Get("Content-Encoding") != "" {
 		return op.unconfirmed()
 	}

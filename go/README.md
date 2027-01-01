@@ -62,18 +62,62 @@ From the Go module directory, run `CGO_ENABLED=0 go run ./cmd/jobloom help`.
 In the full checkout see the [Go and CLI guide (中文)](../docs/go.md)
 and [Ops contract](../spec/v1/ops.md).
 
+## Reuse completed steps (checkout)
+
+Use the handler context and pass a lazy callback. For example, with an
+application-defined `extract` that returns a stable, non-sensitive string:
+
+```go
+err := loom.RegisterJob("index", func(ctx context.Context, job *jl.Job) error {
+    text, err := jl.Step(ctx, "extract@v1", func(ctx context.Context) (string, error) {
+        return extract(ctx, job.Payload)
+    }, "extract") // optional, reviewed display label
+    if err != nil {
+        return err
+    }
+    return index(ctx, job.ID, text)
+})
+```
+
+A retry or in-place dead replay of this Job skips a confirmed step. New
+Jobs, including clones and failed-item reruns, start empty. Change the key
+version when inputs, meaning or result type change. Keep external effects
+idempotent: a crash before commit can repeat them. On `outcome_unknown`,
+do not retry a raw write or rerun the callback yourself; call `Step` on
+the original authority to reconcile by lookup. An unhandled step transport
+error reaches `RunOnce` without a business retry or settlement. Return it
+directly or wrap with `%w`; callback errors keep the normal retry policy.
+Checkpoints disappear with the Job. Memory is process-local; **all** explicit Redis
+`FallbackMemory` handles reject steps, even online. Use fail-closed Redis.
+
+Use [portable JSON](../spec/v1/README.md#110-job-step-checkpoints-m10),
+including nullable types for JSON null. Encode decimals and large IDs as
+strings. Limits: 32 steps, 4096 UTF-8 JSON bytes per result and 16384 per
+Job. Never store credentials. Calls for the same key cannot overlap within
+a handler. The store fences both lookups and commits; the callback runs
+outside storage locks. There is no exactly-once guarantee or stack replay.
+
+`jobloom job steps ID` and `GET /api/v1/jobs/{id}/steps` need read access
+only and omit keys and results. The HTTP mount exposes a label only when
+listed in `jl.WithPublicLabels(...)`; the CLI and federation relay have
+no independent label allowlist. Backend authors can implement `jl.StepReader`
+separately from `jl.StepStore`. Low-level owners retain `claim.StepProof()`;
+`LoadStep` returns nil on a miss, unlike the non-nil JSON text `null`.
+
 ## Claim protection and recovery (checkout)
 
 The APIs below are in this checkout, **not** in the v0.1.0 installation
 example. Upgrade a quiescent namespace, not one live writer at a time.
 Stop admission and old processes, drain or fence in-flight work, reconcile
-uncertain acknowledgements and take a backup. Upgrade SQL to **0005**
+uncertain acknowledgements and take a backup. Upgrade SQL to **0006**
 with `db upgrade` or an explicitly auto-migrating writer. For a legacy
-Redis **0001** or **0002** prefix, call `redis.UpgradeStorage(ctx, cfg, 16)` once per
-confirmed page until `Done` is true and `Version` is **0003**. The 0002
-boundary reports `Done=false`; an empty page is not completion. Never repeat a page after a lost response without
-checking the original authority. Readers never migrate. Follow the
-[cutover and rollback rules](../spec/v1/README.md#dispatch-cutover-m9).
+Redis **0001**, **0002** or **0003** prefix, call
+`redis.UpgradeStorage(ctx, cfg, 16)` once per confirmed page until `Done` is
+true and `Version` is **0004**. Both intermediate boundaries (0002 and 0003)
+report `Done=false`; an empty page is not completion. Never repeat a page
+after a lost response without checking the original authority. Readers
+never migrate. Follow the
+[cutover and rollback rules](../spec/v1/README.md#step-cutover-m10).
 
 - `loom.PauseQueue(ctx, "bulk")` and
   `loom.PauseJobType(ctx, "bulk", "fetch")` block future claims, not

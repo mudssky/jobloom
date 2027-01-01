@@ -44,8 +44,11 @@ func (a application) printJSON(raw []byte) error {
 		}
 	}
 	table := tabwriter.NewWriter(a.out, 0, 4, 2, ' ', 0)
-	for _, list := range []string{"definitions", "deliveries", "finishes", "jobs", "runs", "attempts", "schedules", "queues", "pauses", "workers", "results"} {
+	for _, list := range []string{"definitions", "deliveries", "finishes", "jobs", "runs", "attempts", "steps", "schedules", "queues", "pauses", "workers", "results"} {
 		if rows, ok := view[list].([]any); ok {
+			if list == "steps" {
+				fmt.Fprintf(table, "JOB_ID\t%s\nPRESENT\t%t\n", field(view["job_id"]), view["present"])
+			}
 			if list == "definitions" {
 				for _, item := range rows {
 					row, _ := item.(map[string]any)
@@ -111,6 +114,7 @@ func printTable(w io.Writer, rows []any) error {
 	}
 	fields := []string{}
 	for _, k := range []string{"id", "schedule_id", "revision", "kind", "deleted", "mode", "run_id", "terminal_generation", "outcome", "job_id", "job_status", "scheduled_for", "cancelled_items", "worker_id", "service_name", "name", "queue", "job_type", "task_type", "status", "control_status", "enabled", "paused", "concurrency", "next_run_at",
+		"ordinal", "label", "size_bytes", "committed_attempt", "committed_at", "reused_attempt", "reused_at",
 		"attempts", "attempt_no", "fencing_token", "priority", "phase", "trigger_source", "paused_at", "finished_at", "last_error_code", "started_at", "last_heartbeat_at", "expires_at", "total_items", "completed_items", "failed_items",
 		"running_items", "pending", "running", "retry_wait", "dead", "completed", "cancelled", "ok", "error"} {
 		if present[k] {

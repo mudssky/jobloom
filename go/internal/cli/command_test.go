@@ -144,6 +144,7 @@ func TestEveryOpsCommand(t *testing.T) {
 				{[]string{"run", "clone", failed.ID}, "rerun_kind"},
 				{[]string{"job", "list", "--queue", "default", "--status", "dead", "--run-id", failed.ID, "--job-type", "fetch", "--limit", "1"}, "jobs"},
 				{[]string{"job", "attempts", first}, "attempts"},
+				{[]string{"job", "steps", first}, "steps"},
 				{[]string{"job", "retry", first}, "fencing_token"},
 				{[]string{"job", "retry-batch", second, "missing"}, "results"},
 				{[]string{"job", "cancel", first}, "status"},
@@ -208,7 +209,7 @@ func TestMigrationAndDirectCommands(t *testing.T) {
 		raw := invoke(t, nil, "db", "upgrade-sql", "--driver", driver, "--prefix", prefix, "--json")
 		var v map[string]string
 		check(t, json.Unmarshal([]byte(raw), &v))
-		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0005" ||
+		if strings.TrimSpace(v["sql"]) != strings.TrimSpace(out) || v["version"] != "0006" ||
 			!strings.Contains(out, "VALUES ('"+v["version"]+"',") {
 			t.Fatal("inconsistent SQL modes")
 		}

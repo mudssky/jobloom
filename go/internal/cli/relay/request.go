@@ -52,6 +52,7 @@ var routes = map[string]route{
 	"GET schedules/{id}/runs":       {jl.OpsRead, 200, "execution", "runs", true},
 	"GET runs":                      {jl.OpsRead, 200, "run", "runs", true},
 	"GET jobs":                      {jl.OpsRead, 200, "job", "jobs", true},
+	"GET jobs/{id}/steps":           {jl.OpsRead, 200, "steps", "", false},
 	"GET jobs/{id}/attempts":        {jl.OpsRead, 200, "attempt", "attempts", true},
 	"POST schedules/{id}/run":       {jl.OpsControl, 202, "execution", "", false},
 	"POST schedules/{id}/pause":     {jl.OpsControl, 200, "schedule", "", false},

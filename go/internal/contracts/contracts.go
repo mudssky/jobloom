@@ -29,6 +29,11 @@ var SQLite0004 string
 //go:embed sqlite_0005.sql
 var SQLite0005 string
 
+// SQLite0006 adds per-Job checkpoints with cascading cleanup.
+//
+//go:embed sqlite_0006.sql
+var SQLite0006 string
+
 // Postgres is the canonical PostgreSQL revision 0001 before identifier rendering.
 //
 //go:embed postgres.sql
@@ -53,6 +58,11 @@ var Postgres0004 string
 //
 //go:embed postgres_0005.sql
 var Postgres0005 string
+
+// Postgres0006 adds per-Job checkpoints with cascading cleanup.
+//
+//go:embed postgres_0006.sql
+var Postgres0006 string
 
 // TimezoneNames maps ASCII spellings and aliases to canonical IANA names.
 //

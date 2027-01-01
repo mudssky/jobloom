@@ -25,6 +25,7 @@ var revisions = []revision{
 	{"0003", contracts.SQLite0003, contracts.Postgres0003, []string{"configs", "config_schemas"}},
 	{"0004", contracts.SQLite0004, contracts.Postgres0004, []string{"queue_pauses"}},
 	{"0005", contracts.SQLite0005, contracts.Postgres0005, []string{"run_finishes"}},
+	{"0006", contracts.SQLite0006, contracts.Postgres0006, []string{"job_steps"}},
 }
 
 // LatestRevision is the storage revision reported by both CLI upgrade commands.

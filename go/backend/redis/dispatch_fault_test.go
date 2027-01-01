@@ -19,7 +19,7 @@ type dispatchCommands struct {
 func (h *dispatchCommands) ProcessHook(next rdb.ProcessHook) rdb.ProcessHook {
 	return func(ctx context.Context, cmd rdb.Cmder) error {
 		args := cmd.Args()
-		if len(args) > 4 && (cmd.Name() == "evalsha" || cmd.Name() == "eval") && (args[4] == "dispatch_schedule" || args[4] == "complete") {
+		if len(args) > 4 && (cmd.Name() == "evalsha" || cmd.Name() == "eval") && (args[4] == "dispatch_schedule" || args[4] == "complete" || args[4] == "commit_step") {
 			h.submissions.Add(1)
 		}
 		return next(ctx, cmd)

@@ -259,7 +259,22 @@ func (l *Loom) executeJob(ctx context.Context, c ClaimedJob, reg registeredJob) 
 			}
 			return err
 		}))
-		handlerErr = callJob(handlerCtx, reg.handler, &job)
+		// Keep the lifetime separate from caller-derived contexts: even a
+		// context.WithoutCancel retained past this callback cannot save work.
+		lifetime, finish := context.WithCancel(handlerCtx)
+		defer finish()
+		store, _ := l.backend.(StepStore)
+		scope := &stepScope{lifetime: lifetime, store: store, proof: c.StepProof()}
+		handlerErr = callJob(context.WithValue(lifetime, stepContextKey{}, scope), reg.handler, &job)
+		// Do not turn a failed lookup or uncertain checkpoint into an
+		// acknowledged business retry. Leave the attempt for reconciliation
+		// on its original authority (or lease rescue after expiry).
+		if handlerErr != nil {
+			var transport *stepTransportError
+			if errors.As(handlerErr, &transport) {
+				return transport
+			}
+		}
 		return nil
 	})
 	if err != nil {

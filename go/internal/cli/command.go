@@ -69,6 +69,7 @@ var routes = map[string]route{
 	"run rerun-failed":     {"POST", "runs/{id}/rerun-failed", "", "Create a child batch from dead jobs"},
 	"run clone":            {"POST", "runs/{id}/clone", "", "Create a child batch from every original input"},
 	"job list":             {"GET", "jobs", "limit cursor status queue job-type run-id", "List jobs matching all supplied filters"},
+	"job steps":            {"GET", "jobs/{id}/steps", "", "Inspect the safe checkpoint timeline for a job"},
 	"job attempts":         {"GET", "jobs/{id}/attempts", "limit cursor", "List execution attempts for a job"},
 	"job retry":            {"POST", "jobs/{id}/retry", "", "Requeue one dead job with a fresh retry budget"},
 	"job retry-batch":      {"POST", "jobs/retry-batch", "", "Requeue 1–100 distinct dead jobs; inspect each result"},

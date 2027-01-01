@@ -136,7 +136,14 @@ func fixture(t *testing.T) conformance.Fixture {
 		}
 		t.Log("tied backlog deep plan:", plan)
 	})
-	return conformance.Fixture{Store: a, Peer: openTest(t, cfg), DispatchSeed: seed, SeedToken: func(id string, token int64) {
+	return conformance.Fixture{Store: a, Peer: openTest(t, cfg), DispatchSeed: seed, StepCount: func(id string) int {
+		name, _ := cfg.Naming.Table(jl.BackendModePostgres, "job_steps")
+		var n int
+		if err := c.QueryRow(t.Context(), "SELECT count(*) FROM "+name+" WHERE job_id=$1", id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}, SeedToken: func(id string, token int64) {
 		jobs, _ := cfg.Naming.Table(jl.BackendModePostgres, "jobs")
 		tag, err := c.Exec(t.Context(), "UPDATE "+jobs+" SET fencing_token=$1 WHERE status='pending' AND id=$2", token, id)
 		if err != nil || tag.RowsAffected() != 1 {

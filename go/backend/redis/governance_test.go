@@ -158,7 +158,7 @@ func TestC56RedisGovernanceCutover(t *testing.T) {
 			via0002 = true
 		}
 		if progress.Done {
-			done = via0002 && progress.Version == "0003"
+			done = via0002 && progress.Version == "0004"
 			break
 		}
 		if b, err := Open(ctx, cfg); b != nil || !jl.IsCode(err, "invalid_state_transition") {
@@ -195,6 +195,11 @@ func TestC56RedisGovernanceCutover(t *testing.T) {
 		t.Fatal("cutover lost token or invented time bounds")
 	}
 	complete(t, b, c)
+	timeline, err := b.ListJobSteps(ctx, c.Job.ID)
+	check(t, err)
+	if !timeline.Present || len(timeline.Steps) != 0 {
+		t.Fatal("governance upgrade invented steps")
+	}
 }
 
 func TestGovernanceReadOnlyRedis(t *testing.T) {

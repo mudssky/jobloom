@@ -49,7 +49,7 @@ func TestMigrationAndNamespace(t *testing.T) {
 	}
 }
 
-func TestUpgradeFrom0001To0005(t *testing.T) {
+func TestUpgradeFrom0001To0006(t *testing.T) {
 	cfg, c := namespace(t)
 	cfg.Naming.TablePrefix = "jobloom_"
 	ctx := t.Context()
@@ -110,6 +110,31 @@ func TestRejectMigrationDrift(t *testing.T) {
 				t.Fatal("migration adopted an incompatible schema")
 			}
 		})
+	}
+}
+
+// Step contenders must see commits made while they wait on the Job lock.
+// A host default repeatable-read snapshot would retain the old byte budget.
+func TestStepTransactionIsolation(t *testing.T) {
+	cfg, _ := namespace(t)
+	cfg.DSN = oneConnection(t, cfg.DSN)
+	b := openTest(t, cfg)
+	ctx := t.Context()
+	if _, err := b.Pool().Exec(ctx, "SET default_transaction_isolation TO 'repeatable read'"); err != nil {
+		t.Fatal(err)
+	}
+	d := database{conn{b.Pool()}, b.Pool()}
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var isolation string
+	err = tx.QueryRow(ctx, "SHOW transaction_isolation").Scan(&isolation)
+	if rollback := tx.Rollback(ctx); err != nil || rollback != nil || isolation != "read committed" {
+		t.Fatal("step store retained a stale transaction snapshot")
+	}
+	if err = b.Pool().QueryRow(ctx, "SHOW default_transaction_isolation").Scan(&isolation); err != nil || isolation != "repeatable read" {
+		t.Fatal("changed the host isolation policy")
 	}
 }
 

@@ -255,8 +255,8 @@ func TestConcurrentFirstWALStartup(t *testing.T) {
 	b := open(t, cfg)
 	var entries int
 	must(t, b.DB().QueryRow("SELECT count(*) FROM jobloom_schema_migrations").Scan(&entries))
-	if entries != 5 {
-		t.Fatalf("concurrent initialization migration count: got %d, want 4", entries)
+	if entries != 6 {
+		t.Fatalf("concurrent initialization migration count: got %d, want 6", entries)
 	}
 }
 
@@ -302,7 +302,10 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0003'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0004'",
 		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0005'",
-		"INSERT INTO custom_schema_migrations VALUES ('0006','unknown',0)",
+		"UPDATE custom_schema_migrations SET checksum='bad' WHERE version='0006'",
+		"INSERT INTO custom_schema_migrations VALUES ('0007','unknown',0)",
+		"DROP TABLE custom_job_steps",
+		"DELETE FROM custom_schema_migrations WHERE version='0006'",
 		"DROP TABLE custom_run_finishes",
 		"DELETE FROM custom_schema_migrations WHERE version='0005'",
 		"DROP TABLE custom_queue_pauses",
@@ -346,7 +349,7 @@ func TestMigrationHistoryAndOfflineSQL(t *testing.T) {
 	}
 }
 
-func TestUpgradeFrom0001To0005(t *testing.T) {
+func TestUpgradeFrom0001To0006(t *testing.T) {
 	ctx := t.Context()
 	cfg := config(t)
 	db := raw(t, cfg.DSN)
@@ -362,13 +365,13 @@ func TestUpgradeFrom0001To0005(t *testing.T) {
 		t.Fatalf("expected ErrInvalidTransition on 0001 DB without AutoMigrate, got %v", err)
 	}
 
-	// Opening with AutoMigrate must cleanly apply through 0005 while preserving 0001 data and checksum.
+	// Opening with AutoMigrate must cleanly apply through 0006 while preserving 0001 data and checksum.
 	cfg.AutoMigrate = true
 	upgraded := open(t, cfg)
 	var count int
 	must(t, upgraded.DB().QueryRowContext(ctx, "SELECT count(*) FROM jobloom_schema_migrations").Scan(&count))
-	if count != 5 {
-		t.Fatalf("expected 5 migration rows after 0001->0005 upgrade, got %d", count)
+	if count != 6 {
+		t.Fatalf("expected 6 migration rows after 0001->0006 upgrade, got %d", count)
 	}
 	legacy, err := upgraded.GetJob(ctx, "job_legacy")
 	must(t, err)
@@ -525,7 +528,7 @@ func TestC56SQLiteGovernanceCutover(t *testing.T) {
 		t.Cleanup(func() { _ = b.Close() })
 		var latest string
 		must(t, b.DB().QueryRow("SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest))
-		if latest != "0005" {
+		if latest != "0006" {
 			t.Fatal("missing governance revision")
 		}
 		return b, nil

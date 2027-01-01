@@ -77,6 +77,7 @@ func (m *MemoryBackend) forget(j *Job) {
 		delete(m.receipts, k)
 	}
 	delete(m.attempts, j.ID)
+	delete(m.steps, j.ID)
 	delete(m.jobs, j.ID)
 	if q := m.queues[j.Queue]; q != nil && len(q.resources) == 0 && q.delayed.Len() == 0 {
 		delete(m.queues, j.Queue)

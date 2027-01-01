@@ -20,7 +20,7 @@ func TestMemoryConformance(t *testing.T) {
 		ms.Store(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
 		clock := func() time.Time { return time.UnixMilli(ms.Load()).UTC() }
 		m := jobloom.NewMemoryBackendWithClock(clock)
-		return conformance.Fixture{Store: m, DispatchSeed: conformance.DispatchSeed{SetTimezone: m.SeedTestTimezone, SetSchedule: m.SeedTestSchedule, SetGeneration: m.SeedTestGeneration}, SeedToken: m.SeedTestToken, AdvanceTo: func(v time.Time) { ms.Store(v.UnixMilli()) }}
+		return conformance.Fixture{Store: m, DispatchSeed: conformance.DispatchSeed{SetTimezone: m.SeedTestTimezone, SetSchedule: m.SeedTestSchedule, SetGeneration: m.SeedTestGeneration}, SeedToken: m.SeedTestToken, StepCount: m.TestStepCount, AdvanceTo: func(v time.Time) { ms.Store(v.UnixMilli()) }}
 	}
 	conformance.RunBackendConformance(t, factory)
 	conformance.RunStorageChecks(t, factory)

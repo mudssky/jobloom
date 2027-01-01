@@ -24,6 +24,7 @@ type Fixture struct {
 	Peer         jl.Backend
 	AdvanceTo    func(time.Time)
 	SeedToken    func(id string, token int64)
+	StepCount    func(id string) int
 	ObserveClaim func() func() claimstats.Counts
 }
 
@@ -79,6 +80,16 @@ func RunBackendConformance(t *testing.T, factory Factory) {
 		{"C72_shared_queue_tickets", sharedQueueTickets},
 		{"C73_dispatch_permissions_and_revisions", dispatchPermissions},
 		{"C74_delivery_and_finish_views", deliveryViews},
+		{"C77_step_lazy_retry_and_version", stepRetry},
+		{"C78_step_portable_codec", stepCodec},
+		{"C79_step_takeover_fences_old_owner", stepTakeover},
+		{"C80_step_capacity_race", stepCapacity},
+		{"C81_step_same_key_and_recursion", stepConcurrency},
+		{"C82_step_replay_and_new_job_isolation", stepIsolation},
+		{"C83_step_cleanup_and_replay", stepCleanup},
+		{"C84_step_read_only_projection", stepProjection},
+		{"C85_step_capability_and_plain_fast_path", stepCapabilities},
+		{"C86_step_execution_cutoff_and_cancel", stepCancellation},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := factory(t)

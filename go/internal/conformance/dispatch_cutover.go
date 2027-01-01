@@ -76,6 +76,7 @@ func RunDispatchCutover(t *testing.T, legacy func(operation string) error, open 
 	s.check(err)
 	s.want(x.RunID == r.ID && x.Status == jl.JobStatusCompleted && x.ItemKey == "x" && x.FencingToken == 1 && r.Status == jl.RunStatusCompleted &&
 		r.TotalItems == 1 && r.CompletedItems == 1 && r.TerminalGeneration == 0 && len(s.finishes(r.ID).Finishes) == 0, "upgrade manufactured a finish or changed prior work")
+	s.timeline(x.ID, true, 0)
 	_, err = dispatcher(s.Peer).DispatchScheduleNow(s.ctx, "s", 1, intentA)
 	s.code(err, "forbidden")
 	s.want(len(s.deliveries("s")) == 0, "read-only upgraded handle dispatched")

@@ -9,11 +9,20 @@ import (
 	"github.com/mudssky/jobloom/go/internal/conformance"
 )
 
-func TestC76SQLiteDispatchCutover(t *testing.T) {
+func TestC76SQLiteDispatchCutover(t *testing.T) { runCutover(t, false) }
+
+func TestC88SQLiteStepCutover(t *testing.T) { runCutover(t, true) }
+
+func runCutover(t *testing.T, steps bool) {
+	seed, checkLegacy, run := conformance.SeedPreDispatchSQL, conformance.PreDispatchWriterCheck, conformance.RunDispatchCutover
+	if steps {
+		seed, checkLegacy, run = conformance.SeedPreStepSQL, conformance.PreStepWriterCheck, conformance.RunStepCutover
+	}
+
 	cfg := config(t)
 	ctx := t.Context()
 	db := raw(t, cfg.DSN)
-	conformance.SeedPreDispatchSQL(false, func(stmt string, args ...any) { execute(t, db, stmt, args...) })
+	seed(false, func(stmt string, args ...any) { execute(t, db, stmt, args...) })
 	must(t, db.Close())
 	legacy := func(_ string) error {
 		previous, err := sql.Open("sqlite", cfg.DSN)
@@ -21,14 +30,14 @@ func TestC76SQLiteDispatchCutover(t *testing.T) {
 			return jl.ErrBackendUnavailable
 		}
 		defer previous.Close()
-		rows, err := previous.QueryContext(ctx, "SELECT version,checksum FROM jobloom_schema_migrations ORDER BY version LIMIT 5")
+		rows, err := previous.QueryContext(ctx, "SELECT version,checksum FROM jobloom_schema_migrations ORDER BY version LIMIT 6")
 		if err != nil {
 			return jl.ErrBackendUnavailable
 		}
 		defer rows.Close()
-		return conformance.PreDispatchWriterCheck(rows, false)
+		return checkLegacy(rows, false)
 	}
-	conformance.RunDispatchCutover(t, legacy, func(ro bool) (jl.Backend, error) {
+	run(t, legacy, func(ro bool) (jl.Backend, error) {
 		cfg.ReadOnly, cfg.AutoMigrate = ro, !ro
 		b, err := sqlite.Open(ctx, cfg)
 		if err != nil {
@@ -37,8 +46,8 @@ func TestC76SQLiteDispatchCutover(t *testing.T) {
 		t.Cleanup(func() { _ = b.Close() })
 		var latest string
 		must(t, b.DB().QueryRow("SELECT max(version) FROM jobloom_schema_migrations").Scan(&latest))
-		if latest != "0005" {
-			t.Fatal("wrong dispatch revision")
+		if latest != "0006" {
+			t.Fatal("wrong storage revision")
 		}
 		return b, nil
 	})

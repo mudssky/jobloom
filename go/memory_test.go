@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+// TestStepCount checks physical retention independently of the public timeline.
+func (m *MemoryBackend) TestStepCount(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.steps[id])
+}
+
 // SeedTestToken prepares only an unclaimed test record, without a public
 // production mutation capable of bypassing the fencing transition.
 func (m *MemoryBackend) SeedTestToken(id string, token int64) {

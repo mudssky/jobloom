@@ -27,11 +27,11 @@ func LegacyWriterCheck(rows LegacyRows, pg bool) error { return previousLedger(r
 func PreDispatchWriterCheck(rows LegacyRows, pg bool) error { return previousLedger(rows, pg, 4) }
 
 func previousLedger(rows LegacyRows, pg bool, count int) error {
-	sources := []string{contracts.SQLite, contracts.SQLite0002, contracts.SQLite0003, contracts.SQLite0004}
+	sources := []string{contracts.SQLite, contracts.SQLite0002, contracts.SQLite0003, contracts.SQLite0004, contracts.SQLite0005}
 	if pg {
-		sources = []string{contracts.Postgres, contracts.Postgres0002, contracts.Postgres0003, contracts.Postgres0004}
+		sources = []string{contracts.Postgres, contracts.Postgres0002, contracts.Postgres0003, contracts.Postgres0004, contracts.Postgres0005}
 	}
-	for i, v := range []string{"0001", "0002", "0003", "0004"}[:count] {
+	for i, v := range []string{"0001", "0002", "0003", "0004", "0005"}[:count] {
 		var version, sum string
 		if !rows.Next() || rows.Scan(&version, &sum) != nil {
 			return jl.ErrBackendUnavailable
@@ -78,6 +78,7 @@ func RunSQLCutover(t *testing.T, oldWriter func() error, open func(readOnly bool
 	s.want(len(c) == 1 && c[0].Job.ID == "j" && c[0].Job.FencingToken == 9007199254740994 && c[0].Job.Attempts == 1 &&
 		c[0].Job.ExecutionTimeout == nil && c[0].Job.ExpiresAt == nil && c[0].Attempt.ExecutionDeadline == nil, "cutover changed token or enabled time bounds")
 	s.complete(c[0])
+	s.timeline("j", true, 0)
 	readApp := jl.New(jl.WithBackend(s.Peer), jl.WithMaintenance(time.Second, jl.RetentionPolicy{Jobs: time.Second}))
 	s.code(readApp.Start(s.ctx), "forbidden")
 	_, err = s.controls().PauseQueue(s.ctx, "default")

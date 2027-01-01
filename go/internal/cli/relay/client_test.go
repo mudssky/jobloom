@@ -162,6 +162,7 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 		t.Fatal("query lost escaping")
 	}
 	do("GET jobs/{id}/attempts", first.ID, nil, "")
+	do("GET jobs/{id}/steps", first.ID, nil, "")
 	do("POST jobs/{id}/cancel", waiting.ID, nil, "")
 	do("POST jobs/{id}/retry", first.ID, nil, "")
 	result := do("POST jobs/retry-batch", "", nil, `{"job_ids":["`+second.ID+`","missing"]}`)
@@ -180,7 +181,7 @@ func TestClientAgainstMountedSDK(t *testing.T) {
 	do("POST schedules/unregister", "", nil, `{"id":"dep","expected_revision":2}`)
 	do("GET schedules/{id}/deliveries", "dep", nil, "")
 	do("GET runs/{id}/finishes", failed.ID, nil, "")
-	if len(seen) != 36 || len(routes) != 36 {
+	if len(seen) != 37 || len(routes) != 37 {
 		t.Fatal("missing v1 route")
 	}
 }

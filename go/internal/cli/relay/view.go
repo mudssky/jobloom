@@ -10,6 +10,7 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/opswire"
+	"github.com/mudssky/jobloom/go/internal/stepwire"
 	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
@@ -333,6 +334,9 @@ func (op operation) batch(src object) (object, bool) {
 }
 
 func (op operation) project(data object, token string) (object, bool) {
+	if op.view == "steps" {
+		return op.projectSteps(data, token)
+	}
 	if op.view == "definition" || op.view == "delivery" || op.view == "finish" {
 		return op.projectDispatch(data, token)
 	}
@@ -383,7 +387,7 @@ func (op operation) project(data object, token string) (object, bool) {
 
 func (op operation) reply(status int, raw []byte, token string) (int, []byte, error) {
 	src, ok := parseObject(raw)
-	if !ok {
+	if !ok || op.view == "steps" && !stepwire.ValidSurrogates(raw) {
 		return op.unconfirmed()
 	}
 	if status != op.status {
