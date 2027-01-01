@@ -1,0 +1,13 @@
+{
+  "shapes": ["standalone", "run"],
+  "limit": 1,
+  "candidate_budget": 256,
+  "blocked": { "concurrency_key": "A", "priority": 10 },
+  "winner": { "concurrency_key": "B", "priority": 0 },
+  "windows": [
+    { "blocked_count": 63, "max_calls": 1 },
+    { "blocked_count": 64, "max_calls": 2 },
+    { "blocked_count": 65, "max_calls": 2 },
+    { "blocked_count": 256, "max_calls": 5 }
+  ]
+}

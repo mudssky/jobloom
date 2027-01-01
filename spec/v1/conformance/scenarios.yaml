@@ -40,6 +40,20 @@ coverage:
   dynamic_config:
     backends: *all
     cases: [C35, C36, C37, C38]
+  # M8 review inventory. Contract validation is unconditional; see README
+  # for the native activation boundary and pre-activation proof command.
+  governance:
+    backends: *all
+    cases: [C40, C41, C42, C43, C44, C45, C46, C47, C48, C49, C50, C51, C52]
+  governance_postgres:
+    backends: &pg [postgres]
+    cases: [C53, C54]
+  governance_redis:
+    backends: *redis
+    cases: [C55]
+  governance_upgrade:
+    backends: *shared
+    cases: [C56]
 
 scenarios:
   - id: C01_basic_enqueue_claim_complete
@@ -849,5 +863,493 @@ scenarios:
     expected:
       jobs: {j: {status: completed, attempts: 1}}
       job_and_attempt_phase: last_valid_label
+
+  - id: C40_queue_and_type_intersection
+    category: governance
+    suite: governance
+    applies_to: *all
+    summary: Pauses compose with each other and Run control, not with admission or other queues.
+    clock: *t0
+    actors: [ops, client, a]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: ops, op: pause_queue, queue: bulk}
+      - {at_ms: 0, actor: ops, op: pause_job_type, queue: bulk, job_type: fetch}
+      - {at_ms: 1, actor: ops, op: pause_queue, queue: bulk}
+      - {at_ms: 1, actor: ops, op: list_queue_pauses, queue: bulk, expect: {count: 2, original_times: true}}
+      - {at_ms: 1, actor: client, op: enqueue, queue: bulk, job_type: fetch, as: j}
+      - {at_ms: 1, actor: client, op: enqueue, queue: bulk, job_type: index, as: k}
+      - {at_ms: 1, actor: client, op: enqueue, queue: live, job_type: fetch, as: other}
+      - {at_ms: 1, actor: client, op: submit_run, queue: bulk, task_type: fetch, as: r, items: [{item_key: m}]}
+      - {at_ms: 1, actor: ops, op: pause_run, run: r}
+      - {at_ms: 2, actor: a, op: claim, queue: bulk, expect: {jobs: []}}
+      - {at_ms: 2, actor: a, op: claim, queue: live, expect: {jobs: [other]}}
+      - {at_ms: 3, actor: ops, op: resume_queue, queue: bulk}
+      - {at_ms: 3, actor: ops, op: resume_queue, queue: bulk}
+      - {at_ms: 3, actor: a, op: claim, queue: bulk, limit: 3, expect: {jobs: [k]}}
+      - {at_ms: 4, actor: ops, op: resume_job_type, queue: bulk, job_type: fetch}
+      - {at_ms: 4, actor: a, op: claim, queue: bulk, limit: 2, as: active, expect: {jobs: [j]}}
+      - {at_ms: 5, actor: ops, op: pause_queue, queue: bulk}
+      - {at_ms: 6, actor: a, op: heartbeat, attempt: active}
+      - {at_ms: 7, actor: a, op: complete, attempt: active}
+      - {at_ms: 8, actor: ops, op: resume_queue, queue: bulk}
+    expected:
+      pauses: []
+      jobs: {j: {status: completed, attempts: 1}, k: {attempts: 1}, m: {status: pending, attempts: 0}}
+      runs: {r: {control_status: paused, running_items: 0}}
+
+  - id: C41_pause_claim_serialization
+    category: governance
+    suite: governance
+    applies_to: *all
+    summary: Pause races the first reservation on a previously uncontrolled queue.
+    clock: *t0
+    actors: [ops, a, b]
+    initial_state: {jobs: {j: {priority: 10}, k: {}}}
+    steps:
+      - {at_ms: 0, actor: a, op: claim, race: first}
+      - {at_ms: 0, actor: ops, op: pause_queue, queue: default, race: first}
+      - {at_ms: 1, actor: b, op: claim, expect: {jobs: []}}
+    expected:
+      one_of:
+        - {first_claim: [], jobs: {j: {status: pending, attempts: 0}}}
+        - {first_claim: [j], jobs: {j: {status: running, attempts: 1, locked_by: a}}}
+      jobs: {k: {status: pending, attempts: 0}}
+      queue_paused: true
+
+  - id: C42_bounded_key_progress
+    category: limits
+    suite: governance
+    applies_to: *all
+    summary: A stable saturated prefix cannot hide B, including inside a single Run.
+    clock: *t0
+    actors: [ops, holder, a]
+    initial_state:
+      jobs: {held: {queue: other, concurrency_key: A}}
+      fixture: claim-windows.json
+    steps:
+      - {at_ms: 0, actor: ops, op: set_resource_limit, resource_key: A, max_concurrency: 1}
+      - {at_ms: 0, actor: holder, op: claim, queue: other, as: owner, lease_ms: 60000}
+      - {at_ms: 1, actor: a, op: claim, limit: 1, repeat_until: winner, as: first, expect: {jobs: [winner]}}
+      - {at_ms: 2, actor: a, op: complete, attempt: first}
+      - {at_ms: 3, actor: holder, op: complete, attempt: owner}
+      - {at_ms: 4, actor: a, op: claim, limit: 1, expect: {resource_key: A}}
+    expected:
+      all_shapes_and_windows: true
+      blocked_attempts_before_release: 0
+      within_candidate_budget_and_max_calls: true
+      restored_priority_order: true
+
+  - id: C43_resource_limit_replacement
+    category: limits
+    suite: governance
+    applies_to: *all
+    summary: Replacement clears disabled pacing but preserves a previously issued positive gate.
+    clock: *t0
+    actors: [ops, a]
+    initial_state:
+      jobs:
+        a1: {concurrency_key: A, priority: 4}
+        a2: {concurrency_key: A, priority: 3}
+        a3: {concurrency_key: A, priority: 2}
+        a4: {concurrency_key: A, priority: 1}
+    steps:
+      - {at_ms: 0, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 60000}
+      - {at_ms: 0, actor: a, op: claim, as: first, expect: {jobs: [a1]}}
+      - {at_ms: 1, actor: a, op: complete, attempt: first}
+      - {at_ms: 2, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 1, expect: {next_allowed_at_ms: 60000}}
+      - {at_ms: 3, actor: a, op: claim, expect: {jobs: []}}
+      - {at_ms: 4, actor: ops, op: set_resource_limit, resource_key: A, max_concurrency: 2, expect: {next_allowed_at_ms: null}}
+      - {at_ms: 4, actor: a, op: claim, as: second, expect: {jobs: [a2]}}
+      - {at_ms: 5, actor: a, op: complete, attempt: second}
+      - {at_ms: 6, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 60000}
+      - {at_ms: 6, actor: a, op: claim, as: third, expect: {jobs: [a3]}}
+      - {at_ms: 7, actor: a, op: complete, attempt: third}
+      - {at_ms: 8, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 0, expect: {next_allowed_at_ms: null}}
+      - {at_ms: 9, actor: a, op: claim, expect: {jobs: [a4]}}
+    expected: {ordinary_gate_absent: true, claimed_in_order: [a1, a2, a3, a4]}
+
+  - id: C44_explicit_cooldown
+    category: limits
+    suite: governance
+    applies_to: *all
+    summary: Explicit cooldown survives replacements and is not a Job retry delay.
+    clock: *t0
+    actors: [ops, a]
+    initial_state:
+      jobs:
+        a1: {concurrency_key: A, priority: 10}
+        a2: {concurrency_key: A, priority: 9}
+        b: {concurrency_key: B}
+    steps:
+      - {at_ms: 0, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 500, expect: {error: not_found}}
+      - {at_ms: 0, actor: ops, op: set_resource_limit, resource_key: A, max_concurrency: 2}
+      - {at_ms: 0, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 0, expect: {error: invalid_argument}}
+      - {at_ms: 0, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 86400001, expect: {error: invalid_argument}}
+      - {at_ms: 0, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 500, expect: {cooldown_until_ms: 500}}
+      - {at_ms: 1, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 20, expect: {cooldown_until_ms: 500}}
+      - {at_ms: 2, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 998, expect: {cooldown_until_ms: 1000}}
+      - {at_ms: 3, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 0}
+      - {at_ms: 4, actor: ops, op: delete_resource_limit, resource_key: A, expect: {error: invalid_state_transition}}
+      - {at_ms: 5, actor: a, op: claim, lease_ms: 60000, expect: {jobs: [b]}}
+      - {at_ms: 999, actor: a, op: claim, expect: {jobs: []}}
+      - {at_ms: 1000, actor: ops, op: set_resource_limit, resource_key: A, min_interval_ms: 60000}
+      - {at_ms: 1000, actor: a, op: claim, as: first, expect: {jobs: [a1]}}
+      - {at_ms: 1001, actor: a, op: retry, attempt: first, retry_at_ms: 2000}
+      - {at_ms: 1002, actor: ops, op: cooldown_resource, resource_key: A, delay_ms: 10, expect: {cooldown_until_ms: 1012}}
+      - {at_ms: 1012, actor: a, op: claim, expect: {jobs: []}}
+      - {at_ms: 1013, actor: ops, op: delete_resource_limit, resource_key: A}
+      - {at_ms: 1014, actor: ops, op: set_resource_limit, resource_key: A, max_concurrency: 1}
+      - {at_ms: 1015, actor: a, op: claim, expect: {jobs: [a2]}}
+    expected: {jobs: {a1: {status: retry_wait, run_at_ms: 2000}, a2: {status: running}}}
+
+  - id: C45_attempt_deadline
+    category: distributed
+    suite: governance
+    applies_to: *all
+    summary: Heartbeat cannot extend a hard cutoff; exact-deadline finalization loses to a single rescue.
+    clock: *t0
+    actors: [a, b, c, d, e]
+    initial_state:
+      jobs:
+        j: {priority: 3, max_attempts: 2, execution_timeout_ms: 50, cache_key: result_v1}
+        last: {priority: 2, max_attempts: 1, execution_timeout_ms: 50}
+        early: {priority: 1, max_attempts: 1, execution_timeout_ms: 30}
+    steps:
+      - {at_ms: 0, actor: a, op: claim, lease_ms: 25, as: first, expect: {jobs: [j]}}
+      - {at_ms: 0, actor: b, op: claim, lease_ms: 50, as: tie, expect: {jobs: [last]}}
+      - {at_ms: 0, actor: c, op: claim, lease_ms: 20, as: short, expect: {jobs: [early]}}
+      - {at_ms: 10, actor: a, op: heartbeat, attempt: first, lease_ms: 1000, expect: {locked_until_ms: 50}}
+      - {at_ms: 50, actor: a, op: heartbeat, attempt: first, race: cutoff, expect: {error: fencing_mismatch}}
+      - {at_ms: 50, actor: b, op: complete, attempt: first, result_json: {late: true}, race: cutoff, expect: {error: fencing_mismatch}}
+      - {at_ms: 50, actor: c, op: fail, attempt: first, race: cutoff, expect: {error: fencing_mismatch}}
+      - {at_ms: 50, actor: d, op: retry, attempt: first, retry_at_ms: 60, race: cutoff, expect: {error: fencing_mismatch}}
+      - {at_ms: 50, actor: e, op: rescue_expired_leases, race: cutoff}
+      - {at_ms: 51, actor: e, op: rescue_expired_leases}
+      - {at_ms: 51, actor: e, op: rescue_expired_leases, expect: {count: 0}}
+      - {at_ms: 51, actor: b, op: claim, as: next, expect: {jobs: [j], locked_until_ms: 101}}
+    expected:
+      total_rescued: 3
+      attempts:
+        first: {status: lost, error_code: execution_timeout}
+        tie: {status: lost, error_code: execution_timeout}
+        short: {status: lost, error_code: lease_expired}
+      jobs: {j: {attempts: 2, active_attempt: next, fencing_token: "2"}}
+      dlq: [last, early]
+      late_result_or_cache_fill: false
+
+  - id: C46_expiry_without_consumers
+    category: governance
+    suite: governance
+    applies_to: *all
+    summary: A paused queue and a paused Run expire without any claim, even when no handler is registered.
+    clock: *t0
+    actors: [ops, client, maintenance]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: ops, op: pause_queue, queue: default}
+      - {at_ms: 0, actor: client, op: enqueue, expires_at_ms: 100, run_at_ms: 50, dedup_key: shared, submission_id: rec, as: j}
+      - {at_ms: 0, actor: client, op: submit_run, items: [{item_key: m, expires_at_ms: 110}], as: r}
+      - {at_ms: 1, actor: ops, op: pause_run, run: r}
+      - {at_ms: 99, actor: maintenance, op: expire_jobs, limit: 1, expect: {expired: 0}}
+      - {at_ms: 110, actor: maintenance, op: expire_jobs, limit: 1, expect: {expired: 1, cancelled: [j]}}
+      - {at_ms: 110, actor: maintenance, op: expire_jobs, limit: 1, expect: {expired: 1, cancelled: [m]}}
+      - {at_ms: 111, actor: maintenance, op: expire_jobs, limit: 1, expect: {expired: 0}}
+      - {at_ms: 112, actor: client, op: enqueue, expires_at_ms: 100, run_at_ms: 50, dedup_key: shared, submission_id: rec, expect: {job: j, deduplicated: true}}
+      - {at_ms: 113, actor: client, op: enqueue, dedup_key: shared, as: replacement, expect: {deduplicated: false}}
+    expected:
+      jobs:
+        j: {status: cancelled, attempts: 0, last_error_code: job_expired}
+        m: {status: cancelled, attempts: 0, last_error_code: job_expired}
+      runs: {r: {status: failed, cancelled_items: 1, failed_items: 0, running_items: 0}}
+      dlq: []
+
+  - id: C47_running_expiry
+    category: governance
+    suite: governance
+    applies_to: *all
+    summary: Start expiry does not revoke a running owner but bars retries that would need a new start.
+    clock: *t0
+    actors: [a, b, c, ops]
+    initial_state:
+      jobs:
+        finish: {priority: 3, expires_at_ms: 50}
+        retry: {priority: 2, expires_at_ms: 50}
+        lost: {priority: 1, expires_at_ms: 50, execution_timeout_ms: 50}
+        waiting: {expires_at_ms: 50}
+    steps:
+      - {at_ms: 0, actor: a, op: claim, as: first, expect: {jobs: [finish]}}
+      - {at_ms: 0, actor: b, op: claim, as: second, expect: {jobs: [retry]}}
+      - {at_ms: 0, actor: c, op: claim, as: third, expect: {jobs: [lost]}}
+      - {at_ms: 50, actor: c, op: claim, expect: {jobs: []}}
+      - {at_ms: 50, actor: a, op: heartbeat, attempt: first}
+      - {at_ms: 50, actor: b, op: retry, attempt: second, retry_at_ms: 100}
+      - {at_ms: 50, actor: ops, op: rescue_expired_leases, expect: {count: 1}}
+      - {at_ms: 51, actor: a, op: complete, attempt: first}
+      - {at_ms: 51, actor: ops, op: expire_jobs, limit: 16}
+    expected:
+      jobs:
+        finish: {status: completed, attempts: 1}
+        retry: {status: cancelled, last_error_code: job_expired, attempts: 1}
+        lost: {status: cancelled, last_error_code: job_expired, attempts: 1}
+        waiting: {status: cancelled, attempts: 0}
+      attempts: {second: {status: failed}, third: {status: lost, error_code: execution_timeout}}
+      dlq: []
+
+  - id: C48_conditional_key_cancel
+    category: dedup
+    suite: governance
+    applies_to: *all
+    summary: Neither a new claim nor a new owner of the same key may be cancelled by a stale lookup.
+    clock: *t0
+    actors: [client, a]
+    initial_state: {jobs: {old: {dedup_key: shared}}}
+    steps:
+      - {at_ms: 0, actor: client, op: get_job_by_dedup_key, queue: default, dedup_key: shared, expect: {job: old, fencing_token: "0"}}
+      - {at_ms: 1, actor: a, op: claim, as: first}
+      - {at_ms: 2, actor: client, op: cancel_by_dedup_key, queue: default, dedup_key: shared, expected_job_id: old, expected_fencing_token: "0", expect: {error: invalid_state_transition}}
+      - {at_ms: 3, actor: a, op: complete, attempt: first}
+      - {at_ms: 4, actor: client, op: cancel_by_dedup_key, queue: default, dedup_key: shared, expected_job_id: old, expected_fencing_token: "1", expect: {error: not_found}}
+      - {at_ms: 5, actor: client, op: enqueue, dedup_key: shared, as: fresh}
+      - {at_ms: 6, actor: client, op: cancel_by_dedup_key, queue: default, dedup_key: shared, expected_job_id: old, expected_fencing_token: "0", expect: {error: invalid_state_transition}}
+      - {at_ms: 7, actor: client, op: get_job_by_dedup_key, queue: default, dedup_key: shared, expect: {job: fresh, status: pending}}
+      - {at_ms: 8, actor: client, op: cancel_by_dedup_key, queue: default, dedup_key: shared, expected_job_id: fresh, expected_fencing_token: "0"}
+    expected: {jobs: {old: {status: completed}, fresh: {status: cancelled, attempts: 0}}}
+
+  - id: C49_dead_preview
+    category: http
+    suite: governance
+    applies_to: *all
+    summary: Filter before paging, exclude Run members and reject private error-code probes.
+    clock: *t0
+    actors: [reader]
+    initial_state:
+      ops: {writes: false, scopes: ["ops:read"], public_labels: [remote_busy]}
+      dead_jobs:
+        same_a: {finished_at_ms: 10, last_error_code: remote_busy, dedup_key: DEDUP_SENTINEL}
+        same_b: {finished_at_ms: 10, last_error_code: remote_busy, fencing_token: "9007199254740993"}
+        upper: {finished_at_ms: 20, last_error_code: remote_busy}
+        private: {finished_at_ms: 17, last_error_code: private_code}
+        other: {finished_at_ms: 18, last_error_code: remote_busy, queue: other}
+        wrong_type: {finished_at_ms: 19, last_error_code: remote_busy, job_type: index}
+        member: {finished_at_ms: 16, last_error_code: remote_busy, run_id: r}
+    steps:
+      - at_ms: 30
+        actor: reader
+        op: http
+        method: GET
+        path: "/api/v1/jobs/dead?queue=default&job_type=fetch&error_code=remote_busy&finished_from=2026-01-01T00:00:00.010Z&finished_before=2026-01-01T00:00:00.020Z&limit=1"
+        as: page
+        expect: {status: 200, jobs: [same_b], fencing_token: "9007199254740993", has_more: true}
+      - {at_ms: 31, actor: reader, op: http, method: GET, path: /api/v1/jobs/dead, next_page_of: page, expect: {status: 200, jobs: [same_a], has_more: false}}
+      - {at_ms: 32, actor: reader, op: http, method: GET, path: "/api/v1/jobs/dead?error_code=private_code", expect: {status: 400, error: invalid_argument}}
+      - {at_ms: 33, actor: reader, op: http, method: GET, path: /api/v1/jobs/dead, expect: {status: 200, count: 6}}
+    expected:
+      responses_without: [member, private_code, DEDUP_SENTINEL, payload_json, result_json, last_error_message, dedup_key, run_id]
+      mutations: 0
+
+  - id: C50_confirmed_dead_replay
+    category: http
+    suite: governance
+    applies_to: *all
+    summary: A second death under the same ID invalidates confirmation; unrelated successes survive.
+    clock: *t0
+    actors: [operator, a]
+    initial_state:
+      ops: {writes: true, scopes: ["ops:read", "ops:replay"]}
+      dead_jobs:
+        changed: {finished_at_ms: 1, fencing_token: "1"}
+        good: {finished_at_ms: 1, fencing_token: "9007199254740993"}
+        taken: {finished_at_ms: 1, fencing_token: "1", dedup_key: shared}
+        gone: {finished_at_ms: 0, fencing_token: "1"}
+    steps:
+      - {at_ms: 1, actor: operator, op: http, method: GET, path: /api/v1/jobs/dead, expect: {status: 200, count: 4}}
+      - {at_ms: 2, actor: a, op: retry_dead_job, job: changed}
+      - {at_ms: 3, actor: a, op: claim, as: again, expect: {jobs: [changed], fencing_token: "2"}}
+      - {at_ms: 4, actor: a, op: fail, attempt: again}
+      - {at_ms: 5, actor: a, op: enqueue, dedup_key: shared, as: replacement}
+      - {at_ms: 6, actor: a, op: cleanup, dead_ms: 6, expect: {jobs: 1}}
+      - at_ms: 7
+        actor: operator
+        op: http
+        method: POST
+        path: /api/v1/jobs/replay
+        body:
+          max_per_second: 10
+          targets:
+            - {id: changed, fencing_token: "1"}
+            - {id: good, fencing_token: "9007199254740993"}
+            - {id: taken, fencing_token: "1"}
+            - {id: gone, fencing_token: "1"}
+        expect: {status: 200, outcomes: [invalid_state_transition, requeued, already_exists, not_found]}
+    expected:
+      jobs:
+        changed: {status: dead, fencing_token: "2"}
+        good: {status: pending, attempts: 0, fencing_token: "9007199254740993"}
+        taken: {status: dead}
+        replacement: {status: pending}
+      min_start_gap_ms: 100
+      handler_calls_during_replay: 0
+
+  - id: C51_governance_permissions
+    category: http
+    suite: governance
+    applies_to: *all
+    summary: Authorize before lookup, isolate all grants and reject malformed selections before mutation.
+    clock: *t0
+    actors: [reader, control, replay, maintenance]
+    initial_state:
+      ops:
+        writes: true
+        grants: {reader: "ops:read", control: "ops:control", replay: "ops:replay", maintenance: "ops:maintenance"}
+      dead_jobs: {j: {finished_at_ms: 0, fencing_token: "1"}}
+    steps:
+      - {at_ms: 1, actor: reader, op: http, method: POST, path: /api/v1/queues/pause, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: control, op: http, method: POST, path: /api/v1/jobs/replay, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: control, op: http, method: POST, path: /api/v1/maintenance/expire, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: replay, op: http, method: POST, path: /api/v1/queues/resume, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: replay, op: http, method: POST, path: /api/v1/maintenance/expire, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: maintenance, op: http, method: POST, path: /api/v1/jobs/replay, body: {}, expect: {status: 403}}
+      - {at_ms: 1, actor: maintenance, op: http, method: POST, path: /api/v1/queues/pause, body: {}, expect: {status: 403}}
+      - {at_ms: 2, actor: control, op: http, method: POST, path: /api/v1/queues/pause, body: {queue: bulk, job_type: fetch}, expect: {status: 200, paused: true}}
+      - {at_ms: 3, actor: reader, op: http, method: GET, path: "/api/v1/queues/pauses?queue=bulk", expect: {status: 200, count: 1}}
+      - {at_ms: 4, actor: control, op: http, method: POST, path: /api/v1/queues/resume, body: {queue: bulk, job_type: fetch}, expect: {status: 200, paused: false}}
+      - {at_ms: 5, actor: maintenance, op: http, method: POST, path: /api/v1/maintenance/expire, body: {limit: 65}, expect: {status: 400}}
+      - {at_ms: 6, actor: maintenance, op: http, method: POST, path: /api/v1/maintenance/expire, body: {}, expect: {status: 200, expired: 0}}
+      - {at_ms: 7, actor: replay, op: http, method: POST, path: /api/v1/jobs/replay, body: {queue: bulk}, expect: {status: 400}}
+      - {at_ms: 8, actor: replay, op: http, method: POST, path: /api/v1/jobs/replay, body: {targets: [{id: j, fencing_token: "1"}, {id: j, fencing_token: "2"}]}, expect: {status: 400}}
+      - {at_ms: 9, actor: replay, op: http, method: POST, path: /api/v1/jobs/replay, body: {targets: [{id: j, fencing_token: 1}]}, expect: {status: 400}}
+      - {at_ms: 10, actor: replay, op: http, method: POST, path: /api/v1/jobs/replay, body: {targets: [{id: j, fencing_token: "9223372036854775808"}]}, expect: {status: 400}}
+    expected: {denied_storage_calls: 0, jobs: {j: {status: dead, fencing_token: "1"}}, pauses: []}
+
+  - id: C52_offline_worker_retention
+    category: maintenance
+    suite: governance
+    applies_to: *all
+    summary: Expire and deregister independently; an old cleanup generation cannot delete a replacement.
+    clock: *t0
+    actors: [w, a, b, scheduler]
+    initial_state: {}
+    steps:
+      - {at_ms: 0, actor: scheduler, op: acquire_leader, lock: scheduler, ttl_ms: 1000, as: sched}
+      - {at_ms: 0, actor: a, op: acquire_leader, lock: maintenance, ttl_ms: 30, as: old}
+      - {at_ms: 0, actor: w, op: upsert_worker, worker_id: graceful, ttl_ms: 100}
+      - {at_ms: 0, actor: w, op: upsert_worker, worker_id: vanished, ttl_ms: 10}
+      - {at_ms: 0, actor: w, op: upsert_worker, worker_id: replaced, ttl_ms: 5}
+      - {at_ms: 1, actor: w, op: deregister_worker, worker_id: graceful}
+      - {at_ms: 20, actor: a, op: cleanup, guard: old, expect: {workers: 0}}
+      - {at_ms: 20, actor: a, op: cleanup, guard: old, workers_ms: 20, expect: {workers: 0}}
+      - {at_ms: 29, actor: a, op: inspect, select_cleanup_candidate: replaced}
+      - {at_ms: 30, actor: b, op: acquire_leader, lock: maintenance, ttl_ms: 100, as: current}
+      - {at_ms: 31, actor: w, op: upsert_worker, worker_id: replaced, ttl_ms: 100, queues: [bulk], job_types: [fetch], concurrency: 2, metadata_json: {lang: en}}
+      - {at_ms: 32, actor: a, op: cleanup, guard: old, workers_ms: 20, expect: {error: fencing_mismatch}}
+      - {at_ms: 32, actor: scheduler, op: cleanup, guard: sched, workers_ms: 20, expect: {error: fencing_mismatch}}
+      - {at_ms: 33, actor: b, op: cleanup, guard: current, workers_ms: 20, limit: 1, expect: {workers: 1}}
+      - {at_ms: 34, actor: b, op: cleanup, guard: current, workers_ms: 20, limit: 1, expect: {workers: 1}}
+      - {at_ms: 35, actor: b, op: cleanup, guard: current, workers_ms: 20, expect: {workers: 0}}
+      - {at_ms: 35, actor: w, op: heartbeat_worker, worker_id: vanished, ttl_ms: 100, expect: {error: not_found}}
+      - {at_ms: 35, actor: w, op: heartbeat_worker, worker_id: replaced, ttl_ms: 100, expect: {queues: [bulk], job_types: [fetch], concurrency: 2, metadata_json: {lang: en}}}
+      - {at_ms: 35, actor: w, op: heartbeat_worker, worker_id: replaced, ttl_ms: 100, queues: [], job_types: [], metadata_json: null, expect: {queues: [], job_types: [], concurrency: 2, metadata_json: null}}
+      - {at_ms: 36, actor: w, op: upsert_worker, worker_id: race, ttl_ms: 1}
+      - {at_ms: 57, actor: b, op: cleanup, guard: current, workers_ms: 20, race: restart}
+      - {at_ms: 57, actor: w, op: upsert_worker, worker_id: race, ttl_ms: 100, race: restart}
+    expected: {online_workers: [race, replaced], offline_workers: [], scheduler_guard_unchanged: true}
+
+  - id: C53_postgres_reverse_key_order
+    category: distributed
+    suite: governance_postgres
+    applies_to: *pg
+    summary: Opposite resource orders on independent connections cannot deadlock or overbook.
+    clock: *t0
+    actors: [ops, a, b]
+    fault_injection: synchronize_candidate_discovery_on_two_pg_connections
+    initial_state:
+      jobs:
+        left_a: {queue: left, concurrency_key: A, priority: 10}
+        left_b: {queue: left, concurrency_key: B}
+        right_b: {queue: right, concurrency_key: B, priority: 10}
+        right_a: {queue: right, concurrency_key: A}
+    steps:
+      - {at_ms: 0, actor: ops, op: set_resource_limit, resource_key: A, max_concurrency: 1}
+      - {at_ms: 0, actor: ops, op: set_resource_limit, resource_key: B, max_concurrency: 1}
+      - {at_ms: 1, actor: a, op: claim, queue: left, limit: 2, lease_ms: 60000, race: reverse}
+      - {at_ms: 1, actor: b, op: claim, queue: right, limit: 2, lease_ms: 60000, race: reverse}
+      - {at_ms: 2, actor: a, op: claim, queue: left, limit: 2}
+      - {at_ms: 2, actor: b, op: claim, queue: right, limit: 2}
+    expected:
+      running_by_key: {A: 1, B: 1}
+      total_attempts: 2
+      deadlocks: 0
+      ambiguous_retries: 0
+      global_or_queue_cap: false
+
+  - id: C54_postgres_listener_reuse
+    category: distributed
+    suite: governance_postgres
+    applies_to: *pg
+    summary: Share one compatible session, survive missed notifications and release the last subscription.
+    clock: *t0
+    actors: [a, b, writer]
+    fault_injection: drop_listen_connection_before_commit
+    initial_state: {listeners: [a, b], same_principal_and_namespace: true}
+    steps:
+      - {at_ms: 0, actor: a, op: inspect, expect: {listen_sessions: 1}}
+      - {at_ms: 0, actor: b, op: inspect, temporary_listeners: [other_principal, other_namespace], expect: {listen_sessions: 3}}
+      - {at_ms: 1, actor: writer, op: begin, mode: write}
+      - {at_ms: 1, actor: writer, op: enqueue_in_tx, as: rolled_back}
+      - {at_ms: 2, actor: writer, op: rollback}
+      - {at_ms: 3, actor: a, op: disconnect, target: listener}
+      - {at_ms: 4, actor: writer, op: enqueue, as: j}
+      - {at_ms: 4, actor: writer, op: upsert_config, scope_type: global, scope_id: default, config_json: {local_limit: 2}}
+      - {at_ms: 5, actor: b, op: inspect, via: fallback_poll, expect: {visible: [j], local_limit: 2}}
+      - {at_ms: 6, actor: a, op: reconnect, target: listener}
+      - {at_ms: 7, actor: writer, op: cancel_job, job: j}
+      - {at_ms: 7, actor: a, op: inspect, via: notification, expect: {cancelled: [j]}}
+      - {at_ms: 7, actor: b, op: inspect, via: notification, expect: {cancelled: [j]}}
+      - {at_ms: 8, actor: a, op: shutdown, expect: {listen_sessions: 1}}
+      - {at_ms: 9, actor: b, op: shutdown, expect: {listen_sessions: 0}}
+    expected: {rollback_notifications: 0, cancelled_visible_to_both: true, cross_principal_sharing: false}
+
+  - id: C55_redis_governance_disconnect
+    category: fallback
+    suite: governance_redis
+    applies_to: *redis
+    summary: An applied cooldown with a lost response cannot migrate, repeat or shorten on reconnect.
+    clock: *t0
+    actors: [a, b]
+    fault_injection: drop_cooldown_reply_after_redis_commit
+    initial_state: {jobs: {j: {concurrency_key: A}}, fallback: {a: fail_closed}}
+    steps:
+      - {at_ms: 0, actor: a, op: set_resource_limit, resource_key: A, max_concurrency: 1}
+      - {at_ms: 1, actor: a, op: cooldown_resource, resource_key: A, delay_ms: 5000, expect: {error: outcome_unknown}}
+      - {at_ms: 2, actor: a, op: disconnect}
+      - {at_ms: 3, actor: a, op: pause_queue, queue: default, expect: {error: backend_unavailable}}
+      - {at_ms: 3, actor: a, op: enqueue, disposable: true, expect: {error: backend_unavailable}}
+      - {at_ms: 4, actor: b, op: claim, expect: {jobs: []}}
+      - {at_ms: 5, actor: a, op: reconnect}
+      - {at_ms: 6, actor: a, op: inspect, expect: {cooldown_until_ms: 5001}}
+      - {at_ms: 5001, actor: b, op: claim, expect: {jobs: [j]}}
+    expected: {local_mutations: 0, cooldown_writes: 1, jobs: {j: {attempts: 1}}}
+
+  - id: C56_governance_cutover
+    category: migration
+    suite: governance_upgrade
+    applies_to: *shared
+    summary: Governed storage requires an explicit barrier and preserves existing work without enabling old writers.
+    clock: *t0
+    actors: [old, operator, reader, worker]
+    fault_injection: try_fresh_pre_governance_writer_after_cutover
+    initial_state: {layout: previous, jobs: {j: {submission_id: kept, fencing_token: "9007199254740993"}}}
+    steps:
+      - {at_ms: 0, actor: reader, op: inspect, read_only: true, expect: {layout_unchanged: true}}
+      - {at_ms: 1, actor: old, op: shutdown}
+      - {at_ms: 2, actor: operator, op: upgrade_storage, expect: {layout_by_backend: {sqlite: "0004", postgres: "0004", redis: "0002"}}}
+      - {at_ms: 3, actor: operator, op: pause_queue, queue: default}
+      - {at_ms: 4, actor: old, op: claim, fresh_handle: true, expect: {error: invalid_state_transition}}
+      - {at_ms: 5, actor: worker, op: claim, expect: {jobs: []}}
+      - {at_ms: 6, actor: operator, op: resume_queue, queue: default}
+      - {at_ms: 7, actor: worker, op: enqueue, submission_id: kept, expect: {job: j, deduplicated: true}}
+      - {at_ms: 8, actor: worker, op: claim, expect: {jobs: [j], fencing_token: "9007199254740994"}}
+    expected: {default_expiry: null, default_execution_timeout_ms: null, jobs: {j: {attempts: 1}}}
 
 

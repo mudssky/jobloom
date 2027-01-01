@@ -13,13 +13,81 @@ in real handlers on every SDK/backend. Apply `valid` in order, reject each
 on both Job and Attempt. A language-native test may additionally exercise
 malformed strings that cannot be represented portably in JSON.
 
+## M8 governance review inventory
+
+The [governance rules](../README.md#18-claim-protection-and-recovery-m8)
+add 17 vectors, **not** 17 passing SDK tests. All four SDKs must eventually
+produce the same applicable results. Each new native suite is independent
+of the existing 39 scenarios and the C30 direction receipts.
+
+| Suite | Backends | Cases |
+| --- | --- | --- |
+| `governance` | Memory, SQLite, PostgreSQL, Redis | C40–C41 pause intersection and serialization; C42–C44 progress, interval replacement and cooldown; C45–C47 deadlines and expiry; C48 key ownership; C49–C51 preview, confirmed replay and grants; C52 maintenance |
+| `governance_postgres` | PostgreSQL | C53 reverse lock order; C54 shared listener and lost wakeup |
+| `governance_redis` | Redis | C55 lost cooldown reply, no local control |
+| `governance_upgrade` | SQLite, PostgreSQL, Redis | C56 version barrier and preserved legacy Job |
+
+The vector checker always validates the full inventory. During contract
+review, `check-native.py` identifies a baseline-only run explicitly. Add
+`--require-governance` to **require** all 58 new pairs now; missing tests
+must fail, not produce partial receipts. Once either SQL 0004 file exists
+or an SDK reports any governance case, that SDK's full gate is automatic
+and cannot be disabled. A baseline result is never a release pass for M8.
+
+### Governance driver conventions
+
+- **C40–C41:** exercise both serialization orders on independent handles.
+  Also verify the queue/type intersection when clearing the type first.
+  A new claim after pause acknowledgment cannot reserve an Attempt.
+- **C42:** read [claim-windows.json](claim-windows.json) directly. For
+  each shape and window seed a fresh namespace with N blocked inputs
+  followed by one winner. Use either independent Jobs or members of one
+  active Run with one free slot. Hold A on the other queue. Count every
+  empty claim and inspected candidate across all streams, not just the
+  selected rows. Stop on the first nonempty result or fail at `max_calls`.
+  Record work per call. Re-run with a live cooldown instead of a holder;
+  also open A mid-scan and prove it wins again ahead of lower priority work.
+- **C43–C47:** check the actual persisted gates, Attempt history, counters
+  and receipt after each transition. Use a deterministic clock for the
+  exact boundary and a second connection to verify durable results. In
+  C45 all mutators race using the **same** captured proof; a skipped lock
+  may move recovery to the following bounded pass. Also exercise late
+  handler return after the runtime signals cancellation.
+- **C48–C51:** `dead_jobs` seeds retained standalone failures unless a
+  parent is specified. Seed its terminal membership and counters too.
+  `next_page_of` repeats the filters of that request with the returned
+  cursor. Use actual HTTP adapters. Translate fixture IDs, never tokens.
+  Check results in selection order and measure pacing with a monotonic
+  clock. Denied writes must not access storage, including on malformed
+  input. Repeat writes with a read-only controller and check 403.
+- **C52:** keep the scheduler live across maintenance takeover. Recheck
+  both deregistered and TTL-expired rows, including a concurrent fresh
+  registration. Verify deletion counts and absence of dangling indexes.
+- **C53–C55:** use real disposable services, not a simulated Memory backend.
+  In C53 synchronize discovery, not two already-held conflicting locks.
+  In C54 force one fallback poll/heartbeat after listener loss; verify
+  distinct credentials and namespaces never share a session, releasing
+  temporary listeners at the end of their probe. Drop the
+  actual post-commit Redis reply in C55; count writes at the authority.
+- **C56:** seed the previous SQL 0003 or Redis 0001 layout. Verify the
+  matching entry of `layout_by_backend` only. Probe a **fresh** legacy
+  writer after cutover; do not infer that old live connections were fenced.
+  Use isolated fixtures and the [cutover sequence](../README.md#governance-cutover).
+
+For milestone acceptance also exchange control and claim roles across
+SDKs on each durable authority (pause, cooldown, expiry and replay). For
+both SQL dialects swap the limit writer and claimant in C43–C44. Recheck
+the original authority after lost replies. These are additional integration
+probes; neither an ordinary C30 enqueue/complete nor a static vector check
+demonstrates them.
+
 ## Driver conventions
 
 - Start each case with an isolated namespace. Seed the named Job, Run and
   Schedule fixtures from `initial_state` using the defaults at the top of the
   file. A Run's task_type defaults to the Job type, its concurrency to 1.
   Each Run item is addressable by its item_key. An empty state means no rows.
-  Fixture aliases stand for opaque IDs. For C02 assign same_a and same_b to
+  Fixture aliases stand for opaque IDs. In C02 and C49 assign same_a and same_b to
   the lower and higher actual IDs respectively. C30's seed_token is test-only
   fixture setup, never a public command.
 - `at_ms` and all instant fields ending in `_ms` are offsets from the case's
@@ -68,7 +136,7 @@ The first two commands check the vectors and inventory only. `--evidence`
 is repeatable. Each JSON file covers one SDK/backend/suite and contains
 `spec_version` (`v1`), `sdk` (`rust`, `go`, `python`, `ts`), `backend`, `suite`,
 `peer_sdk` (interop only), and `results`: one object per required case
-with `id` (C01–C39), `test` (actual test name) and `status` (only `passed`
+with `id` (C01–C56), `test` (actual test name) and `status` (only `passed`
 counts). The native runner must aggregate all subtests and preserve failures
 and skips. The checker validates supplied reports only; it does not execute
 tests, infer results from source names, or certify unreported targets.
@@ -121,8 +189,10 @@ if a native test fails or is skipped, or if the isolated services are absent.
 The Python gate uses pytest JUnit results from the installed SDK, with
 the `dev,sqlite,postgres,redis` extras. The TypeScript gate builds the SDK
 and reads Node's TAP results, including skips and TODOs. Each SDK must
-pass all 138 applicable case/backend pairs across 24 suites.
-The Rust runner also requires its separate DST check. Go's race detector
+pass all 138 baseline case/backend pairs across 24 suite/backend reports.
+With governance required this becomes 196 pairs across 33 reports per SDK.
+Rust uses the backend test binaries or `ops::cNN_<backend>` for C29 and
+C49–C51. The runner also requires its separate DST check. Go's race detector
 requires CGO; it does not replace the pure-Go run. `--evidence-dir DIR`
 writes per-target reports only after a successful complete run. CI uses
 these gates as regression checks, not a proof of exactly-once delivery.
@@ -134,4 +204,4 @@ directory. Go also checks contention on every backend; set
 `scripts/test-services.sh python3 scripts/check-chaos.py` with the installed
 Python SDK to kill a worker after automatic renewal, race recovery on
 all three durable stores and reject stale writes. These probes supplement,
-rather than increase, the 39 numbered scenarios.
+rather than increase, the numbered scenarios.
