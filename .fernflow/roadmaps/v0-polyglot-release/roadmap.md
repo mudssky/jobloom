@@ -31,6 +31,19 @@ Go 运行时先行，两类 SQL 和 Redis 随后独立验收，CLI 后接入，M
 - M6-B / M6-C / M6-D 按语言独立并行落地 Go、Python、TypeScript 与 Rust 实现；
 - M6-E 交付 WebUI 只读 Workers 视图、跨语言（Go + Python/TS）真实数据库互操作回归测试与文档更新。
 
+## v0-7-runtime-config-defaults
+
+面向多后端资源效率与跨语言运行态热管控的加性扩展（`v0.3.0`）：
+- 按存储后端（SQLite vs PostgreSQL）区分默认轮询与调度间隔，补齐 Python `PostgresBackend` 的 `LISTEN/NOTIFY` 实时唤醒；
+- `spec/v1` revision `0003` 新增轻量 DB 驱动配置表（非敏感 JSON + `revision`），支持跨集群 `global_limit` / 单节点 `local_limit` 并发上限、`draining` 优雅停接活、业务分层默认配置及可选 Schema 注册校验（写时兜底校验 + UI 自动表单）；
+- M7 核心能力落地后，同步重写英文/中文 README 与官网（`website/`），突出零中间件、跨语言多进程并发与差异化定位。
+
+## v0-8-lightweight-durable-steps
+
+远期探索（`v0.4.0+`，保持零独立编排 Server 与纯原生四语言库基因）：
+- 第一档：借鉴数据库检查点思路，以单张可选表支持 `step(key, fn)` 断点续跑（面向高成本 AI/媒体任务防重复执行）及声明式 `depends_on` 扇出汇聚；
+- 第二档（按需评估）：引入 `waiting` 挂起态与 `signal` 外部事件唤醒，支撑长耗时人工审批与跨天休眠而不占用 Worker 并发槽位。
+
 ## 后端与界面分轨
 
 后端与界面独立推进。M4/M5 的后端批次使用 `task plan --scope backend --next`，以已验收的 M2 为依赖；版本号与发布次序不变。第二版原型已确认，M3 的 React 控制台、嵌入与集成按 frontend 范围推进；后端任务不修改 webui/，Rust 与 CI 共享文件按顺序处理。

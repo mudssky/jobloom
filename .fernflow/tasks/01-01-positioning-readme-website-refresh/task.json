@@ -1,0 +1,37 @@
+{
+  "id": "positioning-readme-website-refresh",
+  "name": "positioning-readme-website-refresh",
+  "title": "优化 README 与官网（website/），突出跨语言多进程并发、零中间件与差异化优势",
+  "description": "重写 JobLoom 英文/中文 README 与官网（website/）首屏叙事、对比矩阵和场景示例：突出单库跨语言多进程 Worker 协同（Rust/Go/Python/TS）、原生 global/local 并发上限与动态热配置、内嵌联邦 Ops WebUI，以及与 River/Asynq/Oban/Celery/Temporal 的清晰定位对比，避免当前文档过于平淡。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-7-runtime-config-defaults"
+    }
+  }
+}

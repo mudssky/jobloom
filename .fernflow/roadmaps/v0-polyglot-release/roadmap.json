@@ -116,6 +116,30 @@
         "12-31-m6-ts-rust-worker-limits",
         "12-31-m6-interop-webui"
       ]
+    },
+    {
+      "id": "v0-7-runtime-config-defaults",
+      "title": "M7 · 差异化后端默认参数与轻量动态配置中心",
+      "target_version": "v0.3.0",
+      "acceptance": "SQLite/PG 差异化默认轮询与 Python PG LISTEN/NOTIFY 落地；spec/v1 rev 0003 新增轻量配置表与 Schema 注册校验，支持 global/local 并发上限与非敏感业务配置跨四语言热生效。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-backend-aware-runtime-defaults",
+        "01-01-dynamic-worker-config-discussion",
+        "01-01-positioning-readme-website-refresh"
+      ]
+    },
+    {
+      "id": "v0-8-lightweight-durable-steps",
+      "title": "M8 · 远期探索：轻量步骤存档（Step Checkpoint）、任务依赖与挂起信号",
+      "target_version": "v0.4.0",
+      "acceptance": "在不引入中心 Server 或重型回放引擎的前提下，按需分档落地跨四语言的 step(key, fn) 断点续跑、声明式 depends_on 汇聚与可选 waiting/signal 唤醒。",
+      "checkpoint": "review",
+      "external_ref": null,
+      "tasks": [
+        "01-01-lightweight-durable-steps-and-deps"
+      ]
     }
   ]
 }

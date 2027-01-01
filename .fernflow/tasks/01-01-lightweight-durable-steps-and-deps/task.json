@@ -1,0 +1,37 @@
+{
+  "id": "lightweight-durable-steps-and-deps",
+  "name": "lightweight-durable-steps-and-deps",
+  "title": "远期探索：轻量步骤存档（Step Checkpoint）、任务依赖（depends_on）与可选挂起信号（Wait/Signal）",
+  "description": "远期规划（v0.4.0+）：借鉴 DBOS 的零中间件数据库检查点思路，分两档演进：第一档以单张 jobloom_step_checkpoints 表实现跨四语言的 step(key, fn) 断点续跑及轻量 depends_on 扇出汇聚；第二档按需评估 waiting 挂起态与 signal 外部事件唤醒（面向长耗时 AI Agent 与人类审批场景），不引入中心 Server 或重型确定性回放引擎。",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P3",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gemini-4-neon",
+          "host": "claude"
+        }
+      ],
+      "roadmap": "v0-polyglot-release",
+      "milestone": "v0-8-lightweight-durable-steps"
+    }
+  }
+}
