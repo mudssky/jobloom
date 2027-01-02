@@ -1,0 +1,35 @@
+{
+  "id": "worker-fault-signals",
+  "name": "worker-fault-signals",
+  "title": "验证 Worker 领取、续租与结算故障的可见性和恢复",
+  "description": "利用已有观测信号和隔离故障验证四 SDK，识别误报、静默失败及提交回执丢失风险。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-02-runtime-fault-detection",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
