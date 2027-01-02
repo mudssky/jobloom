@@ -15,14 +15,22 @@ import (
 // WithQueuePolicy shares the runtime slot limit, including for named queues;
 // a full or draining runtime returns idle without probing storage.
 func (l *Loom) RunOnce(ctx context.Context, queue string, limit int) (int, error) {
-	// Start calls runOnce directly and reports its own errors. Observe each
-	// rejected one-shot settlement once without double-counting that loop.
-	n, err := l.runOnce(ctx, ctx, queue, limit, -1)
-	l.observeError(err)
-	return n, err
+	return l.runOnce(ctx, ctx, queue, limit, -1)
 }
 
-func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot int) (int, error) {
+func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot int) (count int, err error) {
+	// Stopping admission cancels pending claims, not a running handler or
+	// its settlement. Filter cancellation against the phase that actually failed.
+	phase := admit
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Even after cancellation, uncertain writes and stale owners matter.
+		if slot < 0 || phase.Err() == nil || IsCode(err, ErrFencingMismatch.Code) || IsCode(err, ErrOutcomeUnknown.Code) {
+			l.observeError(err)
+		}
+	}()
 	if limit < 1 || l.options.validate() != nil || !l.queues.valid() {
 		return 0, ErrInvalidArgument
 	}
@@ -59,6 +67,7 @@ func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot in
 	req := ClaimRequest{Queue: queue, WorkerID: l.instanceID, Limit: 1,
 		LeaseDuration: l.options.LeaseDuration, AcceptedJobTypes: types}
 	for n := 0; n < limit; n++ {
+		phase = admit
 		if err := admit.Err(); err != nil {
 			return n, err
 		}
@@ -66,6 +75,7 @@ func (l *Loom) runOnce(admit, work context.Context, queue string, limit, slot in
 		if err != nil || len(claims) == 0 {
 			return n, err
 		}
+		phase = work
 		c := claims[0]
 		l.mu.RLock()
 		reg, ok := l.jobHandlers[c.Job.JobType]

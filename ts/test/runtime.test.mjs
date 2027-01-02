@@ -167,6 +167,79 @@ test('ambiguous acknowledgement never reinvokes the handler, fails the job or pu
   assert.deepEqual(events, [{ kind: 'error', code: 'outcome_unknown' }])
 })
 
+for (const method of ['claim', 'heartbeat', 'complete']) {
+  test(`managed ${method} failure is observed but not settled; recovery respects the lease`, { timeout: 4000 }, async t => {
+    let now = 1000
+    const backend = new MemoryBackend({ clock: () => now }), ctrl = new AbortController(), events = []
+    const app = new JobLoom({ backend, leaseMs: 90, observe(event) { events.push(event); ctrl.abort() } })
+    const monitor = app.monitor()
+    t.mock.method(backend, method, async () => { throw new JobLoomError('backend_unavailable') }, { times: 1 })
+    app.registerJob('fetch', async (job, { signal }) => {
+      if (method === 'heartbeat' && job.attempts === 1) await new Promise(resolve => {
+        signal.addEventListener('abort', resolve, { once: true })
+      })
+      return 'done'
+    })
+    const { job } = await app.enqueue('fetch', null, { maxAttempts: 2 })
+    await app.start(ctrl.signal)
+    assert.deepEqual(events, [{ kind: 'error', code: 'backend_unavailable' }])
+    assert.match(await monitor.metrics(), /jobloom_job_duration_seconds_count 0\n/)
+    const row = await backend.getJob(job.id)
+    assert.equal(row.status, method === 'claim' ? 'pending' : 'running')
+    assert.equal(row.attempts, method === 'claim' ? 0 : 1)
+    if (method !== 'claim') {
+      assert.equal(await app.runOnce(), 0)
+      now = row.lockedUntil
+      assert.deepEqual(await backend.rescueExpiredLeases(), [job.id])
+    }
+    assert.equal(await app.runOnce(), 1)
+    assert.equal((await backend.getJob(job.id)).result, 'done')
+  })
+}
+
+test('drain distinguishes a cancelled claim from a failed settlement', { timeout: 4000 }, async t => {
+  for (const method of ['claim', 'complete']) {
+    const backend = new MemoryBackend(), ctrl = new AbortController(), events = []
+    const app = new JobLoom({ backend, observe: event => events.push(event) })
+    t.mock.method(backend, method, async () => {
+      ctrl.abort()
+      throw new JobLoomError('backend_unavailable')
+    })
+    app.registerJob('fetch', () => 'done')
+    const { job } = await app.enqueue('fetch')
+    await app.start(ctrl.signal)
+    assert.deepEqual(events, method === 'claim' ? [] : [{ kind: 'error', code: 'backend_unavailable' }])
+    assert.equal((await backend.getJob(job.id)).status, method === 'claim' ? 'pending' : 'running')
+  }
+})
+
+for (const code of ['outcome_unknown', 'fencing_mismatch']) {
+  test(`drain reports ${code} without confirming or replaying the job`, { timeout: 4000 }, async t => {
+    const backend = new MemoryBackend(), ctrl = new AbortController(), events = []
+    const app = new JobLoom({ backend, observe: event => events.push(event) })
+    const monitor = app.monitor(), handler = t.mock.fn(() => 'done')
+    const complete = backend.complete.bind(backend)
+    t.mock.method(backend, 'complete', async (owner, result) => {
+      if (code === 'fencing_mismatch') await backend.cancelJob(owner.jobId)
+      ctrl.abort() // Stop admission before the in-flight write responds.
+      await complete(owner, result)
+      throw new JobLoomError('outcome_unknown')
+    })
+    app.registerJob('fetch', handler)
+    const { job } = await app.enqueue('fetch')
+    await app.start(ctrl.signal)
+    assert.deepEqual(events, [{ kind: 'error', code }])
+    const metrics = await monitor.metrics()
+    assert.match(metrics, /jobloom_job_duration_seconds_count 0\n/)
+    if (code === 'fencing_mismatch') assert.match(metrics, /jobloom_fencing_mismatch_total 1\n/)
+    const row = await backend.getJob(job.id)
+    assert.equal(row.status, code === 'outcome_unknown' ? 'completed' : 'cancelled')
+    assert.equal(row.result, code === 'outcome_unknown' ? 'done' : undefined)
+    assert.equal(await app.runOnce(), 0)
+    assert.equal(handler.mock.callCount(), 1)
+  })
+}
+
 test('retry precedence, zero delay, terminal override, null cache and observer isolation', async () => {
   let now = 10000, calls = 0
   const b = new MemoryBackend({ clock: () => now })
@@ -313,7 +386,7 @@ test('C31 blocked draining heartbeat cannot delay handler cancellation or race d
 
 test('shutdown stops admission, drains an acknowledged callback and can restart cleanly', { timeout: 4000 }, async () => {
   const started = deferred(), finish = deferred(), ctrl = new AbortController()
-  const app = new JobLoom({ pollIntervalMs: 10 })
+  const events = [], app = new JobLoom({ pollIntervalMs: 10, observe: event => events.push(event) })
   app.registerJob('fetch', async () => { started.resolve(); await finish.promise })
   const first = (await app.enqueue('fetch', {}, { priority: 1 })).job
   const next = (await app.enqueue('fetch')).job
@@ -323,6 +396,7 @@ test('shutdown stops admission, drains an acknowledged callback and can restart 
   ctrl.abort()
   finish.resolve()
   await loop
+  assert.deepEqual(events.map(event => event.kind), ['job_settled'])
   assert.equal((await app.backend.getJob(first.id)).status, 'completed')
   assert.equal((await app.backend.getJob(next.id)).status, 'pending')
   const again = app.start()

@@ -100,6 +100,7 @@ async fn losing_a_lease_signals_the_handler_and_reports_failure() {
 #[tokio::test(start_paused = true)]
 async fn shutdown_drains_a_single_slot_and_stops_admissions() {
     let loom = timed_loom();
+    let mut events = loom.observe();
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
     loom.register_job("slow", move |_, _| {
@@ -120,6 +121,14 @@ async fn shutdown_drains_a_single_slot_and_stops_admissions() {
         .unwrap();
     let stats = &loom.backend().queue_stats().await.unwrap()[0];
     assert_eq!((stats.pending, stats.running, stats.completed), (1, 0, 1));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Observation::Settled {
+            status: JobStatus::Completed,
+            ..
+        })
+    ));
+    assert!(events.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

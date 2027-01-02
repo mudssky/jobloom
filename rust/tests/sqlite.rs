@@ -30,6 +30,78 @@ async fn store(dir: &tempfile::TempDir, prefix: &str, migrate: bool) -> SqliteBa
 }
 
 #[tokio::test]
+async fn managed_worker_rejected_writes_are_not_settlements() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    for stage in ["claim", "renew", "complete"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(store(&dir, "fault_", true).await);
+        // Reject the actual transition without breaking presence or metrics reads.
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_write BEFORE UPDATE ON fault_jobs
+             WHEN (OLD.job_type='claim' AND OLD.status='pending' AND NEW.status='running')
+               OR (OLD.job_type='renew' AND OLD.status='running' AND NEW.status='running')
+               OR (OLD.job_type='complete' AND NEW.status='completed')
+             BEGIN SELECT RAISE(ABORT,'PRIVATE'); END;",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let app = JobLoom::with_backend("fault", db.clone())
+            .with_lease_duration(Duration::from_secs(3))
+            .unwrap();
+        let (entered, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        app.register_job(stage, move |ctx, _| {
+            entered.send(ctx.cancellation).unwrap();
+            async move {
+                if stage == "renew" {
+                    std::future::pending::<()>().await;
+                }
+                ExecutionResult::completed(None)
+            }
+        })
+        .unwrap();
+        let job = app.enqueue(stage, ()).unwrap().send().await.unwrap().job;
+        let monitor = app.monitor();
+        let mut events = app.observe();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            async move { app.start(stop).await }
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            Observation::Error {
+                code: "backend_unavailable"
+            },
+            "{stage}"
+        );
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        assert!(events.is_empty());
+        let row = db.get_job(&job.id).await.unwrap();
+        if stage == "claim" {
+            assert_eq!((row.status, row.attempts), (JobStatus::Pending, 0));
+        } else {
+            assert_eq!((row.status, row.attempts), (JobStatus::Running, 1));
+            assert!(calls.try_recv().unwrap().is_cancelled());
+        }
+        assert!(calls.try_recv().is_err());
+        let metrics = monitor.metrics().await.unwrap();
+        assert!(metrics.contains(&format!(
+            "jobloom_queue_wait_seconds_count {}\n",
+            row.attempts
+        )));
+        assert!(metrics.contains("jobloom_job_duration_seconds_count 0\n"));
+        assert!(metrics.contains("jobloom_backend_degraded 0\n"));
+    }
+}
+
+#[tokio::test]
 async fn managed_commit_wakes_an_idle_local_worker() {
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();

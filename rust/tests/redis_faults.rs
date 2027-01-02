@@ -897,6 +897,86 @@ async fn c87_step_lost_acknowledgement() {
 
 #[tokio::test]
 #[ignore = "requires test Redis"]
+async fn managed_worker_reports_lost_completion_reply_during_drain() {
+    let cfg = config();
+    let link = Proxy::new(&cfg.url, true).await;
+    let writer = Arc::new(
+        RedisBackend::connect(RedisConfig {
+            url: link.url(),
+            ..cfg.clone()
+        })
+        .await
+        .unwrap(),
+    );
+    let peer = RedisBackend::connect(cfg).await.unwrap();
+    let app = JobLoom::with_backend("drain", writer.clone());
+    let monitor = app.monitor();
+    let mut events = app.observe();
+    let stop = CancellationToken::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let halt = stop.clone();
+    app.register_job("fetch", move |_, _| {
+        halt.cancel();
+        let gate = gate.clone();
+        async move {
+            gate.notified().await;
+            ExecutionResult::completed(Some(json!(42)))
+        }
+    })
+    .unwrap();
+    peer.submit_run(SubmitRunRequest::new(
+        "fetch",
+        vec![SubmitRunItem::new(json!({}))],
+    ))
+    .await
+    .unwrap();
+    let task = tokio::spawn(async move { app.start(stop).await });
+    // Wait for the server's draining marker, not a delay or just the stop request.
+    let draining = WorkerFilter {
+        status: Some(WorkerStatus::Draining),
+        ..Default::default()
+    };
+    timeout(Duration::from_secs(5), async {
+        while peer
+            .list_workers(draining.clone())
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    link.drop_dispatch_reply();
+    release.notify_one();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Observation::Error {
+            code: "outcome_unknown"
+        }
+    );
+    assert!(events.is_empty());
+    connected(&writer, true).await;
+    assert_eq!(link.dispatch_counts(), (1, 1));
+    let rows = peer.list_jobs(Default::default()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let job = &rows[0];
+    assert_eq!((job.status, job.attempts), (JobStatus::Completed, 1));
+    assert_eq!(job.result_json, Some(json!(42)));
+    let metrics = monitor.metrics().await.unwrap();
+    assert!(metrics.contains("jobloom_queue_wait_seconds_count 1\n"));
+    assert!(metrics.contains("jobloom_job_duration_seconds_count 0\n"));
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
 async fn c75_dispatch_and_finish_lost_reply() {
     let cfg = config();
     let link = Proxy::new(&cfg.url, true).await;

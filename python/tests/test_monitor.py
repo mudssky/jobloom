@@ -364,6 +364,90 @@ async def test_fencing_once_and_no_unconfirmed_duration(background):
     assert "jobloom_fencing_mismatch_total 1\n" in text
 
 
+@pytest.mark.parametrize("stage", ["claim", "heartbeat", "complete", "fail_or_retry"])
+async def test_worker_storage_failure_is_not_a_business_settlement(stage):
+    clock, stop = Clock(), asyncio.Event()
+    store = MemoryBackend(clock=clock)
+    events = []
+
+    def observe(event):
+        events.append(event)
+        stop.set()
+
+    app = JobLoom(store, lease_ms=150, observer=observe)
+    monitor = app.monitor()
+    cancelled = asyncio.Event()
+
+    @app.task()
+    async def fetch(job):
+        if stage == "heartbeat" and job.attempts == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        if stage == "fail_or_retry" and job.attempts == 1:
+            raise ValueError("handler failed")
+        return "ok"
+
+    job = (await app.enqueue("fetch")).job
+    original = getattr(store, stage)
+    setattr(store, stage, AsyncMock(side_effect=JobLoomError("backend_unavailable")))
+    await asyncio.wait_for(app.start(stop), 2)
+    assert events == [Observation("error", code="backend_unavailable")]
+    assert cancelled.is_set() == (stage == "heartbeat")
+    row = await store.get_job(job.id)
+    claimed = stage != "claim"
+    assert (row.status, row.attempts) == (("running", 1) if claimed else ("pending", 0))
+    text = await monitor.metrics()
+    assert f"jobloom_queue_wait_seconds_count {int(claimed)}\n" in text
+    assert "jobloom_job_duration_seconds_count 0\n" in text
+    setattr(store, stage, original)
+    clock.ms += app.lease_ms
+    assert await store.rescue_expired_leases() == ([job.id] if claimed else [])
+    assert await app.run_once() == 1
+    assert (await store.get_job(job.id)).result_json == "ok"
+
+
+@pytest.mark.parametrize("lose_reply", [False, True])
+async def test_worker_settlement_reply_during_drain(lose_reply):
+    stop, draining = asyncio.Event(), asyncio.Event()
+    events = []
+    app = JobLoom(observer=events.append)
+    monitor = app.monitor()
+    complete, presence = app.backend.complete, app.backend.heartbeat_worker
+
+    async def mark_draining(*args, **kwargs):
+        if kwargs["status"] == "draining":
+            draining.set()
+        return await presence(*args, **kwargs)
+
+    async def delayed_reply(*args):
+        row = await complete(*args)
+        stop.set()
+        await draining.wait()  # admission stopped; the committed result is in flight
+        if lose_reply:
+            raise JobLoomError("outcome_unknown")
+        return row
+
+    app.backend.heartbeat_worker = mark_draining
+    app.backend.complete = AsyncMock(side_effect=delayed_reply)
+    fetch = AsyncMock(return_value="ok")
+    app.register_job("fetch", fetch)
+    job = (await app.enqueue("fetch")).job
+    await asyncio.wait_for(app.start(stop), 2)
+    if lose_reply:
+        assert events == [Observation("error", code="outcome_unknown")]
+    else:
+        assert [(e.kind, e.status) for e in events] == [("job_settled", "completed")]
+    text = await monitor.metrics()
+    assert f"jobloom_job_duration_seconds_count {int(not lose_reply)}\n" in text
+    row = await app.backend.get_job(job.id)
+    assert (row.status, row.result_json, row.attempts) == ("completed", "ok", 1)
+    assert await app.run_once() == 0
+    app.backend.complete.assert_awaited_once()
+    fetch.assert_awaited_once()
+
+
 async def test_metrics_health_and_recovery_survive_a_full_diagnostic_queue():
     clock = Clock()
     db = MemoryBackend(clock=clock)

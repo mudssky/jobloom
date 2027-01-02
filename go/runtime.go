@@ -620,11 +620,8 @@ func (l *Loom) worker(g *runGroup, slot int) {
 		g.inFlight++
 		l.mu.Unlock()
 
-		n, err := l.runOnce(g.admit, g.work, queue, 1, slot)
+		n, _ := l.runOnce(g.admit, g.work, queue, 1, slot)
 		l.releaseSlot(g)
-		if err != nil && (g.admit.Err() == nil || IsCode(err, ErrFencingMismatch.Code)) {
-			l.observeError(err)
-		}
 		if n > 0 {
 			continue
 		}

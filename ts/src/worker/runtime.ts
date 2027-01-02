@@ -452,8 +452,11 @@ export class JobLoom {
     return this.backend.jobNow ? this.backend.jobNow(id) : this.backend.now()
   }
 
-  async #execute(claim: ClaimedJob, registration: Registration, parent: AbortSignal) {
+  async #execute(claim: ClaimedJob, parent: AbortSignal) {
     const { job, owner, attempt } = claim
+    this.#registry?.claimed(attempt.startedAt - job.runAt)
+    const registration = this.#handlers.get(job.jobType)
+    check(registration, 'registry_not_configured')
     const { retry, gate, ttlMs, handler } = registration
     // The handler may freely change its copy. Capture identity, timing, key
     // and budget before any host code runs, including the optional cache.
@@ -529,6 +532,11 @@ export class JobLoom {
     }
   }
 
+  #acceptedJobTypes() {
+    check(this.#handlers.size, 'registry_not_configured')
+    return [...this.#handlers.keys()]
+  }
+
   async #claim(queue: string | undefined, acceptedJobTypes: string[], admission: AbortSignal) {
     admission.throwIfAborted()
     if (this.#draining || (this.#explicitPolicy && this.#inFlight > this.#localLimit)) return
@@ -547,15 +555,11 @@ export class JobLoom {
   }
 
   async #pass(queue: string | undefined, limit: number, admission: AbortSignal, work: AbortSignal): Promise<number> {
-    const acceptedJobTypes = [...this.#handlers.keys()]
-    check(acceptedJobTypes.length, 'registry_not_configured')
+    const acceptedJobTypes = this.#acceptedJobTypes()
     for (let n = 0; n < limit; n++) {
       const claim = await this.#claim(queue, acceptedJobTypes, admission)
       if (!claim) return n
-      this.#registry?.claimed(claim.attempt.startedAt - claim.job.runAt)
-      const handler = this.#handlers.get(claim.job.jobType)
-      check(handler, 'registry_not_configured')
-      await this.#execute(claim, handler, work)
+      await this.#execute(claim, work)
     }
     return limit
   }
@@ -846,11 +850,19 @@ export class JobLoom {
       }
       const hint = wake?.signal
       this.#inFlight++
-      let more = false
+      let more = false, claim: ClaimedJob | undefined
       try {
-        more = await this.#pass(undefined, 1, admission, work) > 0
+        claim = await this.#claim(undefined, this.#acceptedJobTypes(), admission)
+        if (claim) {
+          await this.#execute(claim, work)
+          more = true
+        }
       } catch (error) {
-        if (!admission.aborted) this.#error(error)
+        // Stopping admission leaves accepted work active until the drain deadline.
+        // Even after cancellation, a lost reply or stale proof needs reconciliation.
+        const cancelled = claim ? work.aborted : admission.aborted
+        if (!cancelled || (error instanceof JobLoomError &&
+          (error.code === 'outcome_unknown' || error.code === 'fencing_mismatch'))) this.#error(error)
       } finally {
         this.#inFlight--
         group.slotAvailable?.notify()

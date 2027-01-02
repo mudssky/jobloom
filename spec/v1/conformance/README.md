@@ -49,6 +49,14 @@ does not erase that failure, a clean sweep restores zero, and stopping and
 restarting do not retain elapsed time or failures. A stale callback or a
 failed handler is not a failed scan. Do not add storage reads for the gauges.
 
+For managed Worker fault observation, fail a claim, lose a renewal, and
+reject a settlement. None of these storage failures should emit a confirmed
+settlement or duration sample. Separately commit the settlement, then lose
+its acknowledgement during graceful drain. With a live, unsaturated local
+observer, expect one `outcome_unknown` error and no confirmed settlement.
+Verify the stored result, no direct replay, and a quiet normal stop. This
+checks the existing acknowledgement rule, not reliable event delivery.
+
 ## M8 governance inventory
 
 The [governance rules](../README.md#18-claim-protection-and-recovery-m8)

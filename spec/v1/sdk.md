@@ -190,6 +190,10 @@ Do not initiate registration after observing stop. A blocked presence update
 must not postpone the cancellation deadline for active handlers. This is not
 a promise that a driver can interrupt an in-flight write: preserve ownership
 checks, serialize cleanup and never infer rollback from cancellation.
+Stopping admission must not silence failures of already admitted Jobs
+during graceful drain. Report failed renewals and rejected or uncertain
+settlements through the existing best-effort local error observation, not
+as confirmed settlements or a reason to replay the handler.
 
 ### Bounded due discovery
 
