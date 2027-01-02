@@ -854,7 +854,7 @@ export class JobLoom {
     }
   }
 
-  async #serve(group: Group, signal?: AbortSignal) {
+  async #serve(group: Group, signal?: AbortSignal, onStarted?: () => Awaitable<void>) {
     const stop = () => group.admission.abort()
     signal?.addEventListener('abort', stop, { once: true })
     if (signal?.aborted) stop()
@@ -935,6 +935,10 @@ export class JobLoom {
     }))
     group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue()))
     if (this.#maintenance) group.track(this.#maintain(group, this.#maintenance), this.#error)
+    // A host notification must never delay shutdown or break the runtime.
+    if (onStarted) void Promise.resolve().then(() => {
+      if (!admission.aborted) return onStarted()
+    }).catch(this.#error)
     if (!admission.aborted) await new Promise<void>(resolve => {
       admission.addEventListener('abort', () => resolve(), { once: true })
     })
@@ -965,13 +969,16 @@ export class JobLoom {
   }
 
   /** Supervise workers, scheduler and lease recovery until signal or stop().
+   * onStarted fires once after preflight and loop launch, not on startup
+   * failure or early cancellation. It is not awaited; failures are observed.
+   * Keep supervising the returned promise for exit.
    * The host owns cancellation; no process-global signal handlers are installed. */
-  async start(signal?: AbortSignal): Promise<void> {
+  async start(signal?: AbortSignal, onStarted?: () => Awaitable<void>): Promise<void> {
     check(!this.backend.readOnly, 'forbidden')
     // Starting a new group must not reset outstanding manual reservations.
     check(!this.#group && !this.#ticking && (!this.#explicitPolicy || !this.#inFlight), 'already_exists')
     const group = this.#group = new Group()
-    group.done = this.#serve(group, signal)
+    group.done = this.#serve(group, signal, onStarted)
     return group.done
   }
 

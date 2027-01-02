@@ -1122,13 +1122,26 @@ class JobLoom:
             if notified:
                 self._wake_workers()
 
-    async def start(self, stop: asyncio.Event | None = None) -> None:
-        """Run workers, scheduling and lease recovery until stop or cancellation."""
+    async def start(
+        self, stop: asyncio.Event | None = None, *, started: asyncio.Event | None = None
+    ) -> None:
+        """Run workers, scheduling and lease recovery until stop or cancellation.
+
+        Pass a fresh, unset event as `started` to signal once after preflight
+        and loop launch. It is not a health check. Supervise this coroutine
+        as well: a failed or cancelled startup leaves the event unset.
+        """
         require(self._stop is None and not self._stopping, "already_exists")
         require(not getattr(self.backend, "read_only", False), "forbidden")
         self._dispatch.check_scheduler()
         stop = stop if stop is not None else asyncio.Event()
         require(isinstance(stop, asyncio.Event))
+        if started is not None:
+            require(
+                isinstance(started, asyncio.Event)
+                and started is not stop
+                and not started.is_set()
+            )
         self._stop = stop
         self._done.clear()
         self._local_limit = self.concurrency
@@ -1137,12 +1150,12 @@ class JobLoom:
         self._dyn_tick = self._tick
         self._spawned_workers = 0
         workers_enabled = bool(self._executor.jobs and not self._scheduler_only)
-        started = False
+        needs_drain = False
         try:
             await self._scheduler.preflight(stop)
             if stop.is_set():
                 return
-            started = True
+            needs_drain = True
             if self._supports_configs():
                 previous: dict[str, tuple[int, str]] = {}
                 await self._sync_configs_once(previous, stop, workers_enabled=False)
@@ -1159,10 +1172,12 @@ class JobLoom:
             self._spawn(self._loop(self._reconcile, self._rescue, stop))
             if self._maintenance_policy is not None:
                 self._spawn(self._maintenance_loop(stop))
+            if started is not None and not stop.is_set():
+                started.set()
             await stop.wait()
         finally:
             try:
-                if started:
+                if needs_drain:
                     stop.set()
                     await self._drain()
             finally:

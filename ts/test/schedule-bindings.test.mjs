@@ -73,7 +73,8 @@ test('future and paused bindings fail before startup side effects; corrected bin
   const reads = t.mock.method(backend, 'getSchedule')
   const unused = ['upsertWorker', 'tryAcquire', 'claim', 'claimScheduleRun', 'listSchedules', 'listDueSchedules']
     .map(name => t.mock.method(backend, name))
-  await assert.rejects(app.start(AbortSignal.timeout(3000)), {
+  const failed = t.mock.fn(), restarted = t.mock.fn()
+  await assert.rejects(app.start(AbortSignal.timeout(3000), failed), {
     ...changed, message: 'JobLoom: invalid_state_transition: start schedule=daily bound=1 observed=2',
   })
   assert.deepEqual(reads.mock.calls.map(c => c.arguments), [[def.id]])
@@ -81,10 +82,13 @@ test('future and paused bindings fail before startup side effects; corrected bin
   assert.deepEqual(await backend.getSchedule(def.id), paused)
   assert.deepEqual(await backend.listScheduleRuns(def.id), [])
   await app.registerSchedule(newer, noop, { expectedRevision: 2 })
-  const running = app.start()
+  const running = app.start(undefined, restarted)
   try {
     await eventually(async () => (await backend.listJobs())[0].status === 'completed', 'restart did not serve work')
+    assert.equal(restarted.mock.callCount(), 1)
   } finally { await app.stop(); await running }
+  assert.equal(failed.mock.callCount(), 0)
+  assert.equal(restarted.mock.callCount(), 1)
 })
 
 test('startup distinguishes absent or wrong-kind rows from read errors and supports cancellation', async t => {
@@ -93,15 +97,18 @@ test('startup distinguishes absent or wrong-kind rows from read errors and suppo
   const failure = new JobLoomError('backend_unavailable')
   const read = t.mock.method(backend, 'getSchedule', async () => { throw failure })
   const presence = t.mock.method(backend, 'upsertWorker')
-  await assert.rejects(app.start(), error => error === failure)
+  const failed = t.mock.fn(), cancelled = t.mock.fn()
+  await assert.rejects(app.start(undefined, failed), error => error === failure)
+  assert.equal(failed.mock.callCount(), 0)
   read.mock.mockImplementation(async () => { throw new JobLoomError('not_found') })
   await assert.rejects(app.start(), { ...changed, message: /observed=missing$/ })
   read.mock.mockImplementation(async () => ({ ...state, targetKind: 'enqueue' }))
   await assert.rejects(app.start(), changed)
   const entered = Promise.withResolvers(), blocked = Promise.withResolvers()
   read.mock.mockImplementation(() => { entered.resolve(); return blocked.promise })
-  const ctrl = new AbortController(), running = app.start(ctrl.signal)
+  const ctrl = new AbortController(), running = app.start(ctrl.signal, cancelled)
   await entered.promise
+  assert.equal(cancelled.mock.callCount(), 0)
   ctrl.abort()
   await running
   assert.equal(presence.mock.callCount(), 0)
@@ -111,6 +118,7 @@ test('startup distinguishes absent or wrong-kind rows from read errors and suppo
     blocked.resolve({ ...state, revision: 2 })
     await eventually(() => presence.mock.callCount() === 1, 'aborted start prevented retry')
   } finally { await app.stop(); await retry }
+  assert.equal(cancelled.mock.callCount(), 0)
 })
 
 test('startup drains pending registration and ignores a concurrently unbound stale read', async t => {

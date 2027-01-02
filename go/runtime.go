@@ -205,6 +205,16 @@ func (g *runGroup) launch(f func()) {
 // ErrBackendUnavailable. Handlers must honor context cancellation: Go cannot
 // forcibly interrupt host code. Unacknowledged work is recovered by lease.
 func (l *Loom) Start(ctx context.Context) error {
+	return l.StartWithReady(ctx, nil)
+}
+
+// StartWithReady runs Start and closes started once preflight has passed and
+// the configured loops have launched. Supply a fresh channel for each call;
+// only the runtime may close it. A nil channel disables notification.
+// Startup failure or cancellation before launch leaves the channel open.
+// Also wait for the return value: startup does not imply continued health,
+// leadership or successful worker registration.
+func (l *Loom) StartWithReady(ctx context.Context, started chan<- struct{}) error {
 	if reader, ok := l.backend.(interface{ ReadOnly() bool }); ok && reader.ReadOnly() {
 		return ErrForbidden
 	}
@@ -301,6 +311,9 @@ func (l *Loom) Start(ctx context.Context) error {
 				l.observeError(err)
 			}
 		})
+	}
+	if started != nil && ctx.Err() == nil {
+		close(started)
 	}
 	<-ctx.Done()
 	l.mu.Lock()

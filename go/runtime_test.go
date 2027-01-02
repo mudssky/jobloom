@@ -54,9 +54,68 @@ func startTest(t *testing.T, l *Loom) (context.CancelFunc, <-chan error) {
 	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
 	t.Cleanup(stop)
 	done := make(chan error, 1)
-	go func() { done <- l.Start(ctx) }()
-	eventually(t, func() bool { l.mu.RLock(); defer l.mu.RUnlock(); return l.running != nil })
+	started := make(chan struct{})
+	go func() { done <- l.StartWithReady(ctx, started) }()
+	select {
+	case _, open := <-started:
+		if open {
+			t.Fatal("startup must close the channel, not wait for a receiver")
+		}
+	case err := <-done:
+		t.Fatalf("runtime exited before startup: %v", err)
+	case <-ctx.Done():
+		t.Fatal("startup timed out")
+	}
 	return stop, done
+}
+
+func TestStartWithReadySchedulerOnly(t *testing.T) {
+	app := New(WithRuntime(RuntimeOptions{SchedulerOnly: true}))
+	for range 2 {
+		stop, done := startTest(t, app)
+		rejected := make(chan struct{})
+		if err := app.StartWithReady(t.Context(), rejected); !errors.Is(err, ErrAlreadyExists) {
+			t.Fatalf("concurrent start: %v", err)
+		}
+		stop()
+		checked(t, receive(t, done))
+		assertNotStarted(t, rejected)
+	}
+}
+
+func assertNotStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+		t.Fatal("unexpected startup notification")
+	default:
+	}
+}
+
+type unavailablePresence struct {
+	*MemoryBackend
+	interrupt context.CancelFunc
+}
+
+func (p unavailablePresence) UpsertWorker(context.Context, WorkerRegistration) (Worker, error) {
+	if p.interrupt != nil {
+		p.interrupt()
+	}
+	return Worker{}, ErrBackendUnavailable
+}
+
+func TestStartWithReadyDuringPresenceFailure(t *testing.T) {
+	// The first heartbeat is retryable; cancellation during it is not.
+	stop, done := startTest(t, New(WithBackend(unavailablePresence{MemoryBackend: NewMemoryBackend()})))
+	stop()
+	checked(t, receive(t, done))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	app := New(WithBackend(unavailablePresence{MemoryBackend: NewMemoryBackend(), interrupt: cancel}))
+	started := make(chan struct{})
+	checked(t, app.StartWithReady(ctx, started))
+	assertNotStarted(t, started)
 }
 
 func TestRuntimeDrainsBusySlots(t *testing.T) {

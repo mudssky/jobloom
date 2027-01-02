@@ -676,10 +676,19 @@ pub async fn c62_callback_retirement_fence(f: Fixture) {
         .await
         .unwrap();
     assert_eq!(rebound.revision, 3);
-    let stale = timeout(Wall::from_secs(3), old.start(CancellationToken::new()))
-        .await
-        .expect("recreated binding did not fail at startup")
-        .unwrap_err();
+    let (started, notification) = tokio::sync::oneshot::channel();
+    let stale = timeout(
+        Wall::from_secs(3),
+        old.start_with_started(
+            old.default_runtime_options(),
+            CancellationToken::new(),
+            started,
+        ),
+    )
+    .await
+    .expect("recreated binding did not fail at startup")
+    .unwrap_err();
+    assert!(notification.await.is_err());
     assert_eq!(stale.code(), "invalid_state_transition");
     assert!(stale.to_string().contains("observed=3"));
     error(

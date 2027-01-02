@@ -19,7 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -285,6 +285,31 @@ impl JobLoom {
     /// A timed-out shutdown aborts outstanding futures without acknowledging
     /// unfinished jobs; the next reconciler can recover them by lease.
     pub async fn start_with(&self, options: RuntimeOptions, stop: CancellationToken) -> Result<()> {
+        self.run_managed(options, stop, None).await
+    }
+
+    /// Like [`Self::start_with`], but send `()` once after startup checks pass
+    /// and the configured loops have launched. Startup failure or early
+    /// cancellation drops the sender without sending. A dropped receiver
+    /// does not stop the runtime.
+    ///
+    /// This is not proof of leadership or ongoing health. Keep supervising
+    /// the returned future for errors and cancellation after notification.
+    pub async fn start_with_started(
+        &self,
+        options: RuntimeOptions,
+        stop: CancellationToken,
+        started: oneshot::Sender<()>,
+    ) -> Result<()> {
+        self.run_managed(options, stop, Some(started)).await
+    }
+
+    async fn run_managed(
+        &self,
+        options: RuntimeOptions,
+        stop: CancellationToken,
+        mut started: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         options.validate()?;
         if self.dispatch_policy.is_some() || options.enqueue_leader {
             self.dispatcher()?;
@@ -393,6 +418,13 @@ impl JobLoom {
                     tasks.spawn(async move { loom.worker(selector, slot, halt).await });
                 }
                 spawned = spawned.max(limit);
+            }
+            // The first iteration launches the initial worker slots; later
+            // iterations only adjust capacity after configuration changes.
+            if let Some(sender) = started.take()
+                && !stop.is_cancelled()
+            {
+                let _ = sender.send(());
             }
             tokio::select! {
                 () = stop.cancelled() => break,

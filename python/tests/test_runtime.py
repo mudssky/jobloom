@@ -147,6 +147,53 @@ async def test_uncertain_confirmation_is_not_replayed_or_counted():
 
 
 @pytest.mark.asyncio
+async def test_scheduler_only_signals_once_without_waiter_or_completed_tick():
+    class Startup(asyncio.Event):
+        calls = 0
+
+        def set(self):
+            self.calls += 1
+            super().set()
+
+    app = JobLoom(scheduler_only=True)
+    started, stop, ticking = Startup(), asyncio.Event(), asyncio.Event()
+
+    async def blocked_tick():
+        ticking.set()
+        await stop.wait()
+        return 0
+
+    app.tick = blocked_tick
+    runtime = asyncio.create_task(app.start(stop, started=started))
+    try:
+        await asyncio.wait_for(ticking.wait(), 2)
+        assert started.is_set() and not runtime.done()
+        assert not await app.list_workers()
+    finally:
+        stop.set()
+        await asyncio.wait_for(runtime, 2)
+    assert started.calls == 1
+    with pytest.raises(JobLoomError, match="invalid_argument"):
+        await asyncio.wait_for(app.start(started=started), 2)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_worker_registration_prevents_start_notification():
+    app = JobLoom()
+    started, stop = asyncio.Event(), asyncio.Event()
+    with pytest.raises(JobLoomError, match="invalid_argument"):
+        await asyncio.wait_for(app.start(stop, started=stop), 2)
+
+    async def interrupted(*args, **kwargs):
+        stop.set()
+        raise JobLoomError("backend_unavailable")
+
+    app.backend.upsert_worker = interrupted
+    await asyncio.wait_for(app.start(stop, started=started), 2)
+    assert not started.is_set() and not app._background
+
+
+@pytest.mark.asyncio
 async def test_start_drains_and_stops_admission_before_returning():
     app = JobLoom(poll_interval_ms=5)
     entered, finish, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()

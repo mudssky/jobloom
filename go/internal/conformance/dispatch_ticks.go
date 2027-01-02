@@ -481,7 +481,13 @@ func retireCallback(s *scenario) {
 	// requesting the first page, not merely skip this occurrence.
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
 	defer cancel()
-	s.code(before.app.Start(ctx), "invalid_state_transition")
+	started := make(chan struct{})
+	s.code(before.app.StartWithReady(ctx, started), "invalid_state_transition")
+	select {
+	case <-started:
+		s.want(false, "stale startup signalled success")
+	default:
+	}
 	s.want(before.claims.Load() == claims, "stale startup attempted a claim")
 	_, err = before.app.TriggerScheduleNow(s.ctx, "cb")
 	s.code(err, "invalid_state_transition")

@@ -173,6 +173,11 @@ const batch = await app.submitRun({
   even when paused or not yet due. Review the definition and rebind before
   restarting. A later conflict is observed without consuming the occurrence
   or blocking the rest of the page.
+- For a local startup signal pass `app.start(signal, onStarted)`. The optional
+  callback runs once after preflight and loop launch, including in scheduler-only
+  mode. It is not awaited; callback failures go to error observation. Race a
+  fresh notification against exit, cancellation and a startup deadline, then
+  keep supervising exit. Startup does not guarantee leadership or worker presence.
 - The default queue is `default`; concurrency defaults to one and the lease
   to 30 seconds. Automatic renewal continues independently of progress calls.
   A handler receives a detached, private Job snapshot. Return JSON or no

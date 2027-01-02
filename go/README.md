@@ -50,6 +50,12 @@ prints the matching ID and writes `search-index.json`.
 - Register handlers before `loom.Start(ctx)`. Cancellation stops admissions;
   handlers must honor their own contexts. Delivery is at least once within
   the retry budget. Lease fencing does not undo external side effects.
+- For supervised startup, run `loom.StartWithReady(ctx, started)` in a
+  goroutine with a fresh `started := make(chan struct{})`. The SDK closes
+  it after preflight and loop launch, not on failure. Select on it **and**
+  the buffered exit result, cancellation and a startup timer. Disarm the
+  timer on success; keep watching for exit. On timeout cancel and drain.
+  This signal does not promise leadership, worker presence or ongoing health.
 - `loom.HTTPHandler()` is read-only by default, **not authenticated**. Keep it
   on a trusted mount or supply a host authorizer. The Cobra CLI's `ui` command
   serves the bundled console, inventory and Ops API on loopback.

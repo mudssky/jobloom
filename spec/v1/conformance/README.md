@@ -139,6 +139,11 @@ registry is needed for automatic or manual Enqueue.
   registered substitute, in C62. Starting the stale instance after recreation
   must fail preflight; if already running it skips the stale callback and
   reports the conflict. Neither path spends the fresh occurrence.
+  In native startup tests, request the one-shot notification: stale binding,
+  read failure and cancellation during preflight must not signal. After
+  repair the same instance signals a fresh receiver exactly once before
+  shutdown. Also exercise no callbacks, scheduler-only mode and an absent
+  waiter. Receipt must not depend on election or a successful first tick.
 - **C63.** Expand the five groups in the stated order to `s0000` through
   `s0065` (four decimal digits), all at the same instant. The first 20
   have no callback, the next 22 lack target permission and the next 22

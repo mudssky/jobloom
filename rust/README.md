@@ -46,6 +46,13 @@ honor `ctx.cancellation` when spawning additional work. Production side
 effects must be idempotent. A lost lease blocks a state update, not an HTTP
 request that was already sent.
 
+To supervise startup, pass a fresh `tokio::sync::oneshot::channel()` sender
+to `loom.start_with_started(options, stop, sender)`. Only `Ok(())` from the
+receiver signals that checks passed and loops launched. A closed channel
+without a value is **not** success. Race notification against runtime exit,
+cancellation and a startup timeout. Keep supervising the runtime after
+startup; the signal does not guarantee leadership or ongoing health.
+
 | Cargo feature | Entry point |
 | --- | --- |
 | `sqlite` | `JobLoom::sqlite("queue.db").await?` for a managed file, or `SqliteBackend::from_pool` for host transactions |
@@ -240,7 +247,7 @@ async fn install(loom: JobLoom) -> jobloom::Result<JobLoom> {
   claiming or advancing the row. Manual execution is also rejected.
   Use a revision-guarded edit to repair it; policy sees the original
   spelling of the invalid target and the canonical replacement.
-- `start` and `start_with` verify every locally bound callback by ID before
+- All managed starts verify every locally bound callback by ID before
   publishing worker presence or starting any loops, even for paused or
   future schedules. Propagate startup errors to the host; spawning a task
   is not proof of readiness. On `invalid_state_transition`, review the

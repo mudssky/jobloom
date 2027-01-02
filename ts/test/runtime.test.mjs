@@ -206,6 +206,29 @@ test('retry precedence, zero delay, terminal override, null cache and observer i
   assert.equal(calls, 2)
 })
 
+test('scheduler-only startup needs no bindings or waiting receiver', { timeout: 4000 }, async t => {
+  const events = [], app = new JobLoom({ schedulerOnly: true, observe: event => events.push(event) })
+  const cancelled = t.mock.fn()
+  await app.start(AbortSignal.abort(), cancelled)
+  assert.equal(cancelled.mock.callCount(), 0)
+
+  const started = deferred(), pending = deferred()
+  const notify = t.mock.fn(() => { started.resolve(); return pending.promise })
+  const running = app.start(undefined, notify)
+  await started.promise
+  await assert.rejects(app.start(), { code: 'already_exists' })
+  await app.stop()
+  await running
+  assert.equal(notify.mock.callCount(), 1)
+  pending.resolve()
+
+  const retry = app.start(undefined, () => { throw new Error('receiver unavailable') })
+  try {
+    await eventually(() => events.some(e => e.kind === 'error' && e.code === 'internal_error'),
+      'notification failure was not observed')
+  } finally { await app.stop(); await retry }
+})
+
 test('shutdown stops admission, drains an acknowledged callback and can restart cleanly', { timeout: 4000 }, async () => {
   const started = deferred(), finish = deferred(), ctrl = new AbortController()
   const app = new JobLoom({ pollIntervalMs: 10 })

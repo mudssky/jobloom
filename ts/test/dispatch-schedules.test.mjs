@@ -188,7 +188,7 @@ dispatch('C61', async (_t, f) => {
   }
 })
 
-dispatch('C62', async (_t, { store, peer, at }) => {
+dispatch('C62', async (t, { store, peer, at }) => {
   const old = new JobLoom({ backend: store }), fresh = scheduler(peer)
   const def = { id: 'cb', intervalSeconds: 1 }, calls = []
   const bind = () => old.registerSchedule(def, () => { calls.push('old') })
@@ -204,7 +204,9 @@ dispatch('C62', async (_t, { store, peer, at }) => {
   await assert.rejects(fresh.declareSchedule({ ...declare('cb'), expectedRevision: 2 }), changed)
   const live = await fresh.registerSchedule(def, () => { calls.push('fresh') }, { expectedRevision: 2 })
   assert.equal(live.revision, 3)
-  await assert.rejects(old.start(AbortSignal.timeout(3000)), { ...changed, message: /start schedule=cb bound=1 observed=3$/ })
+  const started = t.mock.fn()
+  await assert.rejects(old.start(AbortSignal.timeout(3000), started), { ...changed, message: /start schedule=cb bound=1 observed=3$/ })
+  assert.equal(started.mock.callCount(), 0)
   await assert.rejects(old.registerSchedule({ ...def, intervalSeconds: 2 }, () => {}), changed)
   await assert.rejects(old.triggerScheduleNow('cb'), changed)
   await at(live.nextRunAt)

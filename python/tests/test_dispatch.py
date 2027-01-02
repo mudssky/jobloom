@@ -268,6 +268,10 @@ async def test_C62_callback_retirement_fence(case: Case):
         await old.register_schedule(ScheduleDef.every("cb", 2), lambda: None)
     with pytest.raises(JobLoomError, match=STALE):
         await old.trigger_schedule_now("cb")
+    started = asyncio.Event()
+    with pytest.raises(JobLoomError, match=STALE):
+        await asyncio.wait_for(old.start(started=started), 3)
+    assert not started.is_set()
     await case.until(live.next_run_at)
     assert await old.tick() == 0 and await fresh.tick() == 1
     await fresh.shutdown()

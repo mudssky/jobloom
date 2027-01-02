@@ -32,8 +32,10 @@ async def test_future_callback_conflict_precedes_work_and_allows_restart(case: C
     assert paused.revision == 2 and paused.next_run_at > await case.peer.now()
 
     async def rejected(revision):
+        started = asyncio.Event()
         with pytest.raises(JobLoomError) as caught:
-            await asyncio.wait_for(app.start(stop), 3)
+            await asyncio.wait_for(app.start(stop, started=started), 3)
+        assert not started.is_set()
         assert caught.value.code == STALE
         assert f"start callback 'future': bound=1, observed={revision}" in str(
             caught.value
@@ -56,8 +58,11 @@ async def test_future_callback_conflict_precedes_work_and_allows_restart(case: C
     await rejected(4)
     await app.register_schedule(new, lambda: None, expected_revision=4)
     await case.peer.pause_schedule(old.id)
-    runtime = asyncio.create_task(app.start(stop))
+    started = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop, started=started))
     try:
+        await asyncio.wait_for(started.wait(), 3)
+        assert not runtime.done()
         await asyncio.wait_for(worked.wait(), 3)
     finally:
         stop.set()
@@ -115,8 +120,10 @@ async def test_preflight_rejects_missing_or_wrong_kind_and_preserves_read_errors
         raise JobLoomError(failure)
 
     store.get_schedule = failed
+    started = asyncio.Event()
     with pytest.raises(JobLoomError) as caught:
-        await asyncio.wait_for(app.start(), 2)
+        await asyncio.wait_for(app.start(started=started), 2)
+    assert not started.is_set()
     assert caught.value.code == (failure if failure == "backend_unavailable" else STALE)
     assert not await app.list_workers() and not app._background
     store.get_schedule = read
@@ -188,9 +195,11 @@ async def test_preflight_read_can_be_cancelled_or_superseded(action):
         return row
 
     store.get_schedule = blocked
-    runtime = asyncio.create_task(app.start(stop))
+    started = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop, started=started))
     try:
         await asyncio.wait_for(entered.wait(), 2)
+        assert not started.is_set()
         assert not await app.list_workers() and not app._background
         if action == "cancel":
             runtime.cancel()
@@ -204,12 +213,14 @@ async def test_preflight_read_can_be_cancelled_or_superseded(action):
             else:
                 await app.unregister_schedule("cb", expected_revision=1)
             release.set()
-            await wait_registered(app)
+            await asyncio.wait_for(started.wait(), 2)
+            assert app._worker_registered
     finally:
         release.set()
         stop.set()
         if not runtime.cancelled():
             await asyncio.wait_for(runtime, 2)
+    assert started.is_set() == (action in ("replace", "unbind"))
     assert not app._background
     await run_until_registered(app)
 

@@ -59,7 +59,9 @@ func TestScheduleBindingPreflight(t *testing.T) {
 	}
 	_, err = app.RegisterScheduleAtRevision(ctx, def, noOpCallback, 1)
 	assertConflict("register", err)
-	assertConflict("start", app.Start(ctx))
+	rejected := make(chan struct{})
+	assertConflict("start", app.StartWithReady(ctx, rejected))
+	assertNotStarted(t, rejected)
 	_, err = app.TriggerScheduleNow(ctx, def.ID)
 	assertConflict("manual", err)
 	state, err := p.GetSchedule(ctx, def.ID)
@@ -74,7 +76,10 @@ func TestScheduleBindingPreflight(t *testing.T) {
 	_, err = peer.RegisterSchedule(ctx, Every("unbound", time.Hour), noOpCallback)
 	checked(t, err)
 	stop, done := startTest(t, app)
-	eventually(t, func() bool { return p.registrations.Load() > 0 })
+	assertNotStarted(t, rejected)
+	if p.registrations.Load() == 0 {
+		t.Fatal("signalled before initial registration attempt")
+	}
 	stop()
 	checked(t, receive(t, done))
 }
@@ -91,9 +96,11 @@ func TestScheduleBindingReadAndReplacement(t *testing.T) {
 		if failure == ErrNotFound {
 			want = ErrInvalidTransition
 		}
-		if err = app.Start(ctx); !errors.Is(err, want) {
+		started := make(chan struct{})
+		if err = app.StartWithReady(ctx, started); !errors.Is(err, want) {
 			t.Fatalf("read %v: %v", failure, err)
 		}
+		assertNotStarted(t, started)
 	}
 	active, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -102,7 +109,9 @@ func TestScheduleBindingReadAndReplacement(t *testing.T) {
 		<-ctx.Done()
 		return ScheduleState{}, ctx.Err()
 	}
-	checked(t, app.Start(active))
+	started := make(chan struct{})
+	checked(t, app.StartWithReady(active, started))
+	assertNotStarted(t, started)
 	if p.registrations.Load() != 0 {
 		t.Fatal("published presence before validating callbacks")
 	}

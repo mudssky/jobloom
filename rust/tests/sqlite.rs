@@ -641,7 +641,7 @@ async fn callback_preflight_cancellation_rebind_and_removal() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{
-        sync::Notify,
+        sync::{Notify, oneshot},
         time::{Duration, timeout},
     };
 
@@ -687,11 +687,20 @@ async fn callback_preflight_cancellation_rebind_and_removal() {
         .execute(&pool)
         .await
         .unwrap();
-    let err = timeout(deadline, app.start(CancellationToken::new()))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let (started, notification) = oneshot::channel();
+    let err = timeout(
+        deadline,
+        app.start_with_started(
+            app.default_runtime_options(),
+            CancellationToken::new(),
+            started,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert_eq!(err.code(), "backend_unavailable");
+    assert!(notification.await.is_err());
     sqlx::query("ALTER TABLE unavailable RENAME TO jobloom_schedules")
         .execute(&pool)
         .await
@@ -706,11 +715,20 @@ async fn callback_preflight_cancellation_rebind_and_removal() {
             let stop = CancellationToken::new();
             let node = app.clone();
             let halt = stop.clone();
-            let task = tokio::spawn(async move { node.start(halt).await });
+            let (started, mut notification) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                node.start_with_started(node.default_runtime_options(), halt, started)
+                    .await
+            });
             gate.1.notified().await;
+            assert_eq!(
+                notification.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
             if action == "cancel" {
                 stop.cancel();
                 task.await.unwrap().unwrap();
+                assert!(notification.await.is_err());
                 assert!(
                     db.list_workers(WorkerFilter::default())
                         .await
@@ -727,14 +745,13 @@ async fn callback_preflight_cancellation_rebind_and_removal() {
                 app.unregister_schedule("future", 2).await.unwrap();
             }
             gate.2.notify_one();
+            notification.await.unwrap();
             let online = WorkerFilter {
                 status: Some(WorkerStatus::Online),
                 ..Default::default()
             };
-            while db.list_workers(online.clone()).await.unwrap().is_empty() {
-                assert!(!task.is_finished(), "rejected a concurrent {action}");
-                tokio::task::yield_now().await;
-            }
+            assert!(!task.is_finished(), "rejected a concurrent {action}");
+            assert!(!db.list_workers(online).await.unwrap().is_empty());
             stop.cancel();
             task.await.unwrap().unwrap();
         })

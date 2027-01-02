@@ -270,6 +270,14 @@ cannot forcibly interrupt a synchronous handler running in a thread.
 non-TTY streams use plain `key=value`. The bounded `app.observe()` queue
 is best effort, not an audit log.
 
+To gate service startup, pass a fresh, unset `asyncio.Event` to
+`asyncio.create_task(app.start(stop, started=started))`. It is set once
+after preflight and loop launch, even in scheduler-only mode. Race
+`started.wait()` against the runtime task, cancellation and a startup
+deadline. A failed startup leaves the event unset; always propagate the
+task's error. Keep supervising the task after startup: this event does
+not prove leadership or ongoing health.
+
 Use `@app.schedule("scan", interval_seconds=60)` on a zero-argument handler
 or `await app.register_schedule(ScheduleDef.every("scan", 60), handler)`.
 Decorators only declare work. Call `await app.prepare()` to publish pending

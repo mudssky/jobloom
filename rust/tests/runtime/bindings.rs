@@ -1,4 +1,30 @@
 use super::*;
+use tokio::sync::oneshot;
+
+#[tokio::test(start_paused = true)]
+async fn scheduler_only_signals_without_callbacks_or_workers() {
+    let app = timed_loom();
+    let options = RuntimeOptions {
+        concurrency: 0,
+        ..app.default_runtime_options()
+    };
+    let stop = CancellationToken::new();
+    let (started, notification) = oneshot::channel();
+    let runtime = app.start_with_started(options, stop.clone(), started);
+    tokio::pin!(runtime);
+    tokio::select! {
+        result = &mut runtime => panic!("exited before cancellation: {result:?}"),
+        result = timeout(Duration::from_secs(2), notification) => result.unwrap().unwrap(),
+    }
+    assert!(
+        app.list_workers(WorkerFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    stop.cancel();
+    runtime.await.unwrap();
+}
 
 fn check_conflict(error: JobLoomError, stage: &str, bound: i64, observed: i64) {
     assert_eq!(error.code(), "invalid_state_transition");
@@ -83,10 +109,16 @@ async fn stale_future_callback_prevents_startup_until_rebound() {
     app.register_schedule_with_revision(def, 2, || async { Ok(None) })
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), app.start(stop))
-        .await
-        .unwrap()
-        .unwrap();
+    // A caller abandoning its notification must not prevent normal work.
+    let (started, notification) = oneshot::channel();
+    drop(notification);
+    timeout(
+        Duration::from_secs(2),
+        app.start_with_started(app.default_runtime_options(), stop, started),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(db.get_job(&job.id).await.unwrap().attempts, 1);
 }
 
@@ -104,12 +136,19 @@ async fn due_conflict_reports_without_consuming_or_blocking_neighbors() {
         .await
         .unwrap();
     let stop = CancellationToken::new();
+    let (started, notification) = oneshot::channel();
     let task = tokio::spawn({
         let app = app.clone();
         let stop = stop.clone();
-        async move { app.start(stop).await }
+        async move {
+            app.start_with_started(app.default_runtime_options(), stop, started)
+                .await
+        }
     });
-    tokio::task::yield_now().await;
+    timeout(Duration::from_secs(2), notification)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !db.list_workers(WorkerFilter::default())
             .await

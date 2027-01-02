@@ -166,6 +166,23 @@ stored layout is `invalid_state_transition`. Preserve the browser-safe TS root.
   contention. Never silently rebind. No new
   per-tick inventory reads or cross-process invalidation protocol.
 
+### Managed startup notification
+
+Each managed start may take a fresh, one-shot `started` notification. Signal
+once after mandatory startup checks (including callback preflight) pass and
+the configured loops have been launched, even on a scheduler-only node or
+with no local callbacks. Never signal on startup failure or if cancellation
+has already been observed. Do not wait for a receiver, reuse a previous
+attempt's signal or turn a dropped receiver into an error. The original
+start call still reports errors and completes only on exit.
+
+This is a local lifecycle milestone, not an admission barrier, a health
+probe or proof of leadership, worker presence or successful processing.
+Retryable background failures remain retryable. Race the notification
+against exit, cancellation and a startup deadline; an already known exit
+or cancellation takes precedence. Disarm only the deadline on success,
+keep supervising exit and drain the old runtime before retrying.
+
 ### Bounded due discovery
 
 Scheduler ticks must **not** call the complete Ops inventory.
