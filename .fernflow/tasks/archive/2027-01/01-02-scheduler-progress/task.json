@@ -1,0 +1,35 @@
+{
+  "id": "scheduler-progress",
+  "name": "scheduler-progress",
+  "title": "区分调度扫描卡住、连续失败和正常空闲",
+  "description": "复现监控可读但托管调度没有进展的情况，验证发现、恢复和误报边界；不新增存储读取或后台探针。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-02-runtime-fault-detection",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}

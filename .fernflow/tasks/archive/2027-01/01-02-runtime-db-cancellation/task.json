@@ -1,0 +1,35 @@
+{
+  "id": "runtime-db-cancellation",
+  "name": "runtime-db-cancellation",
+  "title": "审计数据库等待与取消边界，复现并修复停机阻塞",
+  "description": "核对四 SDK 托管运行时的存储等待、取消与排空，优先复现并修复现有取消信号未生效的小缺口，不增默认超时或改变重试语义。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-02-runtime-fault-detection",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
