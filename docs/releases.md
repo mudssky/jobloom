@@ -7,6 +7,7 @@
 - 动态配置支持分层合并和热调整并发、排空状态及轮询周期。控制台区分继承、清除与显式值。
 - 队列治理增加分范围暂停、受控死信重放、执行超时和保留策略。
 - [定时入队与批次收尾](polyglot-workers.md#7-from-a-local-callback-to-enqueue)允许调度器和消费者使用不同语言；[步骤存档](polyglot-workers.md#8-resume-a-job-with-steps)允许同一 Job 在重试或被接管时复用已提交的结果。
+- Go SDK 和 CLI 使用 `modernc.org/sqlite` v1.42.2，修复取消查询后残留的读快照可能阻塞后续写入的问题。CLI 压缩包内含对应平台的 `THIRD-PARTY-NOTICES.txt`。
 
 **从 0.2.x 等旧版升级需要停写。** 0.6.0 仍使用 Spec v1，但持久化要求 SQL `0006` 或 Redis `0004`，不协商旧布局。先[排空、隔离旧进程并备份](best-practices.md#6-启用队列治理与回滚)，再升级整个命名空间并一起切换 SDK 和 CLI。Redis 要显式逐页升级。回滚时恢复匹配的备份和旧客户端，不能只降级进程。
 

@@ -10,6 +10,25 @@ cd "$(dirname "$0")/../go"
 export CGO_ENABLED=0 GOWORK=off
 flags="-s -w -X github.com/mudssky/jobloom/go/internal/cli.buildVersion=$version"
 
+# Collect the modules linked for this target, not test dependencies or the
+# host platform's graph. The console already embeds its own license files.
+cli_notices() {
+    printf 'Go standard library\n\n'
+    cat "$(go env GOROOT)/LICENSE"
+    go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/jobloom |
+        LC_ALL=C sort -u |
+        while read -r module revision dir; do
+            [[ -n "$module" ]] || continue
+            printf '\n\n%s %s\n' "$module" "$revision"
+            [[ -f "$dir/LICENSE" || -f "$dir/LICENSE.txt" ]] || { echo "Missing license: $module" >&2; exit 1; }
+            for file in "$dir"/{LICENSE*,*-LICENSE,COPYRIGHT*,NOTICE*}; do
+                [[ -f "$file" ]] || continue
+                printf '\n%s\n' "${file##*/}"
+                cat "$file"
+            done
+        done
+}
+
 for os in linux darwin windows; do
     for arch in amd64 arm64; do
         name="jobloom-${version}-$os-$arch"
@@ -19,6 +38,7 @@ for os in linux darwin windows; do
         cp ../LICENSE "$out/$name/LICENSE"
         GOOS="$os" GOARCH="$arch" go build -mod=readonly -trimpath -buildvcs=false \
             -ldflags "$flags" -o "$out/$name/$binary" ./cmd/jobloom
+        GOOS="$os" GOARCH="$arch" cli_notices > "$out/$name/THIRD-PARTY-NOTICES.txt"
         if [[ $os/$arch == "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" ]]; then
             "$out/$name/$binary" --version --json | python3 -c '
 import json, sys
