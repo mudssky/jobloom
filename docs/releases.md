@@ -39,7 +39,7 @@ Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL �
 
 ## 本地演练（仓库根目录，Linux）
 
-以下命令只做校验和打包，不上传。需要 Python 3.11+、Go、Rust stable、Node 24、npm、zip 和 sha256sum。在独立干净的 Git 检出目录中运行，避免打包未提交的改动。
+以下命令只做校验和打包，不上传。需要 Python 3.11+、Go stable、Rust stable、Node 24、npm、zip 和 sha256sum。CLI 使用 Go 稳定版构建，SDK 的最低 Go 版本仍由 `go/go.mod` 指定并由 CI 验证。在独立干净的 Git 检出目录中运行，避免打包未提交的改动。
 
 ```sh
 out=$(mktemp -d)
