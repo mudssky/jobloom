@@ -271,6 +271,9 @@ impl JobLoom {
                 .expect("schedule registry poisoned");
             if bindings.get(id).is_some_and(|b| b.revision <= expected) {
                 bindings.remove(id);
+                if bindings.is_empty() {
+                    self.runtime.callbacks_removed();
+                }
             }
         }
         Ok(view)

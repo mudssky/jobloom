@@ -159,12 +159,13 @@ class Monitor:
         return depth, lag, int(bool(self._app.health()["degraded"]))
 
     async def metrics(self) -> str:
-        """Collect the seven-family v1 text profile or reject the entire scrape."""
+        """Collect the v1 text profile with scheduler progress or reject the scrape."""
         try:
             depth, lag, degraded = await asyncio.wait_for(self._gauges(), 5)
         except Exception:  # noqa: BLE001 - never expose store diagnostics or invent zero gauges
             fail("backend_unavailable")
         reg = self._registry
+        elapsed, failures = self._app._scheduler.scan_progress()
         lines = reg.wait.render("jobloom_queue_wait_seconds")
         lines.extend(reg.duration.render("jobloom_job_duration_seconds"))
         for name, kind, value in (
@@ -173,6 +174,8 @@ class Monitor:
             ("jobloom_lease_rescued_total", "counter", reg.rescued),
             ("jobloom_fencing_mismatch_total", "counter", reg.fencing),
             ("jobloom_backend_degraded", "gauge", degraded),
+            ("jobloom_scheduler_scan_in_progress_seconds", "gauge", elapsed),
+            ("jobloom_scheduler_consecutive_failures", "gauge", failures),
         ):
             lines.extend((f"# TYPE {name} {kind}", f"{name} {value}"))
         return "\n".join(lines) + "\n"

@@ -46,6 +46,31 @@ required families:
 | jobloom_fencing_mismatch_total | counter | Fencing rejections observed by this runtime, not a count of stale owners |
 | jobloom_backend_degraded | gauge | 1 for a degraded health snapshot, 0 otherwise |
 
+The optional scheduler progress extension adds **both** of the following
+unlabelled gauges to this same scrape. Current SDK monitors emit the pair;
+consumers must tolerate older monitors emitting neither. Missing is not zero.
+
+| Name | Type | Definition |
+| --- | --- | --- |
+| jobloom_scheduler_scan_in_progress_seconds | gauge | Monotonic elapsed seconds of the current managed due-page scan, zero between scans |
+| jobloom_scheduler_consecutive_failures | gauge | Number of failed scan attempts since the last clean sweep, initially zero |
+
+Measure each local managed scan from just before the cutoff clock or page
+read through inspection and admission. Include waits on storage; exclude
+poll sleep, election, one-shot calls and execution of admitted handlers.
+An empty page is progress. Count a failed pass once, not individual row
+conflicts, ordinary contention, skipped rows, business failures or shutdown.
+Keep the count while retrying. Clear it on successful completion of a sweep
+that has not skipped past a failed tuple: if a failure left a continuation
+cursor, finishing that partial sweep (even with an empty tail) is not proof
+of recovery. The next clean sweep can reset it. A failed initial read that
+has not advanced the cursor can recover on the first successful empty page.
+Do not change cursor, retry, error or leadership behavior to report progress.
+Report two zeros when the runtime has stopped or has no local scheduling
+role. Each start owns its state; late results from a stopped runtime cannot
+affect a restart.
+Do not add probes, persistence, queries or dependencies on event delivery.
+
 Both histograms use cumulative buckets `0.01`, `0.1`, `1`, `10`, `60`, `300`
 and `+Inf`, plus `_sum` and `_count`. Values are finite, nonnegative; include
 zero-initialized counters and histograms. Measure wait using the claim, not a
@@ -130,8 +155,10 @@ To verify a real implementation, the host test may use a new, empty
 `metrics.txt` (an authenticated scrape), `events.sse` (one complete prefix
 including the initial comment and a data frame) and `alert.json` (one
 received webhook). Never store headers or connection details. Check them
-with `python3 scripts/check-extensions.py --samples DIR`. This is in addition
-to native failure, slow consumer and authorization tests.
+with `python3 scripts/check-extensions.py --samples DIR`. Add
+`--require-progress` for current SDKs; without it a complete legacy scrape
+is also valid. This is in addition to native failure, slow consumer and
+authorization tests.
 
 ## Job checkpoints (M10)
 

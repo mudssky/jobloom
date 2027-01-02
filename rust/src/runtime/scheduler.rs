@@ -1,6 +1,6 @@
 use std::sync::RwLock;
 
-use super::RuntimeOptions;
+use super::{RuntimeOptions, State};
 use crate::{
     CancellationToken, DispatchAction, DispatchRequest, DueCursor, DueSchedules, JobLoom,
     JobLoomError, LeaderGuard, LeadershipState, Result, ScheduleClaim, ScheduleKind, ScheduleMode,
@@ -8,11 +8,65 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 
 const LOCK_NAME: &str = "scheduler";
 type Executions = JoinSet<Result<ScheduleRun>>;
 type Term = RwLock<Option<LeaderGuard>>;
+
+enum Driver {
+    Managed { enqueue_leader: bool },
+    Manual { has_guard: bool },
+}
+
+#[derive(Default)]
+pub(super) struct Scan {
+    started: Option<Instant>,
+    failures: u64,
+    partial: bool,
+    dispatch: bool,
+}
+
+impl State {
+    pub(crate) fn scan_progress(&self) -> (f64, u64) {
+        let scan = self.scan.lock().expect("scan progress poisoned");
+        (
+            scan.started.map_or(0.0, |at| at.elapsed().as_secs_f64()),
+            scan.failures,
+        )
+    }
+
+    pub(super) fn reset_scan(&self) {
+        *self.scan.lock().expect("scan progress poisoned") = Scan::default();
+    }
+
+    // Called under the callback registry's write lock. The running handle
+    // may have an Enqueue policy even if the unregistering clone does not.
+    pub(crate) fn callbacks_removed(&self) {
+        let mut scan = self.scan.lock().expect("scan progress poisoned");
+        if !scan.dispatch {
+            *scan = Scan::default();
+        }
+    }
+
+    fn finish_scan(&self, stop: &CancellationToken, failed: bool, continuing: bool) {
+        let mut scan = self.scan.lock().expect("scan progress poisoned");
+        if stop.is_cancelled() || scan.started.take().is_none() {
+            return;
+        }
+        if failed {
+            scan.failures = scan.failures.saturating_add(1);
+            // A cursor can skip a failed tuple. Its remaining pages cannot
+            // prove recovery, but retrying a failed initial read can.
+            scan.partial |= continuing;
+        } else if !continuing {
+            if !scan.partial {
+                scan.failures = 0;
+            }
+            scan.partial = false;
+        }
+    }
+}
 
 /// Process-local continuation; never persisted to a Schedule. Reuse this
 /// state across ticks to advance past a full page of ineligible definitions.
@@ -158,8 +212,10 @@ impl JobLoom {
                     }
                 }
                 _ = tick.tick() => {
+                    let driver = Driver::Managed { enqueue_leader: options.enqueue_leader };
                     let result = self.pass(&mut sweep, options.due_page_size, stop, term,
-                                           options.enqueue_leader, &mut executions).await;
+                                           driver, &mut executions).await;
+                    self.runtime.finish_scan(stop, result.is_err(), sweep.after.is_some());
                     if let Err(error) = result {
                         if matches!(error, JobLoomError::FencingMismatch { .. }) || !self.backend.schedule_available() {
                             *term.write().expect("leader term poisoned") = None;
@@ -205,7 +261,9 @@ impl JobLoom {
                 limit,
                 stop,
                 &Term::new(guard.cloned()),
-                guard.is_some(),
+                Driver::Manual {
+                    has_guard: guard.is_some(),
+                },
                 &mut executions,
             )
             .await;
@@ -221,7 +279,7 @@ impl JobLoom {
         limit: usize,
         stop: &CancellationToken,
         term: &Term,
-        enqueue_leader: bool,
+        driver: Driver,
         executions: &mut Executions,
     ) -> Result<ScheduleTick> {
         let mut stats = ScheduleTick::default();
@@ -240,6 +298,24 @@ impl JobLoom {
                 "schedule authority unavailable".into(),
             ));
         }
+        let enqueue_leader = match driver {
+            Driver::Manual { has_guard } => has_guard,
+            Driver::Managed { enqueue_leader } => {
+                // Serialize with last-callback removal and supervisor reset.
+                // A dropped supervisor cancels its child before allowing restart.
+                let handlers = self
+                    .schedule_handlers
+                    .read()
+                    .expect("schedule registry poisoned");
+                let mut scan = self.runtime.scan.lock().expect("scan progress poisoned");
+                if !stop.is_cancelled() && (self.dispatch_policy.is_some() || !handlers.is_empty())
+                {
+                    scan.dispatch = self.dispatch_policy.is_some();
+                    scan.started = Some(Instant::now());
+                }
+                enqueue_leader
+            }
+        };
         // Only race stop against discovery reads. A pending claim may have
         // committed; keep supervising it and any accepted callback.
         let cutoff = if let Some(at) = sweep.cutoff {

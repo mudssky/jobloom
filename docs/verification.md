@@ -52,7 +52,7 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 ```sh
 promtool check rules docs/prometheus/jobloom.rules.yml
 promtool test rules docs/prometheus/jobloom.test.yml
-(cd go && go test -race -run '^TestMonitorLagDuringStalledScheduler$' .)
+(cd go && go test -race -run '^TestMonitor(LagDuringStalledScheduler|ManagedScanProgress)$' .)
 ```
 
 ## 跨语言改动如何防止行为分叉
@@ -74,7 +74,7 @@ promtool test rules docs/prometheus/jobloom.test.yml
 - **步骤负例**：C78 不能用同一个有损解码器生成期望结果；C80 区分低层拒写、未处理的明确提交拒绝与同码业务异常；C86 同时检查尚未启动就取消的回调、SQL 修改步骤后到提交前跨越截止的回滚。新增断言归入原场景，不单独算作新组合。
 - **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发、跨进程竞争和步骤接管分别看 `m8.json`、`m9.json`、`m9-barriers.json` 和 `m10.json`；浏览器模式每个存储另存派发、尝试、收尾和步骤四张截图。未选 `--webui` 不算验证过真实跨语言界面。
 - **升级保护**：C56、C76、C88 覆盖三次存储切换，验证新客户端拒绝旧布局、显式升级保留历史。C76 四个 SDK 都可通过 `JOBLOOM_TEST_REDIS_0002_SCRIPT` 指定本地历史 Lua，校验 SHA-256 后在隔离 Redis 上执行原脚本，核对升级后旧端不能读计划或领取。Go 也接受旧名 `JOBLOOM_TEST_REDIS_0002`；若两者不同则拒绝，请移除旧名。未提供脚本时仅验证旧布局和版本标记，不能算实跑旧端。TS 还接受 `JOBLOOM_TEST_REDIS_0001_SCRIPT`，TS 和 Python 接受 `JOBLOOM_TEST_REDIS_0003_SCRIPT`。首次启用前仍须做[停写与回滚演练](best-practices.md#6-启用队列治理与回滚)，不能由新连接测试推断老进程已被驱逐。
-- **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。
+- **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py --require-progress` 校验三份响应，要求新版指标包含两项调度进展。单独运行 `python3 scripts/check-extensions.py --samples DIR` 可校验旧七组或新九组样本，不接受只含一项进展指标的样本。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。
 - **并发抢占**：Go 的 `worker-contention` 在每个后端同时运行 8 个执行槽，持久化后端使用两个独立句柄。检查任务 ID、尝试序号、令牌、链路字段、最终计数和批次并发上限。`JOBLOOM_STRESS_JOBS` 设置独立任务数（16–8192，默认 64），另有 12 个并发上限为 2 的批次成员。无故障时的唯一确认不代表外部副作用恰好一次。
 - **强杀接管**：`check-chaos.py` 需要 POSIX 和安装了相应驱动的 Python SDK。它先从另一连接观察自动续租和已提交但尚未返回的步骤，再向自己的子进程发 `SIGKILL`，按存储时钟等到期。两个连接竞争回收和领取，必须只有一个胜者。已确认的 `null` 被复用，未提交的外部操作重做。旧尝试不能读写步骤、续租或结算。最终保留 `lost → completed`、链路和回执。可用 `python3 scripts/check-chaos.py --backend sqlite` 无容器验证。Memory 不跨进程接管。
 - **普通任务成本**：同一脚本按后端分别执行 16 个普通和 16 个含单步的任务。核对成功状态、返回值、步骤读取和提交次数（0/0 对 16/16）。耗时只覆盖执行，不含入队和事后查验；不要把本机耗时设为门禁或当作部署承诺。

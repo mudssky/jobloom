@@ -132,6 +132,20 @@ func (h histogram) render(out *strings.Builder, name string) {
 	fmt.Fprintf(out, "%s_sum %g\n%s_count %d\n", name, h.sumMillis/1000, name, h.buckets[len(h.buckets)-1])
 }
 
+func (l *Loom) scanMetrics() (float64, uint64) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	g := l.running
+	if g == nil || g.admit.Err() != nil || (len(l.scheduleHandlers) == 0 && l.dispatchPolicy == nil) {
+		return 0, 0
+	}
+	var seconds float64
+	if !g.scan.started.IsZero() {
+		seconds = time.Since(g.scan.started).Seconds()
+	}
+	return seconds, g.scan.failures
+}
+
 // Metrics returns the portable Prometheus text 0.0.4 profile. Gauge reads
 // are live; a failed required read rejects the entire scrape. Do not sum
 // depth or schedule lag across multiple observers of the same authority.
@@ -181,5 +195,8 @@ func (m *Monitor) Metrics(ctx context.Context) (string, error) {
 	fmt.Fprintf(&out, "# TYPE jobloom_lease_rescued_total counter\njobloom_lease_rescued_total %d\n", c.rescued)
 	fmt.Fprintf(&out, "# TYPE jobloom_fencing_mismatch_total counter\njobloom_fencing_mismatch_total %d\n", c.fencing)
 	fmt.Fprintf(&out, "# TYPE jobloom_backend_degraded gauge\njobloom_backend_degraded %d\n", degraded)
+	elapsed, failures := m.loom.scanMetrics()
+	fmt.Fprintf(&out, "# TYPE jobloom_scheduler_scan_in_progress_seconds gauge\njobloom_scheduler_scan_in_progress_seconds %g\n", elapsed)
+	fmt.Fprintf(&out, "# TYPE jobloom_scheduler_consecutive_failures gauge\njobloom_scheduler_consecutive_failures %d\n", failures)
 	return out.String(), nil
 }

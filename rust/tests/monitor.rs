@@ -49,7 +49,7 @@ async fn per_attempt_histograms_include_retry_and_cache_hits_without_labels() {
     let initial = monitor.metrics().await.unwrap();
     assert_eq!(
         initial.lines().filter(|l| l.starts_with("# TYPE ")).count(),
-        7
+        9
     );
     assert!(initial.contains("jobloom_queue_wait_seconds_count 0\n"));
     assert!(initial.contains("jobloom_job_duration_seconds_count 0\n"));

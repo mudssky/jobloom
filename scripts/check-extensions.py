@@ -19,6 +19,10 @@ METRICS = {
     "jobloom_fencing_mismatch_total": "counter",
     "jobloom_backend_degraded": "gauge",
 }
+SCHEDULER_PROGRESS = {
+    "jobloom_scheduler_scan_in_progress_seconds": "gauge",
+    "jobloom_scheduler_consecutive_failures": "gauge",
+}
 BUCKETS = ("0.01", "0.1", "1", "10", "60", "300", "+Inf")
 KINDS = {
     "Invalidation": {"job_settled", "schedule_settled", "rescued", "leadership", "error"},
@@ -274,13 +278,14 @@ def check_spec(*, static=False):
     return schemas
 
 
-def check_metrics(raw):
+def check_metrics(raw, *, require_progress=False):
     """Reject extra dimensions, malformed histograms and non-finite values."""
     require(raw.endswith("\n"), "missing final newline")
+    current = METRICS | SCHEDULER_PROGRESS
     types, samples = {}, {}
     for line in raw.splitlines():
         if line.startswith("# HELP "):
-            require(line.split(" ", 3)[2] in METRICS, "unexpected HELP metric")
+            require(line.split(" ", 3)[2] in current, "unexpected HELP metric")
             continue
         if line.startswith("# TYPE "):
             key, typ = line[7:].split()
@@ -292,8 +297,11 @@ def check_metrics(raw):
         key, value = match.groups()
         require(key not in samples and math.isfinite(float(value)), "duplicate/non-finite metric")
         samples[key] = float(value)
-    require(types == METRICS, "metric family mismatch")
-    for key, typ in METRICS.items():
+    # Older captures have exactly the original seven families. A partial
+    # extension is never valid, and current native tests must emit the pair.
+    require(types == current or (not require_progress and types == METRICS),
+            "metric family mismatch")
+    for key, typ in types.items():
         if typ == "histogram":
             values = [samples.pop(f'{key}_bucket{{le="{bound}"}}') for bound in BUCKETS]
             require(values == sorted(values) and all(n.is_integer() for n in values),
@@ -304,7 +312,7 @@ def check_metrics(raw):
             n = samples.pop(key)
             if key.endswith("_degraded"):
                 require(n in (0, 1), "invalid degradation flag")
-            if typ == "counter" or key.endswith("_depth"):
+            if typ == "counter" or key.endswith(("_depth", "_consecutive_failures")):
                 require(n.is_integer(), "fractional count")
     require(not samples, "unexpected metric")
 
@@ -325,6 +333,8 @@ def check_events(raw, schema):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-progress", action="store_true",
+                        help="require both scheduler progress gauges in each metrics sample")
     parser.add_argument("--samples", action="append", type=Path, default=[],
                         help="require a complete SDK wire sample directory (repeatable)")
     for opt in ("metrics", "events", "alert"):
@@ -341,7 +351,7 @@ def main():
         for path in paths:
             raw = path.read_text(encoding="utf-8")
             if kind == "metrics":
-                check_metrics(raw)
+                check_metrics(raw, require_progress=args.require_progress)
             elif kind == "events":
                 check_events(raw, schemas["Invalidation"])
             else:

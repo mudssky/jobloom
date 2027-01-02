@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-pub(super) struct Probe {
+pub(crate) struct Probe {
     db: Store,
+    dispatch: Option<Arc<dyn DispatchStore>>,
     enabled: AtomicBool,
     lookups: AtomicUsize,
     loads: AtomicUsize,
@@ -20,6 +21,9 @@ impl Backend for Probe {
     }
     async fn now(&self) -> Result<Time> {
         self.db.now().await
+    }
+    fn dispatch_store(&self) -> Option<&dyn DispatchStore> {
+        self.dispatch.as_deref()
     }
     fn step_store(&self) -> Option<&dyn StepStore> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
@@ -59,8 +63,13 @@ impl StepStore for Probe {
 impl Probe {
     /// Forward the base backend operations without optional capabilities.
     pub(super) fn new(db: Store) -> Arc<Self> {
+        Self::with_dispatch(db, None)
+    }
+
+    pub(crate) fn with_dispatch(db: Store, dispatch: Option<Arc<dyn DispatchStore>>) -> Arc<Self> {
         Arc::new(Self {
             db,
+            dispatch,
             enabled: AtomicBool::new(false),
             lookups: AtomicUsize::new(0),
             loads: AtomicUsize::new(0),

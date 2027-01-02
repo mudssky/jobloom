@@ -41,6 +41,14 @@ a SQL reservation, including release by a concurrent PG owner. C73 counts
 input nesting from depth 1 and checks the inclusive width and depth
 limits in [dispatch-inputs.json](dispatch-inputs.json) and one past each.
 
+For native scheduler progress monitoring, hold the first managed due-page
+read with no due work. Scrapes must see increasing in-flight time even at
+zero schedule lag. Fail reads twice, complete a clean empty sweep, then
+fail admission after advancing the local cursor. Verify the empty tail
+does not erase that failure, a clean sweep restores zero, and stopping and
+restarting do not retain elapsed time or failures. A stale callback or a
+failed handler is not a failed scan. Do not add storage reads for the gauges.
+
 ## M8 governance inventory
 
 The [governance rules](../README.md#18-claim-protection-and-recovery-m8)

@@ -78,7 +78,7 @@ from .monitor import Monitor, _Registry
 from .progress import Observation
 from .queue_policy import QueueCursor, QueuePolicy
 from .retention import RetentionPolicy
-from .scheduler import Scheduler
+from .scheduler import Scheduler, _ScanProgress
 from .steps import JobSteps
 from .store import Backend
 
@@ -1048,6 +1048,7 @@ class JobLoom:
             await self._wait_events(self._dyn_poll, stop, wake)
 
     async def _scheduler_loop(self, stop: asyncio.Event) -> None:
+        self._scheduler.managed = _ScanProgress(asyncio.current_task())
         while not stop.is_set():
             wake = self._scheduler_wake
             try:
@@ -1251,6 +1252,7 @@ class JobLoom:
 
     async def _drain(self) -> None:
         self._stopping = True
+        self._scheduler.managed = None
         self._epoch += 1
         self._wake_slots()
         deadline = asyncio.get_running_loop().time() + self._grace

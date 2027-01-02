@@ -412,9 +412,17 @@ does not prove exhaustion. Redis never cleans its local fallback instead.
 ## Optional monitoring
 
 Call `let monitor = loom.monitor();` before starting workers. Clones share
-per-runtime counters. `monitor.metrics().await?` collects seven fixed
-Prometheus families. Queue depth and schedule lag are sampled store gauges,
-so don't sum replicas of one store. A failed read fails the entire scrape.
+per-runtime counters. `monitor.metrics().await?` collects the seven portable
+Prometheus families and two local scheduler gauges. Queue depth and schedule
+lag are sampled store gauges, so don't sum replicas of one store. A failed
+read fails the entire scrape.
+
+`jobloom_scheduler_scan_in_progress_seconds` measures an active managed
+due-page scan, not sleep, election, manual `scheduler_tick` calls or callback
+execution. `jobloom_scheduler_consecutive_failures` counts failed passes until
+a clean sweep, including an empty one. Finishing the tail after skipping a
+failed tuple does not count as recovery. Both gauges reset on shutdown.
+
 Use `monitor.with_payload_redactor(...).private_payload(&job)` only for an
 explicit local diagnostic; without a successful filter it returns nothing.
 Worker callbacks still receive the original optional `job.trace_parent`.

@@ -1,6 +1,7 @@
 import { JobLoomError } from './domain.js'
 import { abortable } from './policy.js'
 import type { JobLoom, Observation } from './runtime.js'
+import type { ScanProgress } from './scheduler.js'
 import { check, instant, integer } from './validation.js'
 
 /** Stop awaiting even an uncooperative third-party reader. Fetch receives
@@ -51,6 +52,8 @@ export class Metrics {
   #rescued = 0
   #fencing = 0
 
+  constructor(private readonly scan: () => ScanProgress | undefined) {}
+
   observe(event: Observation) {
     if (event.kind === 'job_settled') this.#duration.record(event.durationMs)
     if (event.kind === 'rescued') this.#rescued += event.jobs + event.schedules
@@ -73,6 +76,8 @@ export class Metrics {
       }
       const degraded = app.health().degraded
       check(typeof degraded === 'boolean')
+      const scan = this.scan()
+      const elapsed = scan?.startedAt === undefined ? 0 : (performance.now() - scan.startedAt) / 1000
       return [
         ...this.wait.format('jobloom_queue_wait_seconds'),
         ...this.#duration.format('jobloom_job_duration_seconds'),
@@ -81,6 +86,8 @@ export class Metrics {
         ...scalar('jobloom_lease_rescued_total', 'counter', this.#rescued),
         ...scalar('jobloom_fencing_mismatch_total', 'counter', this.#fencing),
         ...scalar('jobloom_backend_degraded', 'gauge', degraded ? 1 : 0),
+        ...scalar('jobloom_scheduler_scan_in_progress_seconds', 'gauge', elapsed),
+        ...scalar('jobloom_scheduler_consecutive_failures', 'gauge', scan?.failures ?? 0),
       ].join('\n') + '\n'
     } catch { throw new JobLoomError('backend_unavailable') }
   }

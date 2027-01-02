@@ -193,6 +193,7 @@ impl Controls {
 pub(crate) struct State {
     pub(crate) registry: OnceLock<Arc<crate::monitor::Registry>>,
     running: AtomicBool,
+    scan: std::sync::Mutex<scheduler::Scan>,
     fills: fills::CacheFills,
     leadership: RwLock<LeadershipState>,
     events: broadcast::Sender<Observation>,
@@ -206,6 +207,7 @@ impl Default for State {
         Self {
             registry: OnceLock::new(),
             running: AtomicBool::new(false),
+            scan: Default::default(),
             fills: fills::CacheFills::default(),
             leadership: RwLock::new(LeadershipState::Single),
             events: broadcast::channel(256).0,
@@ -247,6 +249,7 @@ struct Running<'a>(&'a State);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.set_leadership(LeadershipState::Single);
+        self.0.reset_scan();
         self.0.running.store(false, Ordering::Release);
     }
 }
@@ -441,6 +444,7 @@ impl JobLoom {
             }
         }
         child.cancel();
+        self.runtime.reset_scan();
         // The grace clock protects handlers even if presence is blocked.
         // Join the write before deregistering; dropping it cannot prove rollback.
         let mark_draining = async {

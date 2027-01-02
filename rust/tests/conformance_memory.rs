@@ -1,3 +1,5 @@
+#[path = "monitor/scheduler.rs"]
+mod scheduler_progress;
 mod support;
 
 use std::sync::Arc;

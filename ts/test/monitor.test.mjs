@@ -21,6 +21,33 @@ function safe(text) {
   assert.ok(!text.includes(secret) && !text.includes(trace) && !text.includes('://'), 'unsafe telemetry')
 }
 
+async function scan(app) {
+  const text = await app.monitor().metrics()
+  safe(text)
+  return {
+    seconds: Number(text.match(/^jobloom_scheduler_scan_in_progress_seconds (\S+)$/m)[1]),
+    failures: Number(text.match(/^jobloom_scheduler_consecutive_failures (\d+)$/m)[1]),
+  }
+}
+
+// Hold one real due-page read at a time so a later pass cannot hide a reset.
+function holdPages(t, backend) {
+  const read = backend.listDueSchedules.bind(backend), pages = []
+  t.mock.method(backend, 'listDueSchedules', async query => {
+    const gate = Promise.withResolvers()
+    pages.push({ ...gate, after: query.after })
+    await gate.promise
+    return read(query)
+  })
+  return {
+    async at(index) {
+      await eventually(() => pages.length > index, 'missing due page ' + index)
+      return pages[index]
+    },
+    release() { for (const page of pages) page.resolve() },
+  }
+}
+
 async function receiver(t, reply = (_request, response) => { response.writeHead(204).end() }) {
   const calls = []
   const server = createServer((request, response) => {
@@ -96,7 +123,7 @@ test('live gauges and fixed buckets count waits at claim and durations only on c
   const monitor = app.monitor()
   assert.equal(app.monitor(), monitor)
   const zero = await monitor.metrics()
-  assert.equal(zero.match(/^# TYPE /gm).length, 7)
+  assert.equal(zero.match(/^# TYPE /gm).length, 9)
   assert.ok(zero.trimEnd().split('\n').every(line => line.startsWith('# TYPE ') || line.endsWith(' 0')))
   app.registerJob(secret, job => {
     calls++
@@ -134,6 +161,136 @@ test('live gauges and fixed buckets count waits at claim and durations only on c
   assert.match(text, /jobloom_job_duration_seconds_sum 0\.6\n/)
   assert.match(text, /jobloom_job_duration_seconds_bucket\{le="0\.1"\} 2\n/)
   assert.equal((await new JobLoom({ backend: store }).monitor().metrics()).includes('jobloom_job_duration_seconds_count 0\n'), true)
+})
+
+test('managed scan time grows at zero lag; read failures recover on the first empty sweep and reset on stop', async t => {
+  const backend = new MemoryBackend(), pages = holdPages(t, backend)
+  const app = new JobLoom({ backend, schedulerIntervalMs: 10, authorizeDispatch: () => false })
+  const clock = t.mock.method(backend, 'now'), inventory = t.mock.method(backend, 'listSchedules')
+  let running = app.start()
+  try {
+    const first = await pages.at(0)
+    const initial = await scan(app)
+    assert.ok(initial.seconds > 0)
+    assert.equal(initial.failures, 0)
+    await sleep(5)
+    assert.ok((await scan(app)).seconds > initial.seconds)
+    assert.equal(clock.mock.callCount(), 3, 'one cutoff and two scrapes')
+    assert.equal(inventory.mock.callCount(), 2)
+    assert.match(await app.monitor().metrics(), /jobloom_schedule_lag_seconds 0\n/)
+    first.reject(new Error(secret))
+    const second = await pages.at(1)
+    assert.equal((await scan(app)).failures, 1)
+    second.reject(new Error(secret))
+    const empty = await pages.at(2)
+    assert.equal((await scan(app)).failures, 2)
+    empty.resolve()
+    const recovered = await pages.at(3)
+    assert.equal((await scan(app)).failures, 0)
+    recovered.reject(new Error(secret))
+    const late = await pages.at(4)
+    assert.equal((await scan(app)).failures, 1)
+    const stopping = app.stop()
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+    late.reject(new Error(secret))
+    await stopping
+    await running
+    running = app.start()
+    await pages.at(5)
+    assert.equal((await scan(app)).failures, 0)
+  } finally { pages.release(); await app.stop(); await running }
+})
+
+test('removing the last callback hides a pending retry until a fresh start with a new binding', async t => {
+  const backend = new MemoryBackend(), pages = holdPages(t, backend)
+  const app = new JobLoom({ backend, schedulerIntervalMs: 10 })
+  const def = { id: 'temporary', intervalSeconds: 60 }
+  const binding = await app.registerSchedule(def, () => {})
+  let running = app.start()
+  try {
+    const first = await pages.at(0)
+    first.reject(new Error(secret))
+    const retry = await pages.at(1)
+    assert.equal((await scan(app)).failures, 1)
+    const retired = await app.unregisterSchedule(def.id, binding.revision)
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+    retry.reject(new Error(secret))
+    await app.stop()
+    await running
+    await app.registerSchedule(def, () => {}, { expectedRevision: retired.revision })
+    running = app.start()
+    await pages.at(2)
+    assert.equal((await scan(app)).failures, 0)
+  } finally { pages.release(); await app.stop(); await running }
+})
+
+test('a failed admission survives its empty tail and the full retry page; handler failure is not a scan failure', async t => {
+  let now = 0
+  const backend = new MemoryBackend({ clock: () => now }), pages = holdPages(t, backend)
+  const app = new JobLoom({ backend, schedulerIntervalMs: 10, schedulePageSize: 1 })
+  const handler = Promise.withResolvers(), admission = Promise.withResolvers()
+  await app.registerSchedule({ id: secret, intervalSeconds: 1 }, () => handler.promise)
+  const claim = t.mock.method(backend, 'claimScheduleRun')
+  claim.mock.mockImplementationOnce(() => admission.promise)
+  now = 1000
+  const running = app.start()
+  try {
+    const first = await pages.at(0)
+    first.resolve()
+    await eventually(() => claim.mock.callCount() === 1, 'missing admission')
+    assert.ok((await scan(app)).seconds > 0)
+    admission.reject(new Error(secret))
+    const tail = await pages.at(1)
+    assert.deepEqual(tail.after, { ms: now, id: secret })
+    assert.equal((await scan(app)).failures, 1)
+    tail.resolve()
+    const retry = await pages.at(2)
+    assert.equal(retry.after, undefined)
+    assert.equal((await scan(app)).failures, 1)
+    retry.resolve()
+    const end = await pages.at(3)
+    assert.equal(claim.mock.callCount(), 2)
+    assert.equal((await scan(app)).failures, 1)
+    end.resolve()
+    await pages.at(4)
+    assert.equal((await scan(app)).failures, 0)
+    handler.reject(new Error(secret))
+    await eventually(async () => (await backend.getSchedule(secret)).consecutiveFailures === 1, 'handler not settled')
+    assert.equal((await scan(app)).failures, 0)
+  } finally { admission.resolve(); handler.resolve(); pages.release(); await app.stop(); await running }
+})
+
+test('only managed scans include cutoff waits, never election, detached callbacks or explicit ticks', async t => {
+  let now = 0
+  const backend = new MemoryBackend({ clock: () => now })
+  const app = new JobLoom({ backend, schedulerIntervalMs: 1000 })
+  const election = Promise.withResolvers(), cutoff = Promise.withResolvers(), handler = Promise.withResolvers()
+  const callback = t.mock.fn(() => handler.promise)
+  await app.registerSchedule({ id: 'leader', intervalSeconds: 1, mode: 'leader' }, callback)
+  now = 1000
+  const acquire = backend.tryAcquire.bind(backend)
+  const elect = t.mock.method(backend, 'tryAcquire', async (...args) => { await election.promise; return acquire(...args) })
+  const clock = t.mock.method(backend, 'now')
+  const running = app.start()
+  try {
+    await eventually(() => elect.mock.callCount() === 1, 'no election')
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+    clock.mock.mockImplementationOnce(() => cutoff.promise)
+    election.resolve()
+    await eventually(() => clock.mock.callCount() === 2, 'no cutoff')
+    assert.ok((await scan(app)).seconds > 0)
+    cutoff.resolve(now)
+    await eventually(() => callback.mock.callCount() === 1, 'handler did not start')
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+  } finally { election.resolve(); cutoff.resolve(now); handler.resolve(); await app.stop(); await running }
+  const pages = holdPages(t, backend), tick = app.tick()
+  try {
+    const page = await pages.at(0)
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+    page.reject(new Error(secret))
+    await assert.rejects(tick, { message: secret })
+    assert.deepEqual(await scan(app), { seconds: 0, failures: 0 })
+  } finally { pages.release(); await tick.catch(() => {}); await app.stop() }
 })
 
 test('authenticated scrape, invalidation and real outbound dead alert share no private data', { timeout: 8000 }, async t => {

@@ -24,3 +24,17 @@ groups:
         keep_firing_for: 3m
         annotations:
           summary: "JobLoom backend degraded: check backend mode and recovery"
+
+      - alert: JobLoomSchedulerScanStalled
+        expr: jobloom_scheduler_scan_in_progress_seconds{job="jobloom"} > 60
+        for: 1m
+        keep_firing_for: 3m
+        annotations:
+          summary: "JobLoom scheduler scan stalled: check pool waits, locks and store latency"
+
+      - alert: JobLoomSchedulerScanFailures
+        expr: jobloom_scheduler_consecutive_failures{job="jobloom"} >= 3
+        for: 1m
+        keep_firing_for: 3m
+        annotations:
+          summary: "JobLoom scheduler scans failing: check scheduler errors, store reads and writes"

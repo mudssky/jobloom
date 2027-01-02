@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from .calendar import supported_calendar
@@ -18,6 +19,16 @@ from .progress import Observation
 
 if TYPE_CHECKING:
     from .runtime import JobLoom
+
+
+@dataclass
+class _ScanProgress:
+    """Owned by one managed loop, never by concurrent calls to app.tick()."""
+
+    owner: asyncio.Task
+    started: float | None = None
+    failures: int = 0
+    clean: bool = True
 
 
 class _CallbackError(JobLoomError):
@@ -47,6 +58,7 @@ class Scheduler:
         self._page_size = page_size
         self._cutoff: int | None = None
         self._after: Cursor | None = None
+        self.managed: _ScanProgress | None = None
         self._declarations: dict[
             str, tuple[Callable[[], ScheduleDef], ScheduleHandler]
         ] = {}
@@ -89,6 +101,8 @@ class Scheduler:
         if binding and binding[0] == revision:
             del self._handlers[identifier]
             self._leader_callbacks.discard(identifier)
+            if not self._handlers and self.app._dispatch.policy is None and self.managed:
+                self.managed = _ScanProgress(self.managed.owner)
             if not self.participating:
                 await self.release()
 
@@ -350,7 +364,37 @@ class Scheduler:
                 done.set()
                 await renew
 
+    def scan_progress(self) -> tuple[float, int]:
+        """Sample the local scan without waiting for a blocked tick or store."""
+        scan = self.managed
+        if scan is None or self.app._stop is None or self.app._stop.is_set():
+            return 0, 0
+        elapsed = 0 if scan.started is None else monotonic() - scan.started
+        return elapsed, scan.failures
+
     async def _pass(self, epoch: int) -> int:
+        scan = self.managed
+        if scan is None or scan.owner is not asyncio.current_task():
+            return await self._scan(epoch)
+        # A failed admission advances _after. Even an empty tail then belongs
+        # to the failed sweep; only a fresh traversal can prove recovery.
+        if self._after is None:
+            scan.clean = True
+        scan.started = monotonic()
+        try:
+            count = await self._scan(epoch)
+        except Exception:
+            scan.failures += 1
+            scan.clean = False
+            raise
+        else:
+            if self._cutoff is None and scan.clean:
+                scan.failures = 0
+            return count
+        finally:
+            scan.started = None
+
+    async def _scan(self, epoch: int) -> int:
         due_page = self.app._capability("list_due_schedules")
         if self._cutoff is None:
             self._cutoff = await self.store.now()

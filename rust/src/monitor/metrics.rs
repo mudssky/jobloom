@@ -100,7 +100,7 @@ fn render_scalar(out: &mut String, name: &str, kind: &str, value: impl Display) 
 }
 
 impl Monitor {
-    /// Collect the seven portable Prometheus families. Live depth and lag
+    /// Collect the portable families and scheduler progress. Live depth and lag
     /// reflect the underlying store, not a sum of local event counts. If a
     /// required read fails or times out, the entire scrape is unavailable.
     pub async fn metrics(&self) -> Result<String> {
@@ -129,6 +129,7 @@ impl Monitor {
             .ok_or_else(|| JobLoomError::BackendUnavailable("metrics unavailable".into()))?;
         let degraded = u8::from(self.loom.health().degraded);
         let c = *self.registry.counters();
+        let (elapsed, failures) = self.loom.runtime.scan_progress();
         let mut out = String::with_capacity(1400);
         c.wait.render(&mut out, "jobloom_queue_wait_seconds");
         c.duration.render(&mut out, "jobloom_job_duration_seconds");
@@ -152,6 +153,18 @@ impl Monitor {
             c.fencing,
         );
         render_scalar(&mut out, "jobloom_backend_degraded", "gauge", degraded);
+        render_scalar(
+            &mut out,
+            "jobloom_scheduler_scan_in_progress_seconds",
+            "gauge",
+            elapsed,
+        );
+        render_scalar(
+            &mut out,
+            "jobloom_scheduler_consecutive_failures",
+            "gauge",
+            failures,
+        );
         Ok(out)
     }
 }

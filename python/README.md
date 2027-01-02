@@ -443,11 +443,18 @@ def monitoring_mount(app, read_token):
 Both GETs require explicit `ops:read` authorization. Omitting the authorizer
 denies access. Do not put tokens in query parameters.
 
-- `/api/v1/metrics` serves the seven-family Prometheus text profile without
-  application labels. An unavailable required gauge returns 503. Wait and
-  duration are per Attempt; a lost confirmation has no duration sample.
+- `/api/v1/metrics` serves the seven base Prometheus families and two local
+  scheduler gauges without application labels. An unavailable required gauge
+  returns 503. Wait and duration are per Attempt; a lost confirmation has no
+  duration sample.
   Do not sum shared queue depth or schedule lag across replicas. A trusted
   local collector can call `await monitor.metrics()` directly.
+  `jobloom_scheduler_scan_in_progress_seconds` measures the current managed
+  due-page scan, including storage waits but not polling, election, explicit
+  `tick()` calls or handler execution. `jobloom_scheduler_consecutive_failures`
+  counts failed scans until a clean sweep completes. An empty sweep counts;
+  finishing a partial sweep after a failed admission does not. Both gauges
+  reset on shutdown and are absent, not zero, on older monitors.
 - `/api/v1/events` streams best-effort SSE invalidations, not payloads or
   durable events. At most 32 simultaneous readers share one registry, each
   with a separate buffer of 64 frames. Refresh snapshots periodically and
@@ -487,4 +494,4 @@ includes HTTPX) and supply the isolated services described above. Point
 `python -m pytest` to capture only authenticated metrics, a finite SSE
 prefix and a received loopback alert. With PyYAML and jsonschema available,
 validate from `python/` using
-`python ../scripts/check-extensions.py --samples "$JOBLOOM_MONITOR_EVIDENCE"`.
+`python ../scripts/check-extensions.py --samples "$JOBLOOM_MONITOR_EVIDENCE" --require-progress`.

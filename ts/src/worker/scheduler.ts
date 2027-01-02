@@ -24,6 +24,13 @@ function matches(row: ScheduleState | undefined, id: string, revision: number) {
   return row?.id === id && !row.deleted && (row.targetKind ?? 'callback') === 'callback' && row.revision === revision
 }
 
+/** Owned by one managed start, never shared with explicit ticks. */
+export interface ScanProgress {
+  startedAt?: number
+  failures: number
+  partial: boolean
+}
+
 export class Scheduler {
   readonly #handlers = new Map<string, { handler: ScheduleHandler; revision: number; leader: boolean }>()
   #cutoff?: number
@@ -47,6 +54,8 @@ export class Scheduler {
   get leadership(): LeadershipState {
     return this.#guard?.lost.aborted ? 'unavailable' : this.#role
   }
+
+  get enabled() { return this.#handlers.size > 0 || this.dispatcher.enabled }
 
   #setRole(role: LeadershipState) {
     if (this.#role !== role) {
@@ -212,8 +221,9 @@ export class Scheduler {
     }
   }
 
-  async tick(admission: AbortSignal, work: AbortSignal, launch: (task: Promise<ScheduleRun>) => void) {
-    if ((!this.#handlers.size && !this.dispatcher.enabled) || admission.aborted) return 0
+  async tick(admission: AbortSignal, work: AbortSignal, launch: (task: Promise<ScheduleRun>) => void,
+    progress?: ScanProgress) {
+    if (!this.enabled || admission.aborted) return 0
     if (!scheduleAvailable(this.backend)) {
       this.#guard = undefined
       this.#setRole('unavailable')
@@ -223,6 +233,28 @@ export class Scheduler {
     else if (this.#guard) await this.release()
     if (admission.aborted) return 0
 
+    if (!progress) return this.#scan(admission, work, launch)
+    progress.startedAt = performance.now()
+    try {
+      const admitted = await this.#scan(admission, work, launch)
+      if (this.#cutoff === undefined) {
+        if (!progress.partial) progress.failures = 0
+        progress.partial = false
+      }
+      return admitted
+    } catch (error) {
+      if (!admission.aborted) {
+        progress.failures++
+        // A continuation skips inspected tuples, so its tail cannot prove recovery.
+        progress.partial = this.#after !== undefined
+      }
+      throw error
+    } finally {
+      progress.startedAt = undefined
+    }
+  }
+
+  async #scan(admission: AbortSignal, work: AbortSignal, launch: (task: Promise<ScheduleRun>) => void) {
     check(typeof this.backend.listDueSchedules === 'function', 'backend_unavailable')
     this.#cutoff ??= await this.backend.now()
     if (admission.aborted) return 0

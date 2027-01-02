@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +34,7 @@ func monitorMetrics(t *testing.T, m *Monitor, lines ...string) string {
 	t.Helper()
 	data, err := m.Metrics(t.Context())
 	checked(t, err)
-	if strings.Contains(data, "PRIVATE") || strings.Count(data, "# TYPE ") != 7 || !strings.HasSuffix(data, "\n") {
+	if strings.Contains(data, "PRIVATE") || strings.Count(data, "# TYPE ") != 9 || !strings.HasSuffix(data, "\n") {
 		t.Fatal("unexpected registry shape or leaked input")
 	}
 	for _, line := range strings.Split(data, "\n") {
@@ -219,6 +221,105 @@ func TestMonitorLagDuringStalledScheduler(t *testing.T) {
 	stop()
 	checked(t, receive(t, done))
 	monitorMetrics(t, monitor, "jobloom_schedule_lag_seconds 0")
+}
+
+type gatedScanStore struct {
+	*MemoryBackend
+	pages   chan DueScheduleFilter
+	results chan error
+	reject  atomic.Bool
+}
+
+func (s *gatedScanStore) ListDueSchedules(ctx context.Context, f DueScheduleFilter) ([]ScheduleState, error) {
+	select {
+	case s.pages <- f:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case err := <-s.results:
+		if err != nil {
+			return nil, err
+		}
+		return s.MemoryBackend.ListDueSchedules(ctx, f)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *gatedScanStore) ClaimScheduleRun(ctx context.Context, req ScheduleClaim) (ScheduleRun, error) {
+	if s.reject.Load() {
+		return ScheduleRun{}, ErrBackendUnavailable
+	}
+	return s.MemoryBackend.ClaimScheduleRun(ctx, req)
+}
+
+func TestMonitorManagedScanProgress(t *testing.T) {
+	db, advance := controlledStore()
+	store := &gatedScanStore{MemoryBackend: db, pages: make(chan DueScheduleFilter), results: make(chan error, 1)}
+	app := New(WithBackend(store), WithRuntime(RuntimeOptions{SchedulerOnly: true, SchedulerInterval: 5 * time.Millisecond}))
+	m := app.Monitor()
+	const age = "jobloom_scheduler_scan_in_progress_seconds "
+	const failures = "jobloom_scheduler_consecutive_failures "
+	monitorMetrics(t, m, age+"0", failures+"0")
+	_, err := app.RegisterSchedule(t.Context(), Every("scan", time.Minute), func(context.Context) (string, error) { return "", errors.New("business failure") })
+	checked(t, err)
+	stop, done := startTest(t, app)
+	receive(t, store.pages)
+	elapsed := func() float64 {
+		data := monitorMetrics(t, m, "jobloom_schedule_lag_seconds 0", failures+"0")
+		_, rest, ok := strings.Cut(data, "\n"+age)
+		if !ok {
+			t.Fatal("missing elapsed gauge")
+		}
+		raw, _, _ := strings.Cut(rest, "\n")
+		n, err := strconv.ParseFloat(raw, 64)
+		checked(t, err)
+		return n
+	}
+	first := elapsed()
+	eventually(t, func() bool { return elapsed() > first })
+	next := func(result error, want int, partial bool) {
+		t.Helper()
+		store.results <- result
+		if page := receive(t, store.pages); (page.After != nil) != partial {
+			t.Fatal("unexpected sweep continuation")
+		}
+		monitorMetrics(t, m, fmt.Sprintf("%s%d", failures, want))
+	}
+	next(ErrBackendUnavailable, 1, false)
+	next(ErrBackendUnavailable, 2, false)
+	next(nil, 0, false) // clean empty page
+	advance(2 * time.Minute)
+	next(nil, 0, false) // finish the page with the previous cutoff
+	store.reject.Store(true)
+	next(nil, 1, true)
+	next(nil, 1, false) // empty tail after a failed claim
+	next(nil, 2, true)
+	next(nil, 2, false)
+	store.reject.Store(false)
+	next(nil, 0, false)
+	eventually(t, func() bool {
+		row, err := db.GetSchedule(t.Context(), "scan")
+		return err == nil && row.LastStatus == ScheduleRunFailed
+	})
+	monitorMetrics(t, m, failures+"0")
+	next(ErrBackendUnavailable, 1, false)
+	stop()
+	checked(t, receive(t, done))
+	monitorMetrics(t, m, age+"0", failures+"0")
+	stop, done = startTest(t, app)
+	receive(t, store.pages)
+	monitorMetrics(t, m, failures+"0")
+	next(ErrBackendUnavailable, 1, false)
+	_, err = app.UnregisterSchedule(t.Context(), "scan", 1)
+	checked(t, err)
+	monitorMetrics(t, m, age+"0", failures+"0")
+	_, err = app.RegisterSchedule(t.Context(), Every("other", time.Minute), noOpCallback)
+	checked(t, err)
+	next(ErrBackendUnavailable, 0, false) // result from the retired role
+	stop()
+	checked(t, receive(t, done))
 }
 
 func TestMonitorDetachedPrivateFilter(t *testing.T) {

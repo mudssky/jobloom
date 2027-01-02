@@ -178,7 +178,8 @@ type runGroup struct {
 	admit    context.Context
 	work     context.Context
 	wg       sync.WaitGroup
-	stopping bool // under Loom.mu; serializes manual admission against Wait
+	stopping bool         // under Loom.mu; serializes manual admission against Wait
+	scan     scanProgress // under Loom.mu; never shared across starts
 
 	// A pool belongs to one Start cycle. A late handler from a timed-out
 	// shutdown must not release a slot in a subsequent pool. All fields

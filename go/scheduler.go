@@ -406,11 +406,40 @@ func (s *scheduler) active(proof *LeaderGuard) bool {
 	return s.running == s.group && s.leadership == LeadershipLeader
 }
 
-func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
+type scanProgress struct {
+	started  time.Time
+	failures uint64
+	partial  bool
+}
+
+func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) (err error) {
 	ctx := s.group.admit
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	scan := &s.group.scan
+	s.mu.Lock()
+	scan.started = time.Now()
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if scan.started.IsZero() { // last local binding was removed
+			return
+		}
+		scan.started = time.Time{}
+		if err != nil {
+			scan.failures++
+			scan.partial = sweep.After != nil
+		} else if sweep.Cutoff.IsZero() {
+			// The cursor advanced before a failed claim. Its empty tail
+			// cannot prove that a subsequent sweep can now write.
+			if !scan.partial {
+				scan.failures = 0
+			}
+			scan.partial = false
+		}
+	}()
 	if sweep.Cutoff.IsZero() {
 		now, err := s.backend.Now(ctx)
 		if err != nil {

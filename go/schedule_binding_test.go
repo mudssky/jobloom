@@ -151,6 +151,7 @@ func TestScheduleBindingRuntimeContinues(t *testing.T) {
 	checked(t, err)
 	advance(2 * time.Second)
 	eventually(t, func() bool { return healthy.Load() == 1 })
+	monitorMetrics(t, app.Monitor(), "jobloom_scheduler_consecutive_failures 0")
 	stop()
 	checked(t, receive(t, done))
 	state, err := db.GetSchedule(t.Context(), "a")

@@ -525,11 +525,18 @@ function superviseAlerts(config: WebhookConfig, signal: AbortSignal) {
   An explicit `ops:read` grant is mandatory for **both**, including on a
   local listener. No query credentials, CORS grant, extra mutation or
   automatic forwarding through federation. Mounting it never starts alerts.
-- `monitor.metrics()` emits the seven v1 Prometheus text families with no
+- `monitor.metrics()` emits the seven core v1 Prometheus text families with no
   application labels. Claim wait, confirmed duration, rescues and rejected
   fencing proofs are runtime-local. Depth and schedule lag are live store
   gauges; do not sum the same authority across replicas. Failed required
   reads reject the scrape (HTTP 503), not a zero backlog.
+- Two additional unlabelled gauges track local managed scheduling:
+  `jobloom_scheduler_scan_in_progress_seconds` times the current due page
+  through admission, excluding election, sleep, manual ticks and handlers.
+  `jobloom_scheduler_consecutive_failures` counts failed passes until a
+  clean sweep, including an empty one. Finishing a partial sweep after a
+  failed admission does not clear it. Both are zero when stopped or without
+  a scheduling role. Older monitors may omit both; missing is not zero.
 - SSE sends a ready comment and best-effort invalidations, not diagnostics
   or durable history. Up to 32 readers per runtime, 64 frames per reader;
   slow clients can miss hints. Refresh snapshots periodically and after

@@ -61,3 +61,55 @@ tests:
       - {eval_time: 7m, alertname: JobLoomScheduleLag, exp_alerts: *late}
       - {eval_time: 10m, alertname: JobLoomScheduleLag, exp_alerts: []}
       - {eval_time: 10m, alertname: JobLoomBackendDegraded, exp_alerts: []}
+
+  - name: A first scan can stall before any schedule is due; idle and legacy targets stay quiet
+    interval: 30s
+    input_series:
+      - series: 'up{job="jobloom",instance="legacy"}'
+        values: '1+0x13'
+      - series: 'jobloom_schedule_lag_seconds{job="jobloom",instance="legacy"}'
+        values: '0+0x13'
+      - series: 'jobloom_schedule_lag_seconds{job="jobloom",instance="a"}'
+        values: '0+0x13'
+      - series: 'jobloom_scheduler_scan_in_progress_seconds{job="jobloom",instance="a"}'
+        values: '0 30 60 90 120 150 0+0x7'
+      - series: 'jobloom_scheduler_consecutive_failures{job="jobloom",instance="a"}'
+        values: '0+0x13'
+      - series: 'jobloom_scheduler_scan_in_progress_seconds{job="jobloom",instance="idle"}'
+        values: '0+0x13'
+      - series: 'jobloom_scheduler_consecutive_failures{job="jobloom",instance="idle"}'
+        values: '0+0x13'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: JobLoomSchedulerScanStalled, exp_alerts: []}
+      - eval_time: 2m30s
+        alertname: JobLoomSchedulerScanStalled
+        exp_alerts:
+          - exp_labels: {job: jobloom, instance: a}
+            exp_annotations:
+              summary: "JobLoom scheduler scan stalled: check pool waits, locks and store latency"
+      - {eval_time: 2m30s, alertname: JobLoomScheduleLag, exp_alerts: []}
+      - {eval_time: 2m30s, alertname: JobLoomMetricsUnavailable, exp_alerts: []}
+      - {eval_time: 6m30s, alertname: JobLoomSchedulerScanStalled, exp_alerts: []}
+      - {eval_time: 6m30s, alertname: JobLoomSchedulerScanFailures, exp_alerts: []}
+
+  - name: Failures are per scheduler; ignore a short spike and rearm after recovery
+    interval: 30s
+    input_series:
+      - series: 'jobloom_scheduler_consecutive_failures{job="jobloom",instance="a"}'
+        values: '2 2 2 3 0 3 3 3 0+0x7 3 3 3'
+      - series: 'jobloom_scheduler_consecutive_failures{job="jobloom",instance="b"}'
+        values: '1+0x18'
+      - series: 'jobloom_backend_degraded{job="jobloom",instance="a"}'
+        values: '0+0x18'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: JobLoomSchedulerScanFailures, exp_alerts: []}
+      - {eval_time: 3m, alertname: JobLoomSchedulerScanFailures, exp_alerts: []}
+      - eval_time: 3m30s
+        alertname: JobLoomSchedulerScanFailures
+        exp_alerts: &failing
+          - exp_labels: {job: jobloom, instance: a}
+            exp_annotations:
+              summary: "JobLoom scheduler scans failing: check scheduler errors, store reads and writes"
+      - {eval_time: 5m, alertname: JobLoomSchedulerScanFailures, exp_alerts: *failing}
+      - {eval_time: 7m30s, alertname: JobLoomSchedulerScanFailures, exp_alerts: []}
+      - {eval_time: 9m, alertname: JobLoomSchedulerScanFailures, exp_alerts: *failing}

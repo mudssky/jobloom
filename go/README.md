@@ -342,8 +342,11 @@ record. A Redis sweep never touches a disposable fallback generation.
 ## Optional monitoring
 
 Call `monitor := loom.Monitor()` before starting workers. Repeated calls use
-the same per-Loom counters. `monitor.Metrics(ctx)` collects the seven portable
-Prometheus families. Queue depth and schedule lag reflect live storage, not
+the same per-Loom counters. `monitor.Metrics(ctx)` collects the seven core
+Prometheus families plus two local gauges: `jobloom_scheduler_scan_in_progress_seconds`
+and `jobloom_scheduler_consecutive_failures`. The first times the current managed
+scan, not the sleep between ticks; the second resets after a clean sweep.
+Queue depth and schedule lag reflect live storage, not
 local events; don't sum those gauges across observers of the same store.
 `job.TraceParent` is private input to the handler. For an explicit local
 diagnostic only, use `monitor.WithPayloadRedactor(fn).PrivatePayload(job)`.

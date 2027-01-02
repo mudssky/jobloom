@@ -230,6 +230,7 @@ async def test_due_conflict_reports_without_consuming_or_blocking_other_callback
     store = MemoryBackend(clock=clock)
     completed = asyncio.Event()
     app = JobLoom(store, scheduler_interval_ms=20, observer=events.append)
+    monitor = app.monitor()
     stale = ScheduleDef.every("a", 10)
     await app.register_schedule(stale, lambda: calls.append("old"))
 
@@ -247,6 +248,7 @@ async def test_due_conflict_reports_without_consuming_or_blocking_other_callback
         )
         clock.ms = changed.next_run_at
         await asyncio.wait_for(completed.wait(), 2)
+        assert "jobloom_scheduler_consecutive_failures 0\n" in await monitor.metrics()
     finally:
         stop.set()
         await asyncio.wait_for(runtime, 2)

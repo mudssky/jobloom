@@ -184,6 +184,7 @@ test('runtime reports stale A through bounded observation and still schedules B 
     assert.deepEqual(claim.mock.calls.map(c => c.arguments[0].scheduleId), ['b'])
     assert.equal(read.mock.callCount(), 4)
     assert.deepEqual(events.find(e => e.kind === 'error'), { kind: 'error', ...changed })
+    assert.match(await app.monitor().metrics(), /jobloom_scheduler_consecutive_failures 0\n/)
     assert.equal((await backend.getSchedule('a')).nextRunAt, 1000)
     await assert.rejects(app.triggerScheduleNow('a'), { ...changed, message: /manual schedule=a bound=1 observed=2$/ })
   } finally { await app.stop(); await running }

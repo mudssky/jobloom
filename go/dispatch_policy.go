@@ -249,6 +249,9 @@ func (l *Loom) unregisterSchedule(ctx context.Context, id string, revision int64
 	l.mu.Lock()
 	if binding, ok := l.scheduleHandlers[id]; ok && binding.revision <= revision {
 		delete(l.scheduleHandlers, id)
+		if len(l.scheduleHandlers) == 0 && l.dispatchPolicy == nil && l.running != nil {
+			l.running.scan = scanProgress{}
+		}
 		if binding.mode == ScheduleModeLeader {
 			l.leaderBindingRemoved()
 		}

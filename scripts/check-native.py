@@ -201,7 +201,7 @@ def main():
         complete = run(opts, env, work)
         if opts.monitor:
             subprocess.run([sys.executable, ROOT / "scripts/check-extensions.py",
-                            "--samples", samples], check=True)
+                            "--samples", samples, "--require-progress"], check=True)
     if opts.evidence_dir:
         opts.evidence_dir.mkdir(parents=True, exist_ok=True)
         for report in complete:

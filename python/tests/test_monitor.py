@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,6 +18,7 @@ from jobloom import (
     bearer_auth,
 )
 
+from .dispatch_support import dispatcher
 from .monitor_support import capture
 from .support import Clock, http
 
@@ -141,13 +143,15 @@ async def test_per_attempt_wait_retry_and_confirmed_cache_hit():
         "jobloom_job_duration_seconds_count 3",
         "jobloom_queue_depth 1",
         "jobloom_schedule_lag_seconds 10",
+        "jobloom_scheduler_scan_in_progress_seconds 0",
+        "jobloom_scheduler_consecutive_failures 0",
     ):
         assert line in text.splitlines()
     assert (
         text == await monitor.metrics()
         and initial == await JobLoom().monitor().metrics()
     )
-    assert text.count("# TYPE ") == 7 and text.endswith("\n")
+    assert text.count("# TYPE ") == 9 and text.endswith("\n")
     assert (
         token not in text
         and "PRIVATE" not in text
@@ -155,6 +159,181 @@ async def test_per_attempt_wait_retry_and_confirmed_cache_hit():
     )
     assert all("{" not in line or '{le="' in line for line in text.splitlines())
     capture("metrics.txt", data)
+
+
+async def scan_progress(monitor):
+    samples = dict(
+        line.split()
+        for line in (await monitor.metrics()).splitlines()
+        if line.startswith("jobloom_scheduler_")
+    )
+    return (
+        float(samples["jobloom_scheduler_scan_in_progress_seconds"]),
+        int(samples["jobloom_scheduler_consecutive_failures"]),
+    )
+
+
+async def test_managed_scan_blocked_reads_partial_sweep_and_clean_recovery():
+    clock = Clock()
+    store = MemoryBackend(clock=clock)
+    settled = asyncio.Event()
+
+    def observe(event):
+        if event.kind == "schedule_settled" and event.status == "failed":
+            settled.set()
+
+    app = JobLoom(store, scheduler_only=True, schedule_page_size=1, observer=observe)
+    monitor = app.monitor()
+    entered, release = asyncio.Event(), asyncio.Event()
+    idle, resume = asyncio.Event(), asyncio.Event()
+    called, finish = asyncio.Event(), asyncio.Event()
+    page, wait = store.list_due_schedules, app._wait_events
+    reads = []
+    fail_read = True
+
+    async def read(cutoff, **options):
+        reads.append(options["after"])
+        entered.set()
+        await release.wait()
+        if fail_read:
+            raise JobLoomError("backend_unavailable")
+        return await page(cutoff, **options)
+
+    # Drive only the scheduler sleep, so each assertion samples between
+    # real managed passes without racing the next poll.
+    async def pause(timeout, *events):
+        if app._scheduler_wake in events:
+            idle.set()
+            await wait(None, *events, resume)
+            resume.clear()
+        else:
+            await wait(timeout, *events)
+
+    async def between(failures):
+        await asyncio.wait_for(idle.wait(), 2)
+        idle.clear()
+        assert await scan_progress(monitor) == (0, failures)
+
+    async def handler():
+        called.set()
+        await finish.wait()
+        raise ValueError("business failure")
+
+    state = await app.register_schedule(ScheduleDef.every("cb", 1), handler)
+    store.list_due_schedules = read
+    app._wait_events = pause
+    stop = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        store.now = AsyncMock(wraps=store.now)
+        assert "jobloom_schedule_lag_seconds 0\n" in await monitor.metrics()
+        store.now.assert_awaited_once()
+        first, failures = await scan_progress(monitor)
+        await asyncio.sleep(0.01)
+        assert (await scan_progress(monitor))[0] > first > 0 and not failures
+        assert reads == [None]
+        release.set()
+        await between(1)
+        resume.set()
+        await between(2)
+        fail_read = False
+        resume.set()
+        await between(0)
+
+        clock.ms = state.next_run_at
+        claim = store.claim_schedule_run
+        store.claim_schedule_run = AsyncMock(side_effect=JobLoomError("outcome_unknown"))
+        resume.set()
+        await between(1)
+        store.claim_schedule_run = claim
+        resume.set()
+        await between(1)  # empty tail after the failed admission
+        assert reads[-1] == (clock.ms, "cb")
+        resume.set()
+        await between(1)  # a full page is not yet a complete sweep
+        await asyncio.wait_for(called.wait(), 2)
+        resume.set()
+        await between(0)
+        finish.set()
+        await asyncio.wait_for(settled.wait(), 2)
+        assert await scan_progress(monitor) == (0, 0)
+
+        fail_read = True
+        resume.set()
+        await between(1)
+        entered.clear()
+        release.clear()
+        resume.set()
+        await asyncio.wait_for(entered.wait(), 2)
+        elapsed, failures = await scan_progress(monitor)
+        assert elapsed > 0 and failures == 1
+    finally:
+        stop.set()
+        finish.set()
+        release.set()
+        await asyncio.wait_for(runtime, 2)
+    assert await scan_progress(monitor) == (0, 0)
+    entered.clear()
+    idle.clear()
+    release.clear()
+    stop = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        elapsed, failures = await scan_progress(monitor)
+        assert elapsed > 0 and failures == 0
+        release.set()
+        await between(1)
+        await app.unregister_schedule("cb", expected_revision=state.revision)
+        assert await scan_progress(monitor) == (0, 0)
+        resume.set()
+        await between(0)
+    finally:
+        stop.set()
+        release.set()
+        await asyncio.wait_for(runtime, 2)
+
+
+async def test_scan_includes_cutoff_wait_but_not_election_or_explicit_tick():
+    store = MemoryBackend()
+    app = dispatcher(store, dispatch_leader=True, scheduler_only=True)
+    monitor = app.monitor()
+    acquire, now = store.try_acquire, store.now
+    electing, elected = asyncio.Event(), asyncio.Event()
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def elect(*args):
+        electing.set()
+        await elected.wait()
+        return await acquire(*args)
+
+    async def cutoff():
+        store.now = now  # scrapes still read their own store clock
+        reading.set()
+        await release.wait()
+        raise JobLoomError("backend_unavailable")
+
+    store.try_acquire = elect
+    stop = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop))
+    try:
+        await asyncio.wait_for(electing.wait(), 2)
+        assert await scan_progress(monitor) == (0, 0)
+        store.now = cutoff
+        elected.set()
+        await asyncio.wait_for(reading.wait(), 2)
+        assert (await scan_progress(monitor))[0] > 0
+        release.set()
+        with pytest.raises(JobLoomError):
+            store.now = cutoff
+            await app.tick()
+        assert await scan_progress(monitor) == (0, 1)
+    finally:
+        stop.set()
+        elected.set()
+        release.set()
+        await asyncio.wait_for(runtime, 2)
 
 
 @pytest.mark.parametrize("background", [True, False])

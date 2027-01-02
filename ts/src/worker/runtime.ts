@@ -26,6 +26,7 @@ import type { Awaitable, JobHandler, JobOptions, RetryPolicy, ScheduleHandler } 
 import { retention } from './retention.js'
 import type { MaintenanceOptions, RetentionStore } from './retention.js'
 import { Scheduler, scheduleAvailable } from './scheduler.js'
+import type { ScanProgress } from './scheduler.js'
 import { localWakeups, Wakeup } from './wakeup.js'
 import { check, compare, DEFAULT_LEASE, instant, integer, json, newId, normalizeEnqueue, text } from './validation.js'
 
@@ -88,6 +89,7 @@ class Group {
   readonly work = new AbortController()
   readonly workersChanged = new Wakeup()
   readonly scheduleChanged = new Wakeup()
+  readonly scan: ScanProgress = { failures: 0, partial: false }
   slotAvailable?: Wakeup
   readonly tasks = new Set<Promise<unknown>>()
   done!: Promise<void>
@@ -231,7 +233,10 @@ export class JobLoom {
   /** Enable local collection from now on. Repeated calls share the same
    * counters, subscriber capacity and optional Webhook supervisor. */
   monitor(): Monitor {
-    this.#registry ??= registry(this)
+    this.#registry ??= registry(this, () => {
+      const group = this.#group
+      return group && !group.admission.signal.aborted && this.#scheduler.enabled ? group.scan : undefined
+    })
     return this.#registry.monitor
   }
 
@@ -933,7 +938,7 @@ export class JobLoom {
     this.#scheduler.resetSweep()
     const stopRenewal = this.#scheduler.keepAlive(admission, () => this.#dynSchedMs)
     group.track(this.#loop(group, () => this.#dynSchedMs, async () => {
-      await this.#scheduler.tick(admission, work, task => group.track(task, this.#error))
+      await this.#scheduler.tick(admission, work, task => group.track(task, this.#error), group.scan)
     }, group.scheduleChanged).finally(async () => {
       await stopRenewal()
       await this.#scheduler.release()

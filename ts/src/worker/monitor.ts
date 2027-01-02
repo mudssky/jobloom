@@ -5,6 +5,7 @@ import type { FetchHandler, FetchOptions } from './fetch.js'
 import { Metrics } from './metrics.js'
 import type { Awaitable } from './policy.js'
 import type { JobLoom, Observation } from './runtime.js'
+import type { ScanProgress } from './scheduler.js'
 import { check, json } from './validation.js'
 import { Webhook } from './webhook.js'
 import type { WebhookConfig, WebhookStatus } from './webhook.js'
@@ -55,8 +56,8 @@ function handler(app: JobLoom, metrics: Metrics, events: Events, options: Monito
 
 /** Keep all write-side hooks private to JobLoom. A public monitor cannot
  * inject arbitrary observations or webhook content. */
-export function registry(app: JobLoom) {
-  const metrics = new Metrics(), events = new Events(), webhook = new Webhook()
+export function registry(app: JobLoom, scan: () => ScanProgress | undefined) {
+  const metrics = new Metrics(scan), events = new Events(), webhook = new Webhook()
   const monitor: Monitor = {
     metrics: signal => metrics.collect(app, signal),
     createFetchHandler: (options = {}) => handler(app, metrics, events, options),
