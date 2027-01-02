@@ -1,0 +1,35 @@
+{
+  "id": "schedule-binding-fail-fast",
+  "name": "schedule-binding-fail-fast",
+  "title": "调度回调版本冲突快速失败与启动前校验",
+  "description": "已注册的本地回调与持久计划版本冲突时，在注册或启动阶段明确报错；运行中拒绝陈旧回调并报告冲突，保持四种 SDK 一致。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
