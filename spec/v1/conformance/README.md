@@ -136,14 +136,17 @@ registry is needed for automatic or manual Enqueue.
   For C61 force **both** serialization orders; compare the complete
   branches, including absence of orphan records. Exercise revision overflow
   and stale edit/remove races. Use an old process binding, not a newly
-  registered substitute, in C62.
+  registered substitute, in C62. Starting the stale instance after recreation
+  must fail preflight; if already running it skips the stale callback and
+  reports the conflict. Neither path spends the fresh occurrence.
 - **C63.** Expand the five groups in the stated order to `s0000` through
   `s0065` (four decimal digits), all at the same instant. The first 20
   have no callback, the next 22 lack target permission and the next 22
   have a live non-reentrant manual callback execution. Bind only the latter
   callback group and the penultimate ID locally; authorize only the last
   Enqueue. Count only **new** invocations. Check the 4096 future rows
-  remain untouched. Record due requests, rows, statements and clock calls
+  remain untouched. Count startup reads for the 23 local callbacks separately
+  from tick work. Record due requests, rows, statements and clock calls
   [separately](../sdk.md#bounded-due-discovery). Verify an indexed seek
   (SQL plans, bounded Redis range, ordered Memory traversal). Repeat
   with exact page multiples, an empty page and a definition moved behind
@@ -472,3 +475,18 @@ the latest revision must succeed. Reject replay from the old revision,
 a changed checksum, a missing baseline table and a precreated future table
 without advancing the ledger. Compare plain and JSON SQL and reject unknown
 or repeated `--from` arguments. These checks concern the CLI, not SDK APIs.
+
+## Callback binding lifecycle (native SDKs)
+
+1. Bind callback A at N, then have a peer replace it at N+1 with its first
+   occurrence in the future. Startup must fail before presence or work,
+   even if paused. Check no Run, unchanged cursor, stable failure code and
+   safe local detail. Repeat with retirement and recreation. Rebind and
+   start again on the same instance. Unbound peer rows do not block start.
+2. Cover missing due paging where dynamically optional, guarded stale
+   registration, cancellation, failed reads and concurrent local replacement.
+   Do not turn an uncertain write or transport failure into a conflict.
+3. Replace A after startup; manual triggering must fail, and when A is due
+   the old scheduler reports the conflict, skips A and still serves B.
+   A pause, an ordinary cursor advance and a busy slot are not conflicts.
+   Exercise a peer written in another language on shared storage as well.

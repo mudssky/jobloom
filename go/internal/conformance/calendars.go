@@ -123,6 +123,7 @@ func pinnedCalendars(s *scenario) {
 	}
 	p.start(s)
 	first := p.page(s, 6)
+	s.want(p.gets.Swap(0) == 3, "expected three local callback preflight reads")
 	s.want(first.rows[0].Timezone == "CST" && first.rows[5].Timezone == "Asia/Kolkata", "corrupt inventory was guessed or alias not resolved")
 	p.release()
 	p.page(s, 4)

@@ -2,6 +2,9 @@ package jobloom
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -25,6 +28,67 @@ func (l *Loom) scheduleHandler(id string) scheduleBinding {
 	return l.scheduleHandlers[id]
 }
 
+// Read once per local ID, never once per due row. A registration can
+// change while the read is in flight; don't hold the registry lock over I/O
+// or use an old snapshot to reject the replacement.
+func (l *Loom) checkScheduleBindings(ctx context.Context) error {
+	l.mu.RLock()
+	if l.running != nil {
+		l.mu.RUnlock()
+		return ErrAlreadyExists
+	}
+	ids := slices.Collect(maps.Keys(l.scheduleHandlers))
+	l.mu.RUnlock()
+	for _, id := range ids {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			binding := l.scheduleHandler(id)
+			if binding.handler == nil {
+				break
+			}
+			state, err := l.backend.GetSchedule(ctx, id)
+			if l.scheduleHandler(id).revision != binding.revision {
+				continue
+			}
+			if err := bindingError("start", id, binding.revision, state, err); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return ctx.Err()
+}
+
+func bindingError(stage, id string, expected int64, state ScheduleState, err error) error {
+	if IsCode(err, ErrNotFound.Code) {
+		return fmt.Errorf("%s schedule %q: expected revision %d, definition missing: %w", stage, id, expected, ErrInvalidTransition)
+	}
+	if err != nil {
+		return err
+	}
+	if state.ID != id || state.Deleted || state.Kind != ScheduleCallback || state.Revision != expected {
+		return fmt.Errorf("%s schedule %q: expected callback revision %d, observed revision %d (kind=%q, deleted=%t): %w", stage, id, expected, state.Revision, state.Kind, state.Deleted, ErrInvalidTransition)
+	}
+	return nil
+}
+
+// Only enrich definitive rejections. A diagnostic read is not a retry,
+// and a failed read cannot change the outcome of an earlier write.
+func (l *Loom) describeScheduleError(ctx context.Context, stage, id string, expected int64, err error) error {
+	if !IsCode(err, ErrInvalidTransition.Code) && !IsCode(err, ErrNotFound.Code) {
+		return err
+	}
+	state, readErr := l.backend.GetSchedule(ctx, id)
+	if readErr == nil || IsCode(readErr, ErrNotFound.Code) {
+		if conflict := bindingError(stage, id, expected, state, readErr); conflict != nil {
+			return conflict
+		}
+	}
+	return err
+}
+
 func (l *Loom) claimManual(ctx context.Context, id string) (ScheduleRun, ScheduleHandler, error) {
 	if err := l.options.validate(); err != nil {
 		return ScheduleRun{}, nil, err
@@ -45,7 +109,7 @@ func (l *Loom) claimManual(ctx context.Context, id string) (ScheduleRun, Schedul
 	}
 	r, err := l.backend.ClaimScheduleRun(ctx, ScheduleClaim{ScheduleID: id, TriggerSource: TriggerManual,
 		InstanceID: l.instanceID, LeaseDuration: l.options.LeaseDuration, ExpectedRevision: binding.revision})
-	return r, binding.handler, err
+	return r, binding.handler, l.describeScheduleError(ctx, "manual", id, binding.revision, err)
 }
 
 func callSchedule(ctx context.Context, fn ScheduleHandler) (summary string, err error) {
@@ -376,9 +440,6 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 			continue
 		}
 		state.ScheduleDef = def
-		if state.Mode == ScheduleModeLeader && !s.active(proof) {
-			continue
-		}
 		err = s.inspect(ctx, state, proof)
 		if err != nil && !IsCode(err, ErrInvalidTransition.Code) && !IsCode(err, ErrScheduleAlreadyRunning.Code) && !IsCode(err, ErrNotFound.Code) {
 			return err
@@ -391,7 +452,18 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 }
 
 func (s *scheduler) inspect(ctx context.Context, state ScheduleState, proof *LeaderGuard) error {
-	var fn ScheduleHandler
+	// Check before role and policy filtering: the replacement may itself
+	// have switched modes. A newer binding can overtake an in-flight page.
+	b := s.scheduleHandler(state.ID)
+	if b.handler != nil && (state.Kind != ScheduleCallback || b.revision != state.Revision) {
+		if state.Revision >= b.revision {
+			s.observeError(ErrInvalidTransition)
+		}
+		return nil
+	}
+	if state.Mode == ScheduleModeLeader && !s.active(proof) {
+		return nil
+	}
 	if state.Kind == ScheduleEnqueue {
 		if s.dispatchPolicy == nil || state.Mode == ScheduleModeLeader && !s.dispatchLeader {
 			return nil
@@ -402,12 +474,8 @@ func (s *scheduler) inspect(ctx context.Context, state ScheduleState, proof *Lea
 			}
 			return err
 		}
-	} else {
-		b := s.scheduleHandler(state.ID)
-		if b.handler == nil || b.revision != state.Revision || !state.AllowConcurrent && state.RunningRunID != "" {
-			return nil
-		}
-		fn = b.handler
+	} else if b.handler == nil || !state.AllowConcurrent && state.RunningRunID != "" {
+		return nil
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -457,6 +525,6 @@ func (s *scheduler) inspect(ctx context.Context, state ScheduleState, proof *Lea
 	if err != nil {
 		return err
 	}
-	s.group.launch(func() { _, err := s.executeSchedule(s.group.work, run, fn); s.observeError(err) })
+	s.group.launch(func() { _, err := s.executeSchedule(s.group.work, run, b.handler); s.observeError(err) })
 	return nil
 }

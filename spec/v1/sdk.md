@@ -141,6 +141,31 @@ stored layout is `invalid_state_transition`. Preserve the browser-safe TS root.
   handler eligibility, availability, admission stop and hot slot checks
   on each sweep. The registry advertises queue names once, not weights.
 
+### Callback binding preflight
+
+- Bind to the revision **returned by registration**. A guarded stale
+  registration fails without replacing the working binding. Reject a missing
+  bounded due-page capability at registration (`backend_unavailable`, name
+  the missing capability locally). Never infer a conflict from an uncertain write.
+- At managed startup, before any worker presence, election, claims or
+  background loops, check each locally bound callback by ID against the
+  authority, including paused and future schedules. No inventory scan.
+  Bound concurrency, honor cancellation and serialize or recheck local
+  replacements/removals before failing a binding. On failure unwind startup
+  so the caller can correct the registration and start the same instance.
+- A missing/retired definition, wrong kind or different revision for a local
+  callback fails startup with `invalid_state_transition`. Propagate other
+  read errors as such. Provide local diagnostics (stage, schedule ID, bound
+  and observed revision when available); keep public wire errors and metric
+  labels bounded, with no inputs, credentials or connection details.
+- Preflight is not a lease. Keep atomic claim checks. Reject a stale manual
+  trigger directly. When a due callback row proves a local binding obsolete,
+  report `invalid_state_transition` through low-cardinality error observation and
+  continue the page without claiming it. Do not flag an unregistered ID,
+  a busy slot, an older page than the current local binding, or ordinary CAS
+  contention. Never silently rebind. No new
+  per-tick inventory reads or cross-process invalidation protocol.
+
 ### Bounded due discovery
 
 Scheduler ticks must **not** call the complete Ops inventory.

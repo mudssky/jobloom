@@ -1521,6 +1521,7 @@ scenarios:
       - {at_ms: 7, actor: fresh, op: declare_schedule, schedule: cb, expected_revision: 2, interval_seconds: 1, target: *fetchTarget, expect: {error: invalid_state_transition}}
       - {at_ms: 8, actor: fresh, op: register_schedule, schedule: cb, expected_revision: 2, interval_seconds: 1, expect: {revision: 3}}
       - {at_ms: 9, actor: old, op: register_schedule, schedule: cb, interval_seconds: 2, expect: {error: invalid_state_transition}}
+      - {at_ms: 10, actor: old, op: start, expect: {error: invalid_state_transition}}
       - {at_ms: 1008, actor: old, op: tick, expect: {dispatched: 0}}
       - {at_ms: 1008, actor: fresh, op: tick, expect: {dispatched: 1}}
     expected: {schedules: {cb: {revision: 3, occurrences_ms: [1008]}}, manual_history_retained: true, job_count: 0}

@@ -1,5 +1,11 @@
 # JobLoom 组件发布
 
+## 未发布：回调启动检查
+
+旧客户端可能启动成功后一直跳过失效回调。新版四种 SDK 在启动时检查本地绑定，冲突直接返回 `invalid_state_transition`，即使计划尚未到期。升级前核对[回调版本和就绪检查](best-practices.md#回调版本与启动检查)，不要吞掉后台启动错误。没有新增存储迁移。旧客户端不会因此自动获得检查能力。
+
+同时复核[运维授权](best-practices.md#e-联邦监控汇总视图不合并控制权)：自定义授权器必须检查请求的权限，不能只验证登录身份。
+
 ## 0.6.0
 
 本次对应 `go/v0.6.0`、`rust/v0.6.0`、`ts/v0.6.0` 和 [Python 0.6.0 源码](../python/README.md#install-from-github)。Go CLI 随 Go 标签发布；Go、Rust 内嵌同一份 WebUI。Python 不发 PyPI。

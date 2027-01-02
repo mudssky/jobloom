@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 use jobloom::*;
 use tokio::time::{Instant, sleep, timeout};
 
+#[path = "runtime/bindings.rs"]
+mod bindings;
 #[path = "runtime/governance.rs"]
 mod governance;
 #[path = "runtime/throughput.rs"]

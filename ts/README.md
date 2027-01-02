@@ -167,6 +167,12 @@ const batch = await app.submitRun({
   hook. Shutdown stops new claims and allows callbacks to drain until
   `shutdownTimeoutMs`. Lease loss aborts the callback's signal; abort cannot
   undo an external side effect. Never block the event loop with CPU work.
+- Await registration and supervise the `start()` promise. It checks local
+  callback revisions before advertising the worker or starting the loops.
+  A missing or replaced definition rejects with `invalid_state_transition`,
+  even when paused or not yet due. Review the definition and rebind before
+  restarting. A later conflict is observed without consuming the occurrence
+  or blocking the rest of the page.
 - The default queue is `default`; concurrency defaults to one and the lease
   to 30 seconds. Automatic renewal continues independently of progress calls.
   A handler receives a detached, private Job snapshot. Return JSON or no

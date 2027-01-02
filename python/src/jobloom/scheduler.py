@@ -20,6 +20,17 @@ if TYPE_CHECKING:
     from .runtime import JobLoom
 
 
+class _CallbackError(JobLoomError):
+    """Local diagnostics only. Ops and observers use the stable code."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(code)
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} ({self.detail})"
+
+
 class Scheduler:
     """One local schedule registry; the store remains the authority for every claim."""
 
@@ -91,15 +102,27 @@ class Scheduler:
         handler: ScheduleHandler,
         expected: int | None = None,
     ) -> ScheduleState:
-        self.app._capability("list_due_schedules")
+        if not callable(getattr(self.store, "list_due_schedules", None)):
+            raise _CallbackError(
+                "backend_unavailable",
+                f"register callback {definition.id!r}: missing list_due_schedules",
+            )
         options = {}
         if expected is not None:
             self.app._capability("unregister_schedule")
             options["expected_revision"] = check_int(expected, 0)
         now = await self.store.now()
-        state = await self.store.upsert_schedule(
-            definition, definition.next_after(now, now), **options
-        )
+        try:
+            state = await self.store.upsert_schedule(
+                definition, definition.next_after(now, now), **options
+            )
+        except JobLoomError as exc:
+            if expected is not None and exc.code in (
+                "invalid_state_transition",
+                "not_found",
+            ):
+                await self._check_binding("register", definition.id, expected)
+            raise
         self._handlers[state.id] = state.revision, handler
         if state.mode == "leader":
             self._leader_callbacks.add(state.id)
@@ -130,6 +153,62 @@ class Scheduler:
                 await self._persist(definition, handler)
                 del self._declarations[name]
 
+    async def _check_binding(self, stage: str, name: str, revision: int) -> None:
+        try:
+            row = await self.store.get_schedule(name)
+        except JobLoomError as exc:
+            if exc.code != "not_found":
+                if stage == "start":
+                    raise
+                # A diagnostic read after a rejected CAS must not replace its error.
+                return
+            row = None
+        if (
+            row is not None
+            and row.id == name
+            and not row.deleted
+            and row.target_kind == "callback"
+            and row.revision == revision
+        ):
+            return
+        observed = row.revision if row is not None else "missing"
+        detail = f"{stage} callback {name!r}: bound={revision}, observed={observed}"
+        if row is not None and row.deleted:
+            detail += " (retired)"
+        elif row is not None and row.target_kind != "callback":
+            detail += " (wrong kind)"
+        raise _CallbackError("invalid_state_transition", detail)
+
+    async def _preflight(self) -> None:
+        if self.available():
+            await self.prepare()
+        # One point read at a time. Never hold the registration lock across
+        # a backend read: a new binding or removal supersedes either result.
+        for name in tuple(self._handlers):
+            while binding := self._handlers.get(name):
+                try:
+                    await self._check_binding("start", name, binding[0])
+                except JobLoomError:
+                    if binding is self._handlers.get(name):
+                        raise
+                if binding is self._handlers.get(name):
+                    break
+
+    async def preflight(self, stop: asyncio.Event) -> None:
+        """Cancel a blocked authority read on shutdown as well as task cancellation."""
+        if stop.is_set() or not (self._handlers or self._declarations):
+            return
+        check = asyncio.create_task(self._preflight())
+        stopped = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait((check, stopped), return_when=asyncio.FIRST_COMPLETED)
+            if not stop.is_set():
+                await check
+        finally:
+            check.cancel()
+            stopped.cancel()
+            await asyncio.gather(check, stopped, return_exceptions=True)
+
     async def manual(self, schedule_id: str) -> tuple[ScheduleRun, asyncio.Task]:
         require(valid_id(schedule_id))
         if schedule_id not in self._handlers and schedule_id not in self._declarations:
@@ -154,13 +233,18 @@ class Scheduler:
         binding = self._handlers.get(schedule_id)
         require(binding is not None, "invalid_state_transition")
         revision, handler = binding
-        run = await self.store.claim_schedule_run(
-            schedule_id,
-            instance_id=self.app.instance_id,
-            trigger_source="manual",
-            expected_revision=revision,
-            lease_ms=self.app.lease_ms,
-        )
+        try:
+            run = await self.store.claim_schedule_run(
+                schedule_id,
+                instance_id=self.app.instance_id,
+                trigger_source="manual",
+                expected_revision=revision,
+                lease_ms=self.app.lease_ms,
+            )
+        except JobLoomError as exc:
+            if exc.code in ("invalid_state_transition", "not_found"):
+                await self._check_binding("manual", schedule_id, revision)
+            raise
         return run, self.app._spawn(self._execute(replace(run), handler), isolated=True)
 
     async def _execute(self, run: ScheduleRun, handler: ScheduleHandler) -> ScheduleRun:
@@ -316,6 +400,15 @@ class Scheduler:
         return dispatched
 
     async def _inspect(self, state: ScheduleState, epoch: int) -> int:
+        binding = self._handlers.get(state.id)
+        if binding and (
+            binding[0] != state.revision or state.target_kind != "callback"
+        ):
+            # An older page cannot invalidate a newer local registration.
+            # A changed kind must never fall through into dispatch policy.
+            if state.revision >= binding[0]:
+                self.app._emit(Observation("error", code="invalid_state_transition"))
+            return 0
         enqueue = state.target_kind == "enqueue"
         if enqueue:
             if self.app._dispatch.policy is None or (
@@ -324,8 +417,7 @@ class Scheduler:
                 return 0
             await self.app._dispatch.approve_current("automatic", state)
         else:
-            binding = self._handlers.get(state.id)
-            if not binding or binding[0] != state.revision:
+            if not binding:
                 return 0
             # The page is a hint only. A visibly busy exclusive callback
             # can wait for the next sweep without a clock read or failed CAS.

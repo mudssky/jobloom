@@ -240,6 +240,15 @@ async fn install(loom: JobLoom) -> jobloom::Result<JobLoom> {
   claiming or advancing the row. Manual execution is also rejected.
   Use a revision-guarded edit to repair it; policy sees the original
   spelling of the invalid target and the canonical replacement.
+- `start` and `start_with` verify every locally bound callback by ID before
+  publishing worker presence or starting any loops, even for paused or
+  future schedules. Propagate startup errors to the host; spawning a task
+  is not proof of readiness. On `invalid_state_transition`, review the
+  current definition and use `register_schedule_with_revision` to rebind
+  an appropriate handler before restarting the same instance. Advancing
+  the occurrence cursor alone must not change the definition revision.
+  A stale callback discovered on a due page emits the same code through
+  `observe()` without consuming the occurrence or blocking other schedules.
 - Use CAS for heterogeneous callbacks. For leader-mode Enqueue also set
   `enqueue_leader: true`. Holding a lease for a callback does not opt a
   managed runtime into Enqueue. Hosts driving `scheduler_tick` directly

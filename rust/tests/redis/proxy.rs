@@ -227,7 +227,10 @@ async fn forward_replies(
                 // probes, NOSCRIPT and protocol negotiation.
                 let cleanup = data["schedule_runs"].is_number() && data["jobs"].is_number();
                 let batch = data.is_array() && data[0]["status"] == "pending";
-                if (admission || cleanup || batch) && fault.swap(false, Ordering::SeqCst) {
+                let callback = data["target_kind"] == "callback" && data["revision"].is_number();
+                if (admission || cleanup || batch || callback)
+                    && fault.swap(false, Ordering::SeqCst)
+                {
                     break;
                 }
             }

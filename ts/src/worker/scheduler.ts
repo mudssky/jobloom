@@ -1,15 +1,27 @@
 import type { LeadershipState } from '../types.js'
 import { nextAfter, normalizeSchedule, supportedCalendar } from './calendar.js'
 import { JobLoomError, scheduleOwner } from './domain.js'
-import type { Backend, LeaderGuard, ScheduleDef, ScheduleOutcome, ScheduleResult, ScheduleRun } from './domain.js'
+import type { Backend, LeaderGuard, ScheduleDef, ScheduleOutcome, ScheduleResult, ScheduleRun, ScheduleState } from './domain.js'
 import type { Dispatcher } from './dispatcher.js'
 import { leased } from './lease.js'
+import { abortable } from './policy.js'
 import type { ScheduleHandler } from './policy.js'
 import { check, integer } from './validation.js'
 
 /** Routing only: every occurrence and leader proof is checked in the store. */
 export function scheduleAvailable(backend: Backend) {
   return backend.scheduleAvailable ?? backend.mode !== 'redis_memory_fallback'
+}
+
+// Only local exceptions carry binding details. Observers and Ops expose the stable code.
+function conflict(stage: 'register' | 'start' | 'manual' | 'tick', id: string, bound: number, row?: ScheduleState) {
+  const error = new JobLoomError('invalid_state_transition')
+  error.message += `: ${stage} schedule=${id} bound=${bound} observed=${row?.revision ?? 'missing'}`
+  return error
+}
+
+function matches(row: ScheduleState | undefined, id: string, revision: number) {
+  return row?.id === id && !row.deleted && (row.targetKind ?? 'callback') === 'callback' && row.revision === revision
 }
 
 export class Scheduler {
@@ -47,19 +59,59 @@ export class Scheduler {
   async register(input: ScheduleDef, handler: ScheduleHandler, expectedRevision?: number) {
     const def = normalizeSchedule(input)
     check(typeof handler === 'function')
-    check(typeof this.backend.listDueSchedules === 'function', 'backend_unavailable')
+    if (typeof this.backend.listDueSchedules !== 'function') {
+      const error = new JobLoomError('backend_unavailable')
+      error.message += `: register schedule=${def.id} requires listDueSchedules`
+      throw error
+    }
     if (expectedRevision !== undefined) {
       check(this.backend.unregisterSchedule, 'backend_unavailable')
       integer(expectedRevision, 0)
     }
     const pending = this.#registration.then(async () => {
-      const now = await this.backend.now()
-      const state = await this.backend.upsertSchedule(def, nextAfter(def, now), expectedRevision)
+      const next = nextAfter(def, await this.backend.now())
+      const state = await this.#guarded('register', def.id, expectedRevision,
+        () => this.backend.upsertSchedule(def, next, expectedRevision))
       this.#handlers.set(def.id, { handler, revision: state.revision, leader: state.mode === 'leader' })
       return state
     })
     this.#registration = pending.then(() => {}, () => {})
     return pending
+  }
+
+  async #read(id: string) {
+    try { return await this.backend.getSchedule(id) }
+    catch (error) {
+      if (error instanceof JobLoomError && error.code === 'not_found') return undefined
+      throw error
+    }
+  }
+
+  // Diagnose only definitive storage rejections. Never retry the write or
+  // let a failed diagnostic read replace its original error.
+  async #guarded<T>(stage: 'register' | 'manual', id: string, revision: number | undefined, write: () => Promise<T>) {
+    try { return await write() }
+    catch (error) {
+      if (revision === undefined || !(error instanceof JobLoomError) ||
+        (error.code !== 'invalid_state_transition' && error.code !== 'not_found')) throw error
+      let row: ScheduleState | undefined
+      try { row = await this.#read(id) } catch { throw error }
+      if (!matches(row, id, revision)) throw conflict(stage, id, revision, row)
+      throw error
+    }
+  }
+
+  /** start() blocks new registrations. Drain earlier publications, then check
+   * one local binding at a time; a concurrent unregister can still remove it. */
+  async preflight(signal: AbortSignal) {
+    await abortable(signal, () => this.#registration)
+    for (const [id, binding] of this.#handlers) {
+      const row = await abortable(signal, () => this.#read(id))
+      if (this.#handlers.get(id) === binding && !matches(row, id, binding.revision)) {
+        throw conflict('start', id, binding.revision, row)
+      }
+    }
+    signal.throwIfAborted()
   }
 
   #participates() {
@@ -82,9 +134,9 @@ export class Scheduler {
         'invalid_state_transition')
     }
     check(binding, 'registry_not_configured')
-    const run = await this.backend.claimScheduleRun({
+    const run = await this.#guarded('manual', id, binding.revision, () => this.backend.claimScheduleRun({
       scheduleId: id, expectedRevision: binding.revision, triggerSource: 'manual', instanceId: this.instanceId, leaseMs: this.leaseMs,
-    })
+    }))
     return { run, handler: binding.handler }
   }
 
@@ -184,6 +236,12 @@ export class Scheduler {
       if (!s.enabled || s.deleted || s.paused || s.nextRunAt === undefined || s.nextRunAt > this.#cutoff) continue
       // An error/stop after inspection must not skip the rest of an unread page.
       this.#after = { ms: s.nextRunAt, id: s.id }
+      const binding = this.#handlers.get(s.id), enqueue = s.targetKind === 'enqueue'
+      // A page fetched before a local replacement cannot invalidate its newer binding.
+      if (binding && !matches(s, s.id, binding.revision)) {
+        if (s.revision >= binding.revision) this.onError(conflict('tick', s.id, binding.revision, s))
+        continue
+      }
       // A retired zone or Cron dialect cannot block the next tuple.
       // Only this calendar error is row-local, never a read error.
       check(typeof s.timezone === 'string', 'internal_error')
@@ -191,11 +249,10 @@ export class Scheduler {
         this.onError(new JobLoomError('invalid_state_transition'))
         continue
       }
-      const binding = this.#handlers.get(s.id), enqueue = s.targetKind === 'enqueue'
       if (enqueue) {
         if (!this.dispatcher.enabled || (s.mode === 'leader' && !this.dispatcher.leader) ||
           !await this.dispatcher.approve(s, 'schedule')) continue
-      } else if (!binding || binding.revision !== s.revision || (!s.allowConcurrent && s.runningRunId)) continue
+      } else if (!binding || (!s.allowConcurrent && s.runningRunId)) continue
       if (admission.aborted || !scheduleAvailable(this.backend)) return admitted
       const leader = s.mode === 'leader' ? this.#guard : undefined
       if (s.mode === 'leader' && (!leader || leader.lost.aborted)) continue

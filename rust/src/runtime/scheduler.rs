@@ -294,6 +294,17 @@ impl JobLoom {
             stats.first_id.get_or_insert_with(|| row.def.id.clone());
             stats.last_id = Some(row.def.id.clone());
             stats.inspected += 1;
+            // A newer local registration can overtake an in-flight page.
+            // Only a current or newer row can prove the binding obsolete.
+            let binding = self.schedule_handler(&row.def.id);
+            if let Some(local) = &binding
+                && (local.revision != row.revision || row.target_kind != ScheduleKind::Callback)
+            {
+                if row.revision >= local.revision {
+                    self.observe_error(&crate::dispatch::stale());
+                }
+                continue;
+            }
             // Unsupported calendars are local to one inspected tuple. No
             // policy call, clock read or persisted cursor change for it.
             if let Err(error) = row.def.normalize_stored() {
@@ -302,12 +313,10 @@ impl JobLoom {
             }
             let handler = match row.target_kind {
                 ScheduleKind::Callback => {
-                    let Some(binding) = self.schedule_handler(&row.def.id) else {
+                    let Some(binding) = binding else {
                         continue;
                     };
-                    if binding.revision != row.revision
-                        || row.running_run_id.is_some() && !row.def.allow_concurrent
-                    {
+                    if row.running_run_id.is_some() && !row.def.allow_concurrent {
                         continue;
                     }
                     Some(binding.handler)

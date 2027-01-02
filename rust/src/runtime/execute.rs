@@ -244,10 +244,13 @@ impl JobLoom {
         }
         let mut req = ScheduleClaim::manual(id, &self.instance_id);
         req.lease_duration_ms = self.lease_duration_ms;
-        if self.backend.dispatch_store().is_some() {
-            req.expected_revision = Some(binding.revision);
+        req.expected_revision = Some(binding.revision);
+        match self.backend.claim_schedule_run(req).await {
+            Ok(run) => Ok((run, binding.handler)),
+            Err(error) => Err(self
+                .callback_error("manual", id, Some(binding.revision), error)
+                .await),
         }
-        Ok((self.backend.claim_schedule_run(req).await?, binding.handler))
     }
 
     pub(crate) async fn execute_schedule(

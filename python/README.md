@@ -274,6 +274,14 @@ Use `@app.schedule("scan", interval_seconds=60)` on a zero-argument handler
 or `await app.register_schedule(ScheduleDef.every("scan", 60), handler)`.
 Decorators only declare work. Call `await app.prepare()` to publish pending
 definitions without starting workers; `start()` does this automatically.
+Before advertising a worker or claiming work, `start()` also checks each
+local callback's revision, including paused and future schedules. A missing,
+retired or replaced definition raises `JobLoomError` with code
+`invalid_state_transition`. Propagate startup errors to the host rather
+than marking an unsupervised task ready. Review the authoritative definition,
+then register the matching handler with `expected_revision` and restart the
+same instance. A cursor advance alone does not change the revision.
+
 `ScheduleDef.cron` takes [numeric Cron](../spec/v1/README.md#14-schedule-and-schedulerun)
 and an IANA time zone: `*/5 * * * *` every five minutes or `30 0 9 * * 1-5`
 for weekdays at 09:00:30. Use `*/N` or `A-B/N` for steps and `*` for

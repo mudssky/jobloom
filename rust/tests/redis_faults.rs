@@ -187,6 +187,39 @@ async fn c24_stale_leader_after_disconnect() {
 
 #[tokio::test]
 #[ignore = "requires test Redis"]
+async fn lost_guarded_registration_reply_stays_unknown_until_reconciled() {
+    let cfg = config();
+    let link = Proxy::new(&cfg.url, true).await;
+    let db = Arc::new(
+        RedisBackend::connect(RedisConfig {
+            url: link.url(),
+            ..cfg.clone()
+        })
+        .await
+        .unwrap(),
+    );
+    let app = JobLoom::with_backend("owner", db.clone());
+    app.register_schedule(ScheduleDef::every("future", 3600), || async { Ok(None) })
+        .await
+        .unwrap();
+    link.drop_next_write_reply();
+    let error = app
+        .register_schedule_with_revision(ScheduleDef::every("future", 7200), 1, || async {
+            panic!("unconfirmed handler was published")
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "outcome_unknown");
+    let peer = RedisBackend::connect(cfg).await.unwrap();
+    assert_eq!(peer.get_schedule("future").await.unwrap().revision, 2);
+    connected(&db, true).await;
+    let stale = app.trigger_schedule_now("future").await.unwrap_err();
+    assert_eq!(stale.code(), "invalid_state_transition");
+    assert!(stale.to_string().contains("bound=1, observed=2"));
+}
+
+#[tokio::test]
+#[ignore = "requires test Redis"]
 async fn c25_redis_lost_admission_reply() {
     let cfg = config();
     let link = Proxy::new(&cfg.url, true).await;

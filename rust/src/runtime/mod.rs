@@ -1,5 +1,6 @@
 //! The worker, reconciler and scheduler own independent supervised loops.
 //! No worker claims a second job while its one available slot is occupied.
+mod bindings;
 mod calendar;
 mod chunks;
 mod execute;
@@ -279,6 +280,8 @@ impl JobLoom {
     }
 
     /// Supervise a runtime. Set concurrency to zero for a scheduler-only node.
+    /// Check every local callback against the authoritative definition before
+    /// starting any work. Rebind stale handlers before retrying on this instance.
     /// A timed-out shutdown aborts outstanding futures without acknowledging
     /// unfinished jobs; the next reconciler can recover them by lease.
     pub async fn start_with(&self, options: RuntimeOptions, stop: CancellationToken) -> Result<()> {
@@ -309,6 +312,10 @@ impl JobLoom {
             return Err(JobLoomError::AlreadyExists("runtime".into()));
         }
         let _running = Running(&self.runtime);
+        self.preflight_callbacks(&stop).await?;
+        if stop.is_cancelled() {
+            return Ok(());
+        }
         let mut tasks = JoinSet::new();
         let child = stop.child_token();
         let _cancel = child.clone().drop_guard();

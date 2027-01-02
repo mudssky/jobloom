@@ -653,6 +653,10 @@ pub async fn c62_callback_retirement_fence(f: Fixture) {
         .await
         .unwrap();
     fresh.unregister_schedule("cb", 1).await.unwrap();
+    let retired = timeout(Wall::from_secs(3), old.start(CancellationToken::new()))
+        .await
+        .expect("retired binding did not fail at startup");
+    error(retired, "invalid_state_transition");
     error(
         old.register_schedule(def.clone(), || async { Ok(None) })
             .await,
@@ -672,6 +676,12 @@ pub async fn c62_callback_retirement_fence(f: Fixture) {
         .await
         .unwrap();
     assert_eq!(rebound.revision, 3);
+    let stale = timeout(Wall::from_secs(3), old.start(CancellationToken::new()))
+        .await
+        .expect("recreated binding did not fail at startup")
+        .unwrap_err();
+    assert_eq!(stale.code(), "invalid_state_transition");
+    assert!(stale.to_string().contains("observed=3"));
     error(
         old.register_schedule(ScheduleDef::every("cb", 2), || async { Ok(None) })
             .await,
@@ -848,12 +858,12 @@ pub async fn c63_due_cursor_ties_and_ineligible_page(f: Fixture) {
 pub async fn c64_heterogeneous_callbacks_and_target_policy(f: Fixture) {
     let b = &f.store;
     let unindexed = JobLoom::with_backend("unindexed", step_probe::Probe::new(b.clone()));
-    error(
-        unindexed
-            .register_schedule(ScheduleDef::every("unsupported", 10), || async { Ok(None) })
-            .await,
-        "backend_unavailable",
-    );
+    let missing = unindexed
+        .register_schedule(ScheduleDef::every("unsupported", 10), || async { Ok(None) })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), "backend_unavailable");
+    assert!(missing.to_string().contains("list_due_schedules"));
     error(b.get_schedule("unsupported").await, "not_found");
     let a = JobLoom::with_backend("a", b.clone());
     let c = JobLoom::with_backend("b", b.clone());

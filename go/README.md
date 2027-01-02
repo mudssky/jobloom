@@ -219,6 +219,12 @@ return app.Start(ctx)
   Supply a fresh 32-character lowercase hex intent. Reconcile unknown results
   via `ListScheduleDeliveries` on the original authority, never by blindly
   submitting another intent. A receipt confirms admission, not Job success.
+- `Start` checks each locally registered callback by ID before publishing
+  worker presence or starting any loops, including paused and future callbacks.
+  A missing or superseded binding returns a wrapped `ErrInvalidTransition`;
+  use `errors.Is`, check the definition and rebind explicitly before restarting.
+  A newer revision discovered during a tick emits `ObservedError` and skips
+  that callback without stopping other schedules.
 - A live callback keeps `RegisterSchedule` and `TriggerScheduleNow`. Drain
   before unregister; use `RegisterScheduleAtRevision` after retirement.
   To migrate a callback to Enqueue, disable and drain it first and use a

@@ -198,7 +198,9 @@ func (g *runGroup) launch(f func()) {
 	go func() { defer g.wg.Done(); f() }()
 }
 
-// Start supervises workers, scheduler and reconciler until ctx is cancelled.
+// Start checks the local callback revisions before publishing worker presence
+// or starting any loops. A stale binding returns ErrInvalidTransition.
+// It then supervises workers, scheduler and reconciler until ctx is cancelled.
 // It drains admitted work and returns nil or, on a shutdown timeout,
 // ErrBackendUnavailable. Handlers must honor context cancellation: Go cannot
 // forcibly interrupt host code. Unacknowledged work is recovered by lease.
@@ -229,6 +231,12 @@ func (l *Loom) Start(ctx context.Context) error {
 		if _, err := l.validateMaintenance(m.interval, m.policy); err != nil {
 			return err
 		}
+	}
+	if err := l.checkScheduleBindings(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
 	}
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()

@@ -635,3 +635,146 @@ async fn c86_step_expiry_inside_mutation() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn callback_preflight_cancellation_rebind_and_removal() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::{
+        sync::Notify,
+        time::{Duration, timeout},
+    };
+
+    // Block exactly the first connection checkout after arming. The other
+    // pool slot remains available to publish a concurrent local change.
+    let gate = Arc::new((AtomicBool::new(false), Notify::new(), Notify::new()));
+    let hook = gate.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .min_connections(1)
+        .before_acquire(move |_, _| {
+            let gate = hook.clone();
+            Box::pin(async move {
+                if gate.0.swap(false, Ordering::SeqCst) {
+                    gate.1.notify_one();
+                    gate.2.notified().await;
+                }
+                Ok(true)
+            })
+        })
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(dir.path().join("race.db"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    let db = Arc::new(
+        SqliteBackend::from_pool(pool.clone(), Default::default(), true)
+            .await
+            .unwrap(),
+    );
+    let app = JobLoom::with_backend("owner", db.clone());
+    app.register_schedule(ScheduleDef::every("future", 3600), || async { Ok(None) })
+        .await
+        .unwrap();
+    let revised = ScheduleDef::every("future", 7200);
+    db.upsert_schedule(revised.clone(), None).await.unwrap();
+    let deadline = Duration::from_secs(5);
+
+    sqlx::query("ALTER TABLE jobloom_schedules RENAME TO unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = timeout(deadline, app.start(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), "backend_unavailable");
+    sqlx::query("ALTER TABLE unavailable RENAME TO jobloom_schedules")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for action in ["cancel", "rebind", "remove"] {
+        timeout(deadline, async {
+            while pool.num_idle() == 0 {
+                tokio::task::yield_now().await;
+            }
+            gate.0.store(true, Ordering::SeqCst);
+            let stop = CancellationToken::new();
+            let node = app.clone();
+            let halt = stop.clone();
+            let task = tokio::spawn(async move { node.start(halt).await });
+            gate.1.notified().await;
+            if action == "cancel" {
+                stop.cancel();
+                task.await.unwrap().unwrap();
+                assert!(
+                    db.list_workers(WorkerFilter::default())
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                return;
+            }
+            if action == "rebind" {
+                app.register_schedule_with_revision(revised.clone(), 2, || async { Ok(None) })
+                    .await
+                    .unwrap();
+            } else {
+                app.unregister_schedule("future", 2).await.unwrap();
+            }
+            gate.2.notify_one();
+            let online = WorkerFilter {
+                status: Some(WorkerStatus::Online),
+                ..Default::default()
+            };
+            while db.list_workers(online.clone()).await.unwrap().is_empty() {
+                assert!(!task.is_finished(), "rejected a concurrent {action}");
+                tokio::task::yield_now().await;
+            }
+            stop.cancel();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn preflight_rejects_missing_or_wrong_kind_at_same_revision() {
+    use tokio::time::{Duration, timeout};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(store(&dir, "cb_", true).await);
+    let app = JobLoom::with_backend("owner", db.clone());
+    let def = ScheduleDef::every("future", 3600);
+    let saved = app
+        .register_schedule(def.clone(), || async { Ok(None) })
+        .await
+        .unwrap();
+    // Simulate a lost row followed by an incompatible restore. The normal
+    // API never allows the kind to change or reuses the old revision.
+    sqlx::query("DELETE FROM cb_schedules WHERE id='future'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for reason in ["missing", "incompatible definition"] {
+        if reason != "missing" {
+            let target = EnqueueTarget::new("bulk", "PRIVATE");
+            let row = db
+                .declare_schedule(def.clone(), target, 0, saved.next_run_at.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(row.revision, saved.revision);
+        }
+        let error = timeout(Duration::from_secs(2), app.start(CancellationToken::new()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), "invalid_state_transition");
+        assert!(error.to_string().contains(reason));
+        assert!(!error.to_string().contains("PRIVATE"));
+    }
+}

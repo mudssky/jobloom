@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,7 +184,7 @@ func (l *Loom) bindSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHan
 		return ScheduleState{}, ErrInvalidArgument
 	}
 	if _, ok := l.backend.(DueScheduleStore); !ok {
-		return ScheduleState{}, ErrBackendUnavailable
+		return ScheduleState{}, fmt.Errorf("register schedule %q: backend must implement DueScheduleStore: %w", def.ID, ErrBackendUnavailable)
 	}
 	l.registerSchedule.Lock()
 	defer l.registerSchedule.Unlock()
@@ -202,6 +203,9 @@ func (l *Loom) bindSchedule(ctx context.Context, def ScheduleDef, fn ScheduleHan
 			return ScheduleState{}, ErrBackendUnavailable
 		}
 		s, err = store.UpsertScheduleAtRevision(ctx, def, &next, *expected)
+		if err != nil {
+			return ScheduleState{}, l.describeScheduleError(ctx, "register", def.ID, *expected, err)
+		}
 	} else {
 		s, err = l.backend.UpsertSchedule(ctx, def, &next)
 	}

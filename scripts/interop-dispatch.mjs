@@ -77,7 +77,11 @@ async function callbacks(store) {
   let calls = 0
   const app = new JobLoom({ backend: store, instanceId: 'ts' })
   await app.registerSchedule({ id: 'right', intervalSeconds: 3600 }, () => { calls++ })
-  await ready('callbacks')
+  // Replace the Python binding without inheriting its callback. Keep the
+  // occurrence tied with 'left' so a stale first row cannot poison the page.
+  const due = (await store.getSchedule('left')).nextRunAt
+  const changed = await store.upsertSchedule({ id: 'binding', intervalSeconds: 7200 }, due, 1)
+  await ready('callbacks', { revision: changed.revision })
   assert.equal(await app.tick(), 1)
   const before = (await store.getSchedule('right')).nextRunAt
   await app.triggerScheduleNow('right')

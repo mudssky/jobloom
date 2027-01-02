@@ -1137,9 +1137,12 @@ class JobLoom:
         self._dyn_tick = self._tick
         self._spawned_workers = 0
         workers_enabled = bool(self._executor.jobs and not self._scheduler_only)
+        started = False
         try:
-            if self._scheduler.available():
-                await self.prepare()
+            await self._scheduler.preflight(stop)
+            if stop.is_set():
+                return
+            started = True
             if self._supports_configs():
                 previous: dict[str, tuple[int, str]] = {}
                 await self._sync_configs_once(previous, stop, workers_enabled=False)
@@ -1158,9 +1161,10 @@ class JobLoom:
                 self._spawn(self._maintenance_loop(stop))
             await stop.wait()
         finally:
-            stop.set()
             try:
-                await self._drain()
+                if started:
+                    stop.set()
+                    await self._drain()
             finally:
                 self._stop = None
                 self._local_limit = self.concurrency

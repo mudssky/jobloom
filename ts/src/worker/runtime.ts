@@ -860,6 +860,14 @@ export class JobLoom {
     if (signal?.aborted) stop()
     const { concurrency, schedulerOnly, leaseMs, rescueIntervalMs, shutdownTimeoutMs } = this.#options
     const admission = group.admission.signal, work = group.work.signal
+    try {
+      await this.#scheduler.preflight(admission)
+    } catch (error) {
+      signal?.removeEventListener('abort', stop)
+      this.#group = undefined
+      if (admission.aborted) return
+      throw error
+    }
     this.#localLimit = concurrency
     this.#inFlight = 0
     this.#draining = false

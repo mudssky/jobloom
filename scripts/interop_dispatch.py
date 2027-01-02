@@ -223,17 +223,25 @@ async def handoff(store):
 
 
 async def callbacks(store):
-    app = JobLoom(store, instance_id="python")
+    events = []
+    app = JobLoom(store, instance_id="python", observer=events.append)
     calls = []
     due = await store.now() + 500
     for name in ("left", "right"):
         await store.upsert_schedule(ScheduleDef.every(name, 3600), due)
     await app.register_schedule(ScheduleDef.every("left", 3600), lambda: calls.append("left"))
+    await app.register_schedule(ScheduleDef.every("binding", 3600), lambda: calls.append("stale"))
     async with peer("callbacks") as other:
-        await ready(other, "callbacks")
+        require((await ready(other, "callbacks"))["revision"] == 2)
+        await rejected(asyncio.wait_for(app.start(), 5), "invalid_state_transition")
+        await rejected(app.trigger_schedule_now("binding"), "invalid_state_transition")
+        events.clear()
         await until(store, due)
         other.stdin.write(b"go\n")
         require(await app.tick() == 1)
+        require(any(e.kind == "error" and e.code == "invalid_state_transition" for e in events))
+        require((await store.get_schedule("binding")).next_run_at == due)
+        require(not await store.list_schedule_runs("binding"))
         # Python tick counts admission. Wait for the automatic lease to
         # settle before requesting a non-reentrant manual callback.
         while (state := await store.get_schedule("left")).running_run_id:
@@ -246,7 +254,8 @@ async def callbacks(store):
         rows = await store.list_schedule_runs(name)
         require(sorted(row.trigger_source for row in rows) == ["manual", "schedule"])
         require(all(row.status == "completed" and row.instance_id == owner for row in rows))
-    return {"left": "python", "right": "ts", "manual_preserved_cursor": True}
+    await app.unregister_schedule("binding", expected_revision=2)
+    return {"left": "python", "right": "ts", "manual_preserved_cursor": True, "stale_rejected": True}
 
 
 async def settle(store):

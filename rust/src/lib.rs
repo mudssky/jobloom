@@ -571,19 +571,23 @@ impl JobLoom {
     ) -> Result<ScheduleState> {
         let def = def.normalized()?;
         // Callback discovery needs a due index, not Enqueue permission.
-        self.backend
-            .dispatch_store()
-            .ok_or_else(crate::dispatch::unsupported)?;
+        self.callback_store("register", &def.id)?;
         let now = self.backend.now().await?;
         let next = def.next_after(now, now)?;
-        let mut state = if let Some(expected) = expected {
+        let result = if let Some(expected) = expected {
             self.dispatcher()?
                 .register_callback(def.clone(), expected, next)
-                .await?
+                .await
         } else {
-            self.backend
-                .upsert_schedule(def.clone(), Some(next))
-                .await?
+            self.backend.upsert_schedule(def.clone(), Some(next)).await
+        };
+        let mut state = match result {
+            Ok(state) => state,
+            Err(error) => {
+                return Err(self
+                    .callback_error("register", &def.id, expected, error)
+                    .await);
+            }
         };
         if state.def.normalize_stored().is_err() || state.def != def {
             return Err(JobLoomError::OutcomeUnknown);
