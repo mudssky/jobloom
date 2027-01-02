@@ -8,7 +8,8 @@
 
 JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run`）、定时调度与轻量动态配置框架。直接复用你已有的 **PostgreSQL**、**SQLite** 或独立 **Redis**（单测用 **Memory**），就能让不同语言的进程共享同一条持久化队列——比如 **Go 控制面 + Python 爬虫/AI Worker + TypeScript 服务**——无需额外部署 RabbitMQ、Kafka、Temporal 或独立配置中心。
 
-> **升级到 0.6.0**：SDK 和 CLI 要求 SQL `0006` 或 Redis `0004`。
+> **升级到 0.7.0**：[回调版本不匹配时启动直接失败](./docs/best-practices.md#回调版本与启动检查)。
+> 沿用 0.6.0 的 SQL `0006` 或 Redis `0004`，无需新增迁移。从更早的存储版本升级时，
 > 请[先排空、备份，再升级整个命名空间](./docs/best-practices.md#6-启用队列治理与回滚)，不要混跑新旧进程。
 > 切换前按[可移植 Cron 规则](./docs/best-practices.md#选择可移植的时间表达式)核对已有计划。
 
@@ -104,25 +105,25 @@ async def work(dsn):
 **TypeScript**
 
 ```sh
-npm install jobloom@0.6.0
+npm install jobloom@0.7.0
 ```
 
 **Rust**
 
 ```sh
-cargo add jobloom@0.6.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+cargo add jobloom@0.7.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
 **Go**（纯 Go，零 CGO）
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.7.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@b5eca16fae483f97aa191a7eec0f092c690f9c9e#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@252fbc67b066cb8381774d9d299988d0360327e1#subdirectory=python"
 ```
 
 ## 一分钟跑通 SQLite 任务
@@ -165,7 +166,7 @@ try {
 从 [Releases](https://github.com/mudssky/jobloom/releases) 下载或用 Go 安装独立 CLI：
 
 ```sh
-go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.7.0
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 

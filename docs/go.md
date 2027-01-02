@@ -1,6 +1,6 @@
 # Go 接入与 CLI
 
-以下命令针对 v0.6.0 的 `go/` 模块，要求 Go 1.24+。先按 [独立示例](../go/README.md) 用 Memory 跑通注册、入队和 `RunOnce`。后端由宿主持有：`Open` 成功后通过 `jl.New(jl.WithBackend(store))` 注入，停止接单并等待在途任务和宿主事务结束后再 `Close`。切换后端或前缀不会搬迁任务。
+以下命令针对 v0.7.0 的 `go/` 模块，要求 Go 1.24+。先按 [独立示例](../go/README.md) 用 Memory 跑通注册、入队和 `RunOnce`。后端由宿主持有：`Open` 成功后通过 `jl.New(jl.WithBackend(store))` 注入，停止接单并等待在途任务和宿主事务结束后再 `Close`。切换后端或前缀不会搬迁任务。
 
 ## 选择存储
 

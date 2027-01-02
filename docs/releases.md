@@ -1,6 +1,10 @@
 # JobLoom 组件发布
 
-## 未发布：回调启动检查
+## 0.7.0
+
+本次对应 `go/v0.7.0`、`rust/v0.7.0`、`ts/v0.7.0` 和 [Python 0.7.0 源码](../python/README.md#install-from-github)。沿用 Spec v1、SQL `0006` 和 Redis `0004`。
+
+Go CLI 新增 [`db upgrade-sql --from 0002`](go.md)，可按已安装的 SQL 修订号离线导出增量脚本。脚本先校验起始状态，需可创建临时表；省略参数仍只用于空库。
 
 旧客户端可能启动成功后一直跳过失效回调。新版四种 SDK 在启动时检查本地绑定，冲突直接返回 `invalid_state_transition`，即使计划尚未到期。升级前核对[回调版本和就绪检查](best-practices.md#回调版本与启动检查)，不要吞掉后台启动错误。没有新增存储迁移。旧客户端不会因此自动获得检查能力。
 
@@ -49,13 +53,13 @@ Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL �
 
 ```sh
 out=$(mktemp -d)
-scripts/release-cli.sh 0.6.0 "$out/cli"
+scripts/release-cli.sh 0.7.0 "$out/cli"
 (cd ts && npm ci --ignore-scripts && npm pack --pack-destination "$out")
-python3 scripts/release.py ts/v0.6.0 --archive "$out/jobloom-0.6.0.tgz"
-npm publish "$out/jobloom-0.6.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
+python3 scripts/release.py ts/v0.7.0 --archive "$out/jobloom-0.7.0.tgz"
+npm publish "$out/jobloom-0.7.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
 cargo package --locked --manifest-path rust/Cargo.toml
 cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
-python3 scripts/release.py rust/v0.6.0 --archive rust/target/package/jobloom-0.6.0.crate
+python3 scripts/release.py rust/v0.7.0 --archive rust/target/package/jobloom-0.7.0.crate
 ```
 
-发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。
+发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.7.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。

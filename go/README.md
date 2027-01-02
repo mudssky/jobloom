@@ -5,18 +5,18 @@ Ops API. Requires Go 1.24 or later.
 
 ## Install in an application
 
-Inside a module with a `go.mod`, choose `go get github.com/mudssky/jobloom/go@v0.6.0`
+Inside a module with a `go.mod`, choose `go get github.com/mudssky/jobloom/go@v0.7.0`
 for Memory or install the SQLite backend and core together:
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.7.0
 ```
 
 Save the [SQLite example](examples/reading_sqlite/main.go) as `main.go`
 in a new demo module, then run `go run main.go`. See the
 [Go API](https://pkg.go.dev/github.com/mudssky/jobloom/go).
-The [standalone CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.6.0)
-is optional: `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0`.
+The [standalone CLI](https://github.com/mudssky/jobloom/releases/tag/go/v0.7.0)
+is optional: `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.7.0`.
 
 ## Run from a checkout
 
@@ -108,7 +108,7 @@ separately from `jl.StepStore`. Low-level owners retain `claim.StepProof()`;
 
 ## Claim protection and recovery (checkout)
 
-For v0.6.0 upgrade a quiescent namespace, not one live writer at a time.
+Storage is unchanged from v0.6.0. For earlier layouts, upgrade a quiescent namespace, not one live writer at a time.
 Stop admission and old processes, drain or fence in-flight work, reconcile
 uncertain acknowledgements and take a backup. Upgrade SQL to **0006**
 with `db upgrade` or an explicitly auto-migrating writer. For a legacy

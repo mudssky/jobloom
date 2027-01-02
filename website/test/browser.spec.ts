@@ -41,7 +41,7 @@ test('keyboard, language switching, clipboard and ZIP agree on one runnable comm
   const copies = sample.locator('[data-copy]')
   await copies.first().click()
   await expect(copies.first()).toContainText('Copied')
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('go get github.com/mudssky/jobloom/go/backend/sqlite@v0.7.0')
   await copies.last().click()
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('go run ./examples/reading_sqlite')
   const download = page.waitForEvent('download')
