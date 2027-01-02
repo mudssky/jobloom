@@ -462,3 +462,13 @@ directory. Go also checks contention on every backend; set
 Python SDK to kill a worker after automatic renewal, race recovery on
 all three durable stores and reject stale writes. These probes supplement,
 rather than increase, the numbered scenarios.
+
+## CLI offline SQL export
+
+For SQLite and PostgreSQL, export from an earlier SQL revision without a
+connection. Apply to a matching custom namespace with a pending Job; open
+without auto-migration and verify its identity. Verify-only export from
+the latest revision must succeed. Reject replay from the old revision,
+a changed checksum, a missing baseline table and a precreated future table
+without advancing the ledger. Compare plain and JSON SQL and reject unknown
+or repeated `--from` arguments. These checks concern the CLI, not SDK APIs.

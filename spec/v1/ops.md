@@ -360,8 +360,14 @@ userinfo, fragments, query strings or path traversal in endpoint bases.
 A direct `--dsn` (or `JOBLOOM_DSN`) read opens the selected SQL or Redis
 namespace read-only, with no upgrades, workers or scheduler. Only the explicit
 `db upgrade` command can initialize SQL storage. `db upgrade-sql` emits a
-fail-fast bootstrap for an **empty** namespace without connecting; never
-silently adopt old tables. Both commands report the latest SQL migration
+fail-fast bootstrap for an **empty** namespace without connecting. With
+`--from 0002` (an exact installed SQL revision, not a release), emit only
+later revisions. Reject unknown starting revisions. Under the same migration
+lock, the script must check the exact ledger prefix, canonical checksums
+and known tables before applying changes. Starting at the latest revision
+only verifies. Stop on the first error and roll back. Use `db upgrade` for
+repeatable connected upgrades, not a stale offline script.
+Both commands report the latest SQL migration
 revision in the JSON `version` field, not the CLI release or protocol version.
 SQL naming accepts `--schema` and `--prefix`;
 for Redis the prefix is the entire key namespace. Avoid passing credentials

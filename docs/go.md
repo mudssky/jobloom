@@ -98,12 +98,17 @@ export JOBLOOM_DSN=sqlite:queue.db
 ./jobloom db upgrade
 ./jobloom job list --queue catalog --status dead --limit 20 --json
 ./jobloom run list --json
-./jobloom db upgrade-sql --driver postgres --schema ops --prefix catalog_
+# 空库初始化和已有库升级是两种不同的脚本，按需选一种
+./jobloom db upgrade-sql --driver postgres --schema ops --prefix catalog_ > init.sql
+./jobloom db upgrade-sql --driver postgres --schema ops --prefix catalog_ --from 0002 > upgrade.sql
 ```
 
 从列表选定任务后，用 `./jobloom job steps "$JOB_ID" --json` 查看[提交和最近复用的尝试号](../spec/v1/ops.md#step-timeline-m10)。不返回步骤键或结果。`present:false` 表示任务不存在，和存在但还没有存档不同。
 
-- 直连用 `--dsn` 或 `JOBLOOM_DSN`，支持 SQLite 的 `sqlite:`、`file:` 和 PostgreSQL、Redis URL。查询默认只读，不启动 Worker；SQL 仅 `db upgrade` 可初始化或验证，`db upgrade-sql` 不连接，只生成**空命名空间**的初始化 SQL。用 `--prefix`、`--schema` 对齐宿主；Redis 只用 `--prefix`。
+- 直连用 `--dsn` 或 `JOBLOOM_DSN`，支持 SQLite 的 `sqlite:`、`file:` 和 PostgreSQL、Redis URL。查询默认只读，不启动 Worker。用 `--prefix`、`--schema` 对齐宿主；Redis 只用 `--prefix`。
+- **通常用 `db upgrade`**：停写并备份后，让 CLI 连接 SQL 库，自动核对并补齐缺少的迁移；可重复执行。
+- **需要审查脚本时用 `db upgrade-sql`**：离线生成，不连接数据库。省略 `--from` 只适用于空库。已有库填当前 SQL 修订号（如用 `SELECT max(version) FROM ops.catalog_schema_migrations;` 查得的 `0002`），不是 SDK 版本。SQLite 用 `--driver sqlite`。
+- 增量脚本自带事务，须在同一连接执行，遇错立即停止并回滚（如 `psql -v ON_ERROR_STOP=1` 或 `sqlite3 -bail`）。它用临时表校验迁移记录、校验和及已知表集合，需要临时表权限。起点已是最新版时仅校验；升级成功后不能重放旧起点脚本。
 - 远端使用 `--endpoint`，仅支持 HTTPS 或字面回环 IP 的 HTTP 地址。写操作必须注入 `JOBLOOM_TOKEN`，由上游授权。`ops:read`、`ops:control`、`ops:replay`、`ops:dispatch` 和仅限量作废的 `ops:maintenance` 相互独立。以下命令会变更目标服务，请先确认资源 ID：
 
 ```sh

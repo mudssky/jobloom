@@ -87,15 +87,7 @@ func (a application) upgrade(ctx context.Context, c command) error {
 	}
 	data := map[string]string{"backend": string(src.mode), "version": sqlstore.LatestRevision()}
 	if c.name == "db upgrade-sql" {
-		var ddl string
-		switch src.mode {
-		case jl.BackendModeSQLite:
-			ddl, err = sqlite.UpgradeSQL(src.naming)
-		case jl.BackendModePostgres:
-			ddl, err = postgres.UpgradeSQL(src.naming)
-		default:
-			return jl.ErrInvalidArgument
-		}
+		ddl, err := sqlstore.UpgradeSQLFrom(src.mode, src.naming, c.flags["from"])
 		if err != nil {
 			return err
 		}

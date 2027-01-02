@@ -1,7 +1,9 @@
 package sqlstore
 
 import (
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -78,6 +80,20 @@ func (s *Store) schemaSQL() string {
 // Use Open(AutoMigrate) to verify or upgrade an existing installation instead
 // of blindly stamping it.
 func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, error) {
+	return UpgradeSQLFrom(mode, naming, "")
+}
+
+// UpgradeSQLFrom renders the remaining revisions for a known ledger prefix.
+// Only an omitted starting revision requests the original empty bootstrap.
+func UpgradeSQLFrom(mode jl.BackendMode, naming jl.DatabaseNamingConfig, from string) (string, error) {
+	start := 0
+	if from != "" {
+		index := slices.IndexFunc(revisions, func(r revision) bool { return r.version == from })
+		if index < 0 {
+			return "", jl.ErrInvalidArgument
+		}
+		start = index + 1
+	}
 	s, err := layout(Config{Mode: mode, Naming: naming})
 	if err != nil {
 		return "", err
@@ -85,18 +101,25 @@ func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, er
 	var sql strings.Builder
 	// These literals contain only normalized identifiers and hex digests,
 	// never a supplied value or an interpolated connection string.
-	sql.WriteString("-- JobLoom " + LatestRevision() + ". Empty namespace only. Stop on the first error.\n")
+	if start == 0 {
+		sql.WriteString("-- JobLoom " + LatestRevision() + ". Empty namespace only. Stop on the first error.\n")
+	} else {
+		fmt.Fprintf(&sql, "-- JobLoom %s to %s. Stop on the first error and roll back.\n", from, LatestRevision())
+	}
 	now := "CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER)"
 	if s.pg {
 		sql.WriteString("BEGIN;\nSELECT pg_advisory_xact_lock(hashtextextended('jobloom:migrate:" + s.Namespace() + "',0));\n")
-		if schema := s.schemaSQL(); schema != "" {
+		if schema := s.schemaSQL(); start == 0 && schema != "" {
 			sql.WriteString(schema + ";\n")
 		}
 		now = "clock_timestamp()"
 	} else {
 		sql.WriteString("BEGIN IMMEDIATE;\n")
 	}
-	for _, rev := range revisions {
+	if start > 0 {
+		s.writePrefixCheck(&sql, start)
+	}
+	for _, rev := range revisions[start:] {
 		source := rev.source(s.pg)
 		body, err := s.render(source)
 		if err != nil {
@@ -107,6 +130,43 @@ func UpgradeSQL(mode jl.BackendMode, naming jl.DatabaseNamingConfig) (string, er
 	}
 	sql.WriteString("COMMIT;\n")
 	return sql.String(), nil
+}
+
+// A temporary CHECK constraint is a portable assertion in both dialects.
+// The primary key and catalog names are unique: matching both counts proves
+// exact membership, including rejection of missing or future tables.
+func (s *Store) writePrefixCheck(sql *strings.Builder, start int) {
+	var ledger, names []string
+	installed := 0
+	for i, rev := range revisions {
+		for _, logical := range rev.tables {
+			names = append(names, "'"+s.cfg.Naming.TablePrefix+logical+"'")
+		}
+		if i < start {
+			ledger = append(ledger, "('"+rev.version+"','"+checksum(rev.source(s.pg))+"')")
+			installed = len(names)
+		}
+	}
+	temp := "temp"
+	if s.pg {
+		temp = "pg_temp"
+	}
+	check := temp + ".jobloom_expect_" + revisions[start-1].version
+	fmt.Fprintf(sql, "CREATE TEMP TABLE %s (ok INTEGER NOT NULL CONSTRAINT jobloom_expect_matching_layout CHECK (ok = 1));\n", check)
+	assertSet := func(source, member string, count int) {
+		fmt.Fprintf(sql, "INSERT INTO %s SELECT CAST(count(*) = %d AND count(*) FILTER (WHERE %s) = %d AS INTEGER)\nFROM %s;\n",
+			check, count, member, count, source)
+	}
+	assertSet(s.migrations, "(version,checksum) IN (VALUES "+strings.Join(ledger, ",")+")", start)
+	catalog := "sqlite_schema WHERE type='table'"
+	column := "name"
+	if s.pg {
+		catalog = "pg_catalog.pg_tables WHERE schemaname=COALESCE(NULLIF('" + s.cfg.Naming.Schema + "',''),current_schema()::text)"
+		column = "tablename"
+	}
+	in := func(names []string) string { return column + " IN (" + strings.Join(names, ",") + ")" }
+	assertSet(catalog+" AND "+in(names), in(names[:installed]), installed)
+	fmt.Fprintf(sql, "DROP TABLE %s;\n", check)
 }
 
 func (q session) applyRevision(version, source string) error {

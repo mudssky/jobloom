@@ -178,7 +178,7 @@ func (a application) rootCommand() *cobra.Command {
 	root.AddCommand(a.leaf("ui", route{short: "Serve the loopback Ops viewer using direct storage or fixed service mounts"}))
 	groups["db"].AddCommand(
 		a.leaf("db upgrade", route{short: "Initialize or verify one SQL namespace"}),
-		a.leaf("db upgrade-sql", route{short: "Print bootstrap SQL for an empty namespace without connecting"}),
+		a.leaf("db upgrade-sql", route{short: "Print initialization or upgrade SQL without connecting"}),
 	)
 	return root
 }
@@ -276,6 +276,7 @@ func registerOptions(cmd *cobra.Command, name string, r route, single bool) {
 	case "db upgrade-sql":
 		remote = ""
 		flags.String("driver", "", "SQL dialect: sqlite or postgres")
+		flags.String("from", "", "Installed SQL revision, e.g. 0002 (omit for an empty namespace)")
 		cmd.MarkFlagsMutuallyExclusive("driver", "dsn")
 	case "ui":
 		remote = "endpoints"
