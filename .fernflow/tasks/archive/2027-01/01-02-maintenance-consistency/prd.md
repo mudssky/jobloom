@@ -8,7 +8,7 @@
 
 ## Cron 范围
 
-已选 **框架层白名单**，采用 [OCPS 1.2](https://github.com/open-source-cron/ocps/blob/main/specifications/OCPS-1.2.md) 的数字子集，不承诺完整 OCPS 或 POSIX。沿用 [Spec v1 §1.4](../../../spec/v1/README.md#14-schedule-and-schedulerun) 和共享时区规则，不换库、不引入第二套求值器或兼容模式。
+已选 **框架层白名单**，采用 [OCPS 1.2](https://github.com/open-source-cron/ocps/blob/main/specifications/OCPS-1.2.md) 的数字子集，不承诺完整 OCPS 或 POSIX。沿用 [Spec v1 §1.4](../../../../../spec/v1/README.md#14-schedule-and-schedulerun) 和共享时区规则，不换库、不引入第二套求值器或兼容模式。
 
 - 保留 5 字段（分、时、日、月、周，秒为 0）和 6 字段（秒在最前）。星期日为 0。允许数字、列表、闭区间、独立 `*`、`*/N`、`A-B/N`。日和周同时受限时按 OR。固定间隔仍用 `interval_seconds`。
 - 通配符只能独立用作一个字段（可带步长），不混入列表；拒绝 `N/S`、`/S` 和易产生不同解释的日、周栏 `*/1`（含同值写法）。不扩展年份、宏、英文名、星期 7 或 Quartz 特殊符号。每个数字、范围和步长都做有界校验，不用库是否碰巧接受来定义契约。
@@ -21,7 +21,7 @@
 
 ## Verification Strategy
 
-以 C28 的真实 UTC 结果和拒绝行为、配置合并与真实领取结果为准。按[验证指南](../../../docs/verification.md)分别记录契约、四 SDK 原生矩阵、跨语言互操作与受影响的浏览器/打包检查，未运行项不计通过。
+以 C28 的真实 UTC 结果和拒绝行为、配置合并与真实领取结果为准。按[验证指南](../../../../../docs/verification.md)分别记录契约、四 SDK 原生矩阵、跨语言互操作与受影响的浏览器/打包检查，未运行项不计通过。
 
 ## Acceptance Criteria
 
