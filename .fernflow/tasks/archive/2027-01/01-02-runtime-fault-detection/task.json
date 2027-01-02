@@ -1,0 +1,41 @@
+{
+  "id": "runtime-fault-detection",
+  "name": "runtime-fault-detection",
+  "title": "运行时故障审计与静默停摆发现",
+  "description": "复用已有可观测性，核实四个 SDK 的故障发现、超时与恢复边界，优先补齐可复现的静默停摆和误报缺口。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "01-02-monitor-alert-rules",
+    "01-02-runtime-db-cancellation",
+    "01-02-scheduler-progress",
+    "01-02-worker-fault-signals",
+    "01-02-runtime-audit-fixes"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
