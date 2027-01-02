@@ -1,6 +1,18 @@
 # JobLoom 组件发布
 
-当前源码支持单 Job 步骤存档（M10），不代表已发布的组件具备这项能力。发布候选需注明 SQL 0006、Redis 0004、配套 CLI / WebUI 和[整命名空间切换要求](best-practices.md#6-启用队列治理与回滚)，分别核对原生、跨语言和升级证据。确认归档内的时区名称与转换规则同源。运行时不协商旧布局；不能从包版本或 Spec v1 标识推断兼容性。
+## 0.6.0
+
+本次对应 `go/v0.6.0`、`rust/v0.6.0`、`ts/v0.6.0` 和 [Python 0.6.0 源码](../python/README.md#install-from-github)。Go CLI 随 Go 标签发布；Go、Rust 内嵌同一份 WebUI。Python 不发 PyPI。
+
+- 动态配置支持分层合并和热调整并发、排空状态及轮询周期。控制台区分继承、清除与显式值。
+- 队列治理增加分范围暂停、受控死信重放、执行超时和保留策略。
+- [定时入队与批次收尾](polyglot-workers.md#7-from-a-local-callback-to-enqueue)允许调度器和消费者使用不同语言；[步骤存档](polyglot-workers.md#8-resume-a-job-with-steps)允许同一 Job 在重试或被接管时复用已提交的结果。
+
+**从 0.2.x 等旧版升级需要停写。** 0.6.0 仍使用 Spec v1，但持久化要求 SQL `0006` 或 Redis `0004`，不协商旧布局。先[排空、隔离旧进程并备份](best-practices.md#6-启用队列治理与回滚)，再升级整个命名空间并一起切换 SDK 和 CLI。Redis 要显式逐页升级。回滚时恢复匹配的备份和旧客户端，不能只降级进程。
+
+切换前[检查已有 Cron](best-practices.md#选择可移植的时间表达式)。保留五段、前置秒的六段以及 `*/N` 和 `A-B/N` 步长；有歧义的旧写法仍可查看，但不能运行。自定义调度后端须支持[有界到期分页](../spec/v1/sdk.md)，联邦客户端按 [`GET /services`](../spec/v1/ops.md) 获取服务及权限。
+
+## 标签与产物
 
 Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL 迁移 0001、Redis 布局 0001；0.2.0 新增向后兼容的 SQL 加性迁移 0002（Worker 在线发现与跨进程 `concurrency_key` 共享限流）及对应 Redis 布局扩展，继续支持 Memory、SQLite、PostgreSQL 和独立 Redis。组件独立打标签，根标签不能代替 Go 子模块标签。Python 暂不发 PyPI。
 
@@ -30,13 +42,13 @@ Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL �
 
 ```sh
 out=$(mktemp -d)
-scripts/release-cli.sh 0.1.0 "$out/cli"
+scripts/release-cli.sh 0.6.0 "$out/cli"
 (cd ts && npm ci --ignore-scripts && npm pack --pack-destination "$out")
-python3 scripts/release.py ts/v0.1.0 --archive "$out/jobloom-0.1.0.tgz"
-npm publish "$out/jobloom-0.1.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
+python3 scripts/release.py ts/v0.6.0 --archive "$out/jobloom-0.6.0.tgz"
+npm publish "$out/jobloom-0.6.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
 cargo package --locked --manifest-path rust/Cargo.toml
 cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
-python3 scripts/release.py rust/v0.1.0 --archive rust/target/package/jobloom-0.1.0.crate
+python3 scripts/release.py rust/v0.6.0 --archive rust/target/package/jobloom-0.6.0.crate
 ```
 
-发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.1.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。
+发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Dry run only: component tag, e.g. go/v0.1.0'
+        description: 'Dry run only: component tag, e.g. go/v0.6.0'
         type: string
         required: true
 
@@ -66,11 +66,17 @@ jobs:
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: |
+            Go module: `github.com/mudssky/jobloom/go@v${{ needs.gate.outputs.version }}`. Includes the embedded Ops console and zero-CGO CLI for Linux, macOS and Windows (amd64 and arm64). Verify the archives with `SHA256SUMS`.
+
+            This release adds runtime configuration, queue controls, scheduled job delivery, batch finish jobs and per-job step checkpoints.
+
+            **Breaking storage upgrade:** Spec v1 now requires SQL `0006` or Redis `0004`. [Drain and back up the whole namespace](https://github.com/mudssky/jobloom/blob/${{ github.sha }}/docs/polyglot-workers.md#5-upgrading-the-shared-store) before switching. Do not mix old and new writers. Check existing schedules against the [portable Cron subset](https://github.com/mudssky/jobloom/blob/${{ github.sha }}/spec/v1/README.md#14-schedule-and-schedulerun) before resuming.
         run: |
           cd "$RUNNER_TEMP/cli"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "JobLoom Go SDK and CLI ${TAG#go/}" \
-            --notes "Go module: github.com/mudssky/jobloom/go@${TAG#go/}. Spec v1, SQL revision 0002 and Redis layout 0001. CLI: Linux, macOS and Windows (amd64 and arm64), CGO disabled. Verify downloads with SHA256SUMS." \
+            --notes "$RELEASE_NOTES" \
             ./*.tar.gz ./*.zip SHA256SUMS
 
   npm:

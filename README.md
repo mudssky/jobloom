@@ -8,10 +8,10 @@
 
 JobLoom is an MIT-licensed, embeddable job queue, batch `Run` engine, cron scheduler, and lightweight dynamic runtime config layer for **Rust, Go, Python, and TypeScript**. Point your existing **PostgreSQL**, **SQLite**, or standalone **Redis** at JobLoom (or use **Memory** in tests) to coordinate multi-process, cross-language workers — for example, a Go API control plane dispatching jobs to Python crawler/AI workers and TypeScript workers — without deploying RabbitMQ, Kafka, Temporal, or a separate config center.
 
-> **Source vs releases:** This checkout includes per-Job step checkpoints (M10).
-> Use SDKs and CLI builds for SQL `0006` or Redis `0004`. There is no version negotiation.
-> [Drain and stop older writers before upgrading](./docs/polyglot-workers.md#5-upgrading-the-shared-store).
-> The installation examples below do not imply a published M10 release.
+> **Upgrading to 0.6.0?** The SDKs and CLI require SQL `0006` or Redis `0004`.
+> [Drain, back up and upgrade the whole namespace](./docs/polyglot-workers.md#5-upgrading-the-shared-store).
+> Do not mix old and new processes. Review stored schedules against the
+> [portable Cron rules](./spec/v1/README.md#14-schedule-and-schedulerun) before switching.
 
 ## Why JobLoom?
 
@@ -47,7 +47,7 @@ Capabilities that usually require paid Pro tiers or multiple standalone services
 
 Go caps the `default` queue before submitting a job. A Python worker listens in the same PostgreSQL namespace. Set `global_limit` at `global/default` to cap the whole namespace or `queue/<name>` for a single queue. Both ceilings apply together.
 
-The current SDKs require SQL `0006` even for this example. Use the same storage contract on both sides. The install commands below are for the introductory SQLite example only.
+Both sides must use SQL `0006`. The install commands below are for the introductory SQLite example.
 
 ```text
 Go control plane ── config + job ──► PostgreSQL ◄── claim + heartbeat ── Python worker
@@ -105,25 +105,25 @@ Choose **one** SDK. No repository checkout is needed.
 **TypeScript**
 
 ```sh
-npm install jobloom
+npm install jobloom@0.6.0
 ```
 
 **Rust**
 
 ```sh
-cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+cargo add jobloom@0.6.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
 **Go** (pure Go, zero CGO)
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@b5eca16fae483f97aa191a7eec0f092c690f9c9e#subdirectory=python"
 ```
 
 ## Run your first SQLite job
@@ -166,7 +166,7 @@ try {
 Install the standalone Go CLI (`jobloom`) from [Releases](https://github.com/mudssky/jobloom/releases) or with Go:
 
 ```sh
-go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 

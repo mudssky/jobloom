@@ -8,8 +8,9 @@
 
 JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run`）、定时调度与轻量动态配置框架。直接复用你已有的 **PostgreSQL**、**SQLite** 或独立 **Redis**（单测用 **Memory**），就能让不同语言的进程共享同一条持久化队列——比如 **Go 控制面 + Python 爬虫/AI Worker + TypeScript 服务**——无需额外部署 RabbitMQ、Kafka、Temporal 或独立配置中心。
 
-> **源码与发布版有区别**：当前源码支持单个 Job 内的步骤存档（M10），需要支持 SQL `0006` 或 Redis `0004` 的 SDK 和 CLI，不协商旧布局。
-> [先排空、停用旧写入端，再升级](./docs/best-practices.md#6-启用队列治理与回滚)。下方安装示例不代表已发布 M10。
+> **升级到 0.6.0**：SDK 和 CLI 要求 SQL `0006` 或 Redis `0004`。
+> 请[先排空、备份，再升级整个命名空间](./docs/best-practices.md#6-启用队列治理与回滚)，不要混跑新旧进程。
+> 切换前按[可移植 Cron 规则](./docs/best-practices.md#选择可移植的时间表达式)核对已有计划。
 
 ## 为什么选择 JobLoom？
 
@@ -45,7 +46,7 @@ JobLoom 是一个 MIT 开源的嵌入式多语言任务队列、批处理（`Run
 
 Go 控制面先设置 `default` 队列的并发上限，再入队。Python Worker 监听同一个 PostgreSQL 命名空间。`global_limit` 写在 `global/default` 时限制整个命名空间，写在 `queue/<名称>` 时只限制该队列；两者同时生效。
 
-当前源码运行此示例需升级到 SQL `0006`。两端请使用相同存储契约；下方安装命令仅用于 SQLite 入门。
+两端都需要 SQL `0006`。下方安装命令用于 SQLite 入门。
 
 ```text
 Go 控制面 ── 写配置、入队 ──► PostgreSQL ◄── 领取任务、心跳 ── Python Worker
@@ -103,25 +104,25 @@ async def work(dsn):
 **TypeScript**
 
 ```sh
-npm install jobloom
+npm install jobloom@0.6.0
 ```
 
 **Rust**
 
 ```sh
-cargo add jobloom --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+cargo add jobloom@0.6.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
 **Go**（纯 Go，零 CGO）
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@1a8d478010414530b27d93783ea547a065ff2728#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@b5eca16fae483f97aa191a7eec0f092c690f9c9e#subdirectory=python"
 ```
 
 ## 一分钟跑通 SQLite 任务
@@ -164,7 +165,7 @@ try {
 从 [Releases](https://github.com/mudssky/jobloom/releases) 下载或用 Go 安装独立 CLI：
 
 ```sh
-go install github.com/mudssky/jobloom/go/cmd/jobloom@latest
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.6.0
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 

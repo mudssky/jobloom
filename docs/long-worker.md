@@ -2,7 +2,7 @@
 
 在仓库的 `go/` 目录运行 `go run ./examples/long_worker`。它在当前目录创建
 `documents.db`，按页统计文档词数，输出 `{"pages":2,"words":9}`。使用独立的演示目录，不要指向业务库。
-在空 Go 模块中也可安装 `go get github.com/mudssky/jobloom/go/backend/sqlite@v0.1.0`，
+在空 Go 模块中也可安装 `go get github.com/mudssky/jobloom/go/backend/sqlite@v0.6.0`，
 复制 [main.go](../go/examples/long_worker/main.go) 后运行 `go run .`。
 
 - **进度归宿主**。输入页在同一 Job 的各次尝试间不可变。每秒至多保存一次中间结果，结束强制刷新。游标和累计值同一条 SQL 更新。崩溃后从已提交页继续，不复制整个运行状态。重建或克隆产生新 Job ID，不继承原进度。
