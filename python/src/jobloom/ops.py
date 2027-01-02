@@ -9,7 +9,8 @@ import re
 from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime
 from hmac import compare_digest
-from typing import TYPE_CHECKING, Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qsl, unquote_to_bytes
 
 from . import views
@@ -52,23 +53,47 @@ _RESERVED_INPUT = frozenset(
     "command exec executable script shell url endpoint destination jobid lease leaseid leasems "
     "dedupkey concurrencykey resourcekey businesskey submissionid credentials".split()
 )
+
+
+class _ListSpec(NamedTuple):
+    method: str
+    view: str
+    name: str
+    cursor_field: str
+    filters: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()
+
+
 _LISTS = {
-    "queues/pauses": ("list_queue_pauses", "pause", "pauses", ("queue",)),
-    "jobs/dead": (
+    "queues/pauses": _ListSpec(
+        "list_queue_pauses", "pause", "pauses", "paused_at", ("queue",)
+    ),
+    "jobs/dead": _ListSpec(
         "preview_dead_jobs",
         "dead",
         "jobs",
+        "finished_at",
         ("queue", "job_type", "error_code", "finished_from", "finished_before"),
     ),
-    "jobs": ("list_jobs", "job", "jobs", ("queue", "job_type", "status", "run_id")),
-    "runs": ("list_runs", "run", "runs", ("status",)),
-    "jobs/{id}/attempts": ("list_attempts", "attempt", "attempts", ()),
-    "schedules/{id}/runs": ("list_schedule_runs", "execution", "runs", ()),
-    "schedules/{id}/deliveries": (
-        "list_schedule_deliveries",
-        "delivery",
-        "deliveries",
-        (),
+    "jobs": _ListSpec(
+        "list_jobs",
+        "job",
+        "jobs",
+        "created_at",
+        ("queue", "job_type", "status", "run_id"),
+        JOB_STATES,
+    ),
+    "runs": _ListSpec(
+        "list_runs", "run", "runs", "created_at", ("status",), RUN_STATES
+    ),
+    "jobs/{id}/attempts": _ListSpec(
+        "list_attempts", "attempt", "attempts", "started_at"
+    ),
+    "schedules/{id}/runs": _ListSpec(
+        "list_schedule_runs", "execution", "runs", "started_at"
+    ),
+    "schedules/{id}/deliveries": _ListSpec(
+        "list_schedule_deliveries", "delivery", "deliveries", "started_at"
     ),
 }
 _READS = {
@@ -239,12 +264,12 @@ def _fields(raw: bytes, allowed: set[str]) -> dict[str, str]:
     return params
 
 
-def _query(raw: bytes, filters: tuple[str, ...]) -> dict[str, Any]:
-    params = _fields(raw, {"limit", "cursor", *filters})
+def _query(raw: bytes, spec: _ListSpec) -> dict[str, Any]:
+    params = _fields(raw, {"limit", "cursor", *spec.filters})
     value = params.pop("limit", "50")
     require(re.fullmatch(r"[1-9][0-9]{0,2}", value) is not None and int(value) <= 200)
     if "status" in params:
-        require(params["status"] in (JOB_STATES if "queue" in filters else RUN_STATES))
+        require(params["status"] in spec.statuses)
     if "run_id" in params:
         require(valid_id(params["run_id"]))
     before = views.decode_cursor(params.pop("cursor")) if "cursor" in params else None
@@ -449,15 +474,16 @@ class ASGIApp:
         self, path: str, resource: str | None, query: bytes
     ) -> dict[str, Any]:
         if path in _LISTS:
-            method, view, name, filters = _LISTS[path]
-            params = _query(query, filters)
-            if view == "dead":
+            spec = _LISTS[path]
+            params = _query(query, spec)
+            if spec.view == "dead":
                 _dead_filters(params, self.labels)
-            require(callable(getattr(self.reader, method, None)), "not_found")
+            read = getattr(self.reader, spec.method, None)
+            require(callable(read), "not_found")
             args = [] if resource is None else [resource]
-            rows = await getattr(self.reader, method)(*args, **params)
+            rows = await read(*args, **params)
             limit = params["limit"] - 1
-            if view == "delivery":
+            if spec.view == "delivery":
                 last = params["before"]
                 for delivery in rows:
                     key = delivery.started_at, delivery.id
@@ -467,20 +493,18 @@ class ASGIApp:
                         "internal_error",
                     )
                     last = key
-                result = {name: [views.delivery(v, resource) for v in rows[:limit]]}
+                result = {
+                    spec.name: [views.delivery(v, resource) for v in rows[:limit]]
+                }
             else:
-                result = {name: [views.row(view, v, self.labels) for v in rows[:limit]]}
+                result = {
+                    spec.name: [
+                        views.row(spec.view, v, self.labels) for v in rows[:limit]
+                    ]
+                }
             if len(rows) > limit:
                 last = rows[limit - 1]
-                at = getattr(
-                    last,
-                    {
-                        "job": "created_at",
-                        "run": "created_at",
-                        "dead": "finished_at",
-                        "pause": "paused_at",
-                    }.get(view, "started_at"),
-                )
+                at = getattr(last, spec.cursor_field)
                 result["next_cursor"] = views.cursor(at, last.id)
             return result
         if path == "schedules/definitions":
@@ -494,10 +518,7 @@ class ASGIApp:
                     (identifier == r.id if identifier is not None else not r.deleted)
                     for r in rows
                 )
-                and all(
-                    left.id < right.id
-                    for left, right in zip(rows, rows[1:], strict=False)
-                ),
+                and all(left.id < right.id for left, right in pairwise(rows)),
                 "internal_error",
             )
             return {"definitions": [views.definition(r) for r in rows]}

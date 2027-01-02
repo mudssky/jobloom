@@ -20,6 +20,7 @@ import type {
 
 export * from './types.js'
 export { normalizeTimezone, scheduleTimezones } from './timezone.js'
+export { validCronExpression } from './cron.js'
 export { validDispatchInputShape } from './dispatch-wire.js'
 export { validJobSteps } from './step-wire.js'
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 
 	jl "github.com/mudssky/jobloom/go"
 )
@@ -180,20 +179,10 @@ func (s *Store) ListWorkers(ctx context.Context, filter jl.WorkerFilter) ([]jl.W
 		return nil, err
 	}
 	out := []jl.Worker{}
-	for _, w := range rows {
-		if w.Status != jl.WorkerStatusOffline && !w.ExpiresAt.After(now) {
-			w.Status = jl.WorkerStatusOffline
+	for _, row := range rows {
+		if w, ok := filter.Project(row, now); ok {
+			out = append(out, w)
 		}
-		if filter.Status != "" && w.Status != filter.Status {
-			continue
-		}
-		if filter.Queue != "" && !slices.Contains(w.Queues, filter.Queue) {
-			continue
-		}
-		if filter.JobType != "" && !slices.Contains(w.JobTypes, filter.JobType) {
-			continue
-		}
-		out = append(out, w)
 	}
 	return out, nil
 }

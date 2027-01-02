@@ -12,6 +12,7 @@ import (
 // Schedules are declared and Runs are reopened normally before seeding.
 type DispatchSeed struct {
 	SetTimezone   func(id, zone string)
+	SetCron       func(id, expr string)
 	SetSchedule   func(id string, due time.Time, revision int64, paused bool)
 	SetGeneration func(id string, generation int64, history []jl.RunFinish)
 	AddFuture     func(due time.Time)
@@ -32,6 +33,9 @@ func SQLDispatchSeed(n jl.DatabaseNamingConfig, mode jl.BackendMode, exec func(s
 	}
 	return DispatchSeed{
 		SetTimezone: func(id, zone string) { exec("UPDATE "+schedules+" SET timezone=$1 WHERE id=$2", zone, id) },
+		SetCron: func(id, expr string) {
+			exec("UPDATE "+schedules+" SET cron_expr=$1,interval_seconds=NULL WHERE id=$2", expr, id)
+		},
 		SetSchedule: func(id string, due time.Time, revision int64, paused bool) {
 			exec("UPDATE "+schedules+" SET next_run_at=$1,revision=$2,paused=$3 WHERE id=$4", stamp(due), revision, paused, id)
 		},

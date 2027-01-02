@@ -345,6 +345,21 @@ class RedisContract(RedisFixture):
         self.assertEqual([r["id"] for r in [row, *rest]], ["j0519", "j0000", "extra"])
         self.assertEqual(self.call("queue_stats")[0]["pending"], 518)
 
+    def test_portable_cron_writes_and_stored_execution_barrier(self):
+        data = json.loads((Path(__file__).resolve().parents[1] / "spec/v1/conformance/timezones.json").read_bytes())
+        for expr in [*data["invalid_cron"], "* * * * *".rjust(4097)]:
+            self.reject("invalid_argument", "upsert_schedule", id="bad", cron_expr=expr)
+        self.reject("not_found", "get_schedule", schedule_id="bad")
+        for expr in ["* * * * *".rjust(4096), *(example[1] for example in data["cron"])]:
+            row = self.call("upsert_schedule", id="s", cron_expr=expr, initial_next_run_at=900)
+            self.assertEqual(row["cron_expr"], expr)
+        table = self.namespace + "schedules"
+        old = dict(row, cron_expr="15/20 9 * * 1-5")
+        self.db.cmd("HSET", table, "s", json.dumps(old))
+        self.reject("invalid_state_transition", "claim_schedule_run", schedule_id="s",
+                    instance_id="i", trigger_source="manual", run_id="run")
+        self.assertEqual(json.loads(self.db.cmd("HGET", table, "s")), old)
+
     def test_calendar_name_barrier_and_legacy_rebind(self):
         self.clock(1000)
         row = dict(id="local", interval_seconds=60, initial_next_run_at=900)

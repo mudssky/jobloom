@@ -638,7 +638,7 @@ scenarios:
     category: schedule
     suite: runtime
     applies_to: *all
-    summary: Skip wall-time gaps, select only the first repeated wall time, coalesce interval ticks without drift.
+    summary: Enforce portable numeric Cron, isolate unsupported stored rows, skip gaps, choose the first fold and coalesce interval ticks without drift.
     clock: *t0
     actors: [scheduler]
     initial_state: {fixture: timezones.json, schedules: {s: {interval_seconds: 10, next_run_at_ms: 0, revision: 1}}}
@@ -804,6 +804,15 @@ scenarios:
       - {at_ms: 20, actor: ops, op: upsert_config, scope_type: worker, scope_id: w1, namespace: crawler, config_json: {timeout_ms: null}, expect: {revision: 1}}
       - {at_ms: 30, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 6}, expected_revision: 99, expect: {error: invalid_state_transition}}
       - {at_ms: 40, actor: w1, op: get_effective_config, namespace: crawler, service_name: ingest, queue: default, worker_id: w1, expect: {config: {max_pages: 10, nested: {a: 1, b: 3}}}}
+      - {at_ms: 50, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: runtime, config_json: {draining: true}, expect: {revision: 1}}
+      - {at_ms: 55, actor: ops, op: upsert_config, scope_type: queue, scope_id: bulk, namespace: runtime, config_json: {}, expect: {revision: 1}}
+      - {at_ms: 60, actor: w1, op: get_effective_config, namespace: runtime, queue: bulk, expect: {config: {draining: true}}}
+      - {at_ms: 70, actor: ops, op: upsert_config, scope_type: queue, scope_id: bulk, namespace: runtime, config_json: {draining: null}, expect: {revision: 2}}
+      - {at_ms: 80, actor: w1, op: get_effective_config, namespace: runtime, queue: bulk, expect: {config: {}}}
+      - {at_ms: 90, actor: ops, op: upsert_config, scope_type: queue, scope_id: bulk, namespace: runtime, config_json: {draining: false}, expect: {revision: 3}}
+      - {at_ms: 100, actor: w1, op: get_effective_config, namespace: runtime, queue: bulk, expect: {config: {draining: false}}}
+      - {at_ms: 110, actor: ops, op: get_config, scope_type: queue, scope_id: "  ", namespace: runtime, expect: {error: invalid_argument}}
+      - {at_ms: 120, actor: ops, op: delete_config, scope_type: global, scope_id: " ", namespace: runtime, expect: {error: invalid_argument}}
     expected:
       effective: {max_pages: 10, nested: {a: 1, b: 3}}
 
@@ -814,7 +823,7 @@ scenarios:
     summary: Built-in runtime schema, registered custom schemas, and mandatory secret-key rejection block invalid or sensitive writes.
     clock: *t0
     actors: [ops]
-    initial_state: {}
+    initial_state: {fixture: runtime-schema.json}
     steps:
       - {at_ms: 0, actor: ops, op: register_config_schema, namespace: crawler, schema_json: {type: object, additionalProperties: false, properties: {max_pages: {type: integer, minimum: 1, maximum: 100}}}}
       - {at_ms: 10, actor: ops, op: upsert_config, scope_type: global, scope_id: default, namespace: crawler, config_json: {max_pages: 200}, expect: {error: invalid_argument}}

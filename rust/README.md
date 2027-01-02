@@ -232,10 +232,13 @@ async fn install(loom: JobLoom) -> jobloom::Result<JobLoom> {
   ambiguous abbreviations and surrounding whitespace are not. Intervals
   validate the name but stay fixed-rate in UTC. Cron skips missing wall
   times and only fires at the earlier instant of an overlap.
-- An unrecognized historical zone remains visible in inventory. Each
+- Use [numeric Cron](../spec/v1/README.md#14-schedule-and-schedulerun):
+  `*/5 * * * *` every five minutes or `30 0 9 * * 1-5` for weekdays at
+  09:00:30. Use `*/N` or `A-B/N` for steps and `*` for unrestricted days.
+- An unsupported stored zone or Cron remains visible in inventory. Each
   inspection emits an `invalid_state_transition` observation without
   claiming or advancing the row. Manual execution is also rejected.
-  Use a revision-guarded edit to repair the name; policy sees the original
+  Use a revision-guarded edit to repair it; policy sees the original
   spelling of the invalid target and the canonical replacement.
 - Use CAS for heterogeneous callbacks. For leader-mode Enqueue also set
   `enqueue_leader: true`. Holding a lease for a callback does not opt a

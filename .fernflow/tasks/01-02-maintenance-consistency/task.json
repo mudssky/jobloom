@@ -1,0 +1,35 @@
+{
+  "id": "maintenance-consistency",
+  "name": "maintenance-consistency",
+  "title": "JobLoom 维护期收尾：Cron 一致性、配置编辑与代码整理",
+  "description": "复核并统一四个 SDK 的 Cron 可移植语义，修正控制台配置预览与无损编辑，按评审范围收敛重复逻辑，补齐升级与官网示例包验证。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}

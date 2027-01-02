@@ -479,24 +479,15 @@ impl ScheduleDef {
     }
 
     pub(crate) fn normalize_stored(&mut self) -> Result<()> {
+        self.validate_calendar().map_err(|_| {
+            JobLoomError::InvalidStateTransition("unsupported stored calendar".into())
+        })?;
         crate::timezone::normalize(&mut self.timezone)
-            .map_err(|_| JobLoomError::InvalidStateTransition("unsupported stored timezone".into()))
     }
 
     /// Validate both the portable grammar and the IANA time zone.
     pub fn validate(&self) -> Result<()> {
-        let valid = match (&self.cron_expr, self.interval_seconds) {
-            (None, Some(secs)) => (1..=i32::MAX as u64).contains(&secs),
-            (Some(expr), None) => {
-                matches!(expr.split_whitespace().count(), 5 | 6)
-                    && expr
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || b"* /,-".contains(&c))
-            }
-            _ => false,
-        };
-        if !valid
-            || self.id.trim().is_empty()
+        if self.id.trim().is_empty()
             || self.name.trim().is_empty()
             || self.timezone.is_empty()
             || matches!(self.id.as_str(), "." | "..")

@@ -74,12 +74,16 @@ func (l *Loom) authorizeDispatch(ctx context.Context, a DispatchAuthorization) (
 }
 
 func (l *Loom) authorizeCurrent(ctx context.Context, action DispatchAction, s ScheduleState) error {
-	zone, known := timezone.Lookup(s.Timezone)
-	s.Timezone = zone
+	s.Timezone, _ = timezone.Lookup(s.Timezone)
 	// Repair and retirement still require approval of the exact legacy
 	// input. Execution, however, must stop before invoking host policy.
-	if !known && (action == DispatchAutomatic || action == DispatchManual) || s.Kind != ScheduleEnqueue || s.Deleted || s.Target == nil {
+	if s.Kind != ScheduleEnqueue || s.Deleted || s.Target == nil {
 		return ErrInvalidTransition
+	}
+	if action == DispatchAutomatic || action == DispatchManual {
+		if _, err := s.ScheduleDef.Normalize(); err != nil || s.Timezone == "" {
+			return ErrInvalidTransition
+		}
 	}
 	return l.authorizeDispatch(ctx, DispatchAuthorization{Action: action, Definition: s.ScheduleDef, Target: *s.Target, Revision: s.Revision, Current: true})
 }

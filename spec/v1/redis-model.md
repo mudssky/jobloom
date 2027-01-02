@@ -107,7 +107,9 @@ cleared owner and lost active Attempt fence every late worker write.
 ### Schedules and leader guards
 
 `execution` = schedule_id, run_id (ScheduleRun ID), instance_id. Validate
-cron grammar and IANA zone in the SDK before upsert. The scheduler computes
+the [portable Cron grammar](README.md#14-schedule-and-schedulerun) and IANA
+zone in the SDK before upsert. The dispatcher guards the same bounds on
+writes and refuses to execute out-of-profile stored calendars. The scheduler computes
 the proposed next occurrence outside Redis, never inside a polling loop
 holding Redis execution. Manual and event triggers never advance the cursor.
 

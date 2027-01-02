@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { eventually } from './conformance.mjs'
 import { JobLoomOpsClient } from '../dist/index.js'
@@ -60,6 +61,16 @@ configCase('C35 dynamic config layered merge and optimistic CAS', async (backend
   assert.deepEqual(eff.config, { max_pages: 10, nested: { a: 1, b: 3 } })
   assert.equal(await app.deleteConfig('worker', 'w1', 'crawler'), true)
 
+  await app.upsertConfig({ scopeType: 'global', scopeId: 'default', config: { draining: true } })
+  for (const [config, expected] of [
+    [{}, { draining: true }], [{ draining: null }, {}], [{ draining: false }, { draining: false }],
+  ]) {
+    await app.upsertConfig({ scopeType: 'queue', scopeId: 'bulk', config })
+    assert.deepEqual((await app.getEffectiveConfig('runtime', { queue: 'bulk' })).config, expected)
+  }
+  await assert.rejects(backend.getConfig('queue', '  ', 'runtime'), { code: 'invalid_argument' })
+  await assert.rejects(backend.deleteConfig('global', ' ', 'runtime'), { code: 'invalid_argument' })
+
   const input = { scopeType: 'queue', scopeId: 'new', config: {}, expectedRevision: 0 }
   const writes = await Promise.allSettled([app.upsertConfig(input), new JobLoom({ backend: peer }).upsertConfig(input)])
   assert.equal(writes.filter(r => r.value?.revision === 1).length, 1)
@@ -100,6 +111,8 @@ configCase('C36 schema validation and mandatory secret-key rejection', async bac
   await app.upsertConfig({ scopeType: 'worker', scopeId: 'w1', namespace: 'crawler', config: { mode: 'fast' } })
   const schemas = await app.listConfigSchemas()
   assert.deepEqual(schemas.map(s => s.namespace), ['crawler', 'runtime'])
+  const sample = new URL('../../spec/v1/conformance/runtime-schema.json', import.meta.url)
+  assert.deepEqual(schemas[1].schema, JSON.parse(readFileSync(sample, 'utf8')))
   await assert.rejects(backend.upsertConfigSchema('runtime', {}), { code: 'invalid_argument' })
   for (const namespace of ['runtime', 'crawler']) {
     const input = { scopeType: 'global', scopeId: 'default', namespace, config: { max_pages: 101 } }
@@ -157,6 +170,30 @@ configCase('C37 runtime global_limit cap, draining hot reload, and Ops Fetch/Cli
     }
     assert.equal(processed, 1)
     assert.deepEqual(seen.at(-1), { max_pages: 12 })
+  } finally {
+    ac.abort()
+    await running
+  }
+})
+
+for (const draining of [null, false]) test('queue releases inherited draining with ' + draining, async () => {
+  const backend = new MemoryBackend()
+  const app = new JobLoom({ backend, concurrency: 1, pollIntervalMs: 20, leaseMs: 300 })
+  await app.upsertConfig({ scopeType: 'global', scopeId: 'default', config: { draining: true } })
+  const queue = config => app.upsertConfig({ scopeType: 'queue', scopeId: 'default', config })
+  await queue({})
+  let processed = 0
+  app.registerJob('work', async () => { processed++ })
+  const ac = new AbortController()
+  const running = app.start(ac.signal)
+  try {
+    const { job } = await app.enqueue('work', {})
+    await eventually(async () => (await app.listWorkers({ status: 'draining' })).length === 1, 'not draining')
+    assert.equal((await backend.getJob(job.id)).status, 'pending')
+    assert.equal(processed, 0)
+    await queue({ draining })
+    await eventually(async () => (await backend.getJob(job.id)).status === 'completed', 'queue did not release inherited draining')
+    assert.equal(processed, 1)
   } finally {
     ac.abort()
     await running

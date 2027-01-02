@@ -7,8 +7,10 @@ use tokio::time::{Duration, sleep};
 const CANONICAL: &str = "America/Los_Angeles";
 const ALIAS: &str = "US/Pacific";
 const UNKNOWN: &str = "CST";
+const LEGACY_CRON: &str = "15/20 9 * * 1-5";
+const VALID_CRON: &str = "15-59/20 9 * * 1-5";
 
-async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
+async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str, Option<&str>)) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();
     let app = JobLoom::with_backend("clock", b.clone())
@@ -28,8 +30,20 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
         .unwrap();
     let d = b.dispatch_store().unwrap();
     let due = b.now().await.unwrap() + chrono::Duration::milliseconds(500);
-    for id in ["a-bad-cb", "b-bad-target", "c-alias-cb", "d-alias-target"] {
-        let mut def = ScheduleDef::every(id, 60);
+    for id in [
+        "a-bad-cb",
+        "b-bad-target",
+        "b-cron-cb",
+        "b-cron-target",
+        "c-alias-cb",
+        "d-alias-target",
+    ] {
+        let cron = id.contains("-cron-");
+        let mut def = if cron {
+            ScheduleDef::cron(id, VALID_CRON)
+        } else {
+            ScheduleDef::every(id, 60)
+        };
         def.timezone = "us/pACIFIC".into();
         if id.ends_with("-cb") {
             let row = b.upsert_schedule(def.clone(), Some(due)).await.unwrap();
@@ -44,15 +58,26 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
                 .unwrap();
             assert_eq!(row.def.timezone, CANONICAL);
         }
-        seed(id, if id.contains("-bad-") { UNKNOWN } else { ALIAS }).await;
+        seed(
+            id,
+            if id.contains("-bad-") { UNKNOWN } else { ALIAS },
+            cron.then_some(LEGACY_CRON),
+        )
+        .await;
     }
     let listed = b.list_schedules().await.unwrap();
-    assert_eq!(listed.len(), 4);
+    assert_eq!(listed.len(), 6);
     let defs = app.list_schedule_definitions(None).await.unwrap();
     for (i, s) in listed.iter().enumerate() {
         let expected = if i < 2 { UNKNOWN } else { CANONICAL };
         assert_eq!(s.def.timezone, expected);
         assert_eq!(defs[i].schedule.as_ref().unwrap().timezone, expected);
+        if s.def.id.contains("-cron-") {
+            assert_eq!(
+                defs[i].schedule.as_ref().unwrap().cron_expr.as_deref(),
+                Some(LEGACY_CRON)
+            );
+        }
         assert_eq!(
             b.get_schedule(&s.def.id).await.unwrap().def.timezone,
             expected
@@ -81,25 +106,26 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
         }
     }
     let cb = app
-        .register_schedule(listed[2].def.clone(), || async { Ok(None) })
+        .register_schedule(listed[4].def.clone(), || async { Ok(None) })
         .await
         .unwrap();
     assert_eq!((cb.revision, cb.next_run_at), (1, Some(due)));
-    assert_eq!(
-        app.trigger_schedule_now("a-bad-cb")
-            .await
-            .unwrap_err()
-            .code(),
-        "invalid_state_transition"
-    );
+    for id in ["a-bad-cb", "b-cron-cb"] {
+        assert_eq!(
+            app.trigger_schedule_now(id).await.unwrap_err().code(),
+            "invalid_state_transition"
+        );
+    }
     let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(
-        app.dispatch_schedule_now("b-bad-target", 1, request)
-            .await
-            .unwrap_err()
-            .code(),
-        "invalid_state_transition"
-    );
+    for id in ["b-bad-target", "b-cron-target"] {
+        assert_eq!(
+            app.dispatch_schedule_now(id, 1, request)
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid_state_transition"
+        );
+    }
     assert!(seen.lock().unwrap().is_empty());
     while b.now().await.unwrap() < due {
         sleep(Duration::from_millis(10)).await;
@@ -108,15 +134,15 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
     let mut sweep = ScheduleSweep::default();
     let stop = CancellationToken::new();
     let first = app
-        .scheduler_tick(&mut sweep, 3, None, &stop)
+        .scheduler_tick(&mut sweep, 5, None, &stop)
         .await
         .unwrap();
     assert_eq!(
         (first.inspected, first.claim_requests, first.dispatched),
-        (3, 1, 1)
+        (5, 1, 1)
     );
     let second = app
-        .scheduler_tick(&mut sweep, 3, None, &stop)
+        .scheduler_tick(&mut sweep, 5, None, &stop)
         .await
         .unwrap();
     assert_eq!(
@@ -124,7 +150,7 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
         (1, 1, 1)
     );
     assert_eq!(first.cutoff, second.cutoff);
-    for _ in 0..2 {
+    for _ in 0..4 {
         assert_eq!(
             errors.try_recv().unwrap(),
             Observation::Error {
@@ -132,7 +158,7 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
             }
         );
     }
-    for row in &listed[..2] {
+    for row in &listed[..4] {
         let after = b.get_schedule(&row.def.id).await.unwrap();
         assert_eq!((after.revision, after.next_run_at), (1, Some(due)));
         assert!(
@@ -202,12 +228,38 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
         .await
         .unwrap();
     assert!(repaired.schedule.unwrap().paused);
-    seed("b-bad-target", UNKNOWN).await;
+    seed("b-bad-target", UNKNOWN, None).await;
     app.unregister_schedule("b-bad-target", 3).await.unwrap();
     let mut cb = ScheduleDef::every("a-bad-cb", 60);
     cb.timezone = ALIAS.into();
     assert_eq!(
         app.register_schedule_with_revision(cb, 1, || async { Ok(None) })
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
+    let mut repaired = ScheduleDef::cron("b-cron-target", VALID_CRON);
+    repaired.timezone = ALIAS.into();
+    let denied = JobLoom::with_backend("repair", b.clone())
+        .with_dispatch_policy("ns", |request| {
+            matches!(
+                request, DispatchAuthorization::Schedule { schedule, .. }
+                    if schedule.cron_expr.as_deref() != Some(LEGACY_CRON)
+            )
+        })
+        .unwrap();
+    let target = EnqueueTarget::new("bulk", "fetch");
+    assert_eq!(
+        denied
+            .declare_schedule(repaired.clone(), target.clone(), 1)
+            .await
+            .unwrap_err()
+            .code(),
+        "forbidden"
+    );
+    assert_eq!(
+        app.declare_schedule(repaired, target, 1)
             .await
             .unwrap()
             .revision,
@@ -223,7 +275,9 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
             (DispatchAction::Pause, UNKNOWN),
             (DispatchAction::Replace, UNKNOWN),
             (DispatchAction::Replace, CANONICAL),
-            (DispatchAction::Unregister, UNKNOWN)
+            (DispatchAction::Unregister, UNKNOWN),
+            (DispatchAction::Replace, CANONICAL),
+            (DispatchAction::Replace, CANONICAL)
         ]
     );
 }
@@ -231,7 +285,10 @@ async fn exercise(b: Arc<dyn Backend>, mut seed: impl AsyncFnMut(&str, &str)) {
 #[tokio::test]
 async fn memory_mixed_legacy_timezones() {
     let db = Arc::new(MemoryBackend::new());
-    exercise(db.clone(), async |id, zone| db.seed_timezone(id, zone)).await;
+    exercise(db.clone(), async |id, zone, cron| {
+        db.seed_calendar(id, zone, cron)
+    })
+    .await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -246,9 +303,10 @@ async fn sqlite_mixed_legacy_timezones() {
         .await
         .unwrap(),
     );
-    exercise(db.clone(), async |id, zone| {
-        sqlx::query("UPDATE jobloom_schedules SET timezone=$1 WHERE id=$2")
+    exercise(db.clone(), async |id, zone, cron| {
+        sqlx::query("UPDATE jobloom_schedules SET timezone=$1,cron_expr=$2 WHERE id=$3")
             .bind(zone)
+            .bind(cron)
             .bind(id)
             .execute(db.pool())
             .await
@@ -285,11 +343,12 @@ async fn postgres_mixed_legacy_timezones() {
         .await
         .unwrap(),
     );
-    exercise(db.clone(), async |id, zone| {
+    exercise(db.clone(), async |id, zone, cron| {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE {table} SET timezone=$1 WHERE id=$2"
+            "UPDATE {table} SET timezone=$1,cron_expr=$2 WHERE id=$3"
         )))
         .bind(zone)
+        .bind(cron)
         .bind(id)
         .execute(db.pool())
         .await
@@ -325,10 +384,13 @@ async fn redis_mixed_legacy_timezones() {
         .map_err(|_| "test Redis unavailable")
         .unwrap();
     let db = Arc::new(RedisBackend::connect(cfg).await.unwrap());
-    exercise(db, async |id, zone| {
+    exercise(db, async |id, zone, cron| {
         let raw: String = conn.hget(&key, id).await.unwrap();
         let mut doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
         doc["timezone"] = serde_json::json!(zone);
+        if let Some(expr) = cron {
+            doc["cron_expr"] = serde_json::json!(expr);
+        }
         let _: () = conn.hset(&key, id, doc.to_string()).await.unwrap();
     })
     .await;

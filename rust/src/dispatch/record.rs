@@ -232,7 +232,7 @@ impl DispatchRequest {
 
 impl ScheduleRecord {
     pub(crate) fn check_callback(&self, expected: Option<i64>) -> Result<()> {
-        if crate::canonical_timezone(&self.def.timezone).is_err()
+        if self.def.validate_calendar().is_err()
             || self.deleted
             || self.target_kind != ScheduleKind::Callback
             || (self.retired_once || expected.is_some()) && expected != Some(self.revision)
@@ -384,7 +384,7 @@ impl ScheduleRecord {
     ) -> Result<&EnqueueTarget> {
         self.observed(req.expected_revision)?;
         if !self.enabled
-            || crate::canonical_timezone(&self.def.timezone).is_err()
+            || self.def.validate_calendar().is_err()
             || self.target_kind != ScheduleKind::Enqueue
             || self.def.id != req.schedule_id
         {

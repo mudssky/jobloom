@@ -200,12 +200,15 @@ _ = created.Revision // retain for the next confirmed change
 return app.Start(ctx)
 ```
 
+- Use [numeric Cron](../spec/v1/README.md#14-schedule-and-schedulerun):
+  `*/5 * * * *` every five minutes or `30 0 9 * * 1-5` for weekdays at
+  09:00:30. Use `*/N` or `A-B/N` for steps and `*` for unrestricted days.
 - Schedule calendars use the [pinned IANA names and rules](../spec/v1/timezone/README.md),
   not the host timezone database. Both interval and Cron definitions
   canonicalize ASCII case and listed links before comparison or policy
   evaluation. For example, `US/Pacific` becomes `America/Los_Angeles`.
   Normalize the allowlist too. Omission defaults to UTC; ambiguous names
-  like `CST` are invalid. A legacy unsupported name remains visible in
+  like `CST` are invalid. An unsupported zone or Cron remains visible in
   inventory and produces an `invalid_state_transition` diagnostic when due.
   The scheduler skips only that row. A revision-guarded repair must still
   authorize its original target and spelling as well as the replacement.

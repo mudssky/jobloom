@@ -711,6 +711,13 @@ async def test_C28_clock_dst_and_misfire(case: Case):
     for name in data["invalid"]:
         with pytest.raises(ValueError):
             ScheduleDef.every("s", 1, timezone=name)
+    for expr in [*data["invalid_cron"], " " * 4096 + "* * * * *"]:
+        with pytest.raises(ValueError):
+            ScheduleDef.cron("invalid", expr)
+    for expr in data["no_occurrence"]:
+        schedule = ScheduleDef.cron("absent", expr)
+        with pytest.raises(JobLoomError, match="invalid_argument"):
+            schedule.next_after(case.base, case.base)
     for zone, expr, after, expected in data["cron"]:
         now = instant(datetime.fromisoformat(after.replace("Z", "+00:00")))
         assert (

@@ -16,9 +16,15 @@ malformed strings that cannot be represented portably in JSON.
 C28 uses [timezones.json](timezones.json) in every language. Check the
 spelling lookup without ICU or an OS timezone installation, real cron
 instants across gaps/folds, the Vancouver rule change, the skipped Apia
-date and a future recurrence. Include unsupported stored rows in the same
+date and a future recurrence. Apply every `invalid_cron` at admission;
+distinguish `no_occurrence` (valid syntax, no next time). Include
+unsupported stored expressions and zones in the same
 page as valid definitions. Verify inventory, policy, exact replacement,
 non-advancement and healthy peers, not just calendar arithmetic.
+
+C35 distinguishes an omitted key from a null deletion and explicit false.
+C36 compares the built-in document to [runtime-schema.json](runtime-schema.json)
+as JSON, without relying on property ordering or the SDK's own validator.
 
 C42 also exercises [mixed](claim-windows.json) closed A/B streams (grouped
 and interleaved), and a paused job that resumes between two higher/lower
@@ -193,7 +199,10 @@ registry is needed for automatic or manual Enqueue.
   On Redis also test a disconnected fallback handle, preflight conflicts
   in the last affected Run and interrupted bounded upgrades. Inspect
   preserved callback cursors and reject a freshly opened legacy scheduler
-  and Worker. Do not assume already-connected old writers are evicted.
+  and Worker. With `JOBLOOM_TEST_REDIS_0002_SCRIPT` set, verify the
+  historical SHA-256 and execute the original dispatcher on the disposable
+  Redis instance. Without it, report layout/marker coverage only. Do not
+  assume already-connected old writers are evicted.
 
 ### Dispatch integration acceptance
 

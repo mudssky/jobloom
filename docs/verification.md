@@ -63,7 +63,7 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 - **步骤接管**：首个进程在处理器内提交第一步后直接退出，不结算 Job。另一语言等存储时钟达到租约截止，回收并处理同一 Job。核对跨语言 JSON（含序列化库内部同名键的嵌套对象）、第一步回调未再次执行、第二步恰好执行一次、两次尝试和 CLI 读取的脱敏时间线。
 - **步骤负例**：C78 不能用同一个有损解码器生成期望结果；C80 区分低层拒写、未处理的明确提交拒绝与同码业务异常；C86 同时检查尚未启动就取消的回调、SQL 修改步骤后到提交前跨越截止的回滚。新增断言归入原场景，不单独算作新组合。
 - **保留证据**：`--evidence-dir DIR` 需要新建或空目录。仅将 `c30-*.json` 交给 `check-conformance.py --evidence`。治理、派发、跨进程竞争和步骤接管分别看 `m8.json`、`m9.json`、`m9-barriers.json` 和 `m10.json`；浏览器模式每个存储另存派发、尝试、收尾和步骤四张截图。未选 `--webui` 不算验证过真实跨语言界面。
-- **升级保护**：C56、C76、C88 覆盖三次存储切换，验证新客户端拒绝旧布局、显式升级保留历史、新开的旧客户端不能继续使用升级后的命名空间。将本地已核对的历史 Lua 路径分别通过 `JOBLOOM_TEST_REDIS_0001_SCRIPT`、`JOBLOOM_TEST_REDIS_0002_SCRIPT`、`JOBLOOM_TEST_REDIS_0003_SCRIPT` 传给 TS 门禁可额外执行原脚本。首次启用前还应以实际旧版本做[停写与回滚演练](best-practices.md#6-启用队列治理与回滚)，不能由新连接测试推断老进程已被驱逐。
+- **升级保护**：C56、C76、C88 覆盖三次存储切换，验证新客户端拒绝旧布局、显式升级保留历史。C76 四个 SDK 都可通过 `JOBLOOM_TEST_REDIS_0002_SCRIPT` 指定本地历史 Lua，校验 SHA-256 后在隔离 Redis 上执行原脚本，核对升级后旧端不能读计划或领取。Go 也接受旧名 `JOBLOOM_TEST_REDIS_0002`；若两者不同则拒绝，请移除旧名。未提供脚本时仅验证旧布局和版本标记，不能算实跑旧端。TS 还接受 `JOBLOOM_TEST_REDIS_0001_SCRIPT`，TS 和 Python 接受 `JOBLOOM_TEST_REDIS_0003_SCRIPT`。首次启用前仍须做[停写与回滚演练](best-practices.md#6-启用队列治理与回滚)，不能由新连接测试推断老进程已被驱逐。
 - **监控样本**：`--monitor` 让原生测试实际抓取指标、订阅 SSE、接收回环 Webhook，再用 `check-extensions.py` 校验三份响应。默认使用临时目录；需要留证时为每一次执行单独指定全新或空的 `JOBLOOM_MONITOR_EVIDENCE`，不能混用不同 SDK 或上次构建的文件。
 - **并发抢占**：Go 的 `worker-contention` 在每个后端同时运行 8 个执行槽，持久化后端使用两个独立句柄。检查任务 ID、尝试序号、令牌、链路字段、最终计数和批次并发上限。`JOBLOOM_STRESS_JOBS` 设置独立任务数（16–8192，默认 64），另有 12 个并发上限为 2 的批次成员。无故障时的唯一确认不代表外部副作用恰好一次。
 - **强杀接管**：`check-chaos.py` 需要 POSIX 和安装了相应驱动的 Python SDK。它先从另一连接观察自动续租和已提交但尚未返回的步骤，再向自己的子进程发 `SIGKILL`，按存储时钟等到期。两个连接竞争回收和领取，必须只有一个胜者。已确认的 `null` 被复用，未提交的外部操作重做。旧尝试不能读写步骤、续租或结算。最终保留 `lost → completed`、链路和回执。可用 `python3 scripts/check-chaos.py --backend sqlite` 无容器验证。Memory 不跨进程接管。
@@ -77,6 +77,7 @@ scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evi
 - 场景完整性、单个 SDK 使用场景的执行结果、跨语言互操作是三项独立证据。向量检查通过不代表 SDK 通过；发布时必须查看各目标实际测试结果，不能把缺少数据库环境导致的跳过当作成功。格式见[一致性说明](../spec/v1/conformance/README.md)。
 - CI 使用固定版本与校验和的 Betterleaks 扫描提交范围，缺基线时扫描 HEAD。提交前也要检查未跟踪文件和生成资源；Git 历史扫描本身不覆盖工作区。
 - SDK 改动按目录触发，契约、公共脚本、WebUI 或 CI 改动运行全部语言门禁。Go、Rust 以及 TS 浏览器入口和共享模块还要重建 WebUI 并核对嵌入资源；仅改 TS Worker 或驱动不触发界面门禁。零 CGO 构建和测试是产品要求；Go race 工具需要 CGO，单独验证。没有数据库环境的本地测试不能替代集成门禁。
+- 官网的 `bundles` 检查覆盖四种 SDK 的打包源码、锁文件、内嵌资源和安装说明，运行 `(cd website && pnpm run verify)` 比对真实 ZIP。官网和示例等完整 `website` 变更才额外执行浏览器及解压运行测试。
 - 打包检查使用干净的发布工作树：Rust `cargo package --locked`、Go 在独立消费者模块中导入 `github.com/mudssky/jobloom/go`、Python 从 sdist 构建 wheel、TS 安装本地 tarball 并导入 ESM。确认 SQL / Lua 随包发布，凭据、原始业务载荷与测试数据不入包。
 
 里程碑版本、SDK SemVer 和存储版本独立。整体验收使用 `vX.Y.Z`，Go 子模块用 `go/vX.Y.Z`（不能只有根标签）；其他产物使用 `rust/`、`python/`、`ts/`、`webui/` 组件标签前缀。发布前记录各包支持的协议版本和存储修订。常规 CI 只验证。Go、Rust 和 TypeScript 的正式组件标签由独立的[发布流程](releases.md)处理；不部署官网，不发布 Python。

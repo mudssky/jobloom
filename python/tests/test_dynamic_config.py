@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -51,6 +52,19 @@ async def test_C35_dynamic_config_layered_merge(case: Case):
     ).get_effective_config("crawler")
     assert eff.config == {"max_pages": 10, "nested": {"a": 1, "b": 3}}
     assert await app.delete_config("worker", "w1", namespace="crawler") is True
+
+    await app.upsert_config("global", "default", {"draining": True})
+    for patch, expected in (
+        ({}, {"draining": True}),
+        ({"draining": None}, {}),
+        ({"draining": False}, {"draining": False}),
+    ):
+        await app.upsert_config("queue", "bulk", patch)
+        assert (await app.get_effective_config(queue="bulk")).config == expected
+    with pytest.raises(JobLoomError, match="invalid_argument"):
+        await backend.get_config("queue", "  ", namespace="runtime")
+    with pytest.raises(JobLoomError, match="invalid_argument"):
+        await backend.delete_config("global", " ", namespace="runtime")
 
     # Two writers both expecting absence: only one may create the first revision.
     peer = JobLoom(case.peer)
@@ -113,6 +127,10 @@ async def test_C36_dynamic_config_schema_and_secret_guard(case: Case):
     await app.upsert_config("worker", "w1", {"mode": "fast"}, namespace="crawler")
     schemas = await app.list_config_schemas()
     assert [s.namespace for s in schemas] == ["crawler", "runtime"]
+    sample = (
+        Path(__file__).resolve().parents[2] / "spec/v1/conformance/runtime-schema.json"
+    )
+    assert schemas[1].schema_json == json.loads(sample.read_bytes())
     with pytest.raises(JobLoomError, match="invalid_argument"):
         await case.store.upsert_config_schema("runtime", {})
     for ns in ("runtime", "crawler"):
@@ -177,6 +195,38 @@ async def test_C37_runtime_global_limit_draining_and_hot_reload(case: Case):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("override", [None, False])
+async def test_queue_can_release_inherited_draining(override):
+    store = MemoryBackend()
+    app = JobLoom(store, concurrency=1, poll_interval_ms=20, lease_ms=300)
+    await app.upsert_config("global", "default", {"draining": True})
+    await app.upsert_config("queue", "default", {})
+    processed = asyncio.Event()
+
+    @app.task("work")
+    async def handle(_):
+        processed.set()
+
+    async def wait_for_draining():
+        while not await app.list_workers(status="draining"):
+            await asyncio.sleep(0.01)
+
+    stop = asyncio.Event()
+    runner = asyncio.create_task(app.start(stop))
+    try:
+        job = (await app.enqueue("work", {})).job
+        await asyncio.wait_for(wait_for_draining(), 3)
+        assert (await store.get_job(job.id)).status == "pending"
+        assert not processed.is_set()
+        await app.upsert_config("queue", "default", {"draining": override})
+        await asyncio.wait_for(processed.wait(), 3)
+    finally:
+        stop.set()
+        await runner
+    assert (await store.get_job(job.id)).status == "completed"
+
+
+@pytest.mark.asyncio
 async def test_C38_backend_aware_runtime_defaults(case: Case):
     store = case.store
     app = JobLoom(store)
@@ -191,11 +241,21 @@ async def test_C38_backend_aware_runtime_defaults(case: Case):
     assert explicit.poll_interval_ms == 123 and explicit.scheduler_interval_ms == 456
 
     minimum_ttl = app.scheduler_interval_ms * 3
-    assert JobLoom(store, leader_ttl_ms=minimum_ttl).scheduler_interval_ms == app.scheduler_interval_ms
-    with pytest.raises(JobLoomError, match=rf"leader_ttl_ms.*{minimum_ttl}.*scheduler_interval_ms") as err:
+    assert (
+        JobLoom(store, leader_ttl_ms=minimum_ttl).scheduler_interval_ms
+        == app.scheduler_interval_ms
+    )
+    with pytest.raises(
+        JobLoomError, match=rf"leader_ttl_ms.*{minimum_ttl}.*scheduler_interval_ms"
+    ) as err:
         JobLoom(store, leader_ttl_ms=minimum_ttl - 1)
     assert err.value.code == "invalid_argument"
-    assert JobLoom(store, leader_ttl_ms=3000, scheduler_interval_ms=1000).scheduler_interval_ms == 1000
+    assert (
+        JobLoom(
+            store, leader_ttl_ms=3000, scheduler_interval_ms=1000
+        ).scheduler_interval_ms
+        == 1000
+    )
 
     if store.mode == BackendMode.POSTGRES:
         async with await case.database.open(enable_listen_notify=False) as polling:

@@ -27,7 +27,7 @@ import { applyRunTransition } from './run-state.js'
 import {
   check, compare, deadline, instant, integer, jobsFilter, json, newId, normalizeClaim, normalizeEnqueue,
   normalizeResourceLimit, normalizeRun, normalizeWorkerHeartbeat, normalizeWorkerUpsert, optional, paginate,
-  runsFilter, text, TOKEN_MAX, workersFilter,
+  projectWorkers, runsFilter, text, TOKEN_MAX, workersFilter,
 } from './validation.js'
 import type { Input } from './validation.js'
 
@@ -676,16 +676,7 @@ export class MemoryBackend extends MemorySchedules implements Backend, CacheStor
 
   async listWorkers(filter: WorkerFilter = {}): Promise<Worker[]> {
     const f = workersFilter(filter), now = this.time()
-    const out: Worker[] = []
-    for (const raw of this.#workers.values()) {
-      const w = structuredClone(raw)
-      if (w.status !== 'offline' && w.expiresAt <= now) w.status = 'offline'
-      if ((!f.status || w.status === f.status) &&
-          (!f.queue || w.queues.includes(f.queue)) &&
-          (!f.jobType || w.jobTypes.includes(f.jobType))) {
-        out.push(w)
-      }
-    }
+    const out = structuredClone(projectWorkers(this.#workers.values(), now, f))
     return out.sort((a, b) => compare(a.workerId, b.workerId))
   }
 

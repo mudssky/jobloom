@@ -18,7 +18,7 @@ from ..models import (
     valid_id,
     valid_text,
 )
-from ..presence import worker_snapshot
+from ..presence import project_workers, worker_snapshot
 from .session import Session
 
 _WORKER_COLS = (
@@ -140,25 +140,14 @@ async def list_workers(
     queue: str | None = None,
     job_type: str | None = None,
 ) -> list[Worker]:
-    st, qf, tf = normalize_worker_filter(
+    filters = normalize_worker_filter(
         flt, status=status, queue=queue, job_type=job_type
     )
     now = await q.now()
     rows = await q.rows(
         f"SELECT {_WORKER_COLS} FROM {q.workers} ORDER BY worker_id{q.collation}"
     )
-    out: list[Worker] = []
-    for raw in rows:
-        w = _decode_worker(q, raw)
-        if w.status != "offline" and w.expires_at <= now:
-            w.status = "offline"
-        if (
-            (st is None or w.status == st)
-            and (qf is None or qf in w.queues)
-            and (tf is None or tf in w.job_types)
-        ):
-            out.append(w)
-    return out
+    return project_workers((_decode_worker(q, raw) for raw in rows), now, filters)
 
 
 async def find_resource_limit(

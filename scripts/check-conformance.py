@@ -56,7 +56,7 @@ OPS = {
     "claim_schedule", "cleanup", "clone_run", "commit", "complete", "cooldown_resource", "declare_schedule",
     "delete_config", "delete_resource_limit", "deregister_worker", "disconnect", "dispatch_schedule",
     "dispatch_schedule_now", "drain_local", "enqueue", "enqueue_in_tx",
-    "expire_jobs", "fail", "finish_schedule", "get_effective_config", "get_job_by_dedup_key", "heartbeat",
+    "expire_jobs", "fail", "finish_schedule", "get_config", "get_effective_config", "get_job_by_dedup_key", "heartbeat",
     "heartbeat_worker", "http", "inspect", "list_configs", "list_queue_pauses", "list_workers", "next_cron",
     "pause_job_type", "pause_queue", "pause_run", "probe_policies", "reconnect", "register_config_schema",
     "register_schedule", "release_leader",
@@ -84,6 +84,7 @@ REQUIRED = {
     "dispatch_schedule": {"schedule", "revision", "scheduled_for_ms", "next_run_at_ms"},
     "dispatch_schedule_now": {"schedule", "expected_revision", "request_id"},
     "finish_schedule": {"execution", "status"},
+    "get_config": {"scope_type", "scope_id"},
     "get_effective_config": {"namespace"},
     "get_job_by_dedup_key": {"queue", "dedup_key"},
     "heartbeat_worker": {"worker_id"},
@@ -199,6 +200,13 @@ def check_timezones(path):
             and all(not k.isascii() or k.lower() not in names for k in fixture["invalid"]),
             "C28: incomplete spelling or alias corpus")
     zones = {row[0] for row in fixture["cron"]}
+    examples = {row[1] for row in fixture["cron"]}
+    invalid = strings(fixture["invalid_cron"], "C28.invalid_cron")
+    missing = strings(fixture["no_occurrence"], "C28.no_occurrence")
+    require({"*/5 * * * *", "30 0 9 * * 1-5", "15-59/20 9 * * 1-5"} <= examples
+            and {"15/20 9 * * 1-5", "0 9 */1 * 1", "0 9 13 * */1", "0 9 1,* * 1"} <= invalid
+            and "0 0 31 2 *" in missing and not examples & (invalid | missing) and not invalid & missing,
+            "C28: missing or contradictory portable Cron cases")
     require({"America/Vancouver", "America/New_York", "Australia/Lord_Howe", "Pacific/Apia"}
             <= zones <= set(names.values()), "C28: missing shared transition cases")
     for zone, expr, after, expected in fixture["cron"]:
@@ -484,6 +492,13 @@ def check_vectors(doc, scenarios=SCENARIOS):
         if code == "C28":
             require(case["initial_state"].get("fixture") == "timezones.json", "C28: missing shared calendar")
             check_timezones(scenarios.with_name("timezones.json"))
+        if code == "C36":
+            require(case["initial_state"].get("fixture") == "runtime-schema.json", "C36: missing runtime schema")
+            schema = json.loads(scenarios.with_name("runtime-schema.json").read_bytes())
+            require(schema["type"] == "object" and schema["additionalProperties"] is False
+                    and set(schema["properties"]) == {"global_limit", "local_limit", "draining",
+                                                       "poll_interval_ms", "scheduler_interval_ms"},
+                    "C36: runtime schema drift")
         if code in DISPATCH_CASES:
             check_dispatch_vector(case, code, scenarios)
         if case["suite"] in STEPS:

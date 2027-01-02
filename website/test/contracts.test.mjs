@@ -76,6 +76,43 @@ test('each download supplies exactly the standalone sources shown, in both langu
   }
 })
 
+test('downloads include the current SDK sources, entrypoints and build inputs', () => {
+  const inputs = {
+    go: ['go.mod', 'go.sum'],
+    rust: ['Cargo.toml', 'Cargo.lock'],
+    python: ['pyproject.toml', 'README.md'],
+    typescript: [],
+  }
+  for (const host of hosts) {
+    const name = 'jobloom-' + host
+    const root = '../' + (host === 'typescript' ? 'ts' : host)
+    const archive = unzipSync(readFileSync(join(out, 'files', name + '.zip')))
+    const paths = readdirSync(join(root, host === 'go' ? '.' : 'src'), { recursive: true })
+      .map(file => file.replaceAll('\\', '/'))
+    const expected = [...inputs[host]]
+    if (host === 'typescript') {
+      const pkg = JSON.parse(read(root + '/package.json'))
+      delete pkg.scripts
+      delete pkg.devDependencies
+      assert.deepEqual(JSON.parse(strFromU8(archive[name + '/package.json'])), pkg)
+      for (const file of paths.filter(file => file.endsWith('.ts'))) {
+        const stem = 'dist/' + file.slice(0, -3)
+        expected.push(stem + '.js', stem + '.d.ts')
+      }
+    } else if (host === 'go') {
+      expected.push(...paths.filter(file => file.endsWith('.go') && !file.endsWith('_test.go') &&
+        !file.startsWith('examples/') && !file.startsWith('internal/conformance/')))
+    } else {
+      const suffix = host === 'rust' ? '.rs' : '.py'
+      expected.push(...paths.filter(file => file.endsWith(suffix)).map(file => 'src/' + file))
+    }
+    for (const file of expected) {
+      const key = name + '/' + file
+      assert.ok(archive[key] && readFileSync(join(root, file)).equals(archive[key]), key)
+    }
+  }
+})
+
 test('downloads match canonical migrations, Redis script, calendar data and embedded console', () => {
   const schema = '../spec/v1/schema'
   const sql = readdirSync(schema).filter(file => file.endsWith('.sql'))

@@ -290,21 +290,10 @@ func (o *ops) runNow(r *http.Request) (any, error) {
 }
 
 func queryPage(r *http.Request, filters ...string) (Page, url.Values, error) {
-	if r.URL.RawQuery != "" && slices.Contains(strings.Split(r.URL.RawQuery, "&"), "") {
-		return Page{}, nil, ErrInvalidArgument
-	}
-	v, err := url.ParseQuery(r.URL.RawQuery)
+	allowed := append([]string{"limit", "cursor"}, filters...)
+	v, err := inventoryQuery(r.URL.RawQuery, allowed...)
 	if err != nil {
-		return Page{}, nil, ErrInvalidArgument
-	}
-	allowed := map[string]bool{"limit": true, "cursor": true}
-	for _, k := range filters {
-		allowed[k] = true
-	}
-	for k, values := range v {
-		if !allowed[k] || len(values) != 1 || !validName(values[0]) {
-			return Page{}, nil, ErrInvalidArgument
-		}
+		return Page{}, nil, err
 	}
 	limit := opswire.DefaultLimit
 	if s := v.Get("limit"); s != "" {

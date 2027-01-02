@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from . import transitions as tx
-from .calendar import normalize_timezone
+from .calendar import supported_calendar
 from .contracts import ScheduleDef
 from .dispatch import (
     DispatchPolicy,
@@ -115,7 +115,7 @@ class Dispatcher:
         require(not state.deleted and state.target_kind == "enqueue", tx.INVALID)
         require(state.target_json is not None, tx.INVALID)
         if action in ("automatic", "manual"):
-            require(normalize_timezone(state.timezone) is not None, tx.INVALID)
+            require(supported_calendar(state.timezone, state.cron_expr), tx.INVALID)
         fields, raw = _policy_fields(json.loads(state.target_json))
         target = EnqueueTarget(**fields)
         await self._approve(

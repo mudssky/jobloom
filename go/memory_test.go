@@ -32,6 +32,14 @@ func (m *MemoryBackend) SeedTestTimezone(id, zone string) {
 	m.schedules[id].Timezone = zone
 }
 
+// SeedTestCron models a stored expression admitted by a previous SDK.
+func (m *MemoryBackend) SeedTestCron(id, expr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.schedules[id].CronExpr = expr
+	m.schedules[id].IntervalSeconds = 0
+}
+
 // SeedTestSchedule moves an existing definition while preserving its index.
 func (m *MemoryBackend) SeedTestSchedule(id string, due time.Time, revision int64, paused bool) {
 	m.mu.Lock()

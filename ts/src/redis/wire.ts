@@ -240,6 +240,18 @@ export function boolean(value: unknown) {
   return value
 }
 
+function configDocument(value: unknown): JsonObject {
+  const doc = typeof value === 'string' ? JSON.parse(value) : value
+  check(doc !== null && typeof doc === 'object' && !Array.isArray(doc), 'internal_error')
+  return doc as JsonObject
+}
+
+function optionalText(value: unknown) {
+  if (value === undefined || value === null) return undefined
+  check(typeof value === 'string', 'internal_error')
+  return text(value)
+}
+
 export function configEntry(value: unknown): ConfigEntry {
   const r = object(value)
   const scopeType = String(r.scope_type) as ConfigScopeType
@@ -248,21 +260,13 @@ export function configEntry(value: unknown): ConfigEntry {
   const scopeId = text(r.scope_id)
   const namespace = String(r.namespace)
   check(validConfigNamespace(namespace), 'internal_error')
-  const rawCfg = typeof r.config_json === 'string' ? JSON.parse(r.config_json) : r.config_json
-  check(rawCfg !== null && typeof rawCfg === 'object' && !Array.isArray(rawCfg), 'internal_error')
-  const rev = integer(Number(r.revision), 1, Number.MAX_SAFE_INTEGER)
-  let updatedBy: string | undefined
-  if (r.updated_by !== undefined && r.updated_by !== null) {
-    check(typeof r.updated_by === 'string', 'internal_error')
-    updatedBy = text(r.updated_by)
-  }
   return {
     scopeType,
     scopeId,
     namespace,
-    config: rawCfg as JsonObject,
-    revision: rev,
-    updatedBy,
+    config: configDocument(r.config_json),
+    revision: integer(Number(r.revision), 1, Number.MAX_SAFE_INTEGER),
+    updatedBy: optionalText(r.updated_by),
     updatedAt: instant(Number(r.updated_at)),
   }
 }
@@ -275,17 +279,10 @@ export function configSchema(value: unknown): ConfigSchema {
   const r = object(value)
   const namespace = String(r.namespace)
   check(validConfigNamespace(namespace), 'internal_error')
-  const rawSchema = typeof r.schema_json === 'string' ? JSON.parse(r.schema_json) : r.schema_json
-  check(rawSchema !== null && typeof rawSchema === 'object' && !Array.isArray(rawSchema), 'internal_error')
-  let description: string | undefined
-  if (r.description !== undefined && r.description !== null) {
-    check(typeof r.description === 'string', 'internal_error')
-    description = text(r.description)
-  }
   return {
     namespace,
-    schema: rawSchema as JsonObject,
-    description,
+    schema: configDocument(r.schema_json),
+    description: optionalText(r.description),
     updatedAt: instant(Number(r.updated_at)),
   }
 }

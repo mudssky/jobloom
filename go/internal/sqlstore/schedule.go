@@ -8,7 +8,6 @@ import (
 
 	jl "github.com/mudssky/jobloom/go"
 	"github.com/mudssky/jobloom/go/internal/dispatchwire"
-	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 func (q session) schedule(id string) (jl.ScheduleState, error) {
@@ -163,7 +162,7 @@ func (s *Store) ClaimScheduleRun(ctx context.Context, req jl.ScheduleClaim) (jl.
 		if err != nil {
 			return zero, err
 		}
-		if _, known := timezone.Lookup(def.Timezone); !known || !def.Enabled || def.Deleted || def.Kind != jl.ScheduleCallback || (def.RetiredOnce || req.ExpectedRevision != 0) && def.Revision != req.ExpectedRevision {
+		if _, err := def.ScheduleDef.Normalize(); err != nil || def.Timezone == "" || !def.Enabled || def.Deleted || def.Kind != jl.ScheduleCallback || (def.RetiredOnce || req.ExpectedRevision != 0) && def.Revision != req.ExpectedRevision {
 			return zero, jl.ErrInvalidTransition
 		}
 		guarded := automatic && def.Mode == jl.ScheduleModeLeader

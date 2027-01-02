@@ -145,7 +145,7 @@ func (m *MemoryBackend) ClaimScheduleRun(ctx context.Context, req ScheduleClaim)
 		if s == nil {
 			return ScheduleRun{}, ErrNotFound
 		}
-		if _, known := timezone.Lookup(s.Timezone); !known || !s.Enabled || s.Deleted || s.Kind != ScheduleCallback || (s.RetiredOnce || req.ExpectedRevision != 0) && s.Revision != req.ExpectedRevision {
+		if _, err := s.ScheduleDef.Normalize(); err != nil || s.Timezone == "" || !s.Enabled || s.Deleted || s.Kind != ScheduleCallback || (s.RetiredOnce || req.ExpectedRevision != 0) && s.Revision != req.ExpectedRevision {
 			return ScheduleRun{}, ErrInvalidTransition
 		}
 		var tick *time.Time

@@ -13,6 +13,7 @@ import {
 import { tags } from '@lezer/highlight'
 import { useEffect, useRef } from 'react'
 import { Button } from '@/components/ui/button'
+import { parseDraftObject } from '@/lib/draft-json'
 import { cn } from '@/lib/utils'
 
 const jsonHighlight = syntaxHighlighting(
@@ -71,18 +72,6 @@ const consoleEditorTheme = EditorView.theme({
     color: 'var(--text)',
   },
 })
-
-function parseObject(source: string): object | null {
-  try {
-    const parsed: unknown = JSON.parse(source, (_, v: unknown) => {
-      if (typeof v === 'number' && !Number.isFinite(v)) throw new RangeError()
-      return v
-    })
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
 
 export function JsonEditor({
   value,
@@ -165,7 +154,7 @@ export function JsonEditor({
     }
   }, [value])
 
-  const parsed = parseObject(value)
+  const parsed = parseDraftObject(value)
   const syntaxIssue = parsed === null
 
   function handleFormat() {

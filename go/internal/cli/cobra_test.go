@@ -45,6 +45,7 @@ func TestCobraHelpAndVersion(t *testing.T) {
 		{"job", "retry-batch", "--driver"},
 		{"job list", "--run-id", "--allow-writes"},
 		{"schedule run", "JOBLOOM_TOKEN", "--queue"},
+		{"schedule declare", "30 0 9 * * 1-5", "--queue"},
 		{"db upgrade-sql", "--driver", "--endpoint"},
 		{"ui", "--allow-writes", "--id"},
 	} {

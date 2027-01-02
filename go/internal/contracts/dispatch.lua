@@ -1364,6 +1364,43 @@ local function schedule_zone(value)
     return zone_names[string.lower(value)]
 end
 
+-- Mirror the numeric profile at the write boundary and when spending a
+-- stored occurrence. Calendar arithmetic remains outside Redis.
+local function portable_cron(expr)
+    if type(expr) ~= 'string' or #expr > 4096 or expr:find('[^0-9 */,%-]') then return false end
+    local fields, widths = {}, {60, 60, 24, 31, 12, 7}
+    for field in expr:gmatch('[^ ]+') do
+        if #fields == 6 then return false end
+        fields[#fields + 1] = field
+    end
+    if #fields ~= 5 and #fields ~= 6 then return false end
+    for i, field in ipairs(fields) do
+        local pos = i + 6 - #fields
+        local lo = (pos == 4 or pos == 5) and 1 or 0
+        for part in (field .. ','):gmatch('([^,]*),') do
+            local base, stride = part:match('^([^/]+)/(%d+)$')
+            local step = tonumber(stride)
+            if step and (step < 1 or step > widths[pos]) then return false end
+            base = base or part
+            if base == '*' then
+                if part ~= field or (step == 1 and (pos == 4 or pos == 6)) then return false end
+            else
+                local a, b = base:match('^(%d+)%-(%d+)$')
+                if not step and base:match('^%d+$') then a, b = base, base end
+                if not a then return false end
+                a, b = tonumber(a), tonumber(b)
+                if a < lo or a > b or b >= lo + widths[pos] then return false end
+            end
+        end
+    end
+    return true
+end
+
+local function require_calendar(s)
+    check(schedule_zone(s.timezone) and (not s.cron_expr or portable_cron(s.cron_expr)),
+          'invalid_state_transition')
+end
+
 local function write_schedule(enqueue)
     local key = text(req.id)
     local kind = enqueue and 'enqueue' or 'callback'
@@ -1376,10 +1413,7 @@ local function write_schedule(enqueue)
     check(type(def.allow_concurrent) == 'boolean' and not (enqueue and def.allow_concurrent))
     check(def.mode == 'cas' or def.mode == 'leader')
     if def.cron_expr then
-        check(req.interval_seconds == nil and not def.cron_expr:find('[^%d%*/,%s%-]'))
-        local fields = 0
-        for _ in def.cron_expr:gmatch('%S+') do fields = fields + 1 end
-        check(fields == 5 or fields == 6)
+        check(req.interval_seconds == nil and portable_cron(def.cron_expr))
     else
         def.interval_seconds = number(req.interval_seconds, 1, max_int)
     end
@@ -1538,7 +1572,7 @@ end
 
 function handlers.claim_schedule_run()
     local s = get('schedules', req.schedule_id)
-    check(schedule_zone(s.timezone), 'invalid_state_transition')
+    require_calendar(s)
     local run = {id=id(req.run_id), schedule_id=s.id, instance_id=text(req.instance_id),
                  trigger_source=text(req.trigger_source), status='running',
                  locked_until=deadline(), started_at=now}
@@ -1620,7 +1654,7 @@ end
 
 function handlers.dispatch_schedule()
     local s = observed_schedule()
-    check(schedule_zone(s.timezone), 'invalid_state_transition')
+    require_calendar(s)
     check(s.enabled and s.target_kind == 'enqueue', 'invalid_state_transition')
     check(req.target == nil and req.payload_json == nil and req.job_type == nil and req.queue == nil)
     local cap = number(req.history_limit, 1, 1000, 100)

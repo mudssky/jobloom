@@ -1,4 +1,4 @@
-import { nextAfter } from './calendar.js'
+import { nextAfter, supportedCalendar } from './calendar.js'
 import { normalizeTimezone } from '../timezone.js'
 import { declaration, intent, observed, policyTarget, targetInput } from './dispatch.js'
 import type {
@@ -45,8 +45,10 @@ export class Dispatcher {
     const { id, name, mode, intervalSeconds, cronExpr, description } = def
     const timezone = normalizeTimezone(def.timezone)
     // Explicit repair still authorizes the original text and proposed
-    // replacement separately. Never submit a fire with an unknown zone.
-    check(timezone || (subject === 'current' && action !== 'manual' && action !== 'schedule'), 'invalid_state_transition')
+    // replacement separately. Execution only admits portable calendars.
+    if (subject !== 'current' || action === 'manual' || action === 'schedule') {
+      check(supportedCalendar(def), 'invalid_state_transition')
+    }
     const input: DispatchAuthorization = {
       serviceName: this.serviceName, namespace: this.namespace, action, subject, revision, paused,
       id, name, mode, timezone: timezone ?? def.timezone, intervalSeconds, cronExpr, description, target: policyTarget(target),

@@ -6,6 +6,7 @@ import {
   type ScheduleDefinition,
   type ScheduleDelivery,
   scheduleTimezones,
+  validCronExpression,
 } from 'jobloom'
 import { useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
@@ -449,6 +450,12 @@ function Inspector({ service, id }: Target) {
     )
   const conflict = failure instanceof JobLoomApiError && failure.status === 409
   const live = definition?.kind === 'enqueue' && s
+  const calendarIssue =
+    live && !normalizeTimezone(s.timezone)
+      ? 'dispatch.unknownZone'
+      : live && s.cron_expr && !validCronExpression(s.cron_expr)
+        ? 'dispatch.badCron'
+        : undefined
   const writable = authorized && q.isSuccess && definition?.kind !== 'callback'
   return (
     <Dialog
@@ -484,7 +491,7 @@ function Inspector({ service, id }: Target) {
               <Button
                 icon="play"
                 kind="primary"
-                disabled={!ready || !normalizeTimezone(s.timezone)}
+                disabled={!ready || !!calendarIssue}
                 onClick={() => ask({ kind: 'now' })}
               >
                 {t('dispatch.now')}
@@ -568,15 +575,13 @@ function Inspector({ service, id }: Target) {
                   [t('detail.mode'), s.mode === 'cas' ? 'CAS' : t('status.leader')],
                   [
                     t('table.next'),
-                    s.enabled && !s.paused && normalizeTimezone(s.timezone)
-                      ? fmt.stamp(s.next_run_at)
-                      : '—',
+                    s.enabled && !s.paused && !calendarIssue ? fmt.stamp(s.next_run_at) : '—',
                   ],
                 ]}
               />
-              {!normalizeTimezone(s.timezone) && (
+              {calendarIssue && (
                 <p className="inline-error" role="alert">
-                  {t('dispatch.unknownZone')}
+                  {t(calendarIssue)}
                 </p>
               )}
               {writable && !failure && (

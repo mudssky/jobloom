@@ -66,6 +66,15 @@ describe('write-only declaration review', () => {
     const result = declaration(form, 'daily', 4)
     expect(result).toMatchObject({ expected_revision: 4, cron_expr: '*/5 * * * *' })
     expect(result).not.toHaveProperty('interval_seconds')
+    for (const expr of calendar.invalid_cron) {
+      form.set('cron_expr', expr)
+      expect(declaration(form, 'daily', 4)).toBe('dispatch.badCron')
+    }
+    for (const [, expr] of calendar.cron) {
+      if (!expr) throw Error('Missing shared Cron example')
+      form.set('cron_expr', expr)
+      expect(declaration(form, 'daily', 4)).toMatchObject({ cron_expr: expr })
+    }
     for (const [name, timezone] of Object.entries(calendar.names)) {
       form.set('timezone', name)
       expect(declaration(form, 'daily', 4)).toMatchObject({ timezone })

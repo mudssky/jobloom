@@ -124,6 +124,21 @@ def reports(sdk, log):
     return complete
 
 
+def redis_cutover_source(sdk, env):
+    """Resolve before the runner switches to the SDK directory. Each SDK pins the hash."""
+    key = "JOBLOOM_TEST_REDIS_0002_SCRIPT"
+    alias = "JOBLOOM_TEST_REDIS_0002"
+    path = env.get(key)
+    if sdk == "go" and env.get(alias):
+        legacy = env.pop(alias)
+        if path and legacy != path:
+            raise SystemExit(f"Conflicting {key} and {alias}; unset the legacy alias")
+        path = legacy
+    if path:
+        env[key] = os.path.abspath(path)
+    return bool(path)
+
+
 def run(opts, env, work):
     xml = work / "results.xml"
     if opts.sdk == "rust":
@@ -173,6 +188,7 @@ def main():
     env = os.environ.copy()
     if opts.race and opts.sdk != "go":
         parser.error("--race requires Go")
+    historical = redis_cutover_source(opts.sdk, env)
     for backend in SERVICES:
         isolated_service(backend)
     with tempfile.TemporaryDirectory(prefix="jobloom-native-") as tmp:
@@ -193,6 +209,7 @@ def main():
             path = opts.evidence_dir / f"{tag}-{report['backend']}-{report['suite']}.json"
             path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     count = sum(len(r["results"]) for r in complete)
+    print("C76 Redis:", "verified historical 0002 Lua" if historical else "layout and marker only")
     print(f"{opts.sdk}: {count} case/backend checks across {len(complete)} suites; no skipped tests")
 
 

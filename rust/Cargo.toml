@@ -51,6 +51,8 @@ axum = { version = "0.8", optional = true, default-features = false }
 reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
+# Verify historical Lua in Redis-only tests without enabling a SQL driver.
+sha2 = "0.11"
 hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
 tokio = { version = "1", features = ["test-util", "net", "io-util"] }

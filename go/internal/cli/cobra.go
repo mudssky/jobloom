@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -234,6 +233,11 @@ func (a application) leaf(name string, r route) *cobra.Command {
 	if r.method == http.MethodPost {
 		cmd.Long = r.short + ".\n\nWrites require --endpoint, JOBLOOM_TOKEN and upstream authorization. Direct storage is read-only."
 	}
+	if name == "schedule declare" {
+		cmd.Long += "\n\nUse interval_seconds or numeric cron_expr (5 fields, or 6 with seconds first)." +
+			"\nExamples: */5 * * * * (every 5 minutes), 30 0 9 * * 1-5 (weekdays at 09:00:30)." +
+			"\nUse */N or A-B/N for steps; use * for unrestricted days. Sunday is 0."
+	}
 	if name != "version" {
 		registerOptions(cmd, name, r, single)
 	}
@@ -322,8 +326,8 @@ func (c command) validateFilters() error {
 		return jl.ErrInvalidArgument
 	}
 	if raw := c.flags["limit"]; raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 200 || c.name == "job dead" && n > 100 || strconv.Itoa(n) != raw {
+		n, ok := opswire.ParseLimit(raw)
+		if !ok || c.name == "job dead" && n > 100 {
 			return jl.ErrInvalidArgument
 		}
 	}

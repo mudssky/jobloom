@@ -143,10 +143,31 @@ poll interval does not participate in this check.
 These are the callback rules. The [Enqueue target](#enqueue-occurrences)
 shares the calendar and automatic CAS, not the callback execution lease.
 
-Use exactly one positive integral interval_seconds or a numeric 5-field cron
-(minute first) / 6-field cron (second first). Common grammar: *, lists, ranges,
-positive steps, Sunday=0, day-of-month OR weekday when both restricted.
-No vendor macros or embedded time zones. IANA timezone defaults to UTC.
+Use exactly one positive integral `interval_seconds` or a portable numeric
+Cron expression. This is a **subset** of [OCPS 1.2](https://github.com/open-source-cron/ocps/blob/main/specifications/OCPS-1.2.md),
+not the full dialect of any scheduler library.
+
+- Up to 4096 ASCII bytes, space-separated `[second] minute hour day month weekday`.
+  Five fields imply second 0. Bounds: 0–59, 0–59, 0–23, 1–31, 1–12, 0–6 (Sunday 0).
+  Allow surrounding and repeated spaces. Numbers are unsigned decimal.
+- A field is `*`, `*/N`, or a nonempty comma-separated list of numbers,
+  inclusive ranges `A-B` or stepped ranges `A-B/N`. Require `A <= B`.
+  Count steps from the lower bound; N is 1 through the field's cardinality.
+  No wildcard in a list, lone-number step (`15/20`), year, names, macros or
+  embedded zone. Use `15-59/20 9 * * *` for 09:15, 09:35 and 09:55.
+- Only a bare `*` is unrestricted. Reject `*/1` (including `*/01`) in
+  **day and weekday** fields rather than guessing the intended frequency.
+  When both are restricted match either (OR); otherwise match the restricted
+  one. Month always applies. Examples: `0 9 * * 1` on Mondays;
+  `30 0 9 * * 1-5` on weekdays at 09:00:30.
+
+Reject unsupported new definitions with `invalid_argument` before writing.
+Do not change a stored expression on read or let one unsupported expression
+break an inventory or due page. As with unknown zones, reject execution with
+`invalid_state_transition`, preserve its occurrence, and allow authorized
+revision-guarded repair or retirement. Do not reinterpret it as another dialect.
+An impossible date (e.g. February 31 alone) is syntactically valid but has no
+next occurrence. IANA timezone defaults to UTC.
 Skip nonexistent local times, choose the earlier UTC instant for a repeated
 wall time. Intervals are fixed-rate from the scheduled instant, not handler
 completion. Coalesce missed ticks into one fire and advance strictly beyond
@@ -253,15 +274,23 @@ Revision 0003 adds two strictly additive tables, `configs`
 `description`, `updated_at`), enabling zero-middleware runtime tuning and
 non-sensitive business default configuration across polyglot workers:
 
+- **Exact targets**: use nonblank, control-free scope IDs for reads,
+  upserts and deletes, including direct storage calls. Never trim an ID to
+  find a different row. SDK defaults for an empty global ID (`default`)
+  and an omitted namespace (`runtime`) do not apply to whitespace-only
+  values. [Ops](ops.md) still requires an explicit scope type and ID.
 - **Layered inheritance**: scopes merge in strict ascending precedence
   `global(scope_id="default") < service(<service_name>) < queue(<queue>) < worker(<worker_id>)`
   using RFC 7396 JSON Merge Patch (nested objects merge recursively, arrays and
-  scalars replace, `null` removes an inherited key). Each write increments
+  scalars replace, `null` removes an inherited key). Omission inherits; an
+  explicit `null` clears the inherited value, unlike `false` or an empty string.
+  For example, `draining: null` clears a global `true` for this worker and
+  restores its non-draining default. Each write increments
   `revision`; an optional `expected_revision` enforces optimistic CAS
   (`invalid_state_transition` on mismatch). Zero means create only, including
   when independent writers race to create the first revision. A revision is
   local to one stored row; a sum across layers is not a change detector.
-- **Built-in `runtime` namespace (ceiling semantics)**: controls live worker
+- **Built-in `runtime` namespace (ceiling semantics)**: the [shared schema](conformance/runtime-schema.json) controls live worker
   behavior without restarting containers:
   - `global_limit` (int `1..100000`): cluster-wide concurrent running job cap
     enforced atomically at `claim` time across processes and languages (queue

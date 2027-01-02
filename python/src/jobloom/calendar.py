@@ -83,19 +83,25 @@ def stamp(ms: int) -> str:
     return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _field(field: str, lo: int, hi: int) -> tuple[int, ...]:
+def _field(field: str, lo: int, hi: int, *, day: bool) -> tuple[int, ...]:
     values: set[int] = set()
     for term in field.split(","):
         match = _TERM.fullmatch(term)
         if not match:
             raise ValueError("invalid_argument: invalid cron term")
         start, end, stride = match.groups()
-        if start == "*" and end:
-            raise ValueError("invalid_argument: invalid cron range")
-        left = lo if start == "*" else int(start)
-        right = int(end) if end else hi if start == "*" or stride else left
         step = int(stride or 1)
-        if not lo <= left <= right <= hi or step < 1:
+        if start == "*":
+            if term != field or end:
+                raise ValueError("invalid_argument: do not mix * with lists or ranges")
+            if day and stride and step == 1:
+                raise ValueError("invalid_argument: use a standalone * for all days")
+            left, right = lo, hi
+        else:
+            if stride and not end:
+                raise ValueError("invalid_argument: use */N or an explicit A-B/N range")
+            left, right = int(start), int(end or start)
+        if not lo <= left <= right <= hi or not 1 <= step <= hi - lo + 1:
             raise ValueError("invalid_argument: cron field out of range")
         values.update(range(left, right + 1, step))
     return tuple(sorted(values))
@@ -103,7 +109,7 @@ def _field(field: str, lo: int, hi: int) -> tuple[int, ...]:
 
 @lru_cache(maxsize=256)
 def cron_plan(expression: str) -> tuple[tuple[int, ...], ...]:
-    if not re.fullmatch(r"[0-9 *,/-]+", expression):
+    if len(expression) > 4096 or not re.fullmatch(r"[0-9 *,/-]+", expression):
         raise ValueError("invalid_argument: invalid cron")
     fields = expression.split()
     if len(fields) == 5:
@@ -111,22 +117,28 @@ def cron_plan(expression: str) -> tuple[tuple[int, ...], ...]:
     if len(fields) != 6:
         raise ValueError("invalid_argument: expected 5 or 6 cron fields")
     return tuple(
-        _field(value, *bounds) for value, bounds in zip(fields, _FIELDS, strict=True)
+        _field(value, *_FIELDS[i], day=i in (3, 5)) for i, value in enumerate(fields)
     )
+
+
+def supported_calendar(zone: str, expr: str | None) -> bool:
+    """Keep historical definitions readable, but never execute another dialect."""
+    if normalize_timezone(zone) is None:
+        return False
+    if expr is not None:
+        try:
+            cron_plan(expr)
+        except ValueError:
+            return False
+    return True
 
 
 def next_cron(expression: str, zone: str, now: int) -> int:
     """Find a strictly later UTC occurrence, skipping gaps and the second fold."""
     seconds, minutes, hours, days, months, weekdays = cron_plan(expression)
 
-    def wildcard(field: str) -> bool:
-        return any(
-            term == "*" or term.startswith("*/") and int(term[2:]) == 1
-            for term in field.split(",")
-        )
-
     parts = expression.split()
-    restricted = not wildcard(parts[-3]) and not wildcard(parts[-1])
+    restricted = parts[-3] != "*" and parts[-1] != "*"
     canonical = normalize_timezone(zone)
     require(canonical is not None)
     local = EPOCH + timedelta(

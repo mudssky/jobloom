@@ -5,7 +5,7 @@ import type {
 import { deadFilter, pauseFilter } from '../worker/governance.js'
 import { publicState } from '../worker/dispatch.js'
 import { isOrdinal } from '../ordinal.js'
-import { check, jobsFilter, jobStatuses, json, page, runsFilter, text, workersFilter } from '../worker/validation.js'
+import { check, jobsFilter, jobStatuses, json, page, projectWorkers, runsFilter, text, workersFilter } from '../worker/validation.js'
 import type { Driver, Session, Value } from './driver.js'
 import * as records from './records.js'
 
@@ -173,16 +173,7 @@ export abstract class SqlReader implements OpsReader, CacheStore, GovernanceRead
       const now = await q.now()
       const rows = (await q.rows('SELECT ' + records.workers + ' FROM ' + q.t.workers + ' ORDER BY worker_id' + q.collation))
         .map(records.worker)
-      const out: Worker[] = []
-      for (const w of rows) {
-        if (w.status !== 'offline' && w.expiresAt <= now) w.status = 'offline'
-        if ((!f.status || w.status === f.status) &&
-            (!f.queue || w.queues.includes(f.queue)) &&
-            (!f.jobType || w.jobTypes.includes(f.jobType))) {
-          out.push(w)
-        }
-      }
-      return out
+      return projectWorkers(rows, now, f)
     })
   }
 

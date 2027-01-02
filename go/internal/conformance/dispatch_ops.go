@@ -86,11 +86,18 @@ func sharedDispatchInputs(s *scenario) {
 	for i, input := range inputs.Invalid {
 		submit("invalid"+strconv.Itoa(i), input, 400)
 	}
+	const legacy = `{"id":"valid0","expected_revision":0,"queue":"bulk","job_type":"fetch","cron_expr":"15/20 9 * * 1-5","input":{}}`
+	s.dispatchHTTP(h, jl.OpsDispatch, "schedules/declare", legacy, 400)
 	s.want(calls == 0 && len(scheduled(s)) == 0, "invalid input reached policy or storage")
 	s.totals(0, 0)
 	for i, input := range inputs.Valid {
 		id := "valid" + strconv.Itoa(i)
 		submit(id, input, 200)
+		if i == 0 {
+			before := calls
+			s.dispatchHTTP(h, jl.OpsDispatch, "schedules/declare", strings.Replace(legacy, "revision\":0", "revision\":1", 1), 400)
+			s.want(calls == before, "nonportable Cron reached policy")
+		}
 		v, err := s.Peer.GetSchedule(s.ctx, id)
 		s.check(err)
 		s.want(v.Revision == 1 && v.Target != nil && bytes.Equal(v.Target.Payload, input), "accepted dispatch input changed")

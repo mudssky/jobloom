@@ -145,7 +145,7 @@ func (r ScheduleDispatch) Matches(s ScheduleState, now time.Time) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
-	if _, known := timezone.Lookup(s.Timezone); !known || s.Kind != ScheduleEnqueue || s.Deleted || !s.Enabled || s.Target == nil || s.Revision != r.ExpectedRevision || s.ID != r.ScheduleID {
+	if _, err := s.ScheduleDef.Normalize(); err != nil || s.Timezone == "" || s.Kind != ScheduleEnqueue || s.Deleted || !s.Enabled || s.Target == nil || s.Revision != r.ExpectedRevision || s.ID != r.ScheduleID {
 		return ErrInvalidTransition
 	}
 	if r.TriggerSource == TriggerManual {

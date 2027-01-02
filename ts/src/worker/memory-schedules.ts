@@ -1,5 +1,5 @@
-import { nextAfter, normalizeSchedule } from './calendar.js'
-import { calendarView, normalizeTimezone } from '../timezone.js'
+import { nextAfter, normalizeSchedule, supportedCalendar } from './calendar.js'
+import { calendarView } from '../timezone.js'
 import type {
   LeaderGuard, LeaderLock, ScheduleClaim, ScheduleDef, ScheduleOwner, ScheduleResult, ScheduleRun,
   ScheduleStore, StorePage,
@@ -172,7 +172,7 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
   async dispatchSchedule(request: DispatchRequest): Promise<ScheduleDelivery> {
     const r = dispatchRequest(request), row = this.#definition(r.scheduleId), now = this.time()
     observed(row, r.expectedRevision, 'enqueue')
-    check(row.enabled && row.target && normalizeTimezone(row.timezone), 'invalid_state_transition')
+    check(row.enabled && row.target && supportedCalendar(row), 'invalid_state_transition')
     const manual = r.triggerSource === 'manual'
     const id = manual ? 'srun_' + r.requestId : newId('srun')
     if (!manual) {
@@ -225,7 +225,7 @@ export abstract class MemorySchedules implements ScheduleStore, LeaderLock {
     const now = this.time(), s = this.#definition(req.scheduleId)
     const until = deadline(now, req.leaseMs)
     text(req.instanceId)
-    check(s.enabled && !s.deleted && s.targetKind === 'callback' && normalizeTimezone(s.timezone), 'invalid_state_transition')
+    check(s.enabled && !s.deleted && s.targetKind === 'callback' && supportedCalendar(s), 'invalid_state_transition')
     if (s.retiredOnce || req.expectedRevision !== undefined) observed(s, req.expectedRevision!)
     const ticks = this.#ticks.get(s.id)!
     if (req.triggerSource === 'schedule') {

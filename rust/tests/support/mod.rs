@@ -1374,6 +1374,40 @@ pub async fn c35_dynamic_config_layered_merge(f: Fixture) {
     assert_eq!(eff.config, json!({"max_pages":10,"nested":{"a":1,"b":3}}));
     assert!(app.delete_config(Worker, "w1", "crawler").await.unwrap());
 
+    app.upsert_config(UpsertConfigRequest::new(
+        Global,
+        "default",
+        json!({"draining":true}),
+    ))
+    .await
+    .unwrap();
+    for (patch, expected) in [
+        (json!({}), json!({"draining":true})),
+        (json!({"draining":null}), json!({})),
+        (json!({"draining":false}), json!({"draining":false})),
+    ] {
+        app.upsert_config(UpsertConfigRequest::new(Queue, "bulk", patch))
+            .await
+            .unwrap();
+        let eff = app
+            .get_effective_config(RUNTIME_NAMESPACE, None, Some("bulk"), Some("w1"))
+            .await
+            .unwrap();
+        assert_eq!(eff.config, expected);
+    }
+    error(
+        app.backend()
+            .get_config(Queue, "  ", RUNTIME_NAMESPACE)
+            .await,
+        "invalid_argument",
+    );
+    error(
+        app.backend()
+            .delete_config(Global, " ", RUNTIME_NAMESPACE)
+            .await,
+        "invalid_argument",
+    );
+
     let create = |app: JobLoom| async move {
         app.upsert_config(UpsertConfigRequest::new(Queue, "new", json!({})).expected_revision(0))
             .await
@@ -1395,10 +1429,12 @@ pub async fn c36_dynamic_config_schema_and_secret_guard(f: Fixture) {
     app.register_config_schema("crawler", schema.clone(), None)
         .await
         .unwrap();
-    assert_eq!(
-        app.list_config_schemas().await.unwrap()[0].schema_json,
-        schema
-    );
+    let schemas = app.list_config_schemas().await.unwrap();
+    assert_eq!(schemas[0].schema_json, schema);
+    let raw = std::fs::read("../spec/v1/conformance/runtime-schema.json").unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(schemas[1].namespace, RUNTIME_NAMESPACE);
+    assert_eq!(schemas[1].schema_json, expected);
     for (ns, config) in [
         ("crawler", json!({"max_pages":200})),
         ("crawler", json!({"api_key":"plain"})),

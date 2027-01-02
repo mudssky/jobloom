@@ -130,22 +130,27 @@ func ValidConfigNamespace(ns string) bool {
 	return configNamespacePattern.MatchString(ns)
 }
 
+// NormalizeConfigTarget applies SDK defaults for a single config row.
+// Never trim an explicit ID: a blank target is not the global default.
+func NormalizeConfigTarget(scopeType ConfigScopeType, scopeID, namespace string) (string, string, error) {
+	if scopeID == "" && scopeType == ConfigScopeGlobal {
+		scopeID = ConfigGlobalScopeID
+	}
+	if namespace == "" {
+		namespace = ConfigNamespaceRuntime
+	}
+	if !ValidConfigScopeType(scopeType) || !validName(scopeID) || !ValidConfigNamespace(namespace) {
+		return "", "", ErrInvalidArgument
+	}
+	return scopeID, namespace, nil
+}
+
 // Normalize validates and applies defaults to an UpsertConfigRequest.
 func (r UpsertConfigRequest) Normalize() (UpsertConfigRequest, error) {
-	if !ValidConfigScopeType(r.ScopeType) {
-		return UpsertConfigRequest{}, ErrInvalidArgument
-	}
-	if r.ScopeID == "" && r.ScopeType == ConfigScopeGlobal {
-		r.ScopeID = ConfigGlobalScopeID
-	}
-	if !validName(r.ScopeID) {
-		return UpsertConfigRequest{}, ErrInvalidArgument
-	}
-	if r.Namespace == "" {
-		r.Namespace = ConfigNamespaceRuntime
-	}
-	if !ValidConfigNamespace(r.Namespace) {
-		return UpsertConfigRequest{}, ErrInvalidArgument
+	var err error
+	r.ScopeID, r.Namespace, err = NormalizeConfigTarget(r.ScopeType, r.ScopeID, r.Namespace)
+	if err != nil {
+		return UpsertConfigRequest{}, err
 	}
 	if r.UpdatedBy != "" && (!validName(r.UpdatedBy) || RejectSensitiveConfig(r.UpdatedBy) != nil) {
 		return UpsertConfigRequest{}, ErrInvalidArgument
@@ -521,20 +526,9 @@ func (l *Loom) DeleteConfig(ctx context.Context, scopeType ConfigScopeType, scop
 	if !ok {
 		return false, ErrBackendUnavailable
 	}
-	if !ValidConfigScopeType(scopeType) {
-		return false, ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == ConfigScopeGlobal {
-		scopeID = ConfigGlobalScopeID
-	}
-	if !validName(scopeID) {
-		return false, ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = ConfigNamespaceRuntime
-	}
-	if !ValidConfigNamespace(namespace) {
-		return false, ErrInvalidArgument
+	scopeID, namespace, err := NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return false, err
 	}
 	return store.DeleteConfig(ctx, scopeType, scopeID, namespace)
 }

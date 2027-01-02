@@ -162,7 +162,8 @@ scheduler, never on the Schedule itself.
    waits for the next sweep. A restart may rescan, never redispatch a tick.
    Resolve stored [time zones](timezone/README.md) per row. A recognized
    alias participates using its canonical name. Advance the local tuple
-   and report an unrecognized zone without poisoning the page, invoking
+   and report an unrecognized zone or unsupported stored Cron expression
+   without poisoning the page, invoking
    host policy or spending an occurrence. Keep inventory readable.
 3. Use the current store clock, not the sweep cutoff, for missed ticks and
    the atomic claim. Recheck §1.4/§1.9 even for a just-read row. Compute

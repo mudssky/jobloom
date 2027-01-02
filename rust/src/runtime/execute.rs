@@ -230,7 +230,7 @@ impl JobLoom {
                 && let Some(row) = store.schedule_record(id).await?
                 && (row.deleted
                     || row.target_kind == crate::ScheduleKind::Enqueue
-                    || crate::canonical_timezone(&row.def.timezone).is_err())
+                    || row.def.validate_calendar().is_err())
             {
                 return Err(crate::dispatch::stale());
             }

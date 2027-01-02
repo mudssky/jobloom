@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,24 @@ import (
 
 func TestC76RedisDispatchCutover(t *testing.T) {
 	cfg := config(t)
+	script := os.Getenv("JOBLOOM_TEST_REDIS_0002_SCRIPT")
+	alias := os.Getenv("JOBLOOM_TEST_REDIS_0002")
+	if script != "" && alias != "" && script != alias {
+		t.Fatal("conflicting JOBLOOM_TEST_REDIS_0002_SCRIPT and JOBLOOM_TEST_REDIS_0002; unset the legacy alias")
+	}
+	// The historical dispatcher is optional and test-only. Never execute
+	// an unverified file or copy it into a client package.
+	var previous []byte
+	if file := cmp.Or(script, alias); file != "" {
+		var err error
+		previous, err = os.ReadFile(file)
+		if err != nil || os.Getenv("JOBLOOM_TEST_EPHEMERAL") != "1" || fmt.Sprintf("%x", sha256.Sum256(previous)) != "b413335d033e8948cd88b8757ad0751c598c053c8e3a174160c35bef40f029d3" {
+			t.Fatal("unverified test-only 0002 source")
+		}
+		t.Log("C76: verified historical Redis 0002 dispatcher")
+	} else {
+		t.Log("C76: layout and version marker only")
+	}
 	ctx := t.Context()
 	opts, err := clientOptions(cfg.URL)
 	check(t, err)
@@ -51,16 +70,6 @@ func TestC76RedisDispatchCutover(t *testing.T) {
 	_, err = pipe.Exec(ctx)
 	check(t, err)
 	// A fresh 0002 dispatcher checks its marker before reading or mutating.
-	// Release verification may additionally supply the exact historical
-	// script; never install it into the client or depend on Git history.
-	var previous []byte
-	if file := os.Getenv("JOBLOOM_TEST_REDIS_0002"); file != "" {
-		previous, err = os.ReadFile(file)
-		if err != nil || os.Getenv("JOBLOOM_TEST_EPHEMERAL") != "1" || fmt.Sprintf("%x", sha256.Sum256(previous)) != "b413335d033e8948cd88b8757ad0751c598c053c8e3a174160c35bef40f029d3" {
-			t.Fatal("unverified test-only 0002 source")
-		}
-		t.Log("verified prior dispatcher source for fresh consumer probes")
-	}
 	legacy := func(operation string) error {
 		c := rdb.NewClient(opts)
 		defer c.Close()

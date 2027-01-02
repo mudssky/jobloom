@@ -34,6 +34,14 @@ func dispatchSeed(t *testing.T, b *Backend) conformance.DispatchSeed {
 				row["timezone"] = raw
 			})
 		},
+		SetCron: func(id, expr string) {
+			edit("schedules", id, func(row map[string]json.RawMessage) {
+				raw, err := json.Marshal(expr)
+				check(t, err)
+				row["cron_expr"] = raw
+				delete(row, "interval_seconds")
+			})
+		},
 		SetSchedule: func(id string, due time.Time, revision int64, paused bool) {
 			edit("schedules", id, func(row map[string]json.RawMessage) {
 				var old int64

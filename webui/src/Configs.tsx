@@ -7,41 +7,35 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  blankRow,
+  canShowForm,
+  choicesFor,
+  extractProps,
+  type FreeformRow,
+  type FreeformType,
+  formPayload,
+  objectToFreeformRows,
+  resolveInherited,
+  SCOPES,
+} from './config-draft'
 import { useConsole } from './context'
 import { permitted, problem } from './data'
 import type { Snapshot } from './domain'
 import { type Key, useLocale } from './i18n'
+import { parseDraftObject } from './lib/draft-json'
 import { Button, Dialog, Empty, Issue, Loading } from './ui'
 
 const JsonEditor = lazy(() =>
   import('@/components/ui/json-editor').then((mod) => ({ default: mod.JsonEditor })),
 )
 
-interface PropSchema {
-  type?: string
-  title?: string
-  description?: string
-  minimum?: number
-  maximum?: number
-  enum?: unknown[]
-  default?: unknown
-}
-
 type EditorState = { mode: 'create'; namespace: string } | { mode: 'edit'; entry: ConfigView }
 
 type ConfigKind = 'builtin' | 'schema' | 'custom'
-type FreeformType = 'string' | 'number' | 'boolean' | 'json'
-
-interface FreeformRow {
-  id: number
-  key: string
-  type: FreeformType
-  value: string
-}
-
 const ALL_NAMESPACES = '*'
-const INHERIT_SENTINEL = '__jobloom_inherit__'
-const SCOPES: readonly ConfigScopeType[] = ['global', 'service', 'queue', 'worker']
+const INHERIT = 'inherit'
+const CLEAR = 'clear'
 const SCOPE_LABEL_KEYS: Record<ConfigScopeType, Key> = {
   global: 'config.scope.global',
   service: 'config.scope.service',
@@ -92,111 +86,12 @@ function KindBadge({ kind }: { kind: ConfigKind }) {
   )
 }
 
-function extractProps(schema: ConfigSchemaView | undefined): Record<string, PropSchema> {
-  if (!schema || typeof schema.schema !== 'object' || schema.schema === null) return {}
-  const raw = schema.schema.properties
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  return raw as Record<string, PropSchema>
-}
-
 function formatConfigValue(value: unknown): string {
+  if (value === '') return '""'
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return String(value)
   }
   return JSON.stringify(value)
-}
-
-function objectToFreeformRows(obj: Record<string, unknown>): FreeformRow[] {
-  const entries = Object.entries(obj)
-  if (entries.length === 0) return [{ id: 1, key: '', type: 'string', value: '' }]
-  return entries.map(([key, val], idx) => {
-    if (typeof val === 'boolean') {
-      return { id: idx + 1, key, type: 'boolean', value: String(val) }
-    }
-    if (typeof val === 'number') {
-      return { id: idx + 1, key, type: 'number', value: String(val) }
-    }
-    if (typeof val === 'string') {
-      return { id: idx + 1, key, type: 'string', value: val }
-    }
-    return { id: idx + 1, key, type: 'json', value: JSON.stringify(val) }
-  })
-}
-
-function freeformRowsToObject(rows: readonly FreeformRow[]): Record<string, unknown> | null {
-  const out: Record<string, unknown> = Object.create(null)
-  for (const row of rows) {
-    const k = row.key.trim()
-    if (!k && !row.value) continue
-    if (!k || Object.hasOwn(out, k)) return null
-    if (row.type === 'boolean') {
-      out[k] = row.value === 'true'
-    } else if (row.type === 'number') {
-      const n = Number(row.value)
-      if (!Number.isFinite(n) || row.value.trim() === '') return null
-      out[k] = n
-    } else if (row.type === 'json') {
-      try {
-        out[k] = parseJson(row.value)
-      } catch {
-        return null
-      }
-    } else {
-      out[k] = row.value
-    }
-  }
-  return out
-}
-
-// JSON.stringify silently turns overflows such as 1e400 into null, which
-// would remove an inherited key rather than store the requested number.
-function parseJson(text: string): unknown {
-  return JSON.parse(text, (_, value: unknown) => {
-    if (typeof value === 'number' && !Number.isFinite(value)) throw new RangeError()
-    return value
-  })
-}
-
-// Preview nested RFC 7396 patches without mutating cached rows or copying
-// inherited data into the user's draft. Arrays and scalars replace as a unit.
-function inheritedValue(base: unknown, patch: unknown): unknown {
-  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch
-  const out: Record<string, unknown> = Object.create(null)
-  if (base && typeof base === 'object' && !Array.isArray(base)) Object.assign(out, base)
-  for (const [key, value] of Object.entries(patch)) {
-    if (value === null) delete out[key]
-    else out[key] = inheritedValue(out[key], value)
-  }
-  return out
-}
-
-function resolveInherited(
-  configs: readonly ConfigView[],
-  namespace: string,
-  scopeType: ConfigScopeType,
-  serviceName: string | undefined,
-  worker: WorkerView | undefined,
-) {
-  const inherited: Record<string, { scope: ConfigScopeType; value: unknown }> = Object.create(null)
-  const ids: Partial<Record<ConfigScopeType, string | undefined>> = {
-    global: 'default',
-    service: scopeType === 'worker' ? worker?.service_name : serviceName,
-    queue: worker?.queues[0],
-  }
-  for (const scope of SCOPES) {
-    if (scope === scopeType) break
-    const id = ids[scope]
-    if (!id) continue
-    const layer = configs.find(
-      (c) => c.namespace === namespace && c.scope_type === scope && c.scope_id === id,
-    )
-    if (!layer) continue
-    for (const [key, value] of Object.entries(layer.config)) {
-      if (value === null) delete inherited[key]
-      else inherited[key] = { scope, value: inheritedValue(inherited[key]?.value, value) }
-    }
-  }
-  return inherited
 }
 
 function ConfigChips({ config }: { config: Record<string, unknown> }) {
@@ -256,7 +151,6 @@ function ConfigEditorDialog({
   const [values, setValues] = useState<Record<string, unknown>>(() =>
     initial ? { ...initial.config } : {},
   )
-  const [editorMode, setEditorMode] = useState<'visual' | 'json'>('visual')
   const [freeformRows, setFreeformRows] = useState<FreeformRow[]>(() =>
     objectToFreeformRows(initial ? initial.config : {}),
   )
@@ -270,6 +164,9 @@ function ConfigEditorDialog({
   const props = extractProps(activeSchema)
   const propKeys = Object.keys(props)
   const hasSchema = propKeys.length > 0
+  const [editorMode, setEditorMode] = useState<'visual' | 'json'>(() =>
+    canShowForm(values, props) ? 'visual' : 'json',
+  )
   const activeKind = getConfigKind(trimmedNamespace || 'custom', schemaNamespaces)
   const worker = scopeType === 'worker' ? workers.find((w) => w.worker_id === scopeId) : undefined
   const inherited = resolveInherited(
@@ -299,7 +196,7 @@ function ConfigEditorDialog({
     setNamespace(next)
     setStructured({})
     setValues({})
-    setFreeformRows([{ id: 1, key: '', type: 'string', value: '' }])
+    setFreeformRows([blankRow()])
     setRawJson('{}')
   }
 
@@ -325,42 +222,32 @@ function ConfigEditorDialog({
   function addFreeformRow() {
     setFreeformRows((prev) => {
       const nextId = prev.reduce((max, r) => Math.max(max, r.id), 0) + 1
-      return [...prev, { id: nextId, key: '', type: 'string', value: '' }]
+      return [...prev, blankRow(nextId)]
     })
   }
 
   function removeFreeformRow(id: number) {
     setFreeformRows((prev) => {
       const kept = prev.filter((r) => r.id !== id)
-      return kept.length > 0 ? kept : [{ id: 1, key: '', type: 'string', value: '' }]
+      return kept.length > 0 ? kept : [blankRow()]
     })
   }
 
   // Switching modes and saving must interpret the exact same draft.
-  function payloadFromEditor(): Record<string, unknown> | null {
-    try {
-      if (editorMode === 'json') {
-        const value = parseJson(rawJson)
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-        return value as Record<string, unknown>
-      }
-      if (!hasSchema) return freeformRowsToObject(freeformRows)
-      const payload: Record<string, unknown> = Object.assign(Object.create(null), values)
-      for (const [key, draft] of Object.entries(structured)) {
-        if (draft.trim() === '') delete payload[key]
-        else payload[key] = parseJson(draft)
-      }
-      return payload
-    } catch {
-      return null
-    }
+  function payloadFromEditor() {
+    if (editorMode === 'json') return parseDraftObject(rawJson)
+    return formPayload(hasSchema ? { values, structured } : { rows: freeformRows })
   }
 
   function switchEditorMode(target: 'visual' | 'json') {
     if (target === editorMode) return
     const payload = payloadFromEditor()
     if (!payload) {
-      notify(t('error.invalid_argument'))
+      notify(t('config.jsonInvalid'))
+      return
+    }
+    if (target === 'visual' && !canShowForm(payload, props)) {
+      notify(t('config.jsonOnly'))
       return
     }
     if (target === 'json') setRawJson(JSON.stringify(payload, null, 2))
@@ -377,7 +264,7 @@ function ConfigEditorDialog({
     const payload = payloadFromEditor()
     const targetScopeId = initial?.scope_id ?? (scopeType === 'global' ? 'default' : scopeId.trim())
     if (!trimmedNamespace || !targetScopeId || !payload) {
-      notify(t('error.invalid_argument'))
+      notify(t(payload ? 'error.invalid_argument' : 'config.jsonInvalid'))
       return
     }
     submitting.current = true
@@ -591,10 +478,18 @@ function ConfigEditorDialog({
                 : def.default !== undefined
                   ? t('config.defaultHint', { value: formatConfigValue(def.default) })
                   : t('config.inherit')
-              const choices = def.enum ?? (def.type === 'boolean' ? [true, false] : undefined)
+              const choices = choicesFor(def)
               const selected =
-                choices?.findIndex((opt) => JSON.stringify(opt) === JSON.stringify(val)) ?? -1
-              const runtimeKeys = trimmedNamespace === 'runtime' ? RUNTIME_FIELD_KEYS[key] : undefined
+                val === undefined
+                  ? INHERIT
+                  : val === null
+                    ? CLEAR
+                    : String(choices?.findIndex((opt) => JSON.stringify(opt) === JSON.stringify(val)))
+              const hint = val === null ? t('config.clear') : val === '' ? '""' : inheritLabel
+              const runtimeKeys =
+                trimmedNamespace === 'runtime' && Object.hasOwn(RUNTIME_FIELD_KEYS, key)
+                  ? RUNTIME_FIELD_KEYS[key]
+                  : undefined
               const label = runtimeKeys ? t(runtimeKeys.title) : (def.title ?? key)
               const description = runtimeKeys ? t(runtimeKeys.desc) : def.description
               const fieldId = `cfg-${service.id}-${trimmedNamespace}-${key}`
@@ -610,24 +505,26 @@ function ConfigEditorDialog({
                   </Label>
                   {choices ? (
                     <Select
-                      value={selected === -1 ? INHERIT_SENTINEL : String(selected)}
+                      value={selected}
                       disabled={!canWrite || saving}
                       onValueChange={(next) =>
-                        updateField(key, next === INHERIT_SENTINEL ? undefined : choices[Number(next)])
+                        updateField(
+                          key,
+                          next === INHERIT ? undefined : next === CLEAR ? null : choices[Number(next)],
+                        )
                       }
                     >
                       <SelectTrigger id={fieldId}>
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value={INHERIT_SENTINEL}>{inheritLabel}</SelectItem>
+                        <SelectItem value={INHERIT}>{inheritLabel}</SelectItem>
+                        <SelectItem value={CLEAR}>{t('config.clear')}</SelectItem>
                         {choices.map((opt, index) => (
                           <SelectItem key={JSON.stringify(opt)} value={String(index)}>
                             {typeof opt === 'boolean'
                               ? t(opt ? 'config.boolTrue' : 'config.boolFalse')
-                              : opt === ''
-                                ? '""'
-                                : formatConfigValue(opt)}
+                              : formatConfigValue(opt)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -653,9 +550,9 @@ function ConfigEditorDialog({
                       min={def.minimum}
                       max={def.maximum}
                       step={def.type === 'integer' ? 1 : 'any'}
-                      placeholder={inheritLabel}
+                      placeholder={hint}
                       disabled={!canWrite || saving}
-                      value={val === undefined ? '' : String(val)}
+                      value={val == null ? '' : String(val)}
                       onChange={(e) => {
                         if (e.target.value === '') updateField(key, undefined)
                         else {
@@ -665,15 +562,26 @@ function ConfigEditorDialog({
                       }}
                     />
                   ) : (
-                    <Input
-                      id={fieldId}
-                      variant="field"
-                      type="text"
-                      placeholder={inheritLabel}
-                      disabled={!canWrite || saving}
-                      value={val === undefined ? '' : String(val)}
-                      onChange={(e) => updateField(key, e.target.value || undefined)}
-                    />
+                    <>
+                      <Input
+                        id={fieldId}
+                        variant="field"
+                        type="text"
+                        placeholder={hint}
+                        disabled={!canWrite || saving}
+                        value={val == null ? '' : String(val)}
+                        onChange={(e) => updateField(key, e.target.value)}
+                      />
+                      {canWrite && val !== undefined && (
+                        <Button
+                          kind="ghost compact"
+                          disabled={saving}
+                          onClick={() => updateField(key, undefined)}
+                        >
+                          {t('config.inherit')}
+                        </Button>
+                      )}
+                    </>
                   )}
                   {description && <small className="muted">{description}</small>}
                 </div>
@@ -688,7 +596,7 @@ function ConfigEditorDialog({
                   variant="field"
                   type="text"
                   aria-label={t('config.fieldKey')}
-                  placeholder={t('config.fieldKey')}
+                  placeholder={!row.placeholder && row.key === '' ? '""' : t('config.fieldKey')}
                   disabled={!canWrite || saving}
                   value={row.key}
                   onChange={(e) => updateFreeformRow(row.id, { key: e.target.value })}

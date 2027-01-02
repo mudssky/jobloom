@@ -12,6 +12,7 @@ import (
 
 	"github.com/mudssky/jobloom/go/internal/opswire"
 	"github.com/mudssky/jobloom/go/internal/timezone"
+	"github.com/robfig/cron/v3"
 )
 
 // DefaultLease applies to claims and renewals when a duration is omitted.
@@ -138,18 +139,30 @@ func (i SubmitRunItem) Request(r SubmitRunRequest) EnqueueRequest {
 
 // Normalize validates common scheduling fields before storing a definition.
 func (d ScheduleDef) Normalize() (ScheduleDef, error) {
+	def, _, err := d.normalizedPlan()
+	return def, err
+}
+
+func (d ScheduleDef) normalizedPlan() (ScheduleDef, cron.Schedule, error) {
 	d.Name = cmp.Or(d.Name, d.ID)
 	d.Mode = cmp.Or(d.Mode, ScheduleModeCAS)
 	var ok bool
 	d.Timezone, ok = timezone.Lookup(cmp.Or(d.Timezone, "UTC"))
 	if !ok || !d.ValidForInventory() {
-		return ScheduleDef{}, ErrInvalidArgument
+		return ScheduleDef{}, nil, ErrInvalidArgument
 	}
-	return d, nil
+	if d.CronExpr == "" {
+		return d, nil, nil
+	}
+	plan, err := parseCron(d.CronExpr)
+	if err != nil {
+		return ScheduleDef{}, nil, err
+	}
+	return d, plan, nil
 }
 
 // ValidForInventory checks the stored shape without granting execution.
-// A legacy unknown zone remains readable; use Normalize for new definitions.
+// Legacy zones and numeric Cron dialects remain readable for explicit repair.
 func (d ScheduleDef) ValidForInventory() bool {
 	if !validID(d.ID) || !validName(d.Timezone) || !validName(d.Name) || (d.Mode != ScheduleModeCAS && d.Mode != ScheduleModeLeader) {
 		return false
@@ -157,8 +170,7 @@ func (d ScheduleDef) ValidForInventory() bool {
 	if d.CronExpr == "" {
 		return d.IntervalSeconds > 0 && d.IntervalSeconds <= math.MaxInt32
 	}
-	_, err := parseCron(d.CronExpr)
-	return d.IntervalSeconds == 0 && err == nil
+	return d.IntervalSeconds == 0 && validName(d.CronExpr)
 }
 
 // Normalize applies the default page size. The extra row is for next_cursor.
@@ -298,6 +310,17 @@ func (f WorkerFilter) Normalize() (WorkerFilter, error) {
 		return WorkerFilter{}, ErrInvalidArgument
 	}
 	return f, nil
+}
+
+// Project applies a normalized filter to a worker at the store's read time.
+// Expiry affects the returned status, never the registered worker or its TTL.
+func (f WorkerFilter) Project(w Worker, now time.Time) (Worker, bool) {
+	if !w.ExpiresAt.After(now) {
+		w.Status = WorkerStatusOffline
+	}
+	return w, (f.Status == "" || w.Status == f.Status) &&
+		(f.Queue == "" || slices.Contains(w.Queues, f.Queue)) &&
+		(f.JobType == "" || slices.Contains(w.JobTypes, f.JobType))
 }
 
 // Normalize validates a shared resource limit configuration. At least one of

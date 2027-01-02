@@ -20,10 +20,12 @@ func pinnedCalendars(s *scenario) {
 	raw, err := os.ReadFile(filepath.Join(filepath.Dir(src), "../../../spec/v1/conformance/timezones.json"))
 	s.check(err)
 	var vectors struct {
-		Version string
-		Names   map[string]string
-		Invalid []string
-		Cron    [][4]string
+		Version      string
+		Names        map[string]string
+		Invalid      []string
+		Cron         [][4]string
+		InvalidCron  []string `json:"invalid_cron"`
+		NoOccurrence []string `json:"no_occurrence"`
 	}
 	s.check(json.Unmarshal(raw, &vectors))
 	s.want(vectors.Version == "2026f" && len(vectors.Cron) >= 9 && len(vectors.Invalid) > 0 && len(vectors.Names) > 0, "missing shared timezone vectors")
@@ -41,6 +43,22 @@ func pinnedCalendars(s *scenario) {
 		_, err := dispatcher(s.Store).DeclareSchedule(s.ctx, d)
 		s.code(err, "invalid_argument")
 		_, err = s.Store.UpsertSchedule(s.ctx, d.Definition, nil)
+		s.code(err, "invalid_argument")
+	}
+	for _, expr := range append(vectors.InvalidCron, strings.Repeat(" ", 4096)+"* * * * *") {
+		d := declaration("bad")
+		d.Definition = jl.Cron("bad", expr)
+		_, err := dispatcher(s.Store).DeclareSchedule(s.ctx, d)
+		s.code(err, "invalid_argument")
+		_, err = s.Store.UpsertSchedule(s.ctx, d.Definition, nil)
+		s.code(err, "invalid_argument")
+	}
+	_, err = s.Peer.GetSchedule(s.ctx, "bad")
+	s.code(err, "not_found")
+	for _, expr := range vectors.NoOccurrence {
+		def, err := jl.Cron("absent", expr).Normalize()
+		s.check(err)
+		_, err = def.NextAfter(s.now(), s.now())
 		s.code(err, "invalid_argument")
 	}
 	for _, v := range vectors.Cron {
@@ -80,13 +98,17 @@ func pinnedCalendars(s *scenario) {
 		return nil
 	}
 	p := s.newProbe(s.Store, policy, false)
-	for _, id := range []string{"a-old-callback", "y-callback"} {
+	for _, id := range []string{"a-old-callback", "c-cron-callback", "y-callback"} {
 		fn := func(context.Context) (string, error) { callbacks.Add(1); return "", nil }
 		_, err := p.app.RegisterSchedule(s.ctx, jl.Every(id, time.Minute), fn)
 		s.check(err)
 		s.SetSchedule(id, now, 1, false)
 	}
 	s.install(declaration("b-old-enqueue"), now, false)
+	s.install(declaration("d-cron-enqueue"), now, false)
+	const legacyCron = "15/20 9 * * 1-5"
+	s.SetCron("c-cron-callback", legacyCron)
+	s.SetCron("d-cron-enqueue", legacyCron)
 	good := declaration("z-enqueue")
 	good.Definition.Timezone = "Asia/Calcutta"
 	good.Definition.IntervalSeconds = 60
@@ -100,10 +122,10 @@ func pinnedCalendars(s *scenario) {
 		s.SetTimezone(id, "CST")
 	}
 	p.start(s)
-	first := p.page(s, 4)
-	s.want(first.rows[0].Timezone == "CST" && first.rows[3].Timezone == "Asia/Kolkata", "corrupt inventory was guessed or alias not resolved")
+	first := p.page(s, 6)
+	s.want(first.rows[0].Timezone == "CST" && first.rows[5].Timezone == "Asia/Kolkata", "corrupt inventory was guessed or alias not resolved")
 	p.release()
-	p.page(s, 2)
+	p.page(s, 4)
 	p.stop(s)
 	s.want(approvals.Load() == 2 && callbacks.Load() == 1 && p.claims.Load() == 1 && p.attempts.Load() == 1, "unknown calendar claimed or healthy tail skipped")
 	errors := 0
@@ -113,23 +135,25 @@ func pinnedCalendars(s *scenario) {
 			errors++
 		}
 	}
-	s.want(errors == 2, "missing per-row legacy calendar diagnostics")
-	_, err = p.app.TriggerScheduleNow(s.ctx, "a-old-callback")
-	s.code(err, "invalid_state_transition")
-	_, err = p.app.DispatchScheduleNow(s.ctx, "b-old-enqueue", 1, intentA)
-	s.code(err, "invalid_state_transition")
-	s.want(approvals.Load() == 2 && callbacks.Load() == 1, "manual execution trusted unknown calendar")
-	for _, id := range []string{"a-old-callback", "b-old-enqueue"} {
+	s.want(errors == 4, "missing per-row legacy calendar diagnostics")
+	for _, id := range []string{"a-old-callback", "b-old-enqueue", "c-cron-callback", "d-cron-enqueue"} {
+		if strings.HasSuffix(id, "-callback") {
+			_, err = p.app.TriggerScheduleNow(s.ctx, id)
+		} else {
+			_, err = p.app.DispatchScheduleNow(s.ctx, id, 1, intentA)
+		}
+		s.code(err, "invalid_state_transition")
 		row, err := s.Peer.GetSchedule(s.ctx, id)
 		s.check(err)
-		s.want(row.Timezone == "CST" && row.Revision == 1 && row.NextRunAt.Equal(now) && len(s.history(id)) == 0, "legacy calendar mutated")
+		s.want((row.Timezone == "CST" || row.CronExpr == legacyCron) && row.Revision == 1 && row.NextRunAt.Equal(now) && len(s.history(id)) == 0, "legacy calendar mutated")
 	}
+	s.want(approvals.Load() == 2 && callbacks.Load() == 1, "manual execution trusted unknown calendar")
 	s.want(len(s.deliveries("z-enqueue")) == 1 && len(s.history("y-callback")) == 1, "missing healthy dispatch")
 	view := dispatcher(s.Peer).HTTPHandler()
 	for _, path := range []string{"schedules", "schedules/definitions"} {
 		w := httptest.NewRecorder()
 		view.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/"+path, nil))
-		s.want(w.Code == 200 && strings.Count(w.Body.String(), `"timezone":"CST"`) == 2 &&
+		s.want(w.Code == 200 && strings.Count(w.Body.String(), `"timezone":"CST"`) == 2 && strings.Count(w.Body.String(), legacyCron) == 2 &&
 			strings.Contains(w.Body.String(), "Asia/Kolkata") && strings.Contains(w.Body.String(), "America/Los_Angeles"), "legacy calendar poisoned inventory")
 	}
 	// Repairs must authorize BOTH exact old and canonical proposed values.
@@ -162,6 +186,12 @@ func pinnedCalendars(s *scenario) {
 	tomb, err := admin.UnregisterSchedule(s.ctx, repair.Definition.ID, 3)
 	s.check(err)
 	s.want(tomb.Deleted && seen[len(seen)-1].Definition.Timezone == "CST", "legacy retirement skipped old input")
+	repair = declaration("d-cron-enqueue")
+	repair.ExpectedRevision = 1
+	repair.Definition = jl.Cron("d-cron-enqueue", "15-59/20 9 * * 1-5")
+	fixed, err = admin.DeclareSchedule(s.ctx, repair)
+	s.check(err)
+	s.want(fixed.Revision == 2 && seen[len(seen)-1].Definition.CronExpr == legacyCron, "Cron repair skipped legacy authorization")
 	// Exercise the alias in a live read-modify-write path as well.
 	s.SetTimezone(good.Definition.ID, "Asia/Calcutta")
 	for i, paused := range []bool{true, false} {

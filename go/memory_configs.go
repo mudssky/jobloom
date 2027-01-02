@@ -87,20 +87,9 @@ func (m *MemoryBackend) UpsertConfig(ctx context.Context, req UpsertConfigReques
 
 // DeleteConfig deletes a dynamic config entry from memory.
 func (m *MemoryBackend) DeleteConfig(ctx context.Context, scopeType ConfigScopeType, scopeID, namespace string) (bool, error) {
-	if !ValidConfigScopeType(scopeType) {
-		return false, ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == ConfigScopeGlobal {
-		scopeID = ConfigGlobalScopeID
-	}
-	if !validName(scopeID) {
-		return false, ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = ConfigNamespaceRuntime
-	}
-	if !ValidConfigNamespace(namespace) {
-		return false, ErrInvalidArgument
+	scopeID, namespace, err := NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return false, err
 	}
 	return locked(m, ctx, func(time.Time) (bool, error) {
 		k := configKey{namespace, scopeType, scopeID}
@@ -114,20 +103,9 @@ func (m *MemoryBackend) DeleteConfig(ctx context.Context, scopeType ConfigScopeT
 
 // GetConfig returns one dynamic config entry or nil when absent.
 func (m *MemoryBackend) GetConfig(ctx context.Context, scopeType ConfigScopeType, scopeID, namespace string) (*ConfigEntry, error) {
-	if !ValidConfigScopeType(scopeType) {
-		return nil, ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == ConfigScopeGlobal {
-		scopeID = ConfigGlobalScopeID
-	}
-	if !validName(scopeID) {
-		return nil, ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = ConfigNamespaceRuntime
-	}
-	if !ValidConfigNamespace(namespace) {
-		return nil, ErrInvalidArgument
+	scopeID, namespace, err := NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return nil, err
 	}
 	return locked(m, ctx, func(time.Time) (*ConfigEntry, error) {
 		entry := m.configs[configKey{namespace, scopeType, scopeID}]

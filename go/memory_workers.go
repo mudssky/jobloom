@@ -134,20 +134,9 @@ func (m *MemoryBackend) ListWorkers(ctx context.Context, filter WorkerFilter) ([
 	return locked(m, ctx, func(now time.Time) ([]Worker, error) {
 		out := []Worker{}
 		for _, raw := range m.workers {
-			w := raw.snapshot()
-			if w.Status != WorkerStatusOffline && !w.ExpiresAt.After(now) {
-				w.Status = WorkerStatusOffline
+			if w, ok := filter.Project(*raw, now); ok {
+				out = append(out, w.snapshot())
 			}
-			if filter.Status != "" && w.Status != filter.Status {
-				continue
-			}
-			if filter.Queue != "" && !slices.Contains(w.Queues, filter.Queue) {
-				continue
-			}
-			if filter.JobType != "" && !slices.Contains(w.JobTypes, filter.JobType) {
-				continue
-			}
-			out = append(out, w)
 		}
 		slices.SortFunc(out, func(a, b Worker) int { return strings.Compare(a.WorkerID, b.WorkerID) })
 		return out, nil

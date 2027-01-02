@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import runtimeSchema from '../../spec/v1/conformance/runtime-schema.json'
 import { App } from '../src/App'
 import {
   callback,
@@ -288,6 +289,70 @@ it('creates only if absent and rejects duplicate freeform keys without sending a
       },
     ]),
   )
+})
+
+it.each([
+  [{}, 'Inherited from Global: true'],
+  [{ draining: null }, 'Clear inherited value (null)'],
+  [{ draining: false }, 'Disabled (false)'],
+] as const)('shows and submits the actual queue override %j', async (config, label) => {
+  const writes: unknown[] = []
+  const base = { namespace: 'runtime', revision: 2, updated_at: health.timestamp }
+  const target = { namespace: 'runtime', scope_type: 'queue', scope_id: 'bulk' }
+  serve(
+    'single',
+    async (_, init) => {
+      writes.push(JSON.parse(String(init.body)))
+      return json({ ...base, ...target, config, revision: 3 })
+    },
+    (path) => {
+      if (path.endsWith('/config-schemas'))
+        return json({
+          schemas: [{ namespace: 'runtime', updated_at: health.timestamp, schema: runtimeSchema }],
+        })
+      if (path.endsWith('/configs'))
+        return json({
+          configs: [
+            { ...base, scope_type: 'global', scope_id: 'default', config: { draining: true } },
+            { ...base, ...target, config },
+          ],
+        })
+    },
+  )
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Configs' }))
+  const edits = await screen.findAllByRole('button', { name: 'Edit' })
+  if (!edits[1]) throw Error('Missing queue layer')
+  fireEvent.click(edits[1])
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByRole('combobox').textContent).toBe(label)
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  await waitFor(() => expect(writes).toEqual([{ ...target, config, expected_revision: 2 }]))
+})
+
+it('round-trips literal keys and empty freeform entries without adding placeholder rows', async () => {
+  const config = { '  field  ': 1, '': '', ['__proto__']: { safe: true }, ' ': false, clear: null }
+  const target = { namespace: 'custom', scope_type: 'queue', scope_id: 'bulk' }
+  const entry = { ...target, config, revision: 7, updated_at: health.timestamp }
+  const writes: unknown[] = []
+  serve(
+    'single',
+    async (_, init) => {
+      writes.push(JSON.parse(String(init.body)))
+      return json({ ...entry, revision: 8 })
+    },
+    (path) => {
+      if (path.endsWith('/config-schemas')) return json({ schemas: [] })
+      if (path.endsWith('/configs')) return json({ configs: [entry] })
+    },
+  )
+  render(<App />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Configs' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  fireEvent.click(dialog.getByRole('button', { name: /Add field/ }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Save config' }))
+  await waitFor(() => expect(writes).toEqual([{ ...target, config, expected_revision: 7 }]))
 })
 
 it('previews nested merge patches without saving inherited values into the edited layer', async () => {

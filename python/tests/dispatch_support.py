@@ -53,6 +53,7 @@ async def edit_stored(case: Case, table: str, key: str, field: str, value: int |
         ("runs", "terminal_generation"),
         ("schedules", "revision"),
         ("schedules", "timezone"),
+        ("schedules", "cron_expr"),
     }
     db = case.database
     if db is None:

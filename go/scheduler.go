@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
-
-	"github.com/mudssky/jobloom/go/internal/timezone"
 )
 
 func (l *Loom) scheduleAvailable() bool {
@@ -34,8 +32,10 @@ func (l *Loom) claimManual(ctx context.Context, id string) (ScheduleRun, Schedul
 	binding := l.scheduleHandler(id)
 	if binding.handler == nil {
 		if _, ok := l.backend.(DispatchStore); ok {
-			if s, err := l.backend.GetSchedule(ctx, id); err == nil && s.Kind == ScheduleEnqueue {
-				return ScheduleRun{}, nil, ErrInvalidTransition
+			if s, err := l.backend.GetSchedule(ctx, id); err == nil {
+				if _, err := s.ScheduleDef.Normalize(); err != nil || s.Timezone == "" || s.Kind == ScheduleEnqueue {
+					return ScheduleRun{}, nil, ErrInvalidTransition
+				}
 			}
 		}
 		return ScheduleRun{}, nil, ErrRegistryNotConfigured
@@ -370,12 +370,12 @@ func (s *scheduler) tick(sweep *DueScheduleFilter, proof *LeaderGuard) error {
 		sweep.After = &PageCursor{ID: state.ID, Time: *state.NextRunAt}
 		// Diagnose a legacy calendar locally. Its persisted cursor and
 		// authorization must not be touched, nor other rows discarded.
-		zone, known := timezone.Lookup(state.Timezone)
-		if !known {
+		def, err := state.ScheduleDef.Normalize()
+		if err != nil || state.Timezone == "" {
 			s.observeError(ErrInvalidTransition)
 			continue
 		}
-		state.Timezone = zone
+		state.ScheduleDef = def
 		if state.Mode == ScheduleModeLeader && !s.active(proof) {
 			continue
 		}

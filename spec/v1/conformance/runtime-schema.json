@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "title": "Global concurrency limit",
+      "description": "Cluster-wide concurrent running job ceiling across all workers"
+    },
+    "local_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096,
+      "title": "Local concurrency limit",
+      "description": "Per-worker process concurrent slot ceiling"
+    },
+    "draining": {
+      "type": "boolean",
+      "title": "Draining mode",
+      "description": "Pause claiming new jobs while allowing in-flight attempts to finish"
+    },
+    "poll_interval_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000,
+      "title": "Poll interval (ms)",
+      "description": "Fallback poll interval in milliseconds"
+    },
+    "scheduler_interval_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000,
+      "title": "Scheduler interval (ms)",
+      "description": "Schedule scan interval in milliseconds"
+    }
+  }
+}

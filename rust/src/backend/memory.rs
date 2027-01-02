@@ -118,14 +118,11 @@ impl MemoryBackend {
     }
 
     #[cfg(test)]
-    pub(super) fn seed_timezone(&self, id: &str, zone: &str) {
-        self.lock()
-            .unwrap()
-            .schedules
-            .get_mut(id)
-            .unwrap()
-            .def
-            .timezone = zone.into();
+    pub(super) fn seed_calendar(&self, id: &str, zone: &str, cron: Option<&str>) {
+        let mut inner = self.lock().unwrap();
+        let def = &mut inner.schedules.get_mut(id).unwrap().def;
+        def.timezone = zone.into();
+        def.cron_expr = cron.map(str::to_owned);
     }
 
     #[cfg(test)]

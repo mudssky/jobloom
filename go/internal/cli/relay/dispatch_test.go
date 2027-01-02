@@ -118,17 +118,23 @@ func TestDispatchRelayCanonicalTimezone(t *testing.T) {
 			t.Fatal("relay accepted invalid calendar")
 		}
 	}
+	cron := strings.Replace(body, `"interval_seconds":10`, `"cron_expr":"15/20 9 * * 1-5"`, 1)
+	status, _, err = client.Do(t.Context(), "POST", apiPrefix+"schedules/declare", nil, []byte(cron))
+	if status != 400 || !jl.IsCode(err, "invalid_argument") {
+		t.Fatal("relay accepted nonportable cron")
+	}
 	if calls.Load() != 1 {
 		t.Fatal("invalid calendar forwarded")
 	}
 	legacy := strings.Replace(definition, "UTC", "CST", 1)
+	legacy = strings.Replace(legacy, `"interval_seconds":10`, `"cron_expr":"/5 * * * *"`, 1)
 	good := strings.Replace(strings.ReplaceAll(definition, `"s"`, `"z"`), "UTC", "asia/Calcutta", 1)
 	reader := clientFor(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"definitions":[`+legacy+","+good+`]}`)
 	})
 	status, out, err = reader.Do(t.Context(), "GET", apiPrefix+"schedules/definitions", nil, nil)
-	if err != nil || status != 200 || !strings.Contains(string(out), "Asia/Kolkata") || !strings.Contains(string(out), "CST") {
+	if err != nil || status != 200 || !strings.Contains(string(out), "Asia/Kolkata") || !strings.Contains(string(out), "CST") || !strings.Contains(string(out), "/5 * * * *") {
 		t.Fatal("legacy calendar poisoned relay inventory")
 	}
 }

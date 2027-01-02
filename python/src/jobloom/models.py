@@ -387,7 +387,7 @@ class QueueStats:
 
 
 class _StoredCalendar(ScheduleDef):
-    """An unknown zone may be inspected and repaired, never executed."""
+    """An unsupported zone or Cron may be inspected and repaired, never executed."""
 
     __slots__ = ()
 

@@ -3,10 +3,12 @@ import {
   type DispatchScheduleRequest,
   normalizeTimezone,
   type ScheduleDelivery,
+  validCronExpression,
   validDispatchInputShape,
 } from 'jobloom'
 import type { Service } from './data'
 import type { Snapshot } from './domain'
+import { parseDraftObject } from './lib/draft-json'
 
 /** Only an explicit live definition can authorize the callback path. */
 export async function scheduleInventory(service: Service, signal: AbortSignal) {
@@ -62,37 +64,22 @@ const bytes = (s: string) => new TextEncoder().encode(s).length
  * policy is still authoritative, even for an empty object. */
 export function approvedInput(raw: string): DeclareScheduleRequest['input'] | null {
   if (bytes(raw) > 16384) return null
-  try {
-    let fields = 0
-    const value = JSON.parse(raw, (key, item: unknown) => {
-      const tokens = key
-        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-        .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
-        .replace(/[_ .:/-]+/g, '_')
-      if (
-        reserved.test(key.replace(/[-_]/g, '')) ||
-        privateField.test(tokens) ||
-        invalidText(key) ||
-        (typeof item === 'string' &&
-          (invalidText(item) ||
-            /:\/\/|^\s*bearer[ \t]|-----begin [^\r\n]*private key-----/iu.test(item))) ||
-        (typeof item === 'number' &&
-          (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item))))
-      ) {
-        throw new Error()
-      }
-      if (item && typeof item === 'object' && !Array.isArray(item)) fields += Object.keys(item).length
-      return item
-    })
-    // JSON.parse collapses duplicate (even escaped) names. Compare object
-    // members with the original separators outside quoted strings.
-    const separators = raw.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1
-    if (!validDispatchInputShape(value) || fields !== separators || bytes(JSON.stringify(value)) > 16384)
-      return null
-    return value
-  } catch {
-    return null
-  }
+  const value = parseDraftObject(raw, (key, item) => {
+    const tokens = key
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
+      .replace(/[_ .:/-]+/g, '_')
+    if (
+      reserved.test(key.replace(/[-_]/g, '')) ||
+      privateField.test(tokens) ||
+      invalidText(key) ||
+      (typeof item === 'string' &&
+        (invalidText(item) || /:\/\/|^\s*bearer[ \t]|-----begin [^\r\n]*private key-----/iu.test(item)))
+    ) {
+      throw new Error()
+    }
+  })
+  return validDispatchInputShape(value) && bytes(JSON.stringify(value)) <= 16384 ? value : null
 }
 
 export function declaration(data: FormData, id: string, revision: number) {
@@ -109,10 +96,10 @@ export function declaration(data: FormData, id: string, revision: number) {
     !['name', 'queue', 'job_type'].every((k) => validText(read(k))) ||
     (mode !== 'cas' && mode !== 'leader') ||
     !!interval === !!cron ||
-    (interval && (!/^[1-9]\d*$/.test(interval) || Number(interval) > 2147483647)) ||
-    (cron && !/^[\d*/,-]+(?: +[\d*/,-]+){4,5}$/.test(cron))
+    (interval && (!/^[1-9]\d*$/.test(interval) || Number(interval) > 2147483647))
   )
     return 'dispatch.badFields'
+  if (cron && !validCronExpression(cron)) return 'dispatch.badCron'
   const request: DeclareScheduleRequest = {
     id,
     expected_revision: revision,

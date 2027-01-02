@@ -274,7 +274,11 @@ Use `@app.schedule("scan", interval_seconds=60)` on a zero-argument handler
 or `await app.register_schedule(ScheduleDef.every("scan", 60), handler)`.
 Decorators only declare work. Call `await app.prepare()` to publish pending
 definitions without starting workers; `start()` does this automatically.
-`ScheduleDef.cron` accepts five or six numeric fields and an IANA time zone.
+`ScheduleDef.cron` takes [numeric Cron](../spec/v1/README.md#14-schedule-and-schedulerun)
+and an IANA time zone: `*/5 * * * *` every five minutes or `30 0 9 * * 1-5`
+for weekdays at 09:00:30. Use `*/N` or `A-B/N` for steps and `*` for
+unrestricted days. Unsupported stored expressions remain readable for
+revision-guarded repair but cannot fire.
 Store instants are UTC Unix milliseconds. The enqueue option `run_at` also
 accepts an aware datetime. `trigger_schedule_now` waits for completion;
 `accept_schedule_now` only waits for admission.

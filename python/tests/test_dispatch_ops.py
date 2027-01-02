@@ -351,9 +351,14 @@ async def test_declaration_shape_bounds_and_timezone(case: Case):
     for value in (dict(obj, extra=1), {"v": [deep]}, {"nested": [dict(obj, extra=1)]}):
         await write(app, "declare", dict(REQUEST, input=value), 400)
     await write(app, "declare", dict(REQUEST, timezone="CST"), 400)
+    legacy = dict(REQUEST, id="0", cron_expr="15/20 9 * * 1-5")
+    del legacy["interval_seconds"]
+    await write(app, "declare", legacy, 400)
     assert not decisions
     for index, value in enumerate((obj, {"v": deep})):
         body = dict(REQUEST, id=str(index), timezone="asia/shanghai", input=value)
         result = await write(app, "declare", body)
         assert result["schedule"]["timezone"] == "Asia/Shanghai"
+    await write(app, "declare", dict(legacy, expected_revision=1), 400)
+    assert (await case.peer.get_schedule("0")).revision == 1
     assert decisions == ["Asia/Shanghai", "Asia/Shanghai"]

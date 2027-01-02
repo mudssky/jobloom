@@ -33,7 +33,7 @@ pnpm exec playwright install --only-shell chromium
 pnpm run test:browser
 ```
 
-`verify` 执行 Astro 类型检查、SDK / 官网构建、双语链接与下载包内容校验。四份 ZIP 内的 SQL、Lua、时区名称和转换规则须与 `spec/v1` 字节一致。浏览器检查包括真实执行、改写后重跑、脚本失败时不显示成功、键盘操作、语言切换、复制和下载。已安装 Chrome 时也可用环境变量 `JOBLOOM_CHROME` 指向可执行文件。
+`verify` 执行 Astro 类型检查、SDK / 官网构建、双语链接与下载包内容校验。四份 ZIP 逐项核对 SDK 源码或编译产物、清单与包内锁文件，SQL、Lua、时区名称和转换规则须与 `spec/v1` 字节一致。仅 SDK 打包输入变化时，CI 到此为止。官网或示例等完整变更另跑浏览器和解压运行测试。浏览器检查包括真实执行、改写后重跑、脚本失败时不显示成功、键盘操作、语言切换、复制和下载。已安装 Chrome 时也可用环境变量 `JOBLOOM_CHROME` 指向可执行文件。
 
 访客验收需要 POSIX shell、Python 3.10+（含 venv 和 pip）、Go 1.24+、当前稳定版 Rust、C 工具链、Node.js 24 和 npm：
 

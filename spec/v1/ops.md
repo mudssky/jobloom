@@ -120,6 +120,10 @@ object (at most 64 KiB) with explicit `scope_type` and `scope_id`. Only
 omitting `namespace` selects `runtime`. Reject unknown or duplicate request
 fields, explicit nulls and invalid targets before mutation. Inside the
 upsert's `config` object, null is a valid merge-patch deletion marker.
+Editors must preserve literal document keys and distinguish inherited,
+cleared (`null`), and explicit values. Reject duplicate names before a
+lossy JSON parse, including on format and mode changes. Do not trim keys,
+discard empty strings or persist a preview of inherited data.
 Check the schema and reject suspected secrets before writing. Omit
 `expected_revision` for an unconditional upsert, use `0` to create only,
 or send the revision originally read to update an existing row. On 409
@@ -251,7 +255,9 @@ Job execution. The new operations expose the distinction explicitly.
 - Use HTTP 200 for these successes. Only the named GETs accept the specified
   query parameters. Require closed JSON POST objects ≤64 KiB. Reject
   duplicate/unknown fields, null optionals and missing preconditions.
-  Apply §1.4 calendar validation, exact ID and nonblank name checks.
+  Apply [§1.4 calendar validation](README.md#14-schedule-and-schedulerun),
+  exact ID and nonblank name checks. Reject unsupported Cron syntax before
+  creation or replacement. Keep old definitions inspectable for repair.
   Require a write-only JSON object `input` (≤16 KiB of original UTF-8 JSON)
   for the approved, non-sensitive payload. Inside a declaration, each JSON
   object has at most 128 members. Maximum value depth is 8: the declaration

@@ -137,12 +137,47 @@ async fn c56_governance_cutover() {
     cutover::check(&store).await;
 }
 
+// Use a fresh connection for each old-client probe, not a cached marker.
+async fn legacy_dispatch(cfg: &RedisConfig, source: &[u8], op: &str) -> serde_json::Value {
+    let mut conn = redis::Client::open(cfg.url.as_str())
+        .expect("disposable Redis")
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "test Redis unavailable")
+        .unwrap();
+    let raw: String = redis::cmd("EVAL")
+        .arg(source)
+        .arg(1)
+        .arg(&cfg.key_prefix)
+        .arg(op)
+        .arg(r#"{"worker_id":"legacy"}"#)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires test Redis"]
 async fn c76_dispatch_layout_barrier() {
     use jobloom::{Backend, DispatchStore, DueSchedules};
     use redis::AsyncCommands;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let legacy = std::env::var_os("JOBLOOM_TEST_REDIS_0002_SCRIPT")
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            assert_eq!(std::env::var("JOBLOOM_TEST_EPHEMERAL").as_deref(), Ok("1"));
+            let bytes = std::fs::read(path).expect("test-only Redis 0002 source");
+            assert_eq!(
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                "b413335d033e8948cd88b8757ad0751c598c053c8e3a174160c35bef40f029d3"
+            );
+            bytes
+        });
     let cfg = RedisConfig {
         url: std::env::var("JOBLOOM_TEST_REDIS_URL").expect("disposable Redis"),
         key_prefix: format!("dispatch-upgrade-{}", Uuid::new_v4().simple()),
@@ -207,6 +242,10 @@ async fn c76_dispatch_layout_barrier() {
         .query_async::<()>(&mut conn)
         .await
         .unwrap();
+    if let Some(source) = &legacy {
+        let reply = legacy_dispatch(&cfg, source, "list_schedules").await;
+        assert_eq!(reply["data"].as_array().unwrap().len(), 35);
+    }
     for n in [16, 16, 3] {
         assert_eq!(
             RedisBackend::connect(cfg.clone())
@@ -249,6 +288,14 @@ async fn c76_dispatch_layout_barrier() {
     assert_eq!(rows.len(), 34);
     assert!(rows.iter().all(|s| s.def.id != "cb"));
     cutover::declare(&db).await;
+    if let Some(source) = &legacy {
+        for op in ["list_schedules", "claim"] {
+            assert_eq!(
+                legacy_dispatch(&cfg, source, op).await,
+                json!({"error":"invalid_state_transition"})
+            );
+        }
+    }
     cutover::verify_dispatch(&RedisBackend::connect(cfg).await.unwrap()).await;
 }
 

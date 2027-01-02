@@ -41,20 +41,9 @@ func (b *Backend) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) 
 
 // DeleteConfig deletes a dynamic config entry in Redis.
 func (b *Backend) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, scopeID, namespace string) (bool, error) {
-	if !jl.ValidConfigScopeType(scopeType) {
-		return false, jl.ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == jl.ConfigScopeGlobal {
-		scopeID = jl.ConfigGlobalScopeID
-	}
-	if scopeID == "" {
-		return false, jl.ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = jl.ConfigNamespaceRuntime
-	}
-	if !jl.ValidConfigNamespace(namespace) {
-		return false, jl.ErrInvalidArgument
+	scopeID, namespace, err := jl.NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return false, err
 	}
 	var removed bool
 	if err := b.dispatch(ctx, "delete_config", args{
@@ -69,20 +58,9 @@ func (b *Backend) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType
 
 // GetConfig returns one dynamic config entry or nil when absent.
 func (b *Backend) GetConfig(ctx context.Context, scopeType jl.ConfigScopeType, scopeID, namespace string) (*jl.ConfigEntry, error) {
-	if !jl.ValidConfigScopeType(scopeType) {
-		return nil, jl.ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == jl.ConfigScopeGlobal {
-		scopeID = jl.ConfigGlobalScopeID
-	}
-	if scopeID == "" {
-		return nil, jl.ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = jl.ConfigNamespaceRuntime
-	}
-	if !jl.ValidConfigNamespace(namespace) {
-		return nil, jl.ErrInvalidArgument
+	scopeID, namespace, err := jl.NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return nil, err
 	}
 	var r *row[jl.ConfigEntry]
 	if err := b.dispatch(ctx, "get_config", args{

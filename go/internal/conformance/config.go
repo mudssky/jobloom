@@ -2,6 +2,10 @@ package conformance
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"time"
 
 	jl "github.com/mudssky/jobloom/go"
@@ -35,6 +39,36 @@ func layeredConfig(s *scenario) {
 	deleted, err := peer.DeleteConfig(s.ctx, jl.ConfigScopeWorker, "w1", "crawler")
 	s.check(err)
 	s.want(deleted, "missing worker override")
+
+	_, err = app.UpsertConfig(s.ctx, jl.UpsertConfigRequest{
+		ScopeType: jl.ConfigScopeGlobal, Config: json.RawMessage(`{"draining":true}`),
+	})
+	s.check(err)
+	store := s.Peer.(jl.ConfigStore)
+	for _, scope := range []jl.ConfigScopeType{jl.ConfigScopeGlobal, jl.ConfigScopeQueue} {
+		for _, id := range []string{"   ", "bad\tid"} {
+			_, err := store.GetConfig(s.ctx, scope, id, "")
+			s.code(err, jl.ErrInvalidArgument.Code)
+			_, err = store.DeleteConfig(s.ctx, scope, id, "")
+			s.code(err, jl.ErrInvalidArgument.Code)
+		}
+	}
+	global, err := store.GetConfig(s.ctx, jl.ConfigScopeGlobal, "", "")
+	s.check(err)
+	s.want(global != nil && global.ScopeID == "default" && global.Namespace == "runtime", "lost SDK defaults")
+	for _, tc := range []struct{ patch, want string }{
+		{`{}`, `{"draining":true}`},
+		{`{"draining":null}`, `{}`},
+		{`{"draining":false}`, `{"draining":false}`},
+	} {
+		_, err := app.UpsertConfig(s.ctx, jl.UpsertConfigRequest{
+			ScopeType: jl.ConfigScopeQueue, ScopeID: "bulk", Config: json.RawMessage(tc.patch),
+		})
+		s.check(err)
+		runtimeConfig, err := peer.GetEffectiveConfig(s.ctx, "runtime", "ingest", "bulk", "w1")
+		s.check(err)
+		s.want(string(runtimeConfig.Config) == tc.want, "draining override "+tc.patch)
+	}
 
 	// An absent row must also participate in compare-and-set across connections.
 	zero := int64(0)
@@ -83,6 +117,13 @@ func configSchema(s *scenario) {
 	schemas, err := peer.ListConfigSchemas(s.ctx)
 	s.check(err)
 	s.want(len(schemas) == 2 && schemas[0].Namespace == "crawler" && schemas[1].Namespace == "runtime", "schema inventory")
+	_, source, _, _ := runtime.Caller(0)
+	expected, err := os.ReadFile(filepath.Join(filepath.Dir(source), "../../../spec/v1/conformance/runtime-schema.json"))
+	s.check(err)
+	var got, want map[string]any
+	s.check(json.Unmarshal(schemas[1].Schema, &got))
+	s.check(json.Unmarshal(expected, &want))
+	s.want(reflect.DeepEqual(got, want), "built-in runtime schema differs from C36")
 }
 
 func runtimeLimit(s *scenario) {

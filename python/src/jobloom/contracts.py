@@ -243,9 +243,10 @@ class ScheduleDef:
             ):
                 raise ValueError("invalid_argument: invalid interval")
         elif self.cron_expr is not None:
-            if not isinstance(self.cron_expr, str):
+            if not isinstance(self.cron_expr, str) or not self.cron_expr.strip():
                 raise ValueError("invalid_argument: invalid cron expression")
-            cron_plan(self.cron_expr)
+            if not stored:
+                cron_plan(self.cron_expr)
         zone = normalize_timezone(self.timezone)
         if zone is not None:
             self.timezone = zone

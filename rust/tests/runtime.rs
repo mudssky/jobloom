@@ -181,6 +181,25 @@ fn c28_cron_dst_and_fixed_rate_coalescing() {
             assert_eq!(def.validate().unwrap_err().code(), "invalid_argument");
         }
     }
+    assert!(
+        ScheduleDef::cron("s", format!("{}* * * * *", " ".repeat(4096)))
+            .validate()
+            .is_err()
+    );
+    for expr in vectors["invalid_cron"].as_array().unwrap() {
+        let def = ScheduleDef::cron("s", expr.as_str().unwrap());
+        assert_eq!(
+            def.validate().unwrap_err().code(),
+            "invalid_argument",
+            "{expr}"
+        );
+    }
+    let t = time("2026-01-01T00:00:00Z");
+    for expr in vectors["no_occurrence"].as_array().unwrap() {
+        let def = ScheduleDef::cron("s", expr.as_str().unwrap());
+        def.validate().unwrap();
+        assert_eq!(def.next_after(t, t).unwrap_err().code(), "invalid_argument");
+    }
     let mut examples: Vec<[String; 4]> = serde_json::from_value(vectors["cron"].clone()).unwrap();
     examples.extend([
         [
@@ -208,7 +227,6 @@ fn c28_cron_dst_and_fixed_rate_coalescing() {
             def.timezone
         );
     }
-    let t = time("2026-01-01T00:00:00Z");
     assert_eq!(
         ScheduleDef::every("s", 10)
             .next_after(t, t + chrono::Duration::milliseconds(33500))

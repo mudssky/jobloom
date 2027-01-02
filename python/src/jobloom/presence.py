@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import MISSING, replace
 from typing import Any
 
@@ -37,6 +37,26 @@ def worker_snapshot(
     if previous is not None:
         return replace(previous, **values, **times)
     return Worker(worker_id=worker_id, started_at=now, **values, **times)
+
+
+def project_workers(
+    snapshots: Iterable[Worker],
+    now: int,
+    filters: tuple[str | None, str | None, str | None],
+) -> list[Worker]:
+    """Apply expiry before filtering ordered, detached snapshots at one store time."""
+    status, queue, job_type = filters
+    out = []
+    for worker in snapshots:
+        if worker.expires_at <= now:
+            worker.status = "offline"
+        if (
+            (status is None or worker.status == status)
+            and (queue is None or queue in worker.queues)
+            and (job_type is None or job_type in worker.job_types)
+        ):
+            out.append(worker)
+    return out
 
 
 class WorkerPresence:

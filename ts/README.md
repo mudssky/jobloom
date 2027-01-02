@@ -244,6 +244,12 @@ const timeline = await app.listJobSteps(job.id) // calls === 1 on an otherwise e
 
 ### Declarative schedules and independent finish Jobs
 
+Use [numeric Cron](../spec/v1/README.md#14-schedule-and-schedulerun):
+`*/5 * * * *` every five minutes or `30 0 9 * * 1-5` for weekdays at
+09:00:30. Use `*/N` or `A-B/N` for steps and `*` for unrestricted days.
+The browser-safe `validCronExpression(expr)` checks syntax, not whether
+the date can occur.
+
 All calendars use the packaged [IANA catalog and rules](../spec/v1/timezone/README.md)
 instead of the host's ICU or system zone database. Omit `timezone` for UTC.
 Do not trim names or supply ambiguous abbreviations such as CST. Aliases
@@ -251,7 +257,7 @@ normalize before registration, policy checks and receipt comparison.
 Intervals keep their elapsed-time cadence. Cron skips missing wall times
 and uses only the first occurrence of repeated ones. Roll out a catalog
 update to all calendar writers together; reads do not rewrite old rows.
-An unknown stored timezone remains visible in Ops. Its due entry emits an
+An unsupported stored zone or Cron remains visible in Ops. Its due entry emits an
 `invalid_state_transition` observation without firing or blocking the rest
 of the page. To pause or retire an affected Enqueue, review the current
 revision and authorize the original spelling. To replace it, also authorize

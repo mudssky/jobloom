@@ -1,5 +1,4 @@
-import { normalizeSchedule } from '../worker/calendar.js'
-import { normalizeTimezone } from '../timezone.js'
+import { normalizeSchedule, supportedCalendar } from '../worker/calendar.js'
 import type {
   ScheduleClaim, ScheduleDef, ScheduleOwner, ScheduleResult, ScheduleRun, ScheduleStore,
 } from '../worker/domain.js'
@@ -95,7 +94,7 @@ export abstract class SqlSchedules extends SqlDispatch implements ScheduleStore 
     }
     return this.driver.run(true, async q => {
       const s = await definition(q, req.scheduleId)
-      check(s.enabled && !s.deleted && s.targetKind === 'callback' && normalizeTimezone(s.timezone), 'invalid_state_transition')
+      check(s.enabled && !s.deleted && s.targetKind === 'callback' && supportedCalendar(s), 'invalid_state_transition')
       if (s.retiredOnce || req.expectedRevision !== undefined) check(s.revision === req.expectedRevision, 'invalid_state_transition')
       const leader = automatic && s.mode === 'leader' ? await lockLeader(q, req.leader, req.instanceId) : undefined
       const now = await q.now(), until = deadline(now, req.leaseMs)

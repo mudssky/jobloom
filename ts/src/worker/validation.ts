@@ -4,7 +4,7 @@ import { validPhaseLabel } from '../step-wire.js'
 import { targetFields } from './dispatch.js'
 import type {
   ClaimRequest, EnqueueRequest, JobFilter, JsonValue, ResourceLimitInput, RunFilter, StorePage,
-  SubmitRunRequest, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
+  SubmitRunRequest, Worker, WorkerFilter, WorkerHeartbeat, WorkerRegistration,
 } from './domain.js'
 
 export { TOKEN_MAX } from '../ordinal.js'
@@ -209,6 +209,20 @@ export function workersFilter(f: WorkerFilter = {}) {
   if (f.queue !== undefined) text(f.queue)
   if (f.jobType !== undefined) text(f.jobType)
   return f
+}
+
+/** Project expiry before filtering, without changing the stored heartbeat. */
+export function projectWorkers(rows: Iterable<Worker>, now: number, filter: WorkerFilter): Worker[] {
+  const out: Worker[] = []
+  for (const row of rows) {
+    const status = row.expiresAt <= now ? 'offline' : row.status
+    if ((!filter.status || status === filter.status) &&
+        (!filter.queue || row.queues.includes(filter.queue)) &&
+        (!filter.jobType || row.jobTypes.includes(filter.jobType))) {
+      out.push(row.status === status ? row : { ...row, status })
+    }
+  }
+  return out
 }
 
 export function normalizeResourceLimit(r: ResourceLimitInput) {

@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from .calendar import normalize_timezone
+from .calendar import supported_calendar
 from .contracts import BackendMode, ExecutionResult, ScheduleDef
 from .dispatch import confirm_delivery
 from .errors import JobLoomError, fail, require
@@ -138,9 +138,16 @@ class Scheduler:
             lookup = getattr(self.store, "list_schedule_definitions", None)
             if callable(lookup):
                 rows = await lookup(schedule_id)
-                require(
-                    not rows or rows[0].kind == "callback", "invalid_state_transition"
-                )
+                if rows:
+                    row = rows[0]
+                    require(
+                        row.kind == "callback"
+                        and row.schedule is not None
+                        and supported_calendar(
+                            row.schedule.timezone, row.schedule.cron_expr
+                        ),
+                        "invalid_state_transition",
+                    )
             fail("registry_not_configured")
         require(self.available(), "backend_unavailable")
         await self.prepare(schedule_id)
@@ -283,7 +290,7 @@ class Scheduler:
             # Resume after what was actually inspected, not the last row
             # returned by a driver or the last successfully dispatched row.
             self._after = state.next_run_at, state.id
-            if normalize_timezone(state.timezone) is None:
+            if not supported_calendar(state.timezone, state.cron_expr):
                 self.app._emit(Observation("error", code="invalid_state_transition"))
                 continue
             try:

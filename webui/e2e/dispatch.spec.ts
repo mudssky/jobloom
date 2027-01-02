@@ -143,6 +143,28 @@ test('manual delivery never replaces a lost intent; check the right revision acr
   expect(errors).toEqual([])
 })
 
+test('an old Cron stays visible for repair but cannot be dispatched or resubmitted', async ({ page }) => {
+  const { go, east, modal, writes, errors } = await host(page)
+  const legacy = '15/20 9 * * 1-5'
+  const old = { ...definition, schedule: { ...schedule, interval_seconds: undefined, cron_expr: legacy } }
+  await page.route('**/east/api/v1/schedules/definitions**', (route) =>
+    route.fulfill({ json: { definitions: [old] } }),
+  )
+  await go()
+  await button(east, 'Deliveries').click()
+  await expect(modal.getByText(legacy, { exact: true })).toBeVisible()
+  await expect(button(modal, 'Dispatch now')).toBeDisabled()
+  await button(modal, 'Replace definition').click()
+  await modal.getByLabel('Approved JSON input').fill('{}')
+  await button(modal, 'Review schedule').click()
+  await expect(modal.getByRole('alert')).toContainText('A-B/N')
+  await modal.getByLabel('Cron expression', { exact: true }).fill('15-59/20 9 * * 1-5')
+  await button(modal, 'Review schedule').click()
+  await expect(button(modal, 'Confirm: Replace definition')).toBeEnabled()
+  expect(writes).toEqual([])
+  expect(errors).toEqual([])
+})
+
 test('a concurrent retirement invalidates a reviewed replacement; recreation uses a fresh input and the tombstone', async ({
   page,
 }) => {

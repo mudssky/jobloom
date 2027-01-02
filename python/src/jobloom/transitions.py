@@ -6,7 +6,7 @@ import json
 from dataclasses import fields, replace
 from typing import Any
 
-from .calendar import instant, normalize_timezone
+from .calendar import instant, supported_calendar
 from .contracts import ScheduleDef
 from .dispatch import RunFinish, admission, target_fields
 from .errors import fail, require
@@ -401,7 +401,7 @@ def validate_tick(
     require(
         state.enabled
         and not state.deleted
-        and normalize_timezone(state.timezone) is not None
+        and supported_calendar(state.timezone, state.cron_expr)
         and state.target_kind == ("enqueue" if enqueue else "callback"),
         INVALID,
     )

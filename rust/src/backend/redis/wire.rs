@@ -329,88 +329,50 @@ impl Reply for bool {
         deserialize(data)
     }
 }
+
+// Redis normally carries JSON as text; older replies may embed the object.
+// Decode just these columns, without interpreting any nested business keys.
+fn config_document(field: Option<Value>) -> Result<Value> {
+    match field {
+        Some(Value::String(raw)) => serde_json::from_str(&raw).map_err(|_| malformed()),
+        Some(doc @ Value::Object(_)) => Ok(doc),
+        _ => Err(malformed()),
+    }
+}
+
 impl Reply for crate::ConfigEntry {
-    fn decode(data: Value) -> Result<Self> {
-        let mut obj = match data {
-            Value::Object(m) => m,
-            _ => return Err(malformed()),
-        };
+    fn decode(mut data: Value) -> Result<Self> {
+        let obj = data.as_object_mut().ok_or_else(malformed)?;
         let scope_type = crate::ConfigScopeType::parse(
-            obj.remove("scope_type")
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .ok_or_else(malformed)?
-                .as_str(),
+            obj.get("scope_type")
+                .and_then(Value::as_str)
+                .ok_or_else(malformed)?,
         )
         .map_err(|_| malformed())?;
-        let scope_id = obj
-            .remove("scope_id")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .ok_or_else(malformed)?;
-        let namespace = obj
-            .remove("namespace")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .ok_or_else(malformed)?;
-        let config_json = match obj.remove("config_json").ok_or_else(malformed)? {
-            Value::String(s) => serde_json::from_str(&s).map_err(|_| malformed())?,
-            v @ Value::Object(_) => v,
-            _ => return Err(malformed()),
-        };
-        let revision = obj
-            .remove("revision")
-            .and_then(|v| v.as_i64())
-            .filter(|r| *r >= 1)
-            .ok_or_else(malformed)?;
-        let updated_by = match obj.remove("updated_by") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s),
-            _ => return Err(malformed()),
-        };
-        let updated_at = parse_time(
-            obj.remove("updated_at")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(malformed)?,
-        )?;
         Ok(Self {
             scope_type,
-            scope_id,
-            namespace,
-            config_json,
-            revision,
-            updated_by,
-            updated_at,
+            scope_id: String::decode(obj.remove("scope_id").ok_or_else(malformed)?)?,
+            namespace: String::decode(obj.remove("namespace").ok_or_else(malformed)?)?,
+            config_json: config_document(obj.remove("config_json"))?,
+            revision: obj
+                .get("revision")
+                .and_then(Value::as_i64)
+                .filter(|r| *r >= 1)
+                .ok_or_else(malformed)?,
+            updated_by: Option::<String>::decode(obj.remove("updated_by").unwrap_or_default())?,
+            updated_at: DateTime::decode(obj.remove("updated_at").ok_or_else(malformed)?)?,
         })
     }
 }
+
 impl Reply for crate::ConfigSchema {
-    fn decode(data: Value) -> Result<Self> {
-        let mut obj = match data {
-            Value::Object(m) => m,
-            _ => return Err(malformed()),
-        };
-        let namespace = obj
-            .remove("namespace")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .ok_or_else(malformed)?;
-        let schema_json = match obj.remove("schema_json").ok_or_else(malformed)? {
-            Value::String(s) => serde_json::from_str(&s).map_err(|_| malformed())?,
-            v @ Value::Object(_) => v,
-            _ => return Err(malformed()),
-        };
-        let description = match obj.remove("description") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s),
-            _ => return Err(malformed()),
-        };
-        let updated_at = parse_time(
-            obj.remove("updated_at")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(malformed)?,
-        )?;
+    fn decode(mut data: Value) -> Result<Self> {
+        let obj = data.as_object_mut().ok_or_else(malformed)?;
         Ok(Self {
-            namespace,
-            schema_json,
-            description,
-            updated_at,
+            namespace: String::decode(obj.remove("namespace").ok_or_else(malformed)?)?,
+            schema_json: config_document(obj.remove("schema_json"))?,
+            description: Option::<String>::decode(obj.remove("description").unwrap_or_default())?,
+            updated_at: DateTime::decode(obj.remove("updated_at").ok_or_else(malformed)?)?,
         })
     }
 }
@@ -449,6 +411,38 @@ impl<T: Reply> Reply for Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_documents_and_optional_text_preserve_wire_errors() {
+        for doc in [
+            json!({"props":[false,null]}),
+            json!(r#"{"props":[false,null]}"#),
+        ] {
+            let mut data = json!({
+                "scope_type":"queue", "scope_id":"bulk", "namespace":"crawler", "updated_at":0,
+                "revision":1, "config_json":doc, "schema_json":doc, "updated_by":null, "description":"ok"
+            });
+            let entry = crate::ConfigEntry::decode(data.clone()).unwrap();
+            let schema = crate::ConfigSchema::decode(data.clone()).unwrap();
+            assert_eq!(entry.config_json, json!({"props":[false,null]}));
+            assert_eq!(schema.schema_json, entry.config_json);
+            assert!(entry.updated_by.is_none());
+            assert_eq!(schema.description.as_deref(), Some("ok"));
+            for (key, value) in [("updated_by", json!(false)), ("config_json", json!("{"))] {
+                let mut bad = data.clone();
+                bad[key] = value;
+                assert_eq!(
+                    crate::ConfigEntry::decode(bad).unwrap_err().code(),
+                    "internal_error"
+                );
+            }
+            data["schema_json"] = json!([]);
+            assert_eq!(
+                crate::ConfigSchema::decode(data).unwrap_err().code(),
+                "internal_error"
+            );
+        }
+    }
 
     #[test]
     fn business_fields_avoid_lua_number_and_timestamp_coercion() {

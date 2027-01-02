@@ -631,7 +631,7 @@ async def test_bounded_manual_receipts_do_not_delete_dispatched_jobs(case: Case)
     assert len(await case.store.list_schedule_runs("s", limit=200)) == 100
 
 
-async def test_calendar_aliases_and_unknown_zone_do_not_poison_due_page(case: Case):
+async def test_calendar_aliases_and_unsupported_rows_do_not_poison_due_page(case: Case):
     store, peer = case.store, case.peer
     approvals, errors = [], []
 
@@ -651,7 +651,23 @@ async def test_calendar_aliases_and_unknown_zone_do_not_poison_due_page(case: Ca
         "abcz", ("CST", "Legacy/Unknown", "US/Pacific", "asia/shanghai"), strict=True
     ):
         await edit_stored(case, "schedules", name, "timezone", zone)
-    expected = ["CST", "Legacy/Unknown", "America/Los_Angeles", "Asia/Shanghai"]
+    valid, legacy = "15-59/20 9 * * 1-5", "15/20 9 * * 1-5"
+    await store.declare_schedule(
+        ScheduleDef.cron("d", valid), TARGET, due, expected_revision=0
+    )
+    cb = ScheduleDef.cron("e", valid)
+    await store.upsert_schedule(cb, due)
+    await app.register_schedule(cb, lambda: None)
+    for key in "de":
+        await edit_stored(case, "schedules", key, "cron_expr", legacy)
+    expected = [
+        "CST",
+        "Legacy/Unknown",
+        "America/Los_Angeles",
+        "UTC",
+        "UTC",
+        "Asia/Shanghai",
+    ]
     assert [s.timezone for s in await peer.list_schedules()] == expected
     assert [
         s.schedule.timezone for s in await app.list_schedule_definitions()
@@ -660,18 +676,23 @@ async def test_calendar_aliases_and_unknown_zone_do_not_poison_due_page(case: Ca
         ScheduleDef.every("c", 60, timezone="America/Los_Angeles"), due + 60000
     )
     assert (rebound.revision, rebound.next_run_at) == (1, due)
-    with pytest.raises(JobLoomError, match=STALE):
-        await manual(app, "a")
-    with pytest.raises(JobLoomError, match=STALE):
-        await app.trigger_schedule_now("b")
+    for key in "ad":
+        with pytest.raises(JobLoomError, match=STALE):
+            await manual(app, key)
+    for key in "be":
+        with pytest.raises(JobLoomError, match=STALE):
+            await app.trigger_schedule_now(key)
     await case.until(due)
     errors.clear()
     assert await app.tick() == 2
     assert approvals == [("z", "Asia/Shanghai")]
-    assert [e.code for e in errors if e.kind == "error"] == [STALE, STALE]
-    for key in "ab":
+    assert [e.code for e in errors if e.kind == "error"] == [STALE] * 4
+    for key in "abde":
         state = await peer.get_schedule(key)
         assert (state.revision, state.next_run_at) == (1, due)
+        if key in "de":
+            assert state.cron_expr == legacy
+            assert not await peer.list_schedule_runs(key)
     assert len(await peer.list_jobs()) == 1
     assert len(await peer.list_schedule_runs("c")) == 1
 
@@ -682,3 +703,9 @@ async def test_calendar_aliases_and_unknown_zone_do_not_poison_due_page(case: Ca
     repaired = await app.declare_schedule(fixed, TARGET, expected_revision=1)
     assert (repaired.revision, repaired.schedule.timezone) == (2, "Asia/Shanghai")
     assert sorted(approvals[-2:]) == [("a", "Asia/Shanghai"), ("a", "CST")]
+    fixed = ScheduleDef.cron("d", valid)
+    denied = dispatcher(peer, lambda r: r.schedule.cron_expr != legacy)
+    with pytest.raises(JobLoomError, match="forbidden"):
+        await denied.declare_schedule(fixed, TARGET, expected_revision=1)
+    repaired = await app.declare_schedule(fixed, TARGET, expected_revision=1)
+    assert (repaired.revision, repaired.schedule.cron_expr) == (2, valid)

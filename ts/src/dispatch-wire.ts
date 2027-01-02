@@ -1,4 +1,5 @@
 import { isOrdinal } from './ordinal.js'
+import { validCronExpression } from './cron.js'
 import { normalizeTimezone } from './timezone.js'
 import type {
   DeclareScheduleRequest, DispatchScheduleRequest, RunFinishHistory, ScheduleDefinition, ScheduleDefinitions,
@@ -65,7 +66,7 @@ export function validWrite(path: string, request: DispatchWrite) {
         name(r.queue) && name(r.job_type) && validDispatchInputShape(r.input) &&
         (r.name === undefined || name(r.name)) && (r.timezone === undefined || !!normalizeTimezone(r.timezone)) &&
         (r.mode === undefined || r.mode === 'cas' || r.mode === 'leader') &&
-        (r.cron_expr === undefined ? revision(r.interval_seconds!) : name(r.cron_expr) && r.interval_seconds === undefined)
+        (r.cron_expr === undefined ? revision(r.interval_seconds!) : validCronExpression(r.cron_expr) && r.interval_seconds === undefined)
     }
     default: return false
   }

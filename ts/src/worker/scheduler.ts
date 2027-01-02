@@ -1,6 +1,5 @@
 import type { LeadershipState } from '../types.js'
-import { normalizeTimezone } from '../timezone.js'
-import { nextAfter, normalizeSchedule } from './calendar.js'
+import { nextAfter, normalizeSchedule, supportedCalendar } from './calendar.js'
 import { JobLoomError, scheduleOwner } from './domain.js'
 import type { Backend, LeaderGuard, ScheduleDef, ScheduleOutcome, ScheduleResult, ScheduleRun } from './domain.js'
 import type { Dispatcher } from './dispatcher.js'
@@ -79,7 +78,7 @@ export class Scheduler {
     check(scheduleAvailable(this.backend), 'backend_unavailable')
     if (!binding && this.backend.getDispatchState) {
       const row = await this.backend.getDispatchState(id)
-      check(!row || (!row.deleted && row.targetKind === 'callback' && normalizeTimezone(row.timezone)),
+      check(!row || (!row.deleted && row.targetKind === 'callback' && supportedCalendar(row)),
         'invalid_state_transition')
     }
     check(binding, 'registry_not_configured')
@@ -185,10 +184,10 @@ export class Scheduler {
       if (!s.enabled || s.deleted || s.paused || s.nextRunAt === undefined || s.nextRunAt > this.#cutoff) continue
       // An error/stop after inspection must not skip the rest of an unread page.
       this.#after = { ms: s.nextRunAt, id: s.id }
-      // Inspect first, so a retired alias on an old row cannot block the
-      // next tuple. Only this calendar error is row-local, never a read error.
+      // A retired zone or Cron dialect cannot block the next tuple.
+      // Only this calendar error is row-local, never a read error.
       check(typeof s.timezone === 'string', 'internal_error')
-      if (!normalizeTimezone(s.timezone)) {
+      if (!supportedCalendar(s)) {
         this.onError(new JobLoomError('invalid_state_transition'))
         continue
       }

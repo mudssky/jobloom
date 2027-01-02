@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { cronPlan, validCronExpression } from '../cron.js'
 import { normalizeTimezone } from '../timezone.js'
 import { JobLoomError } from './domain.js'
 import type { ScheduleDef } from './domain.js'
@@ -6,35 +7,12 @@ import { check, instant, integer, optional, resource, text } from './validation.
 
 const DAY = 86400000, HOUR = 3600000, SECOND = 1000
 
-function field(input: string, min: number, max: number) {
-  const values = new Set<number>()
-  let wildcard = false
-  for (const atom of input.split(',')) {
-    const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(atom)
-    check(match && !(match[1] === '*' && match[2] !== undefined))
-    const step = integer(Number(match[3] ?? 1))
-    const lo = match[1] === '*' ? min : integer(Number(match[1]), min, max)
-    const hi = match[2] !== undefined ? integer(Number(match[2]), lo, max) :
-      (match[3] !== undefined || match[1] === '*' ? max : lo)
-    if (match[1] === '*' && step === 1) wildcard = true
-    for (let n = lo; n <= hi; n += step) values.add(n)
-  }
-  return { wildcard, values: [...values].sort((a, b) => a - b) }
+/** Unsupported stored definitions remain readable but cannot spend an occurrence. */
+export function supportedCalendar(def: ScheduleDef & { timezone: string }) {
+  return !!normalizeTimezone(def.timezone) && (def.cronExpr === undefined || validCronExpression(def.cronExpr))
 }
 
-function cron(expr: string) {
-  check(typeof expr === 'string' && expr.length <= 4096 && !/[^0-9 ,*\/-]/.test(expr))
-  const parts = expr.trim().split(/ +/)
-  if (parts.length === 5) parts.unshift('0')
-  check(parts.length === 6)
-  return {
-    seconds: field(parts[0]!, 0, 59).values, minutes: field(parts[1]!, 0, 59).values,
-    hours: field(parts[2]!, 0, 23).values, days: field(parts[3]!, 1, 31),
-    months: field(parts[4]!, 1, 12).values, weekdays: field(parts[5]!, 0, 6),
-  }
-}
-
-export function normalizeSchedule(def: ScheduleDef) {
+function prepare(def: ScheduleDef) {
   check(def && (def.cronExpr === undefined) !== (def.intervalSeconds === undefined))
   const id = resource(def.id), name = text(def.name ?? id)
   const timezone = def.timezone === undefined ? 'UTC' : normalizeTimezone(def.timezone)
@@ -42,12 +20,18 @@ export function normalizeSchedule(def: ScheduleDef) {
   const mode = def.mode ?? 'cas'
   const allowConcurrent = def.allowConcurrent ?? false
   check((mode === 'cas' || mode === 'leader') && typeof allowConcurrent === 'boolean')
-  if (def.cronExpr !== undefined) cron(def.cronExpr)
+  const plan = def.cronExpr === undefined ? undefined : cronPlan(def.cronExpr)
+  if (def.cronExpr !== undefined) check(plan)
   else integer(def.intervalSeconds!)
-  return {
+  const calendar = {
     id, name, description: optional(def.description), timezone, mode, allowConcurrent,
     intervalSeconds: def.intervalSeconds, cronExpr: def.cronExpr,
   }
+  return { calendar, plan }
+}
+
+export function normalizeSchedule(def: ScheduleDef) {
+  return prepare(def).calendar
 }
 
 interface CalendarRules {
@@ -98,8 +82,7 @@ function* segments(day: number, zone?: number[]) {
   }
 }
 
-function nextCron(expr: string, timezone: string, now: number) {
-  const plan = cron(expr)
+function nextCron(plan: NonNullable<ReturnType<typeof cronPlan>>, timezone: string, now: number) {
   const zone = timezone === 'UTC' ? undefined : rules().zones[timezone]
   check(timezone === 'UTC' || zone, 'internal_error')
   const current = Math.floor(now / SECOND) * SECOND
@@ -110,8 +93,8 @@ function nextCron(expr: string, timezone: string, now: number) {
   for (let day = today; day <= today + 3660 * DAY; day += DAY) {
     const date = new Date(day)
     if (!plan.months.includes(date.getUTCMonth() + 1)) continue
-    const dom = plan.days.values.includes(date.getUTCDate()), dow = plan.weekdays.values.includes(date.getUTCDay())
-    if (plan.days.wildcard || plan.weekdays.wildcard ? !(dom && dow) : !(dom || dow)) continue
+    const dom = plan.days.includes(date.getUTCDate()), dow = plan.weekdays.includes(date.getUTCDay())
+    if (plan.eitherDay ? !(dom || dow) : !(dom && dow)) continue
     for (const { from, until, offset } of segments(day, zone)) {
       const lower = Math.max(from, current + SECOND + offset)
       if (lower >= until) continue
@@ -133,9 +116,9 @@ function nextCron(expr: string, timezone: string, now: number) {
 /** Return the next strictly future UTC cursor. For intervals, anchor is the
  * observed scheduled instant; missed ticks coalesce without changing cadence. */
 export function nextAfter(definition: ScheduleDef, anchor: number, now = anchor): number {
-  const def = normalizeSchedule(definition)
+  const { calendar: def, plan } = prepare(definition)
   instant(now)
-  if (def.cronExpr !== undefined) return nextCron(def.cronExpr, def.timezone, now)
+  if (plan) return nextCron(plan, def.timezone, now)
   const width = def.intervalSeconds! * 1000
   const ticks = Math.floor(Math.max(0, now - instant(anchor)) / width) + 1
   return instant(anchor + ticks * width)

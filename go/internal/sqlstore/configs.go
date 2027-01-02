@@ -182,20 +182,9 @@ func (s *Store) UpsertConfig(ctx context.Context, req jl.UpsertConfigRequest) (j
 
 // DeleteConfig removes a dynamic config entry and triggers wakeups when a row was deleted.
 func (s *Store) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, scopeID, namespace string) (bool, error) {
-	if !jl.ValidConfigScopeType(scopeType) {
-		return false, jl.ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == jl.ConfigScopeGlobal {
-		scopeID = jl.ConfigGlobalScopeID
-	}
-	if scopeID == "" {
-		return false, jl.ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = jl.ConfigNamespaceRuntime
-	}
-	if !jl.ValidConfigNamespace(namespace) {
-		return false, jl.ErrInvalidArgument
+	scopeID, namespace, err := jl.NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return false, err
 	}
 	return atomic(ctx, s, func(q session) (bool, error) {
 		if err := q.lockCap(namespace, scopeType, scopeID); err != nil {
@@ -219,20 +208,9 @@ func (s *Store) DeleteConfig(ctx context.Context, scopeType jl.ConfigScopeType, 
 
 // GetConfig returns one dynamic config entry or nil when absent.
 func (s *Store) GetConfig(ctx context.Context, scopeType jl.ConfigScopeType, scopeID, namespace string) (*jl.ConfigEntry, error) {
-	if !jl.ValidConfigScopeType(scopeType) {
-		return nil, jl.ErrInvalidArgument
-	}
-	if scopeID == "" && scopeType == jl.ConfigScopeGlobal {
-		scopeID = jl.ConfigGlobalScopeID
-	}
-	if scopeID == "" {
-		return nil, jl.ErrInvalidArgument
-	}
-	if namespace == "" {
-		namespace = jl.ConfigNamespaceRuntime
-	}
-	if !jl.ValidConfigNamespace(namespace) {
-		return nil, jl.ErrInvalidArgument
+	scopeID, namespace, err := jl.NormalizeConfigTarget(scopeType, scopeID, namespace)
+	if err != nil {
+		return nil, err
 	}
 	return s.read(ctx).getConfig(scopeType, scopeID, namespace)
 }

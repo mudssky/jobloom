@@ -294,7 +294,7 @@ impl JobLoom {
             stats.first_id.get_or_insert_with(|| row.def.id.clone());
             stats.last_id = Some(row.def.id.clone());
             stats.inspected += 1;
-            // Bad historical zones are local to one inspected tuple. No
+            // Unsupported calendars are local to one inspected tuple. No
             // policy call, clock read or persisted cursor change for it.
             if let Err(error) = row.def.normalize_stored() {
                 self.observe_error(&error);

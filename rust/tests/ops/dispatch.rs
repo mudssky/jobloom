@@ -226,9 +226,15 @@ pub async fn permissions(app: JobLoom) {
         bad["timezone"] = json!(zone);
         write(&edit, DECLARE, bad, 400).await;
     }
+    let mut legacy = declaration();
+    legacy.as_object_mut().unwrap().remove("interval_seconds");
+    legacy["cron_expr"] = json!("15/20 9 * * 1-5");
+    write(&edit, DECLARE, legacy.clone(), 400).await;
     let mut alias = declaration();
     alias["timezone"] = json!("US/pacific");
     let created = write(&edit, DECLARE, alias, 200).await;
+    legacy["expected_revision"] = json!(1);
+    write(&edit, DECLARE, legacy, 400).await;
     assert_eq!(created["schedule"]["timezone"], "America/Los_Angeles");
     assert_eq!(
         get(&read, "schedules", 200).await["schedules"][0]["timezone"],

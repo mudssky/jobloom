@@ -88,7 +88,7 @@ from .models import (
     valid_id,
     valid_text,
 )
-from .presence import WorkerPresence, worker_snapshot
+from .presence import WorkerPresence, project_workers, worker_snapshot
 from .ready import ReadyIndex
 from .retention import (
     _DISABLED,
@@ -1244,23 +1244,13 @@ class MemoryBackend(Governance, WorkerPresence):
         job_type: str | None = None,
     ) -> list[Worker]:
         """List workers by worker_id ASC, projecting expired online/draining as offline."""
-        st, qf, tf = normalize_worker_filter(
+        filters = normalize_worker_filter(
             filter, status=status, queue=queue, job_type=job_type
         )
         async with self._lock:
             now = self._clock()
-            out: list[Worker] = []
-            for wid in sorted(self._workers):
-                w = deepcopy(self._workers[wid])
-                if w.status != "offline" and w.expires_at <= now:
-                    w.status = "offline"
-                if (
-                    (st is None or w.status == st)
-                    and (qf is None or qf in w.queues)
-                    and (tf is None or tf in w.job_types)
-                ):
-                    out.append(w)
-            return out
+            rows = (deepcopy(self._workers[wid]) for wid in sorted(self._workers))
+            return project_workers(rows, now, filters)
 
     async def set_resource_limit(
         self,

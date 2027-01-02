@@ -31,6 +31,28 @@ test('Redis rejects unsafe config before any connection and never echoes an endp
   }
 })
 
+test('Redis config documents and optional text preserve wire errors', () => {
+  const base = { scope_type: 'queue', scope_id: 'bulk', namespace: 'crawler', revision: 1, updated_at: 0 }
+  for (const [decode, key, textKey, field, text] of [
+    [wire.configEntry, 'config_json', 'updated_by', 'config', 'updatedBy'],
+    [wire.configSchema, 'schema_json', 'description', 'schema', 'description'],
+  ]) {
+    const doc = { props: [false, null] }
+    for (const value of [doc, JSON.stringify(doc)]) {
+      const row = { ...base, [key]: value }
+      assert.deepEqual(decode(row)[field], doc)
+      assert.equal(decode({ ...row, [textKey]: null })[text], undefined)
+      assert.equal(decode({ ...row, [textKey]: 'ok' })[text], 'ok')
+      assert.throws(() => decode({ ...row, [textKey]: false }), { code: 'internal_error' })
+      assert.throws(() => decode({ ...row, [textKey]: '' }), { code: 'invalid_argument' })
+    }
+    for (const value of [null, 0, '[]', 'null']) {
+      assert.throws(() => decode({ ...base, [key]: value }), { code: 'internal_error' })
+    }
+    assert.throws(() => decode({ ...base, [key]: '{' }), SyntaxError)
+  }
+})
+
 test('Redis requires positive attempt ordinals and leader generations', () => {
   const invalid = { code: 'invalid_argument' }
   const row = { id: 'a', job_id: 'j', worker_id: 'w', status: 'running', started_at: 0, attempt_no: '1', fencing_token: '1' }
