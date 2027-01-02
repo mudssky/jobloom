@@ -1,21 +1,21 @@
 import type { Host, Locale, Store } from './site'
 
-const pythonRevision = '252fbc67b066cb8381774d9d299988d0360327e1'
+const pythonRevision = '8fadd832c84e604759e10292212b689aa6a68ecf'
 
 /** Commands for a consumer project, not for the SDK checkout or the ZIP. */
 export function install(host: Host, store: Store = 'sqlite') {
   switch (host) {
     case 'typescript': {
       const peer = store === 'postgres' ? ' pg@^8.23.1' : store === 'redis' ? ' @redis/client@^5.12.5' : ''
-      return 'npm install jobloom@0.7.0' + peer
+      return 'npm install jobloom@0.8.0' + peer
     }
     case 'rust': {
       const feature = store === 'memory' ? '' : ' --features ' + store
-      return 'cargo add jobloom@0.7.0' + feature + ' && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json'
+      return 'cargo add jobloom@0.8.0' + feature + ' && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json'
     }
     case 'go': {
       const backend = store === 'memory' ? '' : '/backend/' + store
-      return 'go get github.com/mudssky/jobloom/go' + backend + '@v0.7.0'
+      return 'go get github.com/mudssky/jobloom/go' + backend + '@v0.8.0'
     }
     case 'python': {
       const extra = store === 'memory' ? '' : '[' + store + ']'

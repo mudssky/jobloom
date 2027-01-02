@@ -11,7 +11,7 @@ JobLoom is not published on PyPI. In an active virtual environment with Git
 available, install the SDK and SQLite driver from a pinned source revision:
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@252fbc67b066cb8381774d9d299988d0360327e1#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@8fadd832c84e604759e10292212b689aa6a68ecf#subdirectory=python"
 ```
 
 Save the [SQLite example](examples/reading_sqlite.py) as `reading.py` and run

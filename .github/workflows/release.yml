@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Dry run only: component tag, e.g. go/v0.7.0'
+        description: 'Dry run only: component tag, e.g. go/v0.8.0'
         type: string
         required: true
 
@@ -70,9 +70,9 @@ jobs:
           RELEASE_NOTES: |
             Go module: `github.com/mudssky/jobloom/go@v${{ needs.gate.outputs.version }}`. Includes the embedded Ops console and zero-CGO CLI for Linux, macOS and Windows (amd64 and arm64). Verify the archives with `SHA256SUMS`.
 
-            **Startup behavior change:** local schedule callbacks are checked before the runtime starts. Correct stale bindings before retrying. Existing storage layouts from 0.6.0 are unchanged (SQL `0006`, Redis `0004`).
+            **Optional startup notification:** `StartWithReady(ctx, started)` closes a fresh channel after preflight and loop launch, including on scheduler-only nodes. Keep supervising the return value for errors and exit.
 
-            The CLI can now export incremental migration SQL with `db upgrade-sql --from 0002`. For earlier layouts, [drain and back up the namespace before upgrading](https://github.com/mudssky/jobloom/blob/${{ github.sha }}/docs/polyglot-workers.md#5-upgrading-the-shared-store).
+            Storage layouts from 0.6.0 and 0.7.0 are unchanged (SQL `0006`, Redis `0004`). For earlier layouts, [drain and back up the namespace before upgrading](https://github.com/mudssky/jobloom/blob/${{ github.sha }}/docs/polyglot-workers.md#5-upgrading-the-shared-store).
         run: |
           cd "$RUNNER_TEMP/cli"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
