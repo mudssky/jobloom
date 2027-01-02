@@ -427,6 +427,9 @@ func TestParallelWritersAndFullTransactionRetry(t *testing.T) {
 	cfg := config(t)
 	cfg.BusyTimeout = 25 * time.Millisecond
 	a := open(t, cfg)
+	// The first handle set WAL. Reserve the short timeout for contention,
+	// not a second journal-mode change while opening the migrated schema.
+	cfg.PreserveJournalMode = true
 	b := open(t, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
