@@ -1,0 +1,35 @@
+{
+  "id": "cli-upgrade-sql-from",
+  "name": "cli-upgrade-sql-from",
+  "title": "CLI 按已安装修订号导出增量 SQL",
+  "description": "复用现有 SQL 迁移清单，让 db upgrade-sql --from 0002 离线导出后续迁移，执行时先核对源版本和校验和。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
