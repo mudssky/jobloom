@@ -266,6 +266,10 @@ The defaults are queue `default`, one worker and a 30-second renewed lease.
 Set the event or cancel the start task to drain. Honor cancellation on
 ownership loss. Keep CPU-heavy work outside the event loop; cancellation
 cannot forcibly interrupt a synchronous handler running in a thread.
+If a handler propagates cancellation from a child task, the Worker reports
+`internal_error` and leaves the Attempt for lease recovery. A cancelled
+automatic dispatch policy denies that delivery without advancing the Schedule.
+Neither stops the managed loop.
 `JobLoom(observer=ProgressReporter())` opts into sanitized status lines;
 non-TTY streams use plain `key=value`. The bounded `app.observe()` queue
 is best effort, not an audit log.

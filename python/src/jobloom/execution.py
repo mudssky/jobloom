@@ -486,6 +486,10 @@ class Executor:
             if beat.done() and not work.done() and on_cancel is not None:
                 on_cancel()
             await beat
+            # A cancelled child is not a request to stop its supervisor.
+            # Leave the Attempt unacknowledged; parent cancellation still
+            # propagates from the awaits above and cancels both tasks below.
+            require(not work.cancelled(), "internal_error")
             return work.result()
         finally:
             done.set()

@@ -542,3 +542,61 @@ def test_policy_bounds_and_progress_are_independent_of_payload():
     assert "event=rescued" in terminal.getvalue() and "count=2" in terminal.getvalue()
     if importlib.util.find_spec("rich") is not None:
         assert tty._console is not None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_child_does_not_retire_the_only_worker():
+    clock = Clock()
+    stop = asyncio.Event()
+    events = []
+
+    def observe(event):
+        events.append(event)
+        if event.kind == "job_settled":
+            stop.set()
+
+    app = JobLoom(MemoryBackend(clock=clock), observer=observe, poll_interval_ms=5)
+    monitor = app.monitor()
+
+    @app.task()
+    async def work(job):
+        if job.payload_json == "first":
+            child = asyncio.create_task(asyncio.sleep(0))
+            child.cancel()
+            await child
+        return "ok"
+
+    first = (await app.enqueue("work", "first", priority=1)).job
+    second = (await app.enqueue("work", "second")).job
+    await asyncio.wait_for(app.start(stop), 2)
+    assert events[0] == Observation("error", code="internal_error")
+    assert len(events) == 2 and events[1].status == "completed"
+    assert (await app.backend.get_job(second.id)).result_json == "ok"
+    row = await app.backend.get_job(first.id)
+    assert (row.status, row.attempts) == ("running", 1)
+    assert "jobloom_job_duration_seconds_count 1\n" in await monitor.metrics()
+    clock.ms += app.lease_ms
+    assert await app.backend.rescue_expired_leases() == [first.id]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_run_once_still_cancels_the_handler():
+    app = JobLoom()
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    @app.task()
+    async def work(job):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    job = (await app.enqueue("work")).job
+    task = asyncio.create_task(app.run_once())
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert (await app.backend.get_job(job.id)).status == "running"

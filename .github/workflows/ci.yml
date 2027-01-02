@@ -387,3 +387,12 @@ jobs:
           shared-key: rust-website
       - if: env.FULL_SITE == 'true'
         run: pnpm run test:services
+
+  # A filtered workflow can be green with skipped jobs. Keep the default
+  # success() guard so a skipped dependency also skips this release marker.
+  full-ci:
+    needs: [changes, contract, alert-rules, rust, go, go-race, interop, python, typescript, webui, website]
+    if: needs.changes.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "All release gates passed"

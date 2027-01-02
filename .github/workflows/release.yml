@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - id: check
         run: python3 scripts/release.py "$TAG" >> "$GITHUB_OUTPUT"
-      - name: Require the exact commit to have passed CI on main
+      - name: Require the exact commit to have passed full CI on main
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,8 +43,19 @@ jobs:
           test "$GITHUB_REPOSITORY" = mudssky/jobloom
           sha=$(git rev-parse HEAD)
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$sha"
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&head_sha=$sha&status=success" \
-            --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | .head_sha' | grep -Fx "$sha"
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&head_sha=$sha&status=success" \
+            --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | [.id, .head_sha] | @tsv')
+          while read -r run commit; do
+            [[ "$commit" == "$sha" ]] || continue
+            marker=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest" \
+              --jq '.jobs[] | select(.name == "full-ci") | .conclusion')
+            if [[ "$marker" == success ]]; then
+              echo "Full CI passed in run $run"
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "::error::Run JobLoom CI manually on main and wait for full-ci to pass."
+          exit 1
 
   go:
     needs: gate

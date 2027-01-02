@@ -42,7 +42,7 @@ Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL �
 ## 发布人操作
 
 1. 在干净目录检出公开仓库 main 的确定提交，先跑[本地检查](verification.md)。核对版本、协议和迁移说明。TS 还需同步锁文件，Rust 同步 Cargo.lock。首次更新包授权或版本时检查两个 SDK 的 LICENSE 与根目录相同。
-2. 等待 **同一 SHA** 的 JobLoom CI 全绿（含组件、真实数据库及跨语言门禁）。在 GitHub Actions 手动运行 JobLoom Release，输入一个拟用标签，只执行打包演练，不建标签、不上传。下方命令也可以独立执行。
+2. 确认 main 上**同一 SHA** 的 JobLoom CI 运行成功，且该次运行的 `full-ci` 任务成功。路径筛选可能让部分检查跳过，即使整次运行显示绿色也不能发布。若推送未跑全量，在 GitHub Actions 选 **JobLoom CI → Run workflow → main** 补跑；周检不作为发布凭证。再手动运行 **JobLoom Release**，输入拟用标签，只做打包演练，不建标签、不上传。
 3. 确认发布权限和目标，再从已验证的 main 提交创建并推送**一个**组件的注释标签。Go 标签一旦公开就能被模块代理缓存，不能依赖事后删除撤回。分别核对标签远端指向和 Release 工作流结果，不能仅凭标签存在判定包已发布。
 4. `release.yml` 只接受正式三段版本；推标签会检查目标仍是 main 且该提交 CI 已通过。npm / crates.io 在已存在同版本时只比较内容，不重复上传。不要移动已发布标签，失败后先排查权限、版本、工作流及 CDN 状态。若内容错误，提升版本修复。Go CLI 的 GitHub Release 若已存在，不覆盖原附件。
 5. 在全新宿主目录用公开源安装指定版本，运行一个真实任务，确认 SQLite 状态和结果、CLI 版本与校验和。确认无误再公告。

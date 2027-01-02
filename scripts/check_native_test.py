@@ -1,12 +1,26 @@
-"""C76 must not silently skip or substitute a requested historical script."""
+"""Native runner diagnostics and historical Redis script selection."""
 
 import runpy
 import unittest
 from pathlib import Path
 
-source = runpy.run_path(str(Path(__file__).with_name("check-native.py")))["redis_cutover_source"]
+runner = runpy.run_path(str(Path(__file__).with_name("check-native.py")))
+source = runner["redis_cutover_source"]
 SCRIPT = "JOBLOOM_TEST_REDIS_0002_SCRIPT"
 ALIAS = "JOBLOOM_TEST_REDIS_0002"
+
+
+class PythonFailureTests(unittest.TestCase):
+    def test_only_exact_backend_ids_are_safe_parameters(self):
+        label = runner["python_failure_name"]
+        for test in ("test_C63_due_cursor_ties_and_ineligible_page",
+                     "test_atomic_admission_expired_retry_and_clone_bounds"):
+            for backend in ("memory", "sqlite", "postgres", "redis"):
+                name = f"{test}[{backend}]"
+                self.assertEqual(label(name), name)
+            for suffix in ("", "[PRIVATE]", "[redis-PRIVATE]", "[sqlite][PRIVATE]", "[postgres"):
+                self.assertEqual(label(test + suffix), test)
+        self.assertEqual(label("test_invalid\nPRIVATE[redis]"), "<unknown>")
 
 
 class RedisCutoverTests(unittest.TestCase):

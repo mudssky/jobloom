@@ -29,7 +29,7 @@ from .dispatch_support import (
     edit_stored,
     manual,
 )
-from .support import Case, error, http
+from .support import Case, Clock, error, http
 
 pytestmark = pytest.mark.asyncio
 STALE = "invalid_state_transition"
@@ -713,3 +713,54 @@ async def test_calendar_aliases_and_unsupported_rows_do_not_poison_due_page(case
         await denied.declare_schedule(fixed, TARGET, expected_revision=1)
     repaired = await app.declare_schedule(fixed, TARGET, expected_revision=1)
     assert (repaired.revision, repaired.schedule.cron_expr) == (2, valid)
+
+
+async def test_cancelled_policy_child_does_not_retire_the_scheduler():
+    clock = Clock()
+    store = MemoryBackend(clock=clock)
+    stop = asyncio.Event()
+    events = []
+
+    async def approve(req):
+        if req.schedule.id == "a":
+            child = asyncio.create_task(asyncio.sleep(0))
+            child.cancel()
+            await child
+        return True
+
+    def observe(event):
+        events.append((event.kind, event.code))
+        if event.kind == "schedule_settled":
+            stop.set()
+
+    app = dispatcher(store, approve, scheduler_only=True, observer=observe)
+    first = await declare(store, "a")
+    await declare(store, "b")
+    clock.ms = first.next_run_at
+    await asyncio.wait_for(app.start(stop), 2)
+    assert events == [("error", "forbidden"), ("schedule_settled", None)]
+    assert (await store.get_schedule("a")).next_run_at == first.next_run_at
+    assert not await store.list_schedule_deliveries("a")
+    assert len(await store.list_schedule_deliveries("b")) == 1
+
+
+async def test_cancelling_tick_propagates_to_pending_policy():
+    clock = Clock()
+    store = MemoryBackend(clock=clock)
+    clock.ms = (await declare(store)).next_run_at
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def approve(_):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    task = asyncio.create_task(dispatcher(store, approve).tick())
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert cancelled.is_set()
+    assert not await store.list_jobs()

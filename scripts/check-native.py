@@ -71,6 +71,16 @@ def go_cases(log):
         raise SystemExit("Missing Go worker contention coverage")
 
 
+def python_failure_name(name):
+    """Pytest IDs can contain private data; keep only an exact backend parameter."""
+    test, _, params = name.partition("[")
+    if not re.fullmatch(r"test_[A-Za-z0-9_]+", test):
+        return "<unknown>"
+    if params.endswith("]") and params[:-1] in CHECK["BACKENDS"]:
+        return name
+    return test
+
+
 def python_cases(log):
     """Read pytest's machine report, not dots or stdout from the test."""
     root = ET.fromstring(log)
@@ -171,7 +181,7 @@ def run(opts, env, work):
         if opts.sdk == "python" and xml.exists():
             for case in ET.parse(xml).iter("testcase"):
                 if case.find("failure") is not None or case.find("error") is not None:
-                    print("Failed Python test", case.get("name", "").split("[")[0])
+                    print("Failed Python test", python_failure_name(case.get("name", "")))
         raise SystemExit("Native runner failed. Run the SDK suite directly on a disposable database.")
     log = xml.read_text(encoding="utf-8") if opts.sdk == "python" else process.stdout
     return reports(opts.sdk, log)

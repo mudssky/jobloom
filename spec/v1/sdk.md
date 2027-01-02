@@ -195,6 +195,12 @@ during graceful drain. Report failed renewals and rejected or uncertain
 settlements through the existing best-effort local error observation, not
 as confirmed settlements or a reason to replay the handler.
 
+In async runtimes, cancellation of a callback's own dependency is not a
+shutdown request. In Python, an independently cancelled handler leaves the
+Attempt unacknowledged for lease recovery; a cancelled automatic dispatch
+policy cannot authorize delivery or consume that occurrence. Neither should
+terminate the managed loop. Preserve cancellation of the supervising task.
+
 ### Bounded due discovery
 
 Scheduler ticks must **not** call the complete Ops inventory.

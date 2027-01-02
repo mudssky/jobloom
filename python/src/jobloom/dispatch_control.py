@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -85,7 +86,15 @@ class Dispatcher:
         try:
             # As for Job handlers, a blocking synchronous policy must not
             # hold the event loop hostage while a leader guard needs renewal.
-            result = await invoke(self.policy, deepcopy(request))
+            decision = invoke(self.policy, deepcopy(request))
+            if action == "automatic":
+                # A cancelled policy denies only this occurrence. Cancelling
+                # the tick itself still propagates through gather to the policy.
+                (result,) = await asyncio.gather(decision, return_exceptions=True)
+                if isinstance(result, asyncio.CancelledError):
+                    self.app._emit(Observation("error", code="forbidden"))
+            else:
+                result = await decision
         except Exception:  # noqa: BLE001 - fail closed without revealing business input
             fail("forbidden")
         require(result is True, "forbidden")

@@ -57,6 +57,12 @@ observer, expect one `outcome_unknown` error and no confirmed settlement.
 Verify the stored result, no direct replay, and a quiet normal stop. This
 checks the existing acknowledgement rule, not reliable event delivery.
 
+For Python, have a handler await a cancelled child task in the only Worker
+slot. The next Job must run while the first still awaits lease recovery.
+Repeat with an automatic dispatch policy: another due definition can proceed,
+but the denied occurrence stays due. Separately cancel the caller and check
+that cancellation propagates without acknowledging or dispatching work.
+
 ## M8 governance inventory
 
 The [governance rules](../README.md#18-claim-protection-and-recovery-m8)
