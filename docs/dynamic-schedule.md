@@ -1,6 +1,6 @@
 # 动态增删探测源：一个调度器，多条宿主策略
 
-假设管理员随时能添加目录、改探测周期、暂停或移除目录。Go SDK v0.8.0 支持按版本注销计划，但注销计划不会删除宿主的业务策略。这里不必为每个源注册一个闭包：让 JobLoom 每秒唤醒一次扫描器，宿主只领取当前仍有效且已到期的策略。
+假设管理员随时能添加目录、改探测周期、暂停或移除目录。Go SDK v0.9.0 支持按版本注销计划，但注销计划不会删除宿主的业务策略。这里不必为每个源注册一个闭包：让 JobLoom 每秒唤醒一次扫描器，宿主只领取当前仍有效且已到期的策略。
 
 ## 运行
 
@@ -17,7 +17,7 @@ go test -race ./examples/dynamic_schedule
 
 ```sh
 go mod init example.org/monitor
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.8.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.9.0
 go run .
 ```
 

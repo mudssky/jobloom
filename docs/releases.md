@@ -1,8 +1,16 @@
 # JobLoom 组件发布
 
+## 0.9.0
+
+本次对应 `go/v0.9.0`、`rust/v0.9.0`、`ts/v0.9.0` 和 [Python 0.9.0 源码](../python/README.md#install-from-github)。沿用 Spec v1、SQL `0006` 和 Redis `0004`。从 0.8.0 升级无需迁移。
+
+- 四个 SDK 的可选 Monitor 新增当前扫描耗时和连续扫描失败次数。只接受原七组指标的采集器需先更新白名单。按[接入指南](best-practices.md#先区分采集故障和调度落后)配置 Prometheus 规则，SDK 不会自动安装或投递告警。
+- 停机时区分停止领取和排空在途工作。Go 和 TypeScript 在排空期间保留续租、结算失败的本地错误事件。回执丢失时先核对原存储，不要直接重放。
+- Python 处理器或自动派发策略等待的子任务被取消后，托管循环仍可继续。未确认的任务等待租约回收，未经授权的计划不会派发。
+
 ## 0.8.0
 
-本次对应 `go/v0.8.0`、`rust/v0.8.0`、`ts/v0.8.0` 和 [Python 0.8.0 源码](../python/README.md#install-from-github)。沿用 Spec v1、SQL `0006` 和 Redis `0004`。从 0.7.0 升级无需迁移，原有启动方式仍然可用。
+本次对应 `go/v0.8.0`、`rust/v0.8.0`、`ts/v0.8.0` 和 [Python 0.8.0 源码](https://github.com/mudssky/jobloom/tree/8fadd832c84e604759e10292212b689aa6a68ecf/python)。沿用 Spec v1、SQL `0006` 和 Redis `0004`。从 0.7.0 升级无需迁移，原有启动方式仍然可用。
 
 四种 SDK 均可在预检通过、后台循环启动后[通知宿主一次](best-practices.md#回调版本与启动检查)，纯调度器也适用。启动失败或提前取消不会通知成功。宿主仍需监督退出结果，不能把通知当成持续健康或已获得领导权的证明。
 
@@ -59,13 +67,13 @@ Go、Rust、TypeScript 的 SDK 版本分别管理。0.1.0 使用 Spec v1、SQL �
 
 ```sh
 out=$(mktemp -d)
-scripts/release-cli.sh 0.8.0 "$out/cli"
+scripts/release-cli.sh 0.9.0 "$out/cli"
 (cd ts && npm ci --ignore-scripts && npm pack --pack-destination "$out")
-python3 scripts/release.py ts/v0.8.0 --archive "$out/jobloom-0.8.0.tgz"
-npm publish "$out/jobloom-0.8.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
+python3 scripts/release.py ts/v0.9.0 --archive "$out/jobloom-0.9.0.tgz"
+npm publish "$out/jobloom-0.9.0.tgz" --dry-run --ignore-scripts --registry=https://registry.npmjs.org/ --access public
 cargo package --locked --manifest-path rust/Cargo.toml
 cargo publish --locked --dry-run --manifest-path rust/Cargo.toml
-python3 scripts/release.py rust/v0.8.0 --archive rust/target/package/jobloom-0.8.0.crate
+python3 scripts/release.py rust/v0.9.0 --archive rust/target/package/jobloom-0.9.0.crate
 ```
 
-发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.8.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。
+发布后给两个归档检查命令追加 `--registry verify` 进行公开包比对。Go 使用 `go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.9.0` 核实模块标签能解析，并执行 `jobloom --version` 核对；CLI 未加入 PATH 时从 Go 安装目录运行。

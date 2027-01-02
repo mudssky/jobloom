@@ -8,7 +8,7 @@ start a worker, install signal handlers, or load a database driver.
 In your application, install the [npm package](https://www.npmjs.com/package/jobloom):
 
 ```sh
-npm install jobloom@0.8.0
+npm install jobloom@0.9.0
 ```
 
 Node.js 22.16+ includes SQLite. Save the following as `reading.mjs` and

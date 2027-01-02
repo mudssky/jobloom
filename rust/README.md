@@ -6,11 +6,11 @@ default. No external broker or web framework required.
 ## Install in an application
 
 Use [crates.io](https://crates.io/crates/jobloom) and [API docs](https://docs.rs/jobloom/).
-In a Cargo application choose `cargo add jobloom@0.8.0` for Memory, **or** use
+In a Cargo application choose `cargo add jobloom@0.9.0` for Memory, **or** use
 the following for the standalone SQLite example (stable Rust and a C toolchain):
 
 ```sh
-cargo add jobloom@0.8.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+cargo add jobloom@0.9.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
 In a new demo project, save [reading_sqlite.rs](https://github.com/mudssky/jobloom/blob/main/rust/examples/reading_sqlite.rs)

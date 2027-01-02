@@ -8,7 +8,8 @@
 
 JobLoom is an MIT-licensed, embeddable job queue, batch `Run` engine, cron scheduler, and lightweight dynamic runtime config layer for **Rust, Go, Python, and TypeScript**. Point your existing **PostgreSQL**, **SQLite**, or standalone **Redis** at JobLoom (or use **Memory** in tests) to coordinate multi-process, cross-language workers — for example, a Go API control plane dispatching jobs to Python crawler/AI workers and TypeScript workers — without deploying RabbitMQ, Kafka, Temporal, or a separate config center.
 
-> **Upgrading to 0.8.0?** Use the optional [startup notification](./spec/v1/sdk.md#managed-startup-notification) to gate readiness. The runtime [rejects stale schedule callbacks at startup](./spec/v1/sdk.md#callback-binding-preflight).
+> **Upgrading to 0.9.0?** The optional Monitor adds [two scheduler gauges](./spec/v1/observability.md#get-apiv1metrics). Update strict metric allowlists before upgrading.
+> Use the optional [startup notification](./spec/v1/sdk.md#managed-startup-notification) to gate readiness. The runtime [rejects stale schedule callbacks at startup](./spec/v1/sdk.md#callback-binding-preflight).
 > Storage is unchanged from 0.6.0 (SQL `0006` or Redis `0004`). From an older layout:
 > [Drain, back up and upgrade the whole namespace](./docs/polyglot-workers.md#5-upgrading-the-shared-store).
 > Do not mix old and new processes. Review stored schedules against the
@@ -106,25 +107,25 @@ Choose **one** SDK. No repository checkout is needed.
 **TypeScript**
 
 ```sh
-npm install jobloom@0.8.0
+npm install jobloom@0.9.0
 ```
 
 **Rust**
 
 ```sh
-cargo add jobloom@0.8.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
+cargo add jobloom@0.9.0 --features sqlite && cargo add tokio --features macros,rt-multi-thread && cargo add serde_json
 ```
 
 **Go** (pure Go, zero CGO)
 
 ```sh
-go get github.com/mudssky/jobloom/go/backend/sqlite@v0.8.0
+go get github.com/mudssky/jobloom/go/backend/sqlite@v0.9.0
 ```
 
 **Python**
 
 ```sh
-python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@8fadd832c84e604759e10292212b689aa6a68ecf#subdirectory=python"
+python -m pip install "jobloom[sqlite] @ git+https://github.com/mudssky/jobloom.git@e98d06a485414d32da704bb867dfe45fc5144a84#subdirectory=python"
 ```
 
 ## Run your first SQLite job
@@ -167,7 +168,7 @@ try {
 Install the standalone Go CLI (`jobloom`) from [Releases](https://github.com/mudssky/jobloom/releases) or with Go:
 
 ```sh
-go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.8.0
+go install github.com/mudssky/jobloom/go/cmd/jobloom@v0.9.0
 JOBLOOM_DSN=sqlite:reading.db jobloom ui --addr 127.0.0.1:0
 ```
 
