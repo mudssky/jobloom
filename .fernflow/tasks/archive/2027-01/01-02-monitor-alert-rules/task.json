@@ -1,0 +1,35 @@
+{
+  "id": "monitor-alert-rules",
+  "name": "monitor-alert-rules",
+  "title": "提供可验证的采集故障与调度延迟告警规则",
+  "description": "复用 v1 指标提供可直接验证的 Prometheus 告警规则、故障样例和排查步骤，避免断采被误判为零延迟。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "fernflow",
+  "assignee": "fernflow",
+  "createdAt": "2027-01-02",
+  "completedAt": "2027-01-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": "01-02-runtime-fault-detection",
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "fernflow": {
+      "contributors": [
+        {
+          "model": "gpt-6.3-astra",
+          "host": "codex"
+        }
+      ]
+    }
+  }
+}
