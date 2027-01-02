@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jobloom"
-version = "0.8.0"
+version = "0.9.0"
 description = "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI (Python SDK, Spec v1)"
 readme = "README.md"
 license = "MIT"
