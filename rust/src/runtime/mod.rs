@@ -359,6 +359,7 @@ impl JobLoom {
             .controls
             .send_replace(Controls::resolve(&options, &serde_json::Value::Null));
         tokio::select! {
+            biased;
             () = stop.cancelled() => return Ok(()),
             () = self.sync_configs_once(&queues[0], &options, &mut previous) => {}
         }
@@ -373,20 +374,20 @@ impl JobLoom {
             status: initial.status,
             ttl_ms: self.lease_duration_ms,
         });
-        let mut worker_registered = false;
-        if let Some(req) = worker_registration.clone()
-            && !stop.is_cancelled()
-        {
-            match self.backend.upsert_worker(req).await {
-                Ok(_) => worker_registered = true,
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(reg) = worker_registration.clone() {
+            let worker_registered = match self.backend.upsert_worker(reg.clone()).await {
+                Ok(_) => true,
                 Err(e) if self.backend.mode() != BackendMode::RedisMemoryFallback => {
                     self.observe_error(&e);
+                    false
                 }
-                Err(_) => {}
-            }
+                Err(_) => false,
+            };
             let loom = self.clone();
             let halt = child.clone();
-            let reg = worker_registration.clone().expect("registration");
             let period = Duration::from_millis((self.lease_duration_ms as u64 / 3).max(1));
             tasks.spawn(async move {
                 loom.worker_heartbeat_loop(reg, worker_registered, period, halt)
@@ -440,29 +441,36 @@ impl JobLoom {
             }
         }
         child.cancel();
-        if worker_registration.is_some() {
-            let mut hb = WorkerHeartbeatRequest::new(&self.instance_id);
-            hb.status = Some(WorkerStatus::Draining);
-            hb.ttl_ms = self.lease_duration_ms;
-            let _ = self.backend.heartbeat_worker(hb).await;
-        }
-        let drained = timeout(options.shutdown_grace, async {
-            while let Some(result) = tasks.join_next().await {
-                crashed |= result.is_err();
-            }
-        })
-        .await;
-        if drained.is_err() {
-            tasks.shutdown().await;
+        // The grace clock protects handlers even if presence is blocked.
+        // Join the write before deregistering; dropping it cannot prove rollback.
+        let mark_draining = async {
             if worker_registration.is_some() {
-                let _ = self.backend.deregister_worker(&self.instance_id).await;
+                let mut hb = WorkerHeartbeatRequest::new(&self.instance_id);
+                hb.status = Some(WorkerStatus::Draining);
+                hb.ttl_ms = self.lease_duration_ms;
+                let _ = self.backend.heartbeat_worker(hb).await;
             }
+        };
+        let drain = async {
+            let result = timeout(options.shutdown_grace, async {
+                while let Some(result) = tasks.join_next().await {
+                    crashed |= result.is_err();
+                }
+            })
+            .await;
+            if result.is_err() {
+                tasks.shutdown().await;
+            }
+            result
+        };
+        let (drained, ()) = tokio::join!(drain, mark_draining);
+        if worker_registration.is_some() {
+            let _ = self.backend.deregister_worker(&self.instance_id).await;
+        }
+        if drained.is_err() {
             return Err(JobLoomError::BackendUnavailable(
                 "shutdown grace elapsed".into(),
             ));
-        }
-        if worker_registration.is_some() {
-            let _ = self.backend.deregister_worker(&self.instance_id).await;
         }
         if crashed {
             return Err(JobLoomError::Internal(
@@ -501,7 +509,7 @@ impl JobLoom {
                 hb.ttl_ms = self.lease_duration_ms;
                 match self.backend.heartbeat_worker(hb).await {
                     Ok(_) => Ok(()),
-                    Err(JobLoomError::NotFound(_)) => {
+                    Err(JobLoomError::NotFound(_)) if !stop.is_cancelled() => {
                         self.backend.upsert_worker(reg.clone()).await.map(|_| ())
                     }
                     Err(e) => Err(e),
@@ -657,12 +665,13 @@ impl JobLoom {
                 });
             // Expiry settles waiting work even when no handlers are present,
             // every queue is paused, or physical cleanup is disabled.
-            if let Some(store) = self.backend.governance_store()
+            if !stop.is_cancelled()
+                && let Some(store) = self.backend.governance_store()
                 && let Err(error) = store.expire_jobs(16).await
             {
                 self.observe_error(&error);
             }
-            let schedules = if self.backend.schedule_available() {
+            let schedules = if !stop.is_cancelled() && self.backend.schedule_available() {
                 self.backend
                     .rescue_schedule_leases()
                     .await

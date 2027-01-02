@@ -198,16 +198,7 @@ class Scheduler:
         """Cancel a blocked authority read on shutdown as well as task cancellation."""
         if stop.is_set() or not (self._handlers or self._declarations):
             return
-        check = asyncio.create_task(self._preflight())
-        stopped = asyncio.create_task(stop.wait())
-        try:
-            await asyncio.wait((check, stopped), return_when=asyncio.FIRST_COMPLETED)
-            if not stop.is_set():
-                await check
-        finally:
-            check.cancel()
-            stopped.cancel()
-            await asyncio.gather(check, stopped, return_exceptions=True)
+        await self.app._startup_check(self._preflight(), stop)
 
     async def manual(self, schedule_id: str) -> tuple[ScheduleRun, asyncio.Task]:
         require(valid_id(schedule_id))

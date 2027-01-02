@@ -15,7 +15,7 @@ from collections.abc import (
 )
 from contextlib import suppress
 from dataclasses import MISSING, replace
-from typing import Any
+from typing import Any, TypeVar
 
 from .calendar import stamp, wall_ms
 from .config import (
@@ -84,6 +84,7 @@ from .store import Backend
 
 _RETRY = RetryPolicy()
 _CACHE = CachePolicy()
+_T = TypeVar("_T")
 
 
 def _backend_default_intervals(backend: Backend) -> tuple[int, int]:
@@ -749,13 +750,16 @@ class JobLoom:
             self._emit(Observation("error", code=error_code(exc)))
 
     async def _reconcile(self) -> None:
+        epoch = self._epoch
         count = len(await self.backend.rescue_expired_leases())
         try:
+            if self._stopped(epoch):
+                return
             if hasattr(self.backend, "expire_jobs") and getattr(
                 self.backend, "governance_enabled", True
             ):
                 await self.expire_jobs()
-            if self._scheduler.available():
+            if not self._stopped(epoch) and self._scheduler.available():
                 count += len(await self.backend.rescue_schedule_leases())
         finally:
             if count:
@@ -891,6 +895,17 @@ class JobLoom:
         worker_id: str | None = None,
     ) -> EffectiveConfig:
         """Resolve global < service < queue < worker config using RFC 7396 merge."""
+        return await self._resolve_config(namespace, service_name, queue, worker_id)
+
+    async def _resolve_config(
+        self,
+        namespace: str,
+        service_name: str | None = None,
+        queue: str | None = None,
+        worker_id: str | None = None,
+        *,
+        stop: asyncio.Event | None = None,
+    ) -> EffectiveConfig:
         require(hasattr(self.backend, "get_config"), "backend_unavailable")
         require(valid_config_namespace(namespace))
         svc = self.service_name if service_name is None else service_name
@@ -904,6 +919,8 @@ class JobLoom:
             ("queue", qname),
             ("worker", wid),
         ):
+            if stop is not None and stop.is_set():
+                break  # A driver may return a late reply despite cancellation.
             if not sid:
                 continue
             entry = await self.backend.get_config(st, sid, namespace=namespace)
@@ -958,7 +975,9 @@ class JobLoom:
         )
         self._worker_registered = True
 
-    async def _heartbeat_worker(self) -> None:
+    async def _heartbeat_worker(self, stop: asyncio.Event) -> None:
+        if stop.is_set():
+            return
         if not self._worker_registered:
             await self._register_worker()
             return
@@ -972,10 +991,10 @@ class JobLoom:
                 concurrency=self._local_limit,
             )
         except JobLoomError as exc:
-            if exc.code == "not_found":
-                await self._register_worker()
-            else:
+            if exc.code != "not_found":
                 raise
+            if not stop.is_set():
+                await self._register_worker()
 
     async def _worker_heartbeat_loop(self, stop: asyncio.Event) -> None:
         pause = self.lease_ms / 3000
@@ -986,7 +1005,7 @@ class JobLoom:
             except asyncio.TimeoutError:
                 pass
             try:
-                await self._heartbeat_worker()
+                await self._heartbeat_worker(stop)
             except Exception as exc:  # noqa: BLE001 - isolate backend failures
                 self._emit(Observation("error", code=error_code(exc)))
 
@@ -1072,11 +1091,39 @@ class JobLoom:
         if workers_enabled:
             self._ensure_workers(stop)
 
+    @staticmethod
+    async def _startup_check(
+        check: Coroutine[Any, Any, _T],
+        stop: asyncio.Event,
+        *,
+        stop_on_cancel: bool = False,
+    ) -> _T | None:
+        """Join cancelled startup checks before returning control to the host."""
+        pending = asyncio.create_task(check)
+        stopped = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait((pending, stopped), return_when=asyncio.FIRST_COMPLETED)
+            if not stop.is_set():
+                return await pending
+        except asyncio.CancelledError:
+            # After preflight start() owns the stop signal. Set it before
+            # cancelling a read that might otherwise continue to the next scope.
+            if stop_on_cancel:
+                stop.set()
+            raise
+        finally:
+            pending.cancel()
+            stopped.cancel()
+            await asyncio.gather(pending, stopped, return_exceptions=True)
+        return None
+
     async def _sync_configs_once(
         self,
         previous: dict[str, tuple[int, str]],
         stop: asyncio.Event,
         workers_enabled: bool,
+        *,
+        initial: bool = False,
     ) -> None:
         namespaces = [RUNTIME_NAMESPACE] + [
             ns for ns in self._config_subscribers if ns != RUNTIME_NAMESPACE
@@ -1085,10 +1132,17 @@ class JobLoom:
             if stop.is_set():
                 return
             try:
-                eff = await self.get_effective_config(ns)
+                # Only interrupt startup reads, never the host's change callbacks.
+                read = self._resolve_config(ns, stop=stop)
+                if initial:
+                    eff = await self._startup_check(read, stop, stop_on_cancel=True)
+                else:
+                    eff = await read
             except Exception as exc:  # noqa: BLE001
                 self._emit(Observation("error", code=error_code(exc)))
                 continue
+            if eff is None or stop.is_set():
+                return
             snapshot = (eff.revision, encode_json(eff.config))
             if previous.get(ns) == snapshot:
                 continue
@@ -1096,6 +1150,8 @@ class JobLoom:
             if ns == RUNTIME_NAMESPACE:
                 self._apply_runtime_config(eff.config, stop, workers_enabled)
             for cb in list(self._config_subscribers.get(ns, ())):
+                if stop.is_set():
+                    return
                 try:
                     res = cb(replace(eff, config=snapshot_json(eff.config)))
                     if inspect.isawaitable(res):
@@ -1158,13 +1214,19 @@ class JobLoom:
             needs_drain = True
             if self._supports_configs():
                 previous: dict[str, tuple[int, str]] = {}
-                await self._sync_configs_once(previous, stop, workers_enabled=False)
+                await self._sync_configs_once(
+                    previous, stop, workers_enabled=False, initial=True
+                )
+                if stop.is_set():
+                    return
                 self._spawn(self._config_watch_loop(previous, stop, workers_enabled))
             if not self._scheduler_only and self._supports_workers():
                 try:
                     await self._register_worker()
                 except Exception as exc:  # noqa: BLE001 - retry on heartbeat loop if backend is offline
                     self._emit(Observation("error", code=error_code(exc)))
+                if stop.is_set():
+                    return
                 self._spawn(self._worker_heartbeat_loop(stop))
             if workers_enabled:
                 self._ensure_workers(stop)
@@ -1192,7 +1254,8 @@ class JobLoom:
         self._epoch += 1
         self._wake_slots()
         deadline = asyncio.get_running_loop().time() + self._grace
-        if self._worker_registered and self._supports_workers():
+
+        async def mark_draining() -> None:
             with suppress(Exception):
                 await self.backend.heartbeat_worker(
                     self.instance_id,
@@ -1216,11 +1279,18 @@ class JobLoom:
                     await asyncio.sleep(0)
                     fail("backend_unavailable")
 
+        # Presence I/O must not extend the handler grace period. Keep this write
+        # out of the cancellation set and join it before deregistration.
+        draining = None
+        if self._worker_registered and self._supports_workers():
+            draining = asyncio.create_task(mark_draining())
         try:
             await wait_until_idle()
             self._spawn(self._scheduler.release())
             await wait_until_idle()
         finally:
+            if draining is not None:
+                await draining
             if self._worker_registered and self._supports_workers():
                 self._worker_registered = False
                 with suppress(Exception):

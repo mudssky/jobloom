@@ -73,6 +73,8 @@ export interface ChunkOptions {
   signal?: AbortSignal
 }
 
+type ConfigTarget = { serviceName?: string; queue?: string; workerId?: string }
+
 interface Registration {
   handler: JobHandler
   retry: Required<RetryPolicy>
@@ -619,12 +621,12 @@ export class JobLoom {
     }
   }
 
-  async #rescue() {
+  async #rescue(signal: AbortSignal) {
     const jobs = await this.backend.rescueExpiredLeases()
     let schedules = 0
     try {
-      if (this.backend.governanceEnabled !== false && this.backend.expireJobs) await this.backend.expireJobs()
-      if (scheduleAvailable(this.backend)) schedules = (await this.backend.rescueScheduleLeases()).length
+      if (!signal.aborted && this.backend.governanceEnabled !== false && this.backend.expireJobs) await this.backend.expireJobs()
+      if (!signal.aborted && scheduleAvailable(this.backend)) schedules = (await this.backend.rescueScheduleLeases()).length
     } finally {
       if (jobs.length || schedules) this.#emit({ kind: 'rescued', jobs: jobs.length, schedules })
     }
@@ -691,10 +693,11 @@ export class JobLoom {
   }
 
   /** Resolve global < service < queue < worker config using RFC 7396 merge. */
-  async getEffectiveConfig(
-    namespace = RUNTIME_NAMESPACE,
-    opts: { serviceName?: string; queue?: string; workerId?: string } = {},
-  ): Promise<EffectiveConfig> {
+  async getEffectiveConfig(namespace = RUNTIME_NAMESPACE, opts: ConfigTarget = {}): Promise<EffectiveConfig> {
+    return this.#effectiveConfig(namespace, opts)
+  }
+
+  async #effectiveConfig(namespace: string, opts: ConfigTarget, signal?: AbortSignal) {
     check(validConfigNamespace(namespace))
     const store = this.#configStore()
     const svc = opts.serviceName ?? this.serviceName
@@ -710,6 +713,7 @@ export class JobLoom {
     ] as const) {
       if (!sid) continue
       const entry = await store.getConfig(st, sid, namespace)
+      signal?.throwIfAborted()
       if (entry) {
         merged = mergeConfigPatch(merged, entry.config)
         revSum += entry.revision
@@ -802,7 +806,8 @@ export class JobLoom {
     for (const ns of namespaces) {
       if (group.admission.signal.aborted) return
       try {
-        const eff = await this.getEffectiveConfig(ns)
+        const eff = await this.#effectiveConfig(ns, {}, group.admission.signal)
+        if (group.admission.signal.aborted) return
         const snapshot = JSON.stringify(eff)
         if (previous.get(ns) === snapshot) continue
         previous.set(ns, snapshot)
@@ -899,7 +904,7 @@ export class JobLoom {
       }
     }
     const heartbeatPeriod = Math.max(1, Math.floor(leaseMs / 3))
-    group.track((async () => {
+    const presence = group.track((async () => {
       while (!admission.aborted) {
         await wait(heartbeatPeriod, admission)
         if (admission.aborted) break
@@ -914,7 +919,7 @@ export class JobLoom {
                 workerId: this.instanceId, status: liveStatus, ttlMs: leaseMs, concurrency: this.#localLimit,
               })
             } catch (error) {
-              if (error instanceof JobLoomError && error.code === 'not_found') {
+              if (!admission.aborted && error instanceof JobLoomError && error.code === 'not_found') {
                 await this.#registerWorker(liveStatus)
               } else throw error
             }
@@ -933,7 +938,7 @@ export class JobLoom {
       await stopRenewal()
       await this.#scheduler.release()
     }))
-    group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue()))
+    group.track(this.#loop(group, () => rescueIntervalMs, () => this.#rescue(admission)))
     if (this.#maintenance) group.track(this.#maintain(group, this.#maintenance), this.#error)
     // A host notification must never delay shutdown or break the runtime.
     if (onStarted) void Promise.resolve().then(() => {
@@ -943,11 +948,11 @@ export class JobLoom {
       admission.addEventListener('abort', () => resolve(), { once: true })
     })
     signal?.removeEventListener('abort', stop)
-    if (registered) {
-      try {
-        await this.backend.heartbeatWorker({ workerId: this.instanceId, status: 'draining', ttlMs: leaseMs })
-      } catch { /* best-effort status transition during shutdown */ }
-    }
+    // Serialize presence writes, but let the handler grace clock run even
+    // while a heartbeat is blocked. Always join it before deregistering.
+    const draining = presence.then(async () => {
+      if (registered) await this.backend.heartbeatWorker({ workerId: this.instanceId, status: 'draining', ttlMs: leaseMs })
+    }).catch(() => { /* best-effort status transition during shutdown */ })
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const timedOut = new Promise<never>((_, reject) => {
@@ -957,6 +962,7 @@ export class JobLoom {
     } finally {
       clearTimeout(timer)
       group.work.abort()
+      await draining
       if (registered) {
         try { await this.backend.deregisterWorker(this.instanceId) } catch { /* best-effort deregister */ }
       }

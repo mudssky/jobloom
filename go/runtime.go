@@ -273,27 +273,20 @@ func (l *Loom) StartWithReady(ctx context.Context, started chan<- struct{}) erro
 	if configs {
 		l.syncConfigsOnce(g, previous)
 	}
-	var workerStore WorkerStore
+	workerStore, _ := l.backend.(WorkerStore)
 	var hbDone chan struct{}
-	if !l.options.SchedulerOnly {
-		if ws, ok := l.backend.(WorkerStore); ok {
-			workerStore = ws
-			registered := false
-			if ctx.Err() == nil {
-				if _, err := ws.UpsertWorker(ctx, l.workerRegistration(g)); err != nil {
-					if ctx.Err() == nil {
-						l.observeError(err)
-					}
-				} else {
-					registered = true
-				}
-			}
-			hbDone = make(chan struct{})
-			go func() {
-				defer close(hbDone)
-				l.workerPresence(g, ws, registered)
-			}()
+	// Only deregister if registration was attempted: the initial config read
+	// may have been cancelled while waiting on the same exhausted pool.
+	if workerStore != nil && !l.options.SchedulerOnly && ctx.Err() == nil {
+		_, err := workerStore.UpsertWorker(ctx, l.workerRegistration(g))
+		if err != nil && ctx.Err() == nil {
+			l.observeError(err)
 		}
+		hbDone = make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			l.workerPresence(g, workerStore, err == nil)
+		}()
 	}
 	l.mu.Lock()
 	l.ensureWorkers(g)
@@ -319,9 +312,6 @@ func (l *Loom) StartWithReady(ctx context.Context, started chan<- struct{}) erro
 	l.mu.Lock()
 	g.stopping = true
 	l.mu.Unlock()
-	if hbDone != nil {
-		<-hbDone
-	}
 	done := make(chan struct{})
 	go func() { g.wg.Wait(); close(done) }()
 	grace := time.NewTimer(l.options.ShutdownTimeout)
@@ -334,7 +324,10 @@ func (l *Loom) StartWithReady(ctx context.Context, started chan<- struct{}) erro
 		l.observeError(ErrBackendUnavailable)
 		shutdownErr = ErrBackendUnavailable
 	}
-	if workerStore != nil {
+	if hbDone != nil {
+		// Do not let a slow heartbeat extend the grace for handlers, but
+		// never race a still pending presence write with deregistration.
+		<-hbDone
 		deregCtx, stop := context.WithTimeout(context.Background(), min(l.options.ShutdownTimeout, 5*time.Second))
 		_, err := workerStore.DeregisterWorker(deregCtx, l.instanceID)
 		stop()
@@ -386,6 +379,9 @@ func (l *Loom) workerPresence(g *runGroup, ws WorkerStore, registered bool) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			beat, finish := context.WithTimeout(ctx, period)
 			reg := l.workerRegistration(g)
 			var err error
@@ -396,7 +392,7 @@ func (l *Loom) workerPresence(g *runGroup, ws WorkerStore, registered bool) {
 				}
 			} else {
 				_, err = ws.HeartbeatWorker(beat, reg)
-				if errors.Is(err, ErrNotFound) {
+				if errors.Is(err, ErrNotFound) && ctx.Err() == nil {
 					_, err = ws.UpsertWorker(beat, reg)
 				}
 			}
@@ -457,6 +453,9 @@ func (l *Loom) syncConfigsOnce(g *runGroup, previous map[string]EffectiveConfig)
 		handlers := slices.Clone(l.configSubscribers[ns])
 		l.mu.RUnlock()
 		for _, h := range handlers {
+			if ctx.Err() != nil {
+				return
+			}
 			l.deliverConfig(ctx, h, eff)
 		}
 	}

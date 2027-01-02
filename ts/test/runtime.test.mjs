@@ -229,6 +229,88 @@ test('scheduler-only startup needs no bindings or waiting receiver', { timeout: 
   } finally { await app.stop(); await retry }
 })
 
+test('C37 stop during startup config discards the read and skips later scopes until restart', { timeout: 4000 }, async t => {
+  const app = new JobLoom(), entered = deferred(), release = deferred(), ctrl = new AbortController()
+  const read = t.mock.method(app.backend, 'getConfig', async () => {
+    entered.resolve()
+    await release.promise
+    return { config: { draining: true }, revision: 1 }
+  })
+  const presence = t.mock.method(app.backend, 'upsertWorker'), notify = t.mock.fn()
+  const running = app.start(ctrl.signal, notify)
+  await entered.promise
+  ctrl.abort()
+  release.resolve()
+  await running
+  assert.equal(read.mock.callCount(), 1)
+  assert.equal(presence.mock.callCount(), 0)
+  assert.equal(notify.mock.callCount(), 0)
+  read.mock.restore()
+  const ready = deferred(), retry = app.start(undefined, ready.resolve)
+  await ready.promise
+  await app.stop()
+  await retry
+  assert.equal(presence.mock.callCount(), 1)
+})
+
+test('stop joins in-flight recovery without starting another cleanup write', { timeout: 4000 }, async t => {
+  const app = new JobLoom(), entered = deferred(), release = deferred()
+  t.mock.method(app.backend, 'rescueExpiredLeases', async () => { entered.resolve(); await release.promise; return [] })
+  const expire = t.mock.method(app.backend, 'expireJobs'), rescue = t.mock.method(app.backend, 'rescueScheduleLeases')
+  const running = app.start()
+  await entered.promise
+  const stopping = app.stop()
+  release.resolve()
+  await Promise.all([running, stopping])
+  assert.equal(expire.mock.callCount(), 0)
+  assert.equal(rescue.mock.callCount(), 0)
+})
+
+test('C31 a missing heartbeat during shutdown cannot register the worker again', { timeout: 4000 }, async t => {
+  const app = new JobLoom({ leaseMs: 90 }), entered = deferred(), release = deferred()
+  const presence = t.mock.method(app.backend, 'upsertWorker')
+  t.mock.method(app.backend, 'heartbeatWorker', async () => {
+    entered.resolve()
+    await release.promise
+    throw new JobLoomError('not_found')
+  })
+  const running = app.start()
+  await entered.promise
+  const stopping = app.stop()
+  release.resolve()
+  await Promise.all([running, stopping])
+  assert.equal(presence.mock.callCount(), 1)
+})
+
+test('C31 blocked draining heartbeat cannot delay handler cancellation or race deregistration', { timeout: 4000 }, async t => {
+  const app = new JobLoom({ shutdownTimeoutMs: 40 }), started = deferred(), draining = deferred(), release = deferred()
+  const heartbeat = app.backend.heartbeatWorker.bind(app.backend)
+  t.mock.method(app.backend, 'heartbeatWorker', async input => {
+    if (input.status === 'draining') { draining.resolve(); await release.promise }
+    return heartbeat(input)
+  })
+  const deregister = t.mock.method(app.backend, 'deregisterWorker')
+  app.registerJob('fetch', async (_, { signal }) => {
+    started.resolve(signal)
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    return 1
+  })
+  const { job } = await app.enqueue('fetch')
+  const running = app.start()
+  const signal = await started.promise
+  const done = Promise.allSettled([running, app.stop()])
+  try {
+    await draining.promise
+    await eventually(() => signal.aborted, 'handler did not receive shutdown cancellation', 1000)
+    assert.equal(deregister.mock.callCount(), 0)
+    await assert.rejects(app.start(), { code: 'already_exists' })
+  } finally { release.resolve(); await done }
+  assert.deepEqual((await done).map(r => r.reason?.code), ['backend_unavailable', 'backend_unavailable'])
+  assert.equal(deregister.mock.callCount(), 1)
+  assert.equal((await app.backend.getJob(job.id)).status, 'running')
+  assert.equal((await app.backend.listWorkers({}))[0].status, 'offline')
+})
+
 test('shutdown stops admission, drains an acknowledged callback and can restart cleanly', { timeout: 4000 }, async () => {
   const started = deferred(), finish = deferred(), ctrl = new AbortController()
   const app = new JobLoom({ pollIntervalMs: 10 })

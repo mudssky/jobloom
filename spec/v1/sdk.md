@@ -183,6 +183,14 @@ against exit, cancellation and a startup deadline; an already known exit
 or cancellation takes precedence. Disarm only the deadline on success,
 keep supervising exit and drain the old runtime before retrying.
 
+When applying the existing shutdown rules, distinguish stopping admissions
+from draining admitted work. Propagate stop to cancellable admission reads,
+discard late startup configuration and check stop before the next operation.
+Do not initiate registration after observing stop. A blocked presence update
+must not postpone the cancellation deadline for active handlers. This is not
+a promise that a driver can interrupt an in-flight write: preserve ownership
+checks, serialize cleanup and never infer rollback from cancellation.
+
 ### Bounded due discovery
 
 Scheduler ticks must **not** call the complete Ops inventory.

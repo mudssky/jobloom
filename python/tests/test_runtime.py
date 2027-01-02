@@ -178,6 +178,73 @@ async def test_scheduler_only_signals_once_without_waiter_or_completed_tick():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["shutdown", "cancel"])
+async def test_stop_joins_initial_config_read_and_discards_late_result(action):
+    app = JobLoom()
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started, changes = asyncio.Event(), []
+    app.on_config_change("runtime", changes.append)
+    read = app.backend.get_config
+    scopes = []
+
+    async def blocked(*args, **kwargs):
+        scopes.append(args[0])
+        if not entered.is_set():
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()  # driver finishes cleanup with a late reply
+        return await read(*args, **kwargs)
+
+    app.backend.get_config = blocked
+    runtime = asyncio.create_task(app.start(started=started))
+    await asyncio.wait_for(entered.wait(), 2)
+    shutdown = None
+    if action == "cancel":
+        runtime.cancel()
+    else:
+        shutdown = asyncio.create_task(app.shutdown())
+    try:
+        await asyncio.wait_for(cancelled.wait(), 2)
+        assert not runtime.done() and (shutdown is None or not shutdown.done())
+    finally:
+        release.set()
+        if shutdown is None:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(runtime, 2)
+        else:
+            await asyncio.wait_for(asyncio.gather(runtime, shutdown), 2)
+    assert not started.is_set() and not changes and not app._background
+    assert scopes == ["global"]
+    assert not await app.list_workers()
+    runtime = asyncio.create_task(app.start(started=started))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert len(changes) == 1 and app._worker_registered
+    finally:
+        await asyncio.wait_for(app.shutdown(), 2)
+        await asyncio.wait_for(runtime, 2)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_initial_config_callback_joins_without_registering():
+    app = JobLoom()
+    stop, started, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def changed(config):
+        stop.set()
+        await asyncio.sleep(0)
+        completed.set()
+
+    app.on_config_change("runtime", changed)
+    await asyncio.wait_for(app.start(stop, started=started), 2)
+    assert completed.is_set() and not started.is_set()
+    assert not await app.list_workers() and not app._background
+
+
+@pytest.mark.asyncio
 async def test_stop_during_worker_registration_prevents_start_notification():
     app = JobLoom()
     started, stop = asyncio.Event(), asyncio.Event()
@@ -244,6 +311,45 @@ async def test_shutdown_timeout_leaves_unacknowledged_job_for_rescue():
     assert (await backend.get_job(job.id)).status == "running"
     clock.ms += 3000
     assert await backend.rescue_expired_leases() == [job.id]
+
+
+@pytest.mark.asyncio
+async def test_blocked_draining_heartbeat_does_not_extend_handler_grace():
+    app = JobLoom(shutdown_timeout_ms=30)
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+    draining, release = asyncio.Event(), asyncio.Event()
+    heartbeat = app.backend.heartbeat_worker
+
+    async def blocked(*args, **kwargs):
+        draining.set()
+        await release.wait()
+        return await heartbeat(*args, **kwargs)
+
+    @app.task()
+    async def fetch(job):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    app.backend.heartbeat_worker = blocked
+    job = (await app.enqueue("fetch")).job
+    stop = asyncio.Event()
+    runtime = asyncio.create_task(app.start(stop))
+    await asyncio.wait_for(entered.wait(), 2)
+    stop.set()
+    try:
+        await asyncio.wait_for(draining.wait(), 2)
+        await asyncio.wait_for(cancelled.wait(), 2)
+        assert not runtime.done() and app._worker_registered
+    finally:
+        release.set()
+        with pytest.raises(JobLoomError, match="backend_unavailable"):
+            await asyncio.wait_for(runtime, 2)
+    assert not app._background and not app._worker_registered
+    assert (await app.list_workers())[0].status == "offline"
+    assert (await app.backend.get_job(job.id)).status == "running"
 
 
 @pytest.mark.asyncio

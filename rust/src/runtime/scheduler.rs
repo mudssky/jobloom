@@ -240,11 +240,19 @@ impl JobLoom {
                 "schedule authority unavailable".into(),
             ));
         }
+        // Only race stop against discovery reads. A pending claim may have
+        // committed; keep supervising it and any accepted callback.
         let cutoff = if let Some(at) = sweep.cutoff {
             at
         } else {
             stats.clock_reads += 1;
-            let now = self.backend.now().await?;
+            let Some(now) = stop
+                .run_until_cancelled(self.backend.now())
+                .await
+                .transpose()?
+            else {
+                return Ok(stats);
+            };
             sweep.cutoff = Some(now);
             now
         };
@@ -257,13 +265,14 @@ impl JobLoom {
             .dispatch_store()
             .ok_or_else(crate::dispatch::unsupported)?;
         stats.due_page_requests = 1;
-        let rows = dispatch
-            .list_due_schedules(DueSchedules {
-                cutoff,
-                limit,
-                after: sweep.after.clone(),
-            })
-            .await?;
+        let page = dispatch.list_due_schedules(DueSchedules {
+            cutoff,
+            limit,
+            after: sweep.after.clone(),
+        });
+        let Some(rows) = stop.run_until_cancelled(page).await.transpose()? else {
+            return Ok(stats);
+        };
         if rows.len() > limit {
             return Err(crate::dispatch::corrupt());
         }
@@ -353,7 +362,13 @@ impl JobLoom {
                 None
             };
             stats.clock_reads += 1;
-            let now = self.backend.now().await?;
+            let Some(now) = stop
+                .run_until_cancelled(self.backend.now())
+                .await
+                .transpose()?
+            else {
+                return Ok(stats);
+            };
             let next = row.def.next_after(due, now)?;
             if stop.is_cancelled() {
                 return Ok(stats);

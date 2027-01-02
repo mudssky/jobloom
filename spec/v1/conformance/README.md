@@ -26,6 +26,13 @@ C35 distinguishes an omitted key from a null deletion and explicit false.
 C36 compares the built-in document to [runtime-schema.json](runtime-schema.json)
 as JSON, without relying on property ordering or the SDK's own validator.
 
+For native C31/C37 lifecycle coverage, hold the first configuration read,
+request shutdown and release the read. Check for no late registration or
+startup notification and a clean restart. Where supported, also hold a
+pending claim or a draining heartbeat: stop admissions without cutting
+short admitted work, and check that the configured grace still applies
+to handlers. Distinguish signalling cancellation from driver completion.
+
 C42 also exercises [mixed](claim-windows.json) closed A/B streams (grouped
 and interleaved), and a paused job that resumes between two higher/lower
 blocks of A while the first ID is unchanged. Keep one lower-priority choice

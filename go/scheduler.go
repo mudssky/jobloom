@@ -172,10 +172,21 @@ func (l *Loom) AcceptScheduleNow(ctx context.Context, id string) (ScheduleRun, e
 		work = g.work
 	}
 	l.mu.RUnlock()
+	if g != nil {
+		// Only the pending claim belongs to both the request and admission
+		// lifetimes. An accepted callback drains under g.work as before.
+		admission, cancel := context.WithCancel(ctx)
+		unlink := context.AfterFunc(g.admit, cancel)
+		defer func() { unlink(); cancel() }()
+		ctx = admission
+	}
 	r, fn, err := l.claimManual(ctx, id)
 	if err != nil {
 		if g != nil {
 			g.wg.Done()
+			if err == context.Canceled && g.admit.Err() != nil {
+				return ScheduleRun{}, ErrBackendUnavailable
+			}
 		}
 		return ScheduleRun{}, err
 	}

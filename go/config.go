@@ -586,6 +586,9 @@ func (l *Loom) GetEffectiveConfig(ctx context.Context, namespace, serviceName, q
 		if err != nil {
 			return EffectiveConfig{}, err
 		}
+		if err := ctx.Err(); err != nil {
+			return EffectiveConfig{}, err
+		}
 		if entry == nil {
 			continue
 		}

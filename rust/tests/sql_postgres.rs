@@ -597,6 +597,121 @@ async fn c56_governance_cutover() {
 
 #[tokio::test]
 #[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn pg_shutdown_interrupts_configuration_and_due_reads() {
+    use tokio::time::{Duration, timeout};
+    let cfg = config();
+    let store = Arc::new(PostgresBackend::connect(cfg.clone()).await.unwrap());
+    let app = JobLoom::with_backend("scheduler", store.clone())
+        .with_dispatch_policy("ns", |_| true)
+        .unwrap();
+    let deadline = Duration::from_secs(5);
+    for table in ["configs", "schedules"] {
+        let name = cfg.naming.postgres().unwrap().table(table).unwrap();
+        let mut lock = store.pool().begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"
+        )))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+        let stop = CancellationToken::new();
+        let (started, notification) = tokio::sync::oneshot::channel();
+        let options = RuntimeOptions {
+            concurrency: usize::from(table == "configs"),
+            shutdown_grace: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let (node, halt) = (app.clone(), stop.clone());
+        let task =
+            tokio::spawn(async move { node.start_with_started(options, halt, started).await });
+        // Wait for the actual query, not just a loop-start notification.
+        timeout(deadline, async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE relation = $1::text::regclass AND NOT granted)",
+            )
+            .bind(&name)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.cancel();
+        timeout(deadline, task).await.unwrap().unwrap().unwrap();
+        assert_eq!(notification.await.is_ok(), table == "schedules");
+        // Dropping the read need not cancel a server-side lock wait.
+        lock.rollback().await.unwrap();
+        assert!(
+            store
+                .list_workers(Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    timeout(deadline, store.pool().close()).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
+async fn pg_shutdown_grace_runs_while_draining_heartbeat_is_blocked() {
+    use tokio::time::{Duration, timeout};
+    let cfg = config();
+    let store = Arc::new(PostgresBackend::connect(cfg.clone()).await.unwrap());
+    let app = JobLoom::with_backend("worker", store.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.register_job("pending", move |ctx, _| {
+        let tx = tx.clone();
+        async move {
+            tx.send(ctx.cancellation).await.unwrap();
+            std::future::pending::<ExecutionResult>().await
+        }
+    })
+    .unwrap();
+    let id = app
+        .enqueue("pending", ())
+        .unwrap()
+        .send()
+        .await
+        .unwrap()
+        .job
+        .id;
+    let stop = CancellationToken::new();
+    let (node, halt) = (app.clone(), stop.clone());
+    let options = RuntimeOptions {
+        shutdown_grace: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let task = tokio::spawn(async move { node.start_with(options, halt).await });
+    let deadline = Duration::from_secs(5);
+    let cancellation = timeout(deadline, rx.recv()).await.unwrap().unwrap();
+    let table = cfg.naming.postgres().unwrap().table("workers").unwrap();
+    let mut lock = store.pool().begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM {table} FOR UPDATE"
+    )))
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    stop.cancel();
+    timeout(deadline, cancellation.cancelled()).await.unwrap();
+    assert!(!task.is_finished(), "must join the pending presence write");
+    lock.rollback().await.unwrap();
+    let error = timeout(deadline, task).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(error.code(), "backend_unavailable");
+    assert_eq!(store.get_job(&id).await.unwrap().status, JobStatus::Running);
+    assert_eq!(
+        store.list_workers(Default::default()).await.unwrap()[0].status,
+        WorkerStatus::Offline
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable JOBLOOM_TEST_PG_DSN"]
 async fn pg_cancellation_hint_revokes_a_running_handler_before_heartbeat() {
     use std::time::Duration;
     use tokio::time::timeout;
