@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -169,6 +170,55 @@ func TestMonitorRecoveryAndDegradation(t *testing.T) {
 	recoverPair(t, l, advance)
 	monitorMetrics(t, monitor, "jobloom_lease_rescued_total 2", "jobloom_queue_wait_seconds_count 0")
 	monitorMetrics(t, New(WithBackend(NewRedisMemoryFallback("PRIVATE"))).Monitor(), "jobloom_backend_degraded 1")
+}
+
+// Block only due-page reads: a healthy metrics endpoint does not prove the
+// scheduler is making progress. Keep clock and inventory reads independent.
+type blockedDueStore struct {
+	*sampledStore
+	once            sync.Once
+	reading, resume chan struct{}
+}
+
+func (s *blockedDueStore) ListDueSchedules(ctx context.Context, f DueScheduleFilter) ([]ScheduleState, error) {
+	s.once.Do(func() { close(s.reading) })
+	select {
+	case <-s.resume:
+		return s.MemoryBackend.ListDueSchedules(ctx, f)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestMonitorLagDuringStalledScheduler(t *testing.T) {
+	db, advance := controlledStore()
+	store := &blockedDueStore{
+		sampledStore: &sampledStore{MemoryBackend: db},
+		reading:      make(chan struct{}), resume: make(chan struct{}),
+	}
+	app := New(WithBackend(store), WithRuntime(RuntimeOptions{SchedulerOnly: true, SchedulerInterval: 10 * time.Millisecond}))
+	monitor := app.Monitor()
+	_, err := app.RegisterSchedule(t.Context(), Every("scan", time.Minute), noOpCallback)
+	checked(t, err)
+	stop, done := startTest(t, app)
+	receive(t, store.reading)
+	monitorMetrics(t, monitor, "jobloom_schedule_lag_seconds 0")
+	advance(6 * time.Minute)
+	monitorMetrics(t, monitor, "jobloom_schedule_lag_seconds 300", "jobloom_backend_degraded 0")
+	store.readFailure.Store(true)
+	if data, err := monitor.Metrics(t.Context()); !errors.Is(err, ErrBackendUnavailable) || data != "" {
+		t.Fatal("failed inventory read must not report recovery")
+	}
+	store.readFailure.Store(false)
+	monitorMetrics(t, monitor, "jobloom_schedule_lag_seconds 300")
+	close(store.resume)
+	eventually(t, func() bool {
+		row, err := db.GetSchedule(t.Context(), "scan")
+		return err == nil && row.LastStatus == ScheduleRunCompleted
+	})
+	stop()
+	checked(t, receive(t, done))
+	monitorMetrics(t, monitor, "jobloom_schedule_lag_seconds 0")
 }
 
 func TestMonitorDetachedPrivateFilter(t *testing.T) {

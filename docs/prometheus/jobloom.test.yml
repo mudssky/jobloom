@@ -1,0 +1,63 @@
+rule_files: [jobloom.rules.yml]
+evaluation_interval: 30s
+tests:
+  - name: Scrape failure, recovery, then a successful scrape of the wrong endpoint
+    interval: 1m
+    input_series:
+      - series: 'up{job="jobloom",instance="a"}'
+        values: '1 0 1 0 0 0 1 1 1 1'
+      - series: 'jobloom_schedule_lag_seconds{job="jobloom",instance="a"}'
+        values: '0 stale 0 stale _ _ 0 stale _ _'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: JobLoomMetricsUnavailable, exp_alerts: []}
+      - eval_time: 5m
+        alertname: JobLoomMetricsUnavailable
+        exp_alerts: &unavailable
+          - exp_labels: {job: jobloom, instance: a}
+            exp_annotations: &unavailable_message
+              summary: "JobLoom metrics unavailable: check targets, authorization and store reads"
+      - {eval_time: 6m, alertname: JobLoomMetricsUnavailable, exp_alerts: []}
+      - {eval_time: 9m, alertname: JobLoomMetricsUnavailable, exp_alerts: *unavailable}
+
+  - name: All targets disappear from service discovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="jobloom",instance="a"}'
+        values: '1 stale'
+      - series: 'up{job="unrelated"}'
+        values: '1+0x3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: JobLoomMetricsUnavailable
+        exp_alerts:
+          - exp_labels: {job: jobloom}
+            exp_annotations: *unavailable_message
+
+  - name: Shared lag is not summed; a failed scrape must not immediately clear a firing alert
+    interval: 1m
+    input_series:
+      - series: 'up{job="jobloom",instance="a"}'
+        values: '1+0x5 0 0 1+0x4'
+      - series: 'jobloom_schedule_lag_seconds{job="jobloom",instance="a"}'
+        values: '80+0x2 121 181 241 stale _ 0+0x4'
+      - series: 'jobloom_schedule_lag_seconds{job="jobloom",instance="b"}'
+        values: '80+0x2 121 181 241 stale _ 0+0x4'
+      - series: 'jobloom_backend_degraded{job="jobloom",instance="a"}'
+        values: '0+0x2 1+0x2 stale _ 0+0x4'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: JobLoomScheduleLag, exp_alerts: []}
+      - eval_time: 5m
+        alertname: JobLoomScheduleLag
+        exp_alerts: &late
+          - exp_labels: {job: jobloom}
+            exp_annotations:
+              summary: "JobLoom schedule overdue: check next_run_at, scheduler ownership and writes"
+      - eval_time: 5m
+        alertname: JobLoomBackendDegraded
+        exp_alerts:
+          - exp_labels: {job: jobloom, instance: a}
+            exp_annotations:
+              summary: "JobLoom backend degraded: check backend mode and recovery"
+      - {eval_time: 7m, alertname: JobLoomScheduleLag, exp_alerts: *late}
+      - {eval_time: 10m, alertname: JobLoomScheduleLag, exp_alerts: []}
+      - {eval_time: 10m, alertname: JobLoomBackendDegraded, exp_alerts: []}

@@ -1,0 +1,26 @@
+# One scrape job per shared store/namespace. Tune the durations for your workload.
+groups:
+  - name: jobloom
+    rules:
+      - alert: JobLoomMetricsUnavailable
+        expr: |
+          up{job="jobloom"} == 0
+          or (up{job="jobloom"} unless jobloom_schedule_lag_seconds{job="jobloom"})
+          or absent(up{job="jobloom"})
+        for: 2m
+        annotations:
+          summary: "JobLoom metrics unavailable: check targets, authorization and store reads"
+
+      - alert: JobLoomScheduleLag
+        expr: max by (job) (jobloom_schedule_lag_seconds{job="jobloom"}) > 120
+        for: 2m
+        keep_firing_for: 3m
+        annotations:
+          summary: "JobLoom schedule overdue: check next_run_at, scheduler ownership and writes"
+
+      - alert: JobLoomBackendDegraded
+        expr: jobloom_backend_degraded{job="jobloom"} == 1
+        for: 2m
+        keep_firing_for: 3m
+        annotations:
+          summary: "JobLoom backend degraded: check backend mode and recovery"

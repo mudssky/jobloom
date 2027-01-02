@@ -45,6 +45,16 @@ evidence=$(mktemp -d)
 scripts/test-services.sh python3 scripts/check-interop.py --jobs 3 --webui --evidence-dir "$evidence"
 ```
 
+## 告警规则
+
+修改 [Prometheus 规则](prometheus/jobloom.rules.yml)或测试时，在仓库根目录运行以下命令。CI 的 `alert-rules` 在规则目录变更和全量检查时使用校验过的 promtool 3.17.0。规则测试使用模拟时间序列，不需要启动服务，不代替四 SDK 的真实监控采样。
+
+```sh
+promtool check rules docs/prometheus/jobloom.rules.yml
+promtool test rules docs/prometheus/jobloom.test.yml
+(cd go && go test -race -run '^TestMonitorLagDuringStalledScheduler$' .)
+```
+
 ## 跨语言改动如何防止行为分叉
 
 调度端使用[同一版 IANA 规则和名称表](../spec/v1/timezone/README.md)，而非机器时区。升级规则时先验证 C28 的真实 UTC 结果与旧数据混页，按命名空间切换全部日历写入端；服务只消费普通 Job 时不需要跟随切换。CI 分别检查数据可复现和四份副本字节一致。

@@ -33,8 +33,9 @@ def browser_input(path):
 
 def gates(paths):
     if paths is None or any(p.startswith(("spec/", "scripts/", ".github/", "webui/")) for p in paths):
-        return dict.fromkeys((*SDKS, "webui", "website", "bundles"), True)
+        return dict.fromkeys((*SDKS, "webui", "website", "bundles", "alerts"), True)
     enabled = {sdk: any(p.startswith(sdk + "/") for p in paths) for sdk in SDKS}
+    enabled["alerts"] = any(p.startswith("docs/prometheus/") for p in paths)
     enabled["webui"] = enabled["go"] or enabled["rust"] or any(browser_input(p) for p in paths)
     enabled["website"] = any(p in SITE_FILES or p.startswith(SITE_DIRS) for p in paths)
     enabled["bundles"] = enabled["website"] or any(bundle_input(p) for p in paths)

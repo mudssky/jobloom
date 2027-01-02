@@ -6,6 +6,11 @@ from ci_scope import gates
 
 
 class ScopeTests(unittest.TestCase):
+    def test_alert_examples_run_without_sdk_rebuilds(self):
+        for name in ("jobloom.rules.yml", "jobloom.test.yml"):
+            selected = gates(["docs/prometheus/" + name])
+            self.assertEqual({key for key, run in selected.items() if run}, {"alerts"})
+
     def test_browser_imports_and_embedded_hosts(self):
         for source in ("index.ts", "types.ts", "ordinal.ts", "shared/future.ts"):
             with self.subTest(source=source):
