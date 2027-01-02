@@ -1,6 +1,6 @@
 [package]
 name = "jobloom"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Lightweight polyglot job queue, batch runs, cron scheduler, and federated ops UI (Spec v1)"
